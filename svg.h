@@ -96,8 +96,8 @@ extern "C" {
     // and DOUBLE in double, each with the same algorithms; where that is not
     // precise enough for the drawing, the render fails with
     // SVG_RENDER_PRECISION, and the caller draws it again at the next
-    // precision. BEST computes in double with the more exact algorithms and
-    // never fails for want of precision.
+    // precision. BEST computes in double-double, some 106 bits, with the
+    // same algorithms and never fails for want of precision.
     typedef enum SvgPrecision {
         SVG_PRECISION_FLOAT,
         SVG_PRECISION_DOUBLE,

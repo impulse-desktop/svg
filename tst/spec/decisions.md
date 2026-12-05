@@ -930,22 +930,30 @@ outline points lie thousandths of a pixel apart, some behind the chord.
 ## D61. A drawing is made at a precision it reports it lacks
 
 `svg_document_render` takes a precision: float, double, or best, which
-computes in double too and is to take the more exact algorithms. Float and
-double draw what the next precision draws or fail with
+computes in double-double, a pair of doubles whose sum is the value, some
+106 bits, by the same algorithms: the renderer is one template on its
+numbers, and best's are a class with double's operators and functions.
+Float and double draw what the next precision draws or fail with
 `SVG_RENDER_PRECISION`; best never fails, so a client draws at float, then
 at double, then at best, as the driver's `--precision=auto` does. A mode
 fails where a decision or a position it computes could come out otherwise
 at the next precision: the renderer notes it as it goes and fails at the
 end of the lowering or of the raster, so no layer or plane is left behind.
 Its margin is how much more it rounds than the next: float the difference
-of float's unit roundoff and double's; double none, while best computes as
-double does, so it never fails yet.
+of float's unit roundoff and double's, double that of double's and
+best's.
 
 A decision on a computed value takes its outcome only where the value is
 further from the bound than the margin can carry it: eight margins of the
 magnitudes it is computed from. Within that band the mode notes that it
-lacks precision and decides as the value says, which is what best does. The exact cases the renderer recognizes in
-computed geometry take a tolerance, by what a wrong outcome costs:
+lacks precision and decides as the value says. Best has no next mode: its
+band is eight of its own roundings, and a value within it is at the bound,
+the exact case it is a rounding off, decided as the exact case is: a jump
+of a gradient's colour at the jump, a centre on an edge for the edge's
+owner, a determinant zero. Where its positions are not within the position
+tolerance its precision is short, and the value decides. The exact cases
+the renderer recognizes in computed geometry take a tolerance, by what a
+wrong outcome costs:
 
 - Coverage, 2^-10 px: a clip or a fill that is the axis-aligned rectangle
   of the raster or of its box; whole tile and repeat counts, layer and
@@ -966,9 +974,16 @@ singular where its determinant is exactly zero, that of its rows scaled
 by powers of two with the products' difference to the last bit; one within
 the rounding of zero, or whose inverse is past the range, is noted.
 
-CSS math, colours and transform functions compute in double in every mode,
-and path data keeps its points in double until they are stored: each
-rounds to the mode once. So do the cubics of a path's arcs, the corners of
+Values derived from the document's compute in double, or in best's
+numbers in best: CSS math, colours, units and transform functions, and
+path data keeps its points in double until they are stored, so each
+rounds to float once. A length given by a math function is evaluated
+again where best resolves it. The specs' decimal constants, a filter
+region's -10% and 120%, the ratios of absolute units, the colour spaces'
+matrices and transfer functions, the filters' colour matrices, are their
+decimals rounded once to each mode, best's to its 106 bits, where double's
+of the same digits would be off past them; pi and e are best's to its
+second part, and so is an exact ratio of whole numbers. So do the cubics of a path's arcs, the corners of
 a mesh, which add relative edges along its rows, a gradient's frame (a
 linear one's vector over its length squared, a radial one's centre from
 its focus and the leading term of its quadratic) and the edges a border
@@ -1044,7 +1059,9 @@ end's direction along a cubic's control arm, by the arm's length; a
 dash's ends by their points' rounding and that of the segments it spans,
 adding as squares; an automatic marker angle, through its turn's reach; a
 gradient's t within its error of a jump of the colour, or along a stop
-steep enough for it to move by half a level; a radial gradient's edge; an
+steep enough for it to move by half a level, a conic one's for each pixel
+by its point's rounding over its distance from the centre, its start a
+seam; a radial gradient's edge; an
 aliased fill's ends and crossings at pixel centres; a mesh's points and
 the centres along its outside; a spot light's cone; a blur's box size; a
 turbulence's lattice past a level over its octaves; and a 3D cut through
@@ -1054,3 +1071,9 @@ The heuristic thresholds of D1 and their like (a blur's deviation of 2,
 a gradient's 256 stops per pixel, an image's mip levels, an arc's count of
 cubics) are decided as the value says: either side draws within the
 leeway the specs give.
+
+Best's 106 bits have their own end. A turbulence whose lattice coordinates
+pass about 2^100, as a base frequency of 1e30 makes them, has noise whose
+fraction no double-double holds: best draws it as its numbers give it, as
+double drew none; only exact numbers would draw it as the reference code
+defines it.

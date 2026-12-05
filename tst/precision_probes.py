@@ -4,8 +4,8 @@
 usage: precision_probes.py SVG
 
 Each tst/precision/X.svg is drawn at its own size at float, double and
-best. Double draws what best does. Float draws it too, within 2 of 255
-premultiplied, or fails for want of precision; never anything else. Where
+best. Double and float each draw what best does, within 2 of 255
+premultiplied, or fail for want of precision; never anything else. Where
 tst/precision/X.expect.svg is there, best draws X as it draws that, a
 plain drawing of the same thing. A dash along a long random walk is made
 here rather than kept: its rounding gathers over sixty thousand segments.
@@ -78,19 +78,17 @@ def main():
             double = root / 'double.png'
             single = root / 'float.png'
 
-            if draw('best', probe, best).returncode or draw('double', probe, double).returncode:
+            if draw('best', probe, best).returncode:
                 failures.append(probe.stem + ' (no drawing)')
                 continue
 
-            if differ(double, best):
-                failures.append(probe.stem + ' (double)')
+            for precision, out in (('double', double), ('float', single)):
+                done = draw(precision, probe, out)
 
-            done = draw('float', probe, single)
-
-            if done.returncode == 3 and 'needs more precision' in done.stderr:
-                pass
-            elif done.returncode or differ(single, best):
-                failures.append(probe.stem + ' (float)')
+                if done.returncode == 3 and 'needs more precision' in done.stderr:
+                    pass
+                elif done.returncode or differ(out, best):
+                    failures.append(f'{probe.stem} ({precision})')
 
             expect = probe.with_name(probe.stem + '.expect.svg')
 

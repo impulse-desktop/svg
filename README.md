@@ -109,10 +109,10 @@ the pixels made from them are computed in float at `SVG_PRECISION_FLOAT`
 and in double at `SVG_PRECISION_DOUBLE`, with the same algorithms. Where
 that is not precise enough for the drawing, the render fails with
 `SVG_RENDER_PRECISION`, and the caller draws it again at the next precision.
-`SVG_PRECISION_BEST` computes in double and never fails for want of
-precision. A C++ program draws at float and catches what it throws from
-`fail` to go on; a C program, whose `fail` cannot return, draws at
-`SVG_PRECISION_BEST`.
+`SVG_PRECISION_BEST` computes in double-double, some 106 bits, with the
+same algorithms, and never fails for want of precision. A C++ program
+draws at float and catches what it throws from `fail` to go on; a C
+program, whose `fail` cannot return, draws at `SVG_PRECISION_BEST`.
 
 To draw raster images, pass `svg_library_create` a function that turns their
 bytes into an `SvgImage` of your own, a struct that starts with an `SvgImage`
