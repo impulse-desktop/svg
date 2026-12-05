@@ -1684,18 +1684,21 @@ namespace {
         static void addFan(Flat& out, Point center, R radius, R from, R sweep, R tol);
         static void addArcPoints(Vector<Point>& out, Point c, R radius, R from, R sweep, R tol);
         static R normalSweep(Point n0, Point d0, Point d1, R& from);
-        static void addJoin(Vector<Point>& out, const StrokeParams& s, Point p, Point d0, Point d1, R wobble);
+        static void addJoin(Vector<Point>& out, const StrokeParams& s, Point p, Point d0, Point d1, R wobble, R bendIn = R(0.), R bendOut = R(0.));
+        static void addArcsJoin(Vector<Point>& out, const StrokeParams& s, Point p, Point d0, Point d1, R wobble, R bendIn, R bendOut);
+        static void setBend(Path& path, size_t index, R value);
+        static R cubicBend(Point a, Point b, Point c);
         static R wobbleAt(Point p, R in, R out);
-        static void addJoinShape(Flat& out, const StrokeParams& s, Point p, Point d0, Point d1, R wobble);
+        static void addJoinShape(Flat& out, const StrokeParams& s, Point p, Point d0, Point d1, R wobble, R bendIn = R(0.), R bendOut = R(0.));
         static void addCapPoints(Vector<Point>& out, const StrokeParams& s, Point p, Point d);
         static void addOutline(Flat& out, const Vector<Point>& points);
         static bool nonZero(Point d);
         static Point direction(Point from, Point to);
-        static void strokePolyline(Flat& out, const StrokeParams& s, const Point* points, const u8* kinds, const Point* into, size_t count, bool closed, const R* arms = nullptr);
+        static void strokePolyline(Flat& out, const StrokeParams& s, const Point* points, const u8* kinds, const Point* into, size_t count, bool closed, const R* arms = nullptr, const R* bendIn = nullptr, const R* bendOut = nullptr);
         static bool strokeOutside(const StrokeParams& s, const Point* points, size_t count, const Box* cull);
         static R arcLength(const Powers& q, R t0, R t1);
         static R lengthParameter(const Powers& q, R t0, R t1, R length, R whole);
-        static void dashPolyline(Flat& out, const StrokeParams& s, const Point* points, const u8* kinds, const Point* into, const u32* curveOf, const R* paramOf, const FlatCurve* curves, size_t count, bool closed, const R* dashes, u32 dashCount, R offset, const Box* cull);
+        static void dashPolyline(Flat& out, const StrokeParams& s, const Point* points, const u8* kinds, const Point* into, const u32* curveOf, const R* paramOf, const FlatCurve* curves, size_t count, bool closed, const R* dashes, u32 dashCount, R offset, const Box* cull, const R* bendIn, const R* bendOut);
         static Path transformedPath(const Path& path, const Matrix& m);
         static void strokePath(const Path& path, const ComputedStyle& style, R scale, const Box* cull, Flat& out);
         static bool parseOpacity(Tokens value, R& out);
@@ -2534,6 +2537,12 @@ namespace {
     struct Render<M>::Path {
         Vector<u8> verbs;
         Vector<Point> points;
+        // An arc's own curvature where it starts and ends, at its first
+        // cubic's first control point and its last cubic's end, which its
+        // cubics only come near (svg2/painting.md, CurvatureCalculation);
+        // bent marks the points that have one.
+        Vector<R> bends;
+        Vector<u8> bent;
         // Its data needs more precision than this one (D61).
         bool imprecise = false;
     };
@@ -2568,6 +2577,11 @@ namespace {
         // the rounded points, none where it has no length.
         Vector<u8> kinds;
         Vector<Point> dirs;
+        // For a stroke, per point, the signed curvature of the segment that
+        // comes to it, at its end, and of the one that leaves it, at its
+        // start, for an arcs join there; a line's is none.
+        Vector<R> bendIn;
+        Vector<R> bendOut;
         // For a stroke, per point, where the direction that comes to it is
         // a cubic's at an end, the length of the control arm it is taken
         // along, which its points' rounding turns it over (D61); else none.
@@ -2592,6 +2606,7 @@ namespace {
         JoinRound,
         JoinBevel,
         JoinMiterClip,
+        JoinArcs,
     };
 
     enum Winding : u8 {
@@ -13245,6 +13260,7 @@ namespace {
         R step = delta / segments;
         R k = R(4.0) / R(3.0) * tan(step / R(4.0));
         DPoint from{p0.x, p0.y};
+        size_t first = path.points.length();
 
         // Each piece's controls go from its ends along the tangents there,
         // the arc's own ends taken as given: a centre far off would cancel
@@ -13266,6 +13282,50 @@ namespace {
 
             path.verbs.mutData()[path.verbs.length() - 1] = i + 1 < segments ? VerbArcCubic : VerbConicCubic;
         }
+
+        // The ellipse's signed curvature at the arc's ends, rx ry over
+        // (rx^2 sin^2 t + ry^2 cos^2 t)^(3/2), turning the way the arc runs.
+        auto bend = [&](R t) {
+            R st = sin(t);
+            R ct = cos(t);
+            R q = rx * rx * st * st + ry * ry * ct * ct;
+
+            return copysign(rx * ry / (q * sqrt(q)), delta);
+        };
+
+        setBend(path, first, bend(theta));
+        setBend(path, path.points.length() - 1, bend(theta + delta));
+    }
+
+    template <class M>
+    void Render<M>::setBend(Path& path, size_t index, R value) {
+        while (path.bends.length() <= index) {
+            path.bends.pushBack(R(0.));
+            path.bent.pushBack(0);
+        }
+
+        path.bends.mut(index) = value;
+        path.bent.mut(index) = 1;
+    }
+
+    // A cubic's signed curvature at its start a, its first control b and
+    // its second c, 2/3 (b - a) x (c - b) / |b - a|^3: where b is at a the
+    // curvature has no bound and the join takes a line, none
+    // (svg2/painting.md, CurvatureCalculation). Its end's is that of the
+    // cubic reversed, negated.
+    template <class M>
+    auto Render<M>::cubicBend(Point a, Point b, Point c) -> R {
+        R ux = b.x - a.x;
+        R uy = b.y - a.y;
+        R length = lengthOf(ux, uy);
+
+        if (!(length > R(0.))) {
+            return R(0.);
+        }
+
+        R cross = ux * (c.y - b.y) - uy * (c.x - b.x);
+
+        return R(2.) / R(3.) * cross / (length * length * length);
     }
 
     // The flag of an arc, where its argument starts.
@@ -14584,6 +14644,18 @@ namespace {
 
                         strokeCurve(out, p0, p1, p2, p3, tol, half, capped && path.verbs[v - 1] == VerbMove, capped && (v + 1 == verbCount || path.verbs[v + 1] == VerbMove), verb != VerbCubic);
 
+                        // Its curvature where it leaves its start and comes
+                        // to its end, an arc's its own.
+                        while (out.bendIn.length() < out.points.length()) {
+                            out.bendIn.pushBack(R(0.));
+                            out.bendOut.pushBack(R(0.));
+                        }
+
+                        if (first > 0 && out.points.length() > first) {
+                            out.bendOut.mut(first - 1) = pi < path.bent.length() && path.bent[pi] ? path.bends[pi] : cubicBend(p0, p1, p2);
+                            out.bendIn.mut(out.points.length() - 1) = pi + 2 < path.bent.length() && path.bent[pi + 2] ? path.bends[pi + 2] : -cubicBend(p3, p2, p1);
+                        }
+
                         // Its end tangents run along its first arm of any
                         // length from each end.
                         R start0 = hypot(p1.x - p0.x, p1.y - p0.y);
@@ -14823,7 +14895,13 @@ namespace {
     // bisector at the limit's half width times the limit from p, into the
     // bevel too where the limit is under 1.
     template <class M>
-    void Render<M>::addJoin(Vector<Point>& out, const StrokeParams& s, Point p, Point d0, Point d1, R wobble) {
+    void Render<M>::addJoin(Vector<Point>& out, const StrokeParams& s, Point p, Point d0, Point d1, R wobble, R bendIn, R bendOut) {
+        if (s.join == JoinArcs) {
+            addArcsJoin(out, s, p, d0, d1, wobble, bendIn, bendOut);
+
+            return;
+        }
+
         R cross = d0.x * d1.y - d0.y * d1.x;
         R side = cross > R(0.) ? -R(1.) : R(1.);
         Point n0{-d0.y * side, d0.x * side};
@@ -14880,17 +14958,402 @@ namespace {
         }
     }
 
+    // The points of an arcs join (svg2/painting.md, TermLineJoinShape and
+    // CurvatureCalculation): each outer edge goes on past its end along the
+    // circle of its curvature there, concentric with the path's, or along
+    // its line where the path is straight, to where the two meet nearest
+    // the point. Circles that do not meet change their radii by one amount,
+    // each staying tangent to its edge, the enclosing one shrinking and the
+    // other growing, or both growing, till they touch; edges that cannot
+    // be brought to touch make a rectangle of half the limit times the
+    // width (ArcsLinejoinFallback). The region is clipped at the miter
+    // limit, measured along the arc that leaves the point along the
+    // bisector of the turn and passes through the join's tip, by the line
+    // across that arc where it has run half the width times the limit. Both
+    // segments straight, the join is a miter-clip; one curved tighter than
+    // the half width, a round one (D4).
+    template <class M>
+    void Render<M>::addArcsJoin(Vector<Point>& out, const StrokeParams& s, Point p, Point d0, Point d1, R wobble, R bendIn, R bendOut) {
+        StrokeParams other = s;
+
+        if (bendIn == R(0.) && bendOut == R(0.)) {
+            other.join = JoinMiterClip;
+            addJoin(out, other, p, d0, d1, wobble);
+
+            return;
+        }
+
+        R cross = d0.x * d1.y - d0.y * d1.x;
+        R side = cross > R(0.) ? -R(1.) : R(1.);
+
+        // A turn back, to the rounding, turns the way its curves part: a
+        // step on, the segment come along has turned by its curvature and
+        // the one gone along by its own, a turn of -(bendIn + bendOut)
+        // times half the step.
+        if (fabs(cross) <= R(8.) * M::roundoff && d0.x * d1.x + d0.y * d1.y < R(0.) && bendIn + bendOut != R(0.)) {
+            side = bendIn + bendOut < R(0.) ? -R(1.) : R(1.);
+        }
+
+        Point n0{-d0.y * side, d0.x * side};
+        Point n1{-d1.y * side, d1.x * side};
+        Point a{p.x + n0.x * s.half, p.y + n0.y * s.half};
+        Point b{p.x + n1.x * s.half, p.y + n1.y * s.half};
+
+        // An edge's circle: the path's centre of curvature, its radius to
+        // the edge's end and the unit from it to the end; a straight
+        // edge's line goes from its end along its direction.
+        struct Edge {
+            bool round;
+            Point centre;
+            R radius;
+            Point out;
+            Point end;
+            Point along;
+        };
+
+        auto edgeOf = [&](R bend, Point d, Point end) {
+            Edge e{bend != R(0.), end, R(0.), Point{R(0.), R(0.)}, end, d};
+
+            if (e.round) {
+                Point centre{p.x - d.y / bend, p.y + d.x / bend};
+                R dx = end.x - centre.x;
+                R dy = end.y - centre.y;
+
+                e.centre = centre;
+                e.radius = lengthOf(dx, dy);
+                e.out = e.radius > R(0.) ? Point{dx / e.radius, dy / e.radius} : Point{R(0.), R(0.)};
+            }
+
+            return e;
+        };
+
+        Edge e0 = edgeOf(bendIn, d0, a);
+        Edge e1 = edgeOf(bendOut, d1, b);
+
+        if (fabs(bendIn) * s.half >= R(1.) || fabs(bendOut) * s.half >= R(1.) || (e0.round && !(e0.radius > R(0.))) || (e1.round && !(e1.radius > R(0.)))) {
+            other.join = JoinRound;
+            addJoin(out, other, p, d0, d1, wobble);
+
+            return;
+        }
+
+        // Circles meet at an angle whose sine their positions' rounding is
+        // divided by, as small as it may be: past the floats' digits for
+        // the position tolerance, the precision is short (D61).
+        R scale = tolerance / s.tol;
+        R magnitude = fabs(p.x) + fabs(p.y) + s.half + (e0.round ? e0.radius : R(0.)) + (e1.round ? e1.radius : R(0.));
+
+        if (!(slack * magnitude * R(1e4) * scale <= positionTolerance)) {
+            imprecise = true;
+        }
+
+        auto far2 = [&](Point x) {
+            return (x.x - p.x) * (x.x - p.x) + (x.y - p.y) * (x.y - p.y);
+        };
+
+        Point tip{R(0.), R(0.)};
+        bool met = false;
+
+        // How far on from the first edge's end, along its circle or line,
+        // a point is reached.
+        auto reach = [&](Point x) {
+            if (!e0.round) {
+                R t = (x.x - a.x) * d0.x + (x.y - a.y) * d0.y;
+
+                return t >= R(0.) ? t : R(3e38);
+            }
+
+            R start = atan2(a.y - e0.centre.y, a.x - e0.centre.x);
+            R sweep = atan2(x.y - e0.centre.y, x.x - e0.centre.x) - start;
+            R way = (a.x - e0.centre.x) * d0.y - (a.y - e0.centre.y) * d0.x;
+
+            sweep = way >= R(0.) ? sweep : -sweep;
+
+            return sweep < R(0.) ? sweep + R(2.) * pi : sweep;
+        };
+
+        // The meeting nearest p; of two as near, to the rounding, the one
+        // the first edge reaches first.
+        auto nearer = [&](Point x) {
+            R fx = far2(x);
+            R ft = far2(tip);
+
+            if (!met || fx < ft - R(1e-9) * (fx + ft) || (fx <= ft + R(1e-9) * (fx + ft) && reach(x) < reach(tip))) {
+                tip = x;
+                met = true;
+            }
+        };
+
+        // A circle's centre moved as its radius grows by delta, tangent
+        // still to its edge at the edge's end.
+        auto grown = [](const Edge& e, R delta) {
+            Edge g = e;
+
+            g.centre = Point{e.centre.x - delta * e.out.x, e.centre.y - delta * e.out.y};
+            g.radius = e.radius + delta;
+
+            return g;
+        };
+
+        // The least root at or above zero of a m^2 + b m + c, else -1.
+        auto least = [](R qa, R qb, R qc) {
+            R best = -R(1.);
+
+            if (fabs(qa) <= R(1e-12) * (fabs(qb) + fabs(qc))) {
+                R m = qb != R(0.) ? -qc / qb : -R(1.);
+
+                return m >= R(0.) ? m : -R(1.);
+            }
+
+            R disc = qb * qb - R(4.) * qa * qc;
+
+            if (disc < R(0.)) {
+                return best;
+            }
+
+            R root = sqrt(disc);
+            // The roots apart, one of them from the other's product.
+            R q = -(qb + copysign(root, qb)) / R(2.);
+            R m0 = q / qa;
+            R m1 = q != R(0.) ? qc / q : m0;
+
+            for (R m : {m0, m1}) {
+                if (m >= R(0.) && (best < R(0.) || m < best)) {
+                    best = m;
+                }
+            }
+
+            return best;
+        };
+
+        if (e0.round && e1.round) {
+            R dx = e1.centre.x - e0.centre.x;
+            R dy = e1.centre.y - e0.centre.y;
+            R d = lengthOf(dx, dy);
+
+            if (d > R(0.) && d <= e0.radius + e1.radius && d >= fabs(e0.radius - e1.radius)) {
+                R l = (e0.radius - e1.radius) * (e0.radius + e1.radius) / (R(2.) * d) + d / R(2.);
+                R h = sqrt(maxf(e0.radius * e0.radius - l * l, R(0.)));
+                Point m{e0.centre.x + dx * l / d, e0.centre.y + dy * l / d};
+
+                nearer(Point{m.x - dy * h / d, m.y + dx * h / d});
+                nearer(Point{m.x + dy * h / d, m.y - dx * h / d});
+            } else if (d < fabs(e0.radius - e1.radius)) {
+                // One encloses the other: the larger shrinks, the smaller
+                // grows, till they touch inside.
+                bool first = e0.radius >= e1.radius;
+                const Edge& big = first ? e0 : e1;
+                const Edge& small = first ? e1 : e0;
+                R span = big.radius - small.radius;
+                Point d0v{big.centre.x - small.centre.x, big.centre.y - small.centre.y};
+                Point ev{big.out.x + small.out.x, big.out.y + small.out.y};
+                R m = least(ev.x * ev.x + ev.y * ev.y - R(4.), R(2.) * (d0v.x * ev.x + d0v.y * ev.y) + R(4.) * span, d0v.x * d0v.x + d0v.y * d0v.y - span * span);
+
+                if (m >= R(0.) && m <= span / R(2.)) {
+                    Edge g = grown(big, -m);
+                    Edge k = grown(small, m);
+                    R gx = k.centre.x - g.centre.x;
+                    R gy = k.centre.y - g.centre.y;
+                    R gl = lengthOf(gx, gy);
+
+                    if (gl > R(0.)) {
+                        (first ? e0 : e1) = g;
+                        (first ? e1 : e0) = k;
+                        nearer(Point{g.centre.x + gx / gl * g.radius, g.centre.y + gy / gl * g.radius});
+                    }
+                }
+            } else {
+                // Apart: both grow till they touch.
+                Point d0v{e0.centre.x - e1.centre.x, e0.centre.y - e1.centre.y};
+                Point ev{e0.out.x - e1.out.x, e0.out.y - e1.out.y};
+                R sum = e0.radius + e1.radius;
+                R m = least(ev.x * ev.x + ev.y * ev.y - R(4.), -R(2.) * (d0v.x * ev.x + d0v.y * ev.y) - R(4.) * sum, d0v.x * d0v.x + d0v.y * d0v.y - sum * sum);
+
+                if (m >= R(0.)) {
+                    Edge g = grown(e0, m);
+                    Edge k = grown(e1, m);
+                    R gx = k.centre.x - g.centre.x;
+                    R gy = k.centre.y - g.centre.y;
+                    R gl = lengthOf(gx, gy);
+
+                    if (gl > R(0.)) {
+                        e0 = g;
+                        e1 = k;
+                        nearer(Point{g.centre.x + gx / gl * g.radius, g.centre.y + gy / gl * g.radius});
+                    }
+                }
+            }
+        } else {
+            bool first = e0.round;
+            Edge& c = first ? e0 : e1;
+            const Edge& line = first ? e1 : e0;
+            R wx = c.centre.x - line.end.x;
+            R wy = c.centre.y - line.end.y;
+            R t = wx * line.along.x + wy * line.along.y;
+            R off = wx * line.along.y - wy * line.along.x;
+
+            if (fabs(off) <= c.radius) {
+                R h = sqrt(maxf((c.radius - fabs(off)) * (c.radius + fabs(off)), R(0.)));
+
+                nearer(Point{line.end.x + line.along.x * (t - h), line.end.y + line.along.y * (t - h)});
+                nearer(Point{line.end.x + line.along.x * (t + h), line.end.y + line.along.y * (t + h)});
+            } else {
+                // The circle alone grows or shrinks till it touches the line.
+                R k = c.out.x * line.along.y - c.out.y * line.along.x;
+                R best = R(0.);
+                bool found = false;
+
+                for (R delta : {(off - c.radius) / (R(1.) + k), (off + c.radius) / (k - R(1.))}) {
+                    if (isfinite(delta) && c.radius + delta > R(0.) && (!found || fabs(delta) < fabs(best))) {
+                        best = delta;
+                        found = true;
+                    }
+                }
+
+                if (found) {
+                    c = grown(c, best);
+
+                    R along = (c.centre.x - line.end.x) * line.along.x + (c.centre.y - line.end.y) * line.along.y;
+
+                    nearer(Point{line.end.x + line.along.x * along, line.end.y + line.along.y * along});
+                }
+            }
+        }
+
+        R limit = s.half * maxf(s.miterLimit, R(0.));
+
+        if (!met) {
+            // Edges that turn back parallel: a rectangle on from the point
+            // along the way it came, half the limit times the width long.
+            if (cross == R(0.) && d0.x * d1.x + d0.y * d1.y < R(0.)) {
+                out.pushBack(Point{a.x + d0.x * limit, a.y + d0.y * limit});
+                out.pushBack(Point{b.x + d0.x * limit, b.y + d0.y * limit});
+
+                return;
+            }
+
+            other.join = JoinMiterClip;
+            addJoin(out, other, p, d0, d1, wobble);
+
+            return;
+        }
+
+        // The region: p, the end of the first edge, along it to the tip,
+        // along the second to its end.
+        Vector<Point> region;
+
+        // Along a circle from one point to another, the way it runs where
+        // it has the edge's heading.
+        auto arc = [&](const Edge& e, Point from, Point to, Point at, Point heading) {
+            R start = atan2(from.y - e.centre.y, from.x - e.centre.x);
+            R sweep = atan2(to.y - e.centre.y, to.x - e.centre.x) - start;
+            R way = (at.x - e.centre.x) * heading.y - (at.y - e.centre.y) * heading.x;
+
+            if (way >= R(0.)) {
+                while (sweep < R(0.)) {
+                    sweep += R(2.) * pi;
+                }
+            } else {
+                while (sweep > R(0.)) {
+                    sweep -= R(2.) * pi;
+                }
+            }
+
+            addArcPoints(region, e.centre, e.radius, start, sweep, s.tol);
+        };
+
+        region.pushBack(p);
+        region.pushBack(a);
+
+        if (e0.round) {
+            arc(e0, a, tip, a, d0);
+        }
+
+        region.pushBack(tip);
+
+        if (e1.round) {
+            arc(e1, tip, b, b, d1);
+        }
+
+        region.pushBack(b);
+
+        // The miter length, along the arc from p tangent to the bisector
+        // through the tip: its chord over the sine of the angle the chord
+        // makes with the bisector, times that angle.
+        Point u{n0.x + n1.x, n0.y + n1.y};
+        R ul = lengthOf(u.x, u.y);
+
+        u = ul > R(1e-6) ? Point{u.x / ul, u.y / ul} : d0;
+
+        Point w{tip.x - p.x, tip.y - p.y};
+        R chord = lengthOf(w.x, w.y);
+        R bendAway = u.x * w.y - u.y * w.x;
+        R angle = atan2(fabs(bendAway), u.x * w.x + u.y * w.y);
+        R length = !(chord > R(0.)) ? R(0.) : (angle > R(1e-9) ? chord * angle / sin(angle) : chord);
+
+        if (length > limit) {
+            // Where the arc has run the limit: its central angle there,
+            // limit over the radius, chord over twice the angle's sine.
+            R phi = angle > R(1e-9) ? R(2.) * limit * sin(angle) / chord : R(0.);
+            R dir = bendAway >= R(0.) ? R(1.) : -R(1.);
+            Point v{-u.y * dir, u.x * dir};
+            R sincPhi = phi > R(1e-9) ? sin(phi) / phi : R(1.);
+            R sincHalf = phi > R(1e-9) ? sin(phi / R(2.)) / (phi / R(2.)) : R(1.);
+            R across = limit * sin(phi / R(2.)) * sincHalf;
+            Point q{p.x + limit * sincPhi * u.x + across * v.x, p.y + limit * sincPhi * u.y + across * v.y};
+            Point nu{cos(phi) * u.x + sin(phi) * v.x, cos(phi) * u.y + sin(phi) * v.y};
+            Vector<Point> kept;
+            size_t n = region.length();
+
+            for (size_t k = 0; k < n; k++) {
+                Point z = region[k];
+                Point y = region[(k + 1) % n];
+                R fz = nu.x * (z.x - q.x) + nu.y * (z.y - q.y);
+                R fy = nu.x * (y.x - q.x) + nu.y * (y.y - q.y);
+
+                if (fz <= R(0.)) {
+                    kept.pushBack(z);
+                }
+
+                if ((fz <= R(0.)) != (fy <= R(0.))) {
+                    R t = fz / (fz - fy);
+
+                    kept.pushBack(Point{z.x + (y.x - z.x) * t, z.y + (y.y - z.y) * t});
+                }
+            }
+
+            region.clear();
+            region.append(kept.data(), kept.length());
+        }
+
+        // Between the edges' ends, which the outline has already.
+        size_t from = 1;
+        size_t to = region.length();
+
+        if (to > from && region[from].x == a.x && region[from].y == a.y) {
+            from++;
+        }
+
+        if (to > from && region[to - 1].x == b.x && region[to - 1].y == b.y) {
+            to--;
+        }
+
+        for (size_t k = from; k < to; k++) {
+            out.pushBack(region[k]);
+        }
+    }
+
     // The join of a turn at p from d0 to d1 as a shape of its own: p, the
     // ends of the two offset edges on the outer side and the join between,
     // turning the way the outlines do.
     template <class M>
-    void Render<M>::addJoinShape(Flat& out, const StrokeParams& s, Point p, Point d0, Point d1, R wobble) {
+    void Render<M>::addJoinShape(Flat& out, const StrokeParams& s, Point p, Point d0, Point d1, R wobble, R bendIn, R bendOut) {
         R side = d0.x * d1.y - d0.y * d1.x > R(0.) ? -R(1.) : R(1.);
         Vector<Point> shape;
 
         shape.pushBack(p);
         shape.pushBack(Point{p.x - d0.y * s.half * side, p.y + d0.x * s.half * side});
-        addJoin(shape, s, p, d0, d1, wobble);
+        addJoin(shape, s, p, d0, d1, wobble, bendIn, bendOut);
         shape.pushBack(Point{p.x - d1.y * s.half * side, p.y + d1.x * s.half * side});
 
         // Where the turn goes the other way, so does the shape.
@@ -14953,22 +15416,28 @@ namespace {
     // the inner offset edges do not cross, the inner side runs along the
     // points and the normals' sweep there goes in polygons of its own.
     template <class M>
-    void Render<M>::strokePolyline(Flat& out, const StrokeParams& s, const Point* points, const u8* kinds, const Point* into, size_t count, bool closed, const R* arms) {
+    void Render<M>::strokePolyline(Flat& out, const StrokeParams& s, const Point* points, const u8* kinds, const Point* into, size_t count, bool closed, const R* arms, const R* bendIn, const R* bendOut) {
         Vector<Point> pts;
         Vector<u8> kind;
         Vector<Point> came;
         Vector<R> armOf;
+        Vector<R> inOf;
+        Vector<R> outOf;
 
         // Each point after the first comes along the direction of its
         // segment, which may be shorter than the floats can tell; one come
         // along none, a line's after no length, goes, the corner before it
-        // standing for it.
+        // standing for it, and the segment after it leaving from there.
         for (size_t i = 0; i < count; i++) {
             if (pts.length() == 0 || into[i].x != R(0.) || into[i].y != R(0.)) {
                 pts.pushBack(points[i]);
                 kind.pushBack(kinds[i]);
                 came.pushBack(into[i]);
                 armOf.pushBack(arms ? arms[i] : R(0.));
+                inOf.pushBack(bendIn ? bendIn[i] : R(0.));
+                outOf.pushBack(bendOut ? bendOut[i] : R(0.));
+            } else if (bendOut) {
+                outOf.mut(outOf.length() - 1) = bendOut[i];
             }
         }
 
@@ -14977,12 +15446,15 @@ namespace {
         bool returned = closed && pts.length() > 1 && pts.back().x == pts[0].x && pts.back().y == pts[0].y;
         Point closing{R(0.), R(0.)};
         R closingArm = R(0.);
+        R closingBend = R(0.);
 
         if (returned) {
             pts.popBack();
             kind.popBack();
             closing = came.popBack();
             closingArm = armOf.popBack();
+            closingBend = inOf.popBack();
+            outOf.popBack();
         }
 
         // A run of two or more points at one place: its caps make a dot, a
@@ -15054,6 +15526,20 @@ namespace {
             return !inverted && back <= lengths[in] && back <= lengths[next] ? back : -R(1.);
         };
 
+        // The right side is outer where the turn at k is to the left. An
+        // arcs join at a turn back, to the rounding, turns the way its
+        // curves part, as addArcsJoin has it, and so does its outline.
+        auto outerAt = [&](size_t k, Point d0, Point d1) {
+            R cross = d0.x * d1.y - d0.y * d1.x;
+            R bend = (k == 0 && returned ? closingBend : inOf[k]) + outOf[k];
+
+            if (s.join == JoinArcs && kind[k] == PointCorner && fabs(cross) <= R(8.) * M::roundoff && d0.x * d1.x + d0.y * d1.y < R(0.) && bend != R(0.)) {
+                return bend < R(0.) ? 1 : 0;
+            }
+
+            return cross > R(0.) ? 1 : 0;
+        };
+
         Vector<R> cuts;
         Vector<u8> inners;
 
@@ -15063,7 +15549,7 @@ namespace {
             bool turns = closed || (k > 0 && k + 1 < n);
 
             cuts.pushBack(turns ? cutOf(k, k == 0 ? segments - 1 : k - 1, k) : -R(1.));
-            inners.pushBack(d0.x * d1.y - d0.y * d1.x > R(0.) ? 0 : 1);
+            inners.pushBack(1 - outerAt(k, d0, d1));
         }
 
         // A run of smooth points in a row whose inner side runs through
@@ -15269,8 +15755,7 @@ namespace {
             Point d1 = dirs[next];
             R cross = d0.x * d1.y - d0.y * d1.x;
             R dot = d0.x * d1.x + d0.y * d1.y;
-            // The right side is outer where the turn is to the left.
-            int outer = cross > R(0.) ? 1 : 0;
+            int outer = outerAt(k, d0, d1);
             int inner = 1 - outer;
 
             for (int i = 0; i < 2; i++) {
@@ -15310,7 +15795,7 @@ namespace {
                 R armIn = k == 0 ? closingArm : armOf[k];
                 R armOut = armOf[after];
 
-                addJoin(sides[outer], s, p, d0, d1, wobbleAt(p, kind[before] == PointSmooth ? armIn : lengths[k == 0 ? segments - 1 : k - 1], kind[after] == PointSmooth ? armOut : lengths[k == segments ? k - 1 : k]));
+                addJoin(sides[outer], s, p, d0, d1, wobbleAt(p, kind[before] == PointSmooth ? armIn : lengths[k == 0 ? segments - 1 : k - 1], kind[after] == PointSmooth ? armOut : lengths[k == segments ? k - 1 : k]), k == 0 && returned ? closingBend : inOf[k], outOf[k]);
             }
 
             sides[outer].pushBack(offset(p, d1, side));
@@ -15473,14 +15958,21 @@ namespace {
     }
 
     template <class M>
-    void Render<M>::dashPolyline(Flat& out, const StrokeParams& s, const Point* points, const u8* kinds, const Point* into, const u32* curveOf, const R* paramOf, const FlatCurve* curves, size_t count, bool closed, const R* dashes, u32 dashCount, R offset, const Box* cull) {
+    void Render<M>::dashPolyline(Flat& out, const StrokeParams& s, const Point* points, const u8* kinds, const Point* into, const u32* curveOf, const R* paramOf, const FlatCurve* curves, size_t count, bool closed, const R* dashes, u32 dashCount, R offset, const Box* cull, const R* bendIn, const R* bendOut) {
         Vector<Point> loop;
         Vector<u8> kind;
         Vector<Point> came;
+        Vector<R> inOf;
+        Vector<R> outOf;
 
         loop.append(points, count);
         kind.append(kinds, count);
         came.append(into, count);
+
+        for (size_t i = 0; i < count; i++) {
+            inOf.pushBack(bendIn ? bendIn[i] : R(0.));
+            outOf.pushBack(bendOut ? bendOut[i] : R(0.));
+        }
 
         // A closed one comes back along the chord to its start, none where
         // it ends there.
@@ -15492,6 +15984,8 @@ namespace {
             loop.pushBack(points[0]);
             kind.pushBack(PointCorner);
             came.pushBack(length > R(0.0) ? Point{(R)(dx / length), (R)(dy / length)} : Point{R(0.), R(0.)});
+            inOf.pushBack(length > R(0.0) ? R(0.) : inOf[count - 1]);
+            outOf.pushBack(R(0.));
         }
 
         R total = R(0.);
@@ -15512,7 +16006,7 @@ namespace {
         // Past a million dashes the stroke is drawn solid, instead of an
         // outline that fits in no memory: a bound on work, as D54's.
         if (!(extent / total <= maxDashes)) {
-            strokePolyline(out, s, points, kinds, into, count, closed);
+            strokePolyline(out, s, points, kinds, into, count, closed, nullptr, bendIn, bendOut);
 
             return;
         }
@@ -15553,11 +16047,17 @@ namespace {
             Vector<Point> piece;
             Vector<u8> flags;
             Vector<Point> ways;
+            // And its points' curvatures, of the segments to and from a
+            // vertex of the polyline, none at a cut.
+            Vector<R> bin;
+            Vector<R> bout;
 
             if (on) {
                 piece.pushBack(loop[0]);
                 flags.pushBack(PointCorner);
                 ways.pushBack(came[0]);
+                bin.pushBack(R(0.));
+                bout.pushBack(R(0.));
             }
 
             // The direction the polyline comes to a point along, past
@@ -15573,14 +16073,22 @@ namespace {
             // capped tells whether from is where the dash starts, a cut or
             // the start of an open polyline.
             bool capped = false;
-            auto leave = [&](u32 cubic, R ta, R tb, u8 last, bool capA, bool capB) {
+            auto leave = [&](u32 cubic, R ta, R tb, u8 last, bool capA, bool capB, R lastIn, R lastOut) {
                 Flat span;
 
                 strokeRange(span, curves[cubic].p, ta, tb, s.tol, s.half, capA, capB, curves[cubic].conic);
                 piece.append(span.points.data(), span.points.length());
                 flags.append(span.kinds.data(), span.kinds.length());
                 ways.append(span.dirs.data(), span.dirs.length());
+
+                while (bin.length() < piece.length()) {
+                    bin.pushBack(R(0.));
+                    bout.pushBack(R(0.));
+                }
+
                 flags.mutBack() = last;
+                bin.mutBack() = lastIn;
+                bout.mutBack() = lastOut;
                 run = ~0u;
             };
 
@@ -15657,23 +16165,25 @@ namespace {
                         bool corner = within(travelled, coverageTolerance / scale, slack * travelled);
 
                         if (curve && (run == c || !corner)) {
-                            leave(c, run == c ? from : t0, at, PointCorner, capped, true);
+                            leave(c, run == c ? from : t0, at, PointCorner, capped, true, R(0.), R(0.));
                         } else if (!corner) {
                             piece.pushBack(cut);
                             flags.pushBack(PointCorner);
                             ways.pushBack(came[i + 1]);
+                            bin.pushBack(R(0.));
+                            bout.pushBack(R(0.));
                         }
 
                         if (!strokeOutside(s, piece.data(), piece.length(), cull)) {
                             if (pass) {
-                                strokePolyline(out, s, piece.data(), flags.data(), ways.data(), piece.length(), false);
+                                strokePolyline(out, s, piece.data(), flags.data(), ways.data(), piece.length(), false, nullptr, bin.data(), bout.data());
 
                                 // The direction come along is never none
                                 // past a cut: a subpath with a cut has
                                 // length, and its first point the direction
                                 // of its first segment that has.
                                 if (corner && piece.length() > 1 && kind[i] == PointCorner) {
-                                    addJoinShape(out, s, a, incoming, came[i + 1], wobbleAt(a, i ? hypot(a.x - loop[i - 1].x, a.y - loop[i - 1].y) : length, length));
+                                    addJoinShape(out, s, a, incoming, came[i + 1], wobbleAt(a, i ? hypot(a.x - loop[i - 1].x, a.y - loop[i - 1].y) : length, length), inOf[i], outOf[i]);
                                 }
                             } else {
                                 visible += R(1.0);
@@ -15683,10 +16193,14 @@ namespace {
                         piece.clear();
                         flags.clear();
                         ways.clear();
+                        bin.clear();
+                        bout.clear();
                     } else {
                         piece.pushBack(cut);
                         flags.pushBack(PointCorner);
                         ways.pushBack(came[i + 1]);
+                        bin.pushBack(R(0.));
+                        bout.pushBack(R(0.));
                         run = curve ? c : ~0u;
                         from = at;
                         capped = true;
@@ -15706,12 +16220,14 @@ namespace {
                     run = c;
 
                     if (paramOf[i + 1] == R(1.0)) {
-                        leave(c, from, R(1.0), kind[i + 1], capped, i + 2 == loop.length());
+                        leave(c, from, R(1.0), kind[i + 1], capped, i + 2 == loop.length(), inOf[i + 1], outOf[i + 1]);
                     }
                 } else if (on) {
                     piece.pushBack(b);
                     flags.pushBack(kind[i + 1]);
                     ways.pushBack(came[i + 1]);
+                    bin.pushBack(inOf[i + 1]);
+                    bout.pushBack(outOf[i + 1]);
                 }
             }
 
@@ -15722,10 +16238,10 @@ namespace {
                 if (pass) {
                     Point last = came[loop.length() - 1];
 
-                    strokePolyline(out, s, piece.data(), flags.data(), ways.data(), piece.length(), false);
+                    strokePolyline(out, s, piece.data(), flags.data(), ways.data(), piece.length(), false, nullptr, bin.data(), bout.data());
 
                     if (closed) {
-                        addJoinShape(out, s, loop[0], last.x != R(0.) || last.y != R(0.) ? last : incoming, came[1], wobbleAt(loop[0], hypot(loop[0].x - loop[loop.length() - 2].x, loop[0].y - loop[loop.length() - 2].y), hypot(loop[1].x - loop[0].x, loop[1].y - loop[0].y)));
+                        addJoinShape(out, s, loop[0], last.x != R(0.) || last.y != R(0.) ? last : incoming, came[1], wobbleAt(loop[0], hypot(loop[0].x - loop[loop.length() - 2].x, loop[0].y - loop[loop.length() - 2].y), hypot(loop[1].x - loop[0].x, loop[1].y - loop[0].y)), inOf[loop.length() - 1], outOf[0]);
                     }
                 } else {
                     visible += R(1.0);
@@ -15733,7 +16249,7 @@ namespace {
             }
 
             if (pass == 0 && visible * (R(4.0) + R(2.0) * capPoints) > maxOutline) {
-                strokePolyline(out, s, points, kinds, into, count, closed);
+                strokePolyline(out, s, points, kinds, into, count, closed, nullptr, bendIn, bendOut);
 
                 return;
             }
@@ -15894,11 +16410,18 @@ namespace {
                 flat.arms.pushBack(R(0.));
             }
 
+            while (flat.bendIn.length() < flat.points.length()) {
+                flat.bendIn.pushBack(R(0.));
+                flat.bendOut.pushBack(R(0.));
+            }
+
             const R* arms = flat.arms.data() + begin;
+            const R* bendIn = flat.bendIn.data() + begin;
+            const R* bendOut = flat.bendOut.data() + begin;
 
             if (count >= 2) {
                 if (style.dashCount) {
-                    dashPolyline(out, s, points, kinds, into, flat.curveOf.data() + begin, flat.paramOf.data() + begin, flat.curves.data(), count, flat.closed[i], style.dashes, style.dashCount, phase, cull);
+                    dashPolyline(out, s, points, kinds, into, flat.curveOf.data() + begin, flat.paramOf.data() + begin, flat.curves.data(), count, flat.closed[i], style.dashes, style.dashCount, phase, cull, bendIn, bendOut);
                 } else if (cull && !flat.closed[i]) {
                     // A join wholly beyond the raster cannot contribute to
                     // it. Leave such turns out of the same stroke contour:
@@ -15912,14 +16435,14 @@ namespace {
                         Point p = points[k];
 
                         if (p.x < cull->x0 - reach || p.x > cull->x1 + reach || p.y < cull->y0 - reach || p.y > cull->y1 + reach) {
-                            strokePolyline(out, s, points + from, kinds + from, into + from, k - from + 1, false, arms + from);
+                            strokePolyline(out, s, points + from, kinds + from, into + from, k - from + 1, false, arms + from, bendIn + from, bendOut + from);
                             from = k;
                         }
                     }
 
-                    strokePolyline(out, s, points + from, kinds + from, into + from, count - from, false, arms + from);
+                    strokePolyline(out, s, points + from, kinds + from, into + from, count - from, false, arms + from, bendIn + from, bendOut + from);
                 } else {
-                    strokePolyline(out, s, points, kinds, into, count, flat.closed[i], arms);
+                    strokePolyline(out, s, points, kinds, into, count, flat.closed[i], arms, bendIn, bendOut);
                 }
             }
 
@@ -17279,10 +17802,10 @@ namespace {
                         style.join = source.join;
                     } else if (isKeyword(value, SV("miter"))) {
                         style.join = JoinMiter;
-                    } else if (isKeyword(value, SV("miter-clip")) || isKeyword(value, SV("arcs"))) {
-                        // arcs as miter-clip, which it is on straight
-                        // segments (tst/spec/decisions.md, D4).
+                    } else if (isKeyword(value, SV("miter-clip"))) {
                         style.join = JoinMiterClip;
+                    } else if (isKeyword(value, SV("arcs"))) {
+                        style.join = JoinArcs;
                     } else if (isKeyword(value, SV("round"))) {
                         style.join = JoinRound;
                     } else if (isKeyword(value, SV("bevel"))) {
@@ -19689,7 +20212,7 @@ namespace {
             return half;
         }
 
-        if (style.join == JoinMiter || style.join == JoinMiterClip) {
+        if (style.join == JoinMiter || style.join == JoinMiterClip || style.join == JoinArcs) {
             return half * (style.miterLimit < root2 && style.cap == CapSquare ? root2 : maxf(style.miterLimit, R(1.)));
         }
 

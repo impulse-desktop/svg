@@ -88,16 +88,34 @@ is 2 pixels at any size, a non-scaling-size shape as many pixels, a
 fixed-position one at its pixels. A unit drawn at its own size shows the same
 either way.
 
-## D4. stroke-linejoin arcs is drawn as miter-clip
+## D4. stroke-linejoin arcs is drawn as the spec constructs it
 
 `svg2/painting.md#TermLineJoinShape`, `#CurvatureCalculation`,
-`#ArcsLinejoinFallback`: arcs extends the outer edges by circles of their
-curvature at the join. The value is at risk (`#issue592`, no implementation),
-its formulas have slips (the quadratic's end curvature repeats the start's),
-and only two test files of the corpus use it. Between straight segments arcs
-falls through to miter-clip by its own text; the renderer draws it so between
-curved ones too. miter-clip itself is drawn as written, including a limit
-under 1 cutting into the bevel and a turn back running on a limit's half width.
+`#ArcsLinejoinFallback`: arcs extends each outer edge past the corner along
+the circle of its curvature there, concentric with the path's osculating
+circle, or along its line where the segment is straight, to the
+intersection nearest the corner; circles that do not meet change their
+radii by one amount, each kept tangent to its edge, the enclosing one
+shrinking and the other growing or both growing, till they touch; edges
+that turn back parallel and can never touch end in a rectangle half the
+limit times the width long. The join is clipped where the arc that leaves
+the corner along the bisector and passes through the join's tip has run
+half the width times the limit. Both curvatures zero, it is a miter-clip;
+either above 2/width, a round join. The renderer draws all of it. The
+curvature of an elliptical arc is the arc's own, which its cubics only come
+near, and a cubic's comes from its points: the spec's formula for a
+quadratic repeats its start's for its end, and the renderer takes the
+curve's curvature, which a quadratic raised to a cubic keeps. Where the
+text leaves a choice: of two intersections as near, to the rounding, the
+one the first edge reaches first; at an exact turn back, whose sides the
+text does not tell apart, the side the curves part to, the turn they make a
+step on (-(k0 + k1) over half the step). `stroke-linejoin-arcs` compares
+every branch with the ideal stroke drawn by `tst/gen/sweep.py`. Float
+falls back where a join has a curved edge: circles meet at an angle whose
+sine their roundings are divided by (D61); two files of the corpus use
+arcs. miter-clip itself is drawn as written, including a limit under 1
+cutting into the bevel and a turn back running on a limit's half width.
+Before, arcs was drawn as miter-clip everywhere.
 
 ## D5. A rect with square corners is a closed subpath
 
