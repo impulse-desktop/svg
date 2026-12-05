@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32">
+<!-- An edge level but for one rounding, of a double on the left and of a
+float on the right, ends a pixel short of a wall that runs on past it,
+and the edge after it runs down beside the wall. Their lines meet within
+a rounding of the level edge's end but past it, so the two walls keep
+their order and the strip between them is filled down the cell. -->
+<svg x="0" width="32" height="32"><path fill="navy" d="M2 2L2 11.3L12 11.300000000000002L12 30L24 30L24 2Z M13 4L22 4L22 28L13 28Z"/></svg>
+<svg x="32" width="32" height="32"><path fill="navy" d="M2 2L2 12.100000381469727L12 12.100001335144043L12 30L24 30L24 2Z M13 4L22 4L22 28L13 28Z"/></svg>
+</svg>

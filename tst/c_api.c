@@ -118,8 +118,12 @@ int main(void) {
         return fail("the document is not 12 by 4");
     }
 
-    SvgImage* plain = svg_document_render(document, 12, 4);
-    SvgImage* doubled = svg_document_render(document, 24, 8);
+    // A C caller cannot catch SVG_RENDER_PRECISION, so it draws at BEST,
+    // or at a precision a drawing never needs more than: at DOUBLE an image
+    // of small whole numbers, whose pixel grid FLOAT cannot tell from one a
+    // millionth of a pixel off (D61).
+    SvgImage* plain = svg_document_render(document, 12, 4, SVG_PRECISION_DOUBLE);
+    SvgImage* doubled = svg_document_render(document, 24, 8, SVG_PRECISION_BEST);
 
     // The images outlive their document and library.
     svg_document_destroy(document);
@@ -145,11 +149,11 @@ int main(void) {
                                      "<rect width=\"16\" height=\"16\"/></svg>";
     SvgLibrary* mediaLibrary = svg_library_create(NULL, NULL, failed, NULL);
     SvgDocument* mediaDocument = svg_library_parse(mediaLibrary, responsive, sizeof(responsive) - 1);
-    SvgImage* reduced = svg_document_render(mediaDocument, 16, 16);
-    SvgImage* enlarged = svg_document_render(mediaDocument, 256, 32);
+    // At FLOAT a square of small whole numbers, which it holds exactly.
+    SvgImage* reduced = svg_document_render(mediaDocument, 16, 16, SVG_PRECISION_FLOAT);
+    SvgImage* enlarged = svg_document_render(mediaDocument, 256, 32, SVG_PRECISION_BEST);
 
-    if (svg_document_width(mediaDocument) != 64.f || svg_document_height(mediaDocument) != 16.f ||
-        !pixel(reduced, 8, 8, green) || !pixel(enlarged, 128, 16, green)) {
+    if (svg_document_width(mediaDocument) != 64.f || svg_document_height(mediaDocument) != 16.f || !pixel(reduced, 8, 8, green) || !pixel(enlarged, 128, 16, green)) {
         return fail("media queries changed with output scale or used viewBox dimensions");
     }
 
@@ -164,7 +168,7 @@ int main(void) {
 
     svg_library_destroy(compressedLibrary);
 
-    SvgImage* expanded = svg_document_render(compressedDocument, 4, 4);
+    SvgImage* expanded = svg_document_render(compressedDocument, 4, 4, SVG_PRECISION_BEST);
 
     if (decompressed != 1 || !pixel(expanded, 2, 2, green)) {
         return fail("the decompressor's context, chunks or document lifetime");

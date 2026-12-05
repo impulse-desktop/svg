@@ -44,6 +44,95 @@ namespace {
         SvgError error;
     };
 
+    // The precision every drawing is made at. Auto draws at float, then at
+    // each next precision the renderer asks for, as a client does; float,
+    // double or best draws at that one alone, so a drawing that needs more
+    // fails.
+    constexpr int precisionAuto = -1;
+
+    static int precisionChoice = precisionAuto;
+
+    // The precision auto starts at: double, the default until the float
+    // mode checks all of its own precision, or float with --precision=auto.
+    static int precisionStart = SVG_PRECISION_DOUBLE;
+
+    static bool choosePrecision(const char* name) {
+        static const struct {
+            const char* name;
+            int precision;
+        } names[] = {
+            {"auto", precisionAuto},
+            {"float", SVG_PRECISION_FLOAT},
+            {"double", SVG_PRECISION_DOUBLE},
+            {"best", SVG_PRECISION_BEST},
+        };
+
+        for (const auto& known : names) {
+            if (strcmp(name, known.name) == 0) {
+                precisionChoice = known.precision;
+                precisionStart = SVG_PRECISION_FLOAT;
+
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // Set when a drawing at a precision chosen alone needed more: the
+    // command then exits with 3 after its usual work.
+    static bool precisionLacking = false;
+
+    static const char* precisionName(int precision) {
+        return precision == SVG_PRECISION_FLOAT ? "float" : (precision == SVG_PRECISION_DOUBLE ? "double" : "best");
+    }
+
+    // With SVG_REPORT_PRECISION set, auto reports the precision a drawing
+    // was made at, past float, on stderr.
+    static void reportPrecision(int precision) {
+        if (precision != SVG_PRECISION_FLOAT && getenv("SVG_REPORT_PRECISION")) {
+            fprintf(stderr, "svg: drawn at %s\n", precisionName(precision));
+        }
+    }
+
+    static SvgImage* renderAt(SvgDocument* document, uint32_t width, uint32_t height) {
+        if (precisionChoice != precisionAuto) {
+            try {
+                return svg_document_render(document, width, height, (SvgPrecision)precisionChoice);
+            } catch (const SvgFailure& failure) {
+                if (failure.error == SVG_RENDER_PRECISION) {
+                    precisionLacking = true;
+                }
+
+                throw;
+            }
+        }
+
+        static const SvgPrecision fallible[] = {SVG_PRECISION_FLOAT, SVG_PRECISION_DOUBLE};
+
+        for (SvgPrecision precision : fallible) {
+            if (precision < precisionStart) {
+                continue;
+            }
+
+            try {
+                SvgImage* image = svg_document_render(document, width, height, precision);
+
+                reportPrecision(precision);
+
+                return image;
+            } catch (const SvgFailure& failure) {
+                if (failure.error != SVG_RENDER_PRECISION) {
+                    throw;
+                }
+            }
+        }
+
+        reportPrecision(SVG_PRECISION_BEST);
+
+        return svg_document_render(document, width, height, SVG_PRECISION_BEST);
+    }
+
     struct Pixels {
         std::vector<uint8_t> rgba;
         uint32_t width = 0;
@@ -695,7 +784,7 @@ namespace {
         }
 
         try {
-            Image image(svg_document_render(document, pixels.width, pixels.height));
+            Image image(renderAt(document, pixels.width, pixels.height));
 
             if (image && svg_image_width(image.get()) == pixels.width && svg_image_height(image.get()) == pixels.height && svg_image_length(image.get()) == pixels.rgba.size()) {
                 memcpy(pixels.rgba.data(), svg_image_data(image.get()), pixels.rgba.size());
@@ -1515,7 +1604,7 @@ namespace {
 
             try {
                 if (sized) {
-                    Image image(svg_document_render(document.get(), w, h));
+                    Image image(renderAt(document.get(), w, h));
                     const uint8_t* data = (const uint8_t*)svg_image_data(image.get());
 
                     pixels.width = svg_image_width(image.get());
@@ -1626,7 +1715,7 @@ namespace {
 
         // A failed render must not become two matching transparent images.
         auto renderChecked = [&](Pixels& pixels) {
-            Image image(svg_document_render(document.get(), pixels.width, pixels.height));
+            Image image(renderAt(document.get(), pixels.width, pixels.height));
             size_t length = (size_t)pixels.width * pixels.height * 4;
 
             if (!image || svg_image_width(image.get()) != pixels.width || svg_image_height(image.get()) != pixels.height || svg_image_length(image.get()) != length) {
@@ -1770,6 +1859,19 @@ namespace {
 int main(int argc, char** argv) {
     int result = 2;
 
+    // --precision=auto, float, double or best before the command.
+    if (argc >= 2 && strncmp(argv[1], "--precision=", 12) == 0) {
+        if (!choosePrecision(argv[1] + 12)) {
+            fprintf(stderr, "svg: --precision is auto, float, double or best\n");
+
+            return 2;
+        }
+
+        argv[1] = argv[0];
+        argv++;
+        argc--;
+    }
+
     try {
         if (argc >= 2 && strcmp(argv[1], "render") == 0) {
             result = render(argc, argv);
@@ -1784,7 +1886,7 @@ int main(int argc, char** argv) {
         } else if (argc >= 2 && strcmp(argv[1], "size") == 0) {
             result = size(argc, argv);
         } else {
-            fprintf(stderr, "usage: svg render|test|unit|shrink|scale|size ...\n");
+            fprintf(stderr, "usage: svg [--precision=auto|float|double|best] render|test|unit|shrink|scale|size ...\n");
         }
     } catch (const std::exception& error) {
         fprintf(stderr, "svg: %s\n", error.what());
@@ -1794,6 +1896,12 @@ int main(int argc, char** argv) {
         fprintf(stderr, "svg: unknown error\n");
 
         result = 1;
+    }
+
+    if (precisionLacking) {
+        fprintf(stderr, "svg: the drawing needs more precision than %s\n", precisionName(precisionChoice));
+
+        return 3;
     }
 
     return result;

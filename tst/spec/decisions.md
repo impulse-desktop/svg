@@ -980,3 +980,88 @@ within 4/255. `stroke-outline-chords` draws a wide stroke of a circle
 against its annulus, a polyline that wiggles by a thousandth of a pixel
 against its band, and a cubic hooked back a hair at its start, whose tip's
 outline points lie thousandths of a pixel apart, some behind the chord.
+
+## D61. A drawing is made at a precision it reports it lacks
+
+`svg_document_render` takes a precision: float, double, or best, which
+computes in double too and is to take the more exact algorithms. Float and
+double draw what the next precision draws or fail with
+`SVG_RENDER_PRECISION`; best never fails, so a client draws at float, then
+at double, then at best, as the driver's `--precision=auto` does. A mode
+fails where a decision or a position it computes could come out otherwise
+at the next precision: the renderer notes it as it goes and fails at the
+end of the lowering or of the raster, so no layer or plane is left behind.
+Its margin is how much more it rounds than the next: float the difference
+of float's unit roundoff and double's; double none, while best computes as
+double does, so it never fails yet.
+
+A decision on a computed value takes its outcome only where the value is
+further from the bound than the margin can carry it: eight margins of the
+magnitudes it is computed from. Within that band the mode notes that it
+lacks precision and decides as the value says, which is what best does. The exact cases the renderer recognizes in
+computed geometry take a tolerance, by what a wrong outcome costs:
+
+- Coverage, 2^-10 px: a clip or a fill that is the axis-aligned rectangle
+  of the raster or of its box; whole tile and repeat counts, layer and
+  pixel boxes, a layer placed on whole pixels; a dash that ends at a
+  vertex; tiles that fill a background or border image area, and one that
+  passes it. Taking the case wrongly moves coverage by under 2^-10 px.
+- Sampling, 2^-20 px: an image on its native grid or placed on whole
+  pixels, a pixelated image at a whole multiple, a nearest texel on a
+  boundary, a kernel unit of one pixel. These change the filter, and an
+  image shifted by 4.0001 px must stay smooth (`image-native-grid`), as a
+  kernel unit of 1.0001 must stay spaced.
+
+The degeneracies the specs define on values are decided on the values as
+authored and resolved, in double: an arc to where it starts, a gradient
+vector of no length, radii of no size or below zero, a kernel that sums to
+zero and its divisor, a paint server's singular transform. A map is
+singular where its determinant is exactly zero, that of its rows scaled
+by powers of two with the products' difference to the last bit; one within
+the rounding of zero, or whose inverse is past the range, is noted.
+
+CSS math, colours and transform functions compute in double in every mode,
+and path data keeps its points in double until they are stored: each
+rounds to the mode once. An angle in degrees a millionth of a quarter turn
+from one is a quarter turn, its sine and cosine exactly 0 and ±1, as
+browsers have them: of a transform, an arc's axis, a marker, a distant
+light, a spot light's cone, a hue rotation and a CSS gradient. A parsed
+number, point or matrix entry that is finite and not zero but that the
+mode holds no normal number for is noted.
+
+Positions, which the mode computes in its own precision, maps included,
+are noted where their rounding can move them by over 2^-8 px, under a
+level of coverage. A map keeps the magnitudes of the terms it was
+multiplied from, which a cancellation leaves larger than its entries, and
+a viewBox's scale the magnitudes of the sides its size is the difference
+of; a fill's points, a stroke's reach, an image's texels and a gradient's
+or pattern's paint are weighed by them against their reach from their
+origin. A stroke's direction along a line segment turns by its points'
+rounding over the segment's length, which moves the outline by as many
+half widths: a bevel's ends as far, a miter's tip by as much over one and
+the cosine of the turn, a round join or cap not at all; a curve's tangents
+turn so over its extent, and a cubic of a stroke is straight only where
+its controls are exactly on its chord, as far as the rounding tells. The
+miter limit is decided past the turn's wobble. A dash's cuts carry the
+rounding of the distances that advance them. An extent above
+zero that its place's rounding takes away, two points of path data apart
+that the mode puts together, a stroke past the finite numbers and a fill
+whose bounds are lost are noted too.
+
+The raster's sweep computes in the mode as well, and decides so that its
+roundings cannot carry an order past the edges' own extent. Whether two
+edges cross before the first of them ends is decided along x where it
+ends, at its end point exactly, not by where their lines meet along y: an
+edge level but for a rounding of its ends, as a stroke's chord over its
+merged collinear points is, rises by a rounding or two in all, at any
+precision, and its line meets a wall pixels past its end within a
+rounding of that end. Taken as a crossing, the wall kept the wrong side of
+the edge after it down the raster (`raster-level-rise`,
+`openclipart/314715` in double). Decided so, the sweep's roundings move an
+edge in the order by a rounding of its own width, and float needs no more
+than its edges.
+
+The heuristic thresholds of D1 and their like (a blur's deviation of 2,
+a gradient's 256 stops per pixel, an image's mip levels, an arc's count of
+cubics) are decided as the value says: either side draws within the
+leeway the specs give.

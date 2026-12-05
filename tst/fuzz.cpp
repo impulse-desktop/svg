@@ -7,10 +7,29 @@ namespace {
     constexpr size_t maxInputSize = 1u << 20;
     constexpr uint32_t renderSize = 64;
 
-    struct Failure {};
+    struct Failure {
+        SvgError error;
+    };
 
-    [[noreturn]] void fail(SvgError) {
-        throw Failure();
+    [[noreturn]] void fail(SvgError error) {
+        throw Failure{error};
+    }
+
+    // As a client does: float, then each next precision the renderer asks for.
+    SvgImage* render(SvgDocument* document) {
+        static const SvgPrecision fallible[] = {SVG_PRECISION_FLOAT, SVG_PRECISION_DOUBLE};
+
+        for (SvgPrecision precision : fallible) {
+            try {
+                return svg_document_render(document, renderSize, renderSize, precision);
+            } catch (const Failure& failure) {
+                if (failure.error != SVG_RENDER_PRECISION) {
+                    throw;
+                }
+            }
+        }
+
+        return svg_document_render(document, renderSize, renderSize, SVG_PRECISION_BEST);
     }
 }
 
@@ -25,7 +44,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         SvgDocument* document = svg_library_parse(library, data, size);
 
         try {
-            svg_image_destroy(svg_document_render(document, renderSize, renderSize));
+            svg_image_destroy(render(document));
         } catch (const Failure&) {
         }
 

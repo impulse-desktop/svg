@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32">
+<!-- What tst/unit/raster-level-rise.svg draws, drawn plainly; each cell's
+id is what the statement ledgers link to. -->
+<g id="double-rise" data-box="0 0 32 32"><path fill="navy" d="M2 2L2 11.3L12 11.3L12 30L24 30L24 2Z M13 4L22 4L22 28L13 28Z"/></g>
+<g id="float-rise" data-box="32 0 32 32"><path fill="navy" transform="translate(32)" d="M2 2L2 12.1L12 12.1L12 30L24 30L24 2Z M13 4L22 4L22 28L13 28Z"/></g>
+</svg>

@@ -76,7 +76,8 @@ static void fail(SvgError error) {
 
 SvgLibrary* library = svg_library_create(NULL, NULL, fail, NULL);
 SvgDocument* document = svg_library_parse(library, bytes, length);
-SvgImage* image = svg_document_render(document, 512, 512);
+/* a C program cannot catch SVG_RENDER_PRECISION: it draws at BEST */
+SvgImage* image = svg_document_render(document, 512, 512, SVG_PRECISION_BEST);
 const uint8_t* rgba = svg_image_data(image);
 
 /* svg_image_width(image) by svg_image_height(image) pixels */
@@ -87,8 +88,8 @@ svg_library_destroy(library);
 
 No call returns NULL. What a call cannot do goes to the `fail` given to
 `svg_library_create`, which is never NULL, with an `SvgError` that says why:
-an input file is not XML or its root is not SVG, or the output image is empty
-or oversized.
+an input file is not XML or its root is not SVG, the output image is empty
+or oversized, or the drawing needs more precision than it was given.
 An invalid SVG used as an image leaves that image empty and preserves the
 rest of the document.
 `fail` does not return; a C++ program may throw from it.
@@ -97,10 +98,21 @@ in CSS pixels: the width and height its root gives, one of them with the
 viewBox's ratio, or the viewBox's size. A side the root leaves open, giving
 none or a percentage, is the right or bottom edge of what the document draws,
 so a document that draws nothing past the origin has a side of zero and draws
-nothing. `svg_document_render(document, width, height)` draws the document
-into `width` by `height` pixels, its own size stretched to them; a viewBox
-fits them as its `preserveAspectRatio` says. The pixels are RGBA, 8 bits a
-channel, not premultiplied.
+nothing. `svg_document_render(document, width, height, precision)` draws the
+document into `width` by `height` pixels, its own size stretched to them; a
+viewBox fits them as its `preserveAspectRatio` says. The pixels are RGBA, 8
+bits a channel, not premultiplied.
+
+The precision is that of the numbers the drawing is computed in. The
+document's values are read in double at every precision; the geometry and
+the pixels made from them are computed in float at `SVG_PRECISION_FLOAT`
+and in double at `SVG_PRECISION_DOUBLE`, with the same algorithms. Where
+that is not precise enough for the drawing, the render fails with
+`SVG_RENDER_PRECISION`, and the caller draws it again at the next precision.
+`SVG_PRECISION_BEST` computes in double and never fails for want of
+precision. A C++ program draws at float and catches what it throws from
+`fail` to go on; a C program, whose `fail` cannot return, draws at
+`SVG_PRECISION_BEST`.
 
 To draw raster images, pass `svg_library_create` a function that turns their
 bytes into an `SvgImage` of your own, a struct that starts with an `SvgImage`

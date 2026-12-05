@@ -89,7 +89,20 @@ extern "C" {
         SVG_RENDER_SIZE,                  // an image of no pixel or over 2^26
         SVG_XML_INCLUDE_PARSE,            // an xi:include to parse neither as xml nor as text
         SVG_DECOMPRESS,                   // gzip input without a decompressor, or decompression failed
+        SVG_RENDER_PRECISION,             // a drawing that needs more precision than it was given
     } SvgError;
+
+    // How precisely a document is drawn. FLOAT computes in float throughout
+    // and DOUBLE in double, each with the same algorithms; where that is not
+    // precise enough for the drawing, the render fails with
+    // SVG_RENDER_PRECISION, and the caller draws it again at the next
+    // precision. BEST computes in double with the more exact algorithms and
+    // never fails for want of precision.
+    typedef enum SvgPrecision {
+        SVG_PRECISION_FLOAT,
+        SVG_PRECISION_DOUBLE,
+        SVG_PRECISION_BEST,
+    } SvgPrecision;
 
     // Called with why a call of the library, or of a document or image it
     // made, cannot return what it is asked for; an SVG image inside a document
@@ -120,8 +133,8 @@ extern "C" {
     float svg_document_height(const SvgDocument* document);
     // The document drawn into width by height pixels, its own size
     // stretched to them; a viewBox fits them as its preserveAspectRatio
-    // says.
-    SvgImage* svg_document_render(SvgDocument* document, uint32_t width, uint32_t height);
+    // says. A precision other than BEST may fail with SVG_RENDER_PRECISION.
+    SvgImage* svg_document_render(SvgDocument* document, uint32_t width, uint32_t height, SvgPrecision precision);
 
 #ifdef __cplusplus
 }

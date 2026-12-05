@@ -30527,7 +30527,8 @@ float svg_document_height(const SvgDocument* document) {
     return document->height;
 }
 
-SvgImage* svg_document_render(SvgDocument* document, uint32_t width, uint32_t height) {
+// The frozen canon predates precision and draws every precision alike.
+SvgImage* svg_document_render(SvgDocument* document, uint32_t width, uint32_t height, SvgPrecision) {
     if (width == 0 || height == 0 || (u64)width * height > (1u << 26)) {
         fail(document->fail, SVG_RENDER_SIZE);
     }
