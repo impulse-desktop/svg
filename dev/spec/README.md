@@ -3,7 +3,9 @@
 SVG 2 and SVG 1.1 by chapter, and the modules SVG content draws with, as
 Markdown to read and search offline. Written by `dev/spec_text.py` from the
 editors' drafts (SVG 1.1 from its Second Edition), each file headed by the
-page it came from and the day. Every heading, definition and other target
+page it came from and the day. The paint servers chapter of SVG 2's
+Candidate Recommendation of 15 September 2016 is kept too: it defines the
+mesh gradients the renderer draws, which the drafts since dropped (D57). Every heading, definition and other target
 keeps its id as an anchor, `<a id="..."></a>`, and a link into any of these
 specs leads to the local file and anchor; links elsewhere stay on the web.
 Figures are left out, their alternative text kept.
@@ -83,6 +85,10 @@ Searching:
 - [Appendix O: Feature Strings](svg11/feature.md) (https://www.w3.org/TR/SVG11/feature.html)
 - [Appendix P: Media Type Registration for image/svg+xml](svg11/mimereg.md) (https://www.w3.org/TR/SVG11/mimereg.html)
 - [Appendix Q: Changes](svg11/changes.md) (https://www.w3.org/TR/SVG11/changes.html)
+
+## SVG 2 Candidate Recommendation, 15 September 2016
+
+- [Chapter 14: Paint Servers: Solid Colors, Gradients, Patterns and Hatches](svg2-2016/pservers.md) (https://www.w3.org/TR/2016/CR-SVG2-20160915/pservers.html)
 
 ## Modules
 

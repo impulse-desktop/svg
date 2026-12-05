@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 
 """Writes dev/spec: SVG 2, SVG 1.1 and the CSS modules SVG content draws
-with, as Markdown to read and search offline. Every heading, definition and
-other target keeps its id as an anchor, and a link into any of these specs
-leads to the local file and anchor; one to anything else stays on the web.
+with, as Markdown to read and search offline, and the paint servers chapter
+of SVG 2's Candidate Recommendation of 2016, which defines the mesh
+gradients the renderer draws (D57). Every heading, definition and other
+target keeps its id as an anchor, and a link into any of these specs leads
+to the local file and anchor; one to anything else stays on the web.
 Figures are left out, their alternative text kept. Run with no arguments to
 fetch the editors' drafts again and rewrite the files; with a directory of
-pages fetched before (laid out as the output is), to convert those."""
+pages fetched before (laid out as the output is), to convert those; with
+--only and a path prefix, such as svg2-2016/, to fetch and write those
+pages alone."""
 
 import os
 import re
@@ -24,6 +28,9 @@ SVG2_PAGES = [
     "shapes", "text", "embedded", "painting", "pservers", "interact", "linking", "animate", "access", "implnote",
     "changes", "refs", "eltindex", "attindex", "propidx", "mimereg",
 ]
+
+SVG2_2016 = "https://www.w3.org/TR/2016/CR-SVG2-20160915/"
+SVG2_2016_PAGES = ["pservers"]
 
 SVG11 = "https://www.w3.org/TR/SVG11/"
 SVG11_PAGES = [
@@ -74,6 +81,9 @@ def target(url, here):
         if page.startswith(base):
             name = page[len(base):].removesuffix(".html").replace("Overview", "").replace("expanded-toc", "") or "index"
             local = f"svg11/{name}.md" if name in SVG11_PAGES else None
+    if page.startswith(SVG2_2016):
+        name = page[len(SVG2_2016):].removesuffix(".html") or "index"
+        local = f"svg2-2016/{name}.md" if name in SVG2_2016_PAGES else None
     # A link without a level goes to the first level here.
     for name in reversed(MODULES):
         for base in module_bases(name):
@@ -82,7 +92,7 @@ def target(url, here):
     if local is None and "://" not in page and page.endswith(".html") and "/" in here:
         # A page beside this one in a multi-page spec.
         name = page.removesuffix(".html").replace("Overview", "").replace("expanded-toc", "") or "index"
-        pages = SVG2_PAGES if here.startswith("svg2/") else SVG11_PAGES
+        pages = SVG2_PAGES if here.startswith("svg2/") else (SVG2_2016_PAGES if here.startswith("svg2-2016/") else SVG11_PAGES)
         local = f"{here.split('/')[0]}/{name}.md" if name in pages else None
     if local is None:
         return None
@@ -302,6 +312,8 @@ def pages():
         yield f"svg2/{name}.md", SVG2 + ("" if name == "index" else name + ".html"), SVG2
     for name in SVG11_PAGES:
         yield f"svg11/{name}.md", SVG11 + ("" if name == "index" else name + ".html"), SVG11
+    for name in SVG2_2016_PAGES:
+        yield f"svg2-2016/{name}.md", SVG2_2016 + name + ".html", SVG2_2016
     for name in MODULES:
         yield f"{name}.md", f"https://drafts.csswg.org/{name}/", f"https://drafts.csswg.org/{name}/"
 
@@ -311,7 +323,9 @@ README = """# Specifications
 SVG 2 and SVG 1.1 by chapter, and the modules SVG content draws with, as
 Markdown to read and search offline. Written by `dev/spec_text.py` from the
 editors' drafts (SVG 1.1 from its Second Edition), each file headed by the
-page it came from and the day. Every heading, definition and other target
+page it came from and the day. The paint servers chapter of SVG 2's
+Candidate Recommendation of 15 September 2016 is kept too: it defines the
+mesh gradients the renderer draws, which the drafts since dropped (D57). Every heading, definition and other target
 keeps its id as an anchor, `<a id="..."></a>`, and a link into any of these
 specs leads to the local file and anchor; links elsewhere stay on the web.
 Figures are left out, their alternative text kept.
@@ -328,9 +342,18 @@ Searching:
 
 
 def main():
-    source = Path(sys.argv[1]) if len(sys.argv) > 1 else None
+    only = sys.argv[2] if len(sys.argv) > 2 and sys.argv[1] == "--only" else None
+    source = Path(sys.argv[1]) if len(sys.argv) > 1 and not only else None
     written = []
     for path, url, base in pages():
+        if only and not path.startswith(only):
+            # A page not asked for is listed as it was written before.
+            output = OUT / path
+            if output.exists():
+                body = output.read_text(encoding="utf-8")
+                title = next((line.lstrip("# ") for line in body.splitlines() if line.startswith("# ")), path)
+                written.append((path, url, re.sub(r'<a id="[^"]*"></a>', "", title).strip()))
+            continue
         html_path = source / path.replace(".md", ".html") if source else None
         text = html_path.read_text(encoding="utf-8", errors="replace") if source else fetch(url)
         converter = Converter(path, base)
@@ -342,7 +365,7 @@ def main():
         title = next((line.lstrip("# ") for line in body.splitlines() if line.startswith("# ")), path)
         written.append((path, url, re.sub(r'<a id="[^"]*"></a>', "", title).strip()))
     lines = [README]
-    for group, prefix in (("SVG 2", "svg2/"), ("SVG 1.1 Second Edition", "svg11/"), ("Modules", "")):
+    for group, prefix in (("SVG 2", "svg2/"), ("SVG 1.1 Second Edition", "svg11/"), ("SVG 2 Candidate Recommendation, 15 September 2016", "svg2-2016/"), ("Modules", "")):
         lines.append(f"## {group}\n")
         for path, url, title in written:
             if path.startswith(prefix) and (prefix or "/" not in path):

@@ -1752,7 +1752,7 @@ namespace {
         static R meshSlope(R before, R value, R after, R left, R right);
         static void meshSlopes(const Vector<Point>& points, const Vector<Color>& colors, u32 lines, u32 count, u32 stride, u32 step, Vector<Color>& slopes);
         static void meshBasis(R t, R* basis);
-        static void meshColors(const Color* colors, const Point* points, const Color* horizontal, const Color* vertical, Color* grid);
+        static Color meshColor(const Color* colors, const Point* points, const Color* horizontal, const Color* vertical, R u, R v);
         static R edgeSide(Point u, Point v, R px, R py);
         static bool edgeOwns(Point u, Point v, R turn);
         static void meshTriangle(u16* buffer, int width, int height, const MeshVertex& a, const MeshVertex& b, const MeshVertex& c, u8 outer, R error);
@@ -19468,23 +19468,38 @@ namespace {
                 const Color& b = colors[k];
                 const Color& c = colors[k + step];
 
-                slopes.mutData()[k] = Color{meshSlope(a.r, b.r, c.r, left, right), meshSlope(a.g, b.g, c.g, left, right), meshSlope(a.b, b.b, c.b, left, right), R(0.)};
+                slopes.mutData()[k] = Color{meshSlope(a.r, b.r, c.r, left, right), meshSlope(a.g, b.g, c.g, left, right), meshSlope(a.b, b.b, c.b, left, right), meshSlope(a.a, b.a, c.a, left, right)};
             }
 
-            // Fit a parabola at each boundary using the adjacent interior derivative.
+            // At each end the derivative of the quadratic through the end's
+            // and the next point's values with the next point's derivative,
+            // 2 delta - delta beside it; along a line of one patch, both the
+            // secant (svg2-2016/pservers.md, MeshPatchPainting). A secant of
+            // no length is none.
+            u32 last = first + (count - 1) * step;
+            R span = hypot(points[last].x - points[first].x, points[last].y - points[first].y);
+
+            if (count == 2) {
+                R length = span;
+                const Color& a = colors[first];
+                const Color& b = colors[last];
+                Color secant = length > R(0.) ? Color{(b.r - a.r) / length, (b.g - a.g) / length, (b.b - a.b) / length, (b.a - a.a) / length} : Color{R(0.), R(0.), R(0.), R(0.)};
+
+                slopes.mutData()[first] = secant;
+                slopes.mutData()[last] = secant;
+                continue;
+            }
+
             for (u32 end = 0; end < 2; end++) {
-                u32 k = first + (end ? count - 1 : 0) * step;
+                u32 k = end ? last : first;
                 u32 neighbor = end ? k - step : k + step;
                 R length = hypot(points[k].x - points[neighbor].x, points[k].y - points[neighbor].y);
+                const Color& a = colors[k];
+                const Color& b = colors[neighbor];
+                const Color& d = slopes[neighbor];
+                R scale = length > R(0.) ? (end ? -R(2.) : R(2.)) / length : R(0.);
 
-                if (length > R(0.)) {
-                    R scale = (end ? -R(2.) : R(2.)) / length;
-                    const Color& a = colors[k];
-                    const Color& b = colors[neighbor];
-                    const Color& d = slopes[neighbor];
-
-                    slopes.mutData()[k] = Color{scale * (b.r - a.r) - d.r, scale * (b.g - a.g) - d.g, scale * (b.b - a.b) - d.b, R(0.)};
-                }
+                slopes.mutData()[k] = Color{scale * (b.r - a.r) - d.r, scale * (b.g - a.g) - d.g, scale * (b.b - a.b) - d.b, scale * (b.a - a.a) - d.a};
             }
         }
     }
@@ -19500,38 +19515,36 @@ namespace {
         basis[3] = cube - square;
     }
 
+    // The bicubic colour of a patch at (u, v) of its unit square: the
+    // corners' values with their derivatives along the rows and the
+    // columns of the grid, each per unit of the distance between corners
+    // and so scaled by the patch's side there, the cross derivatives none
+    // (svg2-2016/pservers.md, MeshPatchPainting), clamped to the range.
     template <class M>
-    void Render<M>::meshColors(const Color* colors, const Point* points, const Color* horizontal, const Color* vertical, Color* grid) {
+    auto Render<M>::meshColor(const Color* colors, const Point* points, const Color* horizontal, const Color* vertical, R u, R v) -> Color {
         R widths[2] = {hypot(points[1].x - points[0].x, points[1].y - points[0].y), hypot(points[3].x - points[2].x, points[3].y - points[2].y)};
         R heights[2] = {hypot(points[2].x - points[0].x, points[2].y - points[0].y), hypot(points[3].x - points[1].x, points[3].y - points[1].y)};
+        R bu[4];
+        R bv[4];
+        Color color{R(0.), R(0.), R(0.), R(0.)};
 
-        // Inkscape's bicubic extension samples Hermite colors on an 8 by 8 subdivision.
-        for (int y = 0; y <= 8; y++) {
-            R v[4];
+        meshBasis(u, bu);
+        meshBasis(v, bv);
 
-            meshBasis((R)y / R(8.), v);
+        for (int k = 0; k < 4; k++) {
+            int column = k % 2;
+            int row = k / 2;
+            R weight = bu[column] * bv[row];
+            R dx = bu[column + 2] * bv[row] * widths[row];
+            R dy = bu[column] * bv[row + 2] * heights[column];
 
-            for (int x = 0; x <= 8; x++) {
-                R u[4];
-                Color color{};
-
-                meshBasis((R)x / R(8.), u);
-
-                for (int k = 0; k < 4; k++) {
-                    int column = k % 2;
-                    int row = k / 2;
-                    R weight = u[column] * v[row];
-                    R dx = u[column + 2] * v[row] * widths[row];
-                    R dy = u[column] * v[row + 2] * heights[column];
-
-                    color.r += colors[k].r * weight + horizontal[k].r * dx + vertical[k].r * dy;
-                    color.g += colors[k].g * weight + horizontal[k].g * dx + vertical[k].g * dy;
-                    color.b += colors[k].b * weight + horizontal[k].b * dx + vertical[k].b * dy;
-                }
-
-                grid[y * 9 + x] = Color{clampUnit(color.r), clampUnit(color.g), clampUnit(color.b), R(0.)};
-            }
+            color.r += colors[k].r * weight + horizontal[k].r * dx + vertical[k].r * dy;
+            color.g += colors[k].g * weight + horizontal[k].g * dx + vertical[k].g * dy;
+            color.b += colors[k].b * weight + horizontal[k].b * dx + vertical[k].b * dy;
+            color.a += colors[k].a * weight + horizontal[k].a * dx + vertical[k].a * dy;
         }
+
+        return Color{clampUnit(color.r), clampUnit(color.g), clampUnit(color.b), clampUnit(color.a)};
     }
 
     // The side of (px, py) from the edge u v, taken from the edge's points in
@@ -19672,9 +19685,16 @@ namespace {
             space = multiply(space, Matrix{bw, R(0.), R(0.), bh, bbox.x0, bbox.y0});
         }
 
-        // A mesh's gradientTransform comes from its attribute alone, which
-        // the parser keeps only when it reads.
-        if (u32 transform = meshAttribute(doc, mesh, AtomGradientTransform)) {
+        // The 2016 draft names a mesh's own transform transform; the other
+        // gradients' name for it, gradientTransform, means the same plainly
+        // (README, the goal, rule 3), where transform is not given.
+        u32 transform = meshAttribute(doc, mesh, AtomTransform);
+
+        if (!transform) {
+            transform = meshAttribute(doc, mesh, AtomGradientTransform);
+        }
+
+        if (transform) {
             Vector<Token> scratch;
             Matrix m = flatTransform(readTokens(doc, transform, scratch));
 
@@ -19698,14 +19718,18 @@ namespace {
         horizontal.zero((size_t)(rows + 1) * columns * 4);
         vertical.zero((size_t)rows * stride * 4);
 
+        // The grid's start: in box units a percentage is of the box
+        // (svg2-2016/pservers.md, MeshGradientElementGradientUnitsAttribute).
         Length length;
         u32 xValue = meshAttribute(doc, mesh, AtomX);
         u32 yValue = meshAttribute(doc, mesh, AtomY);
 
-        exact.mutData()[0] = xValue && attributeLength(doc, xValue, length) ? resolveLength(length, Axis::X, vp, 16.) : 0.;
-        exact.mutData()[1] = yValue && attributeLength(doc, yValue, length) ? resolveLength(length, Axis::Y, vp, 16.) : 0.;
+        exact.mutData()[0] = xValue && attributeLength(doc, xValue, length) ? (boxUnits ? boxFraction(length, vp, 16.) : resolveLength(length, Axis::X, vp, 16.)) : 0.;
+        exact.mutData()[1] = yValue && attributeLength(doc, yValue, length) ? (boxUnits ? boxFraction(length, vp, 16.) : resolveLength(length, Axis::Y, vp, 16.)) : 0.;
         corners.mutData()[0] = Point{narrowed(exact[0]), narrowed(exact[1])};
 
+        // A template's rows are the mesh's own, inheriting from it (D9).
+        ComputedStyle meshStyle = documentStyle(l, mesh, vp);
         u32 i = 0;
 
         for (Node* row = content->first; row; row = row->next) {
@@ -19713,6 +19737,7 @@ namespace {
                 continue;
             }
 
+            ComputedStyle rowStyle = computeStyle(l, row, meshStyle, vp);
             u32 j = 0;
 
             for (Node* patch = row->first; patch; patch = patch->next) {
@@ -19720,7 +19745,9 @@ namespace {
                     continue;
                 }
 
+                ComputedStyle patchStyle = computeStyle(l, patch, rowStyle, vp);
                 int edge = i == 0 ? 0 : 1;
+                int first = edge;
                 int last = j == 0 ? 3 : 2;
 
                 for (Node* stop = patch->first; stop && edge <= last; stop = stop->next) {
@@ -19747,8 +19774,13 @@ namespace {
                     exact.mutData()[(size_t)finish * 2] = spots[6];
                     exact.mutData()[(size_t)finish * 2 + 1] = spots[7];
 
-                    if (stop->style[AtomStopColor - firstProperty] || stop->style[AtomStopOpacity - firstProperty]) {
-                        const ComputedStyle& stopStyle = documentStyle(l, stop, vp);
+                    // A stop's colour is its edge's first corner's, its own
+                    // stop-color and stop-opacity, black where not given; the
+                    // first stop of a patch past the first has its corner's
+                    // from a patch before (svg2-2016/pservers.md,
+                    // MeshStructure).
+                    if (edge != first || (i == 0 && j == 0)) {
+                        ComputedStyle stopStyle = computeStyle(l, stop, patchStyle, vp);
                         Color color = stopStyle.stopColor;
 
                         color.a *= stopStyle.stopOpacity;
@@ -19866,10 +19898,6 @@ namespace {
                 // precision has it (D61).
                 int n = (int)wholeCeil(minf(maxf(extent * R(3.) / R(2.), R(1.)), R(128.)), coverageTolerance);
 
-                if (bicubic) {
-                    n = (n + 7) / 8 * 8;
-                }
-
                 along.mutData()[c] = along[c] > n ? along[c] : n;
                 down.mutData()[r] = down[r] > n ? down[r] : n;
             }
@@ -19882,21 +19910,15 @@ namespace {
                 const Point* left = vertical.data() + ((size_t)r * stride + c) * 4;
                 const Point* right = vertical.data() + ((size_t)r * stride + c + 1) * 4;
                 Color corner[4] = {colors[r * stride + c], colors[r * stride + c + 1], colors[(r + 1) * stride + c], colors[(r + 1) * stride + c + 1]};
-                Color smooth[81];
+                u32 index[4] = {r * stride + c, r * stride + c + 1, (r + 1) * stride + c, (r + 1) * stride + c + 1};
+                Point points[4];
+                Color du[4];
+                Color dv[4];
 
-                if (bicubic) {
-                    u32 index[4] = {r * stride + c, r * stride + c + 1, (r + 1) * stride + c, (r + 1) * stride + c + 1};
-                    Point points[4];
-                    Color du[4];
-                    Color dv[4];
-
-                    for (int k = 0; k < 4; k++) {
-                        points[k] = corners[index[k]];
-                        du[k] = horizontalSlopes[index[k]];
-                        dv[k] = verticalSlopes[index[k]];
-                    }
-
-                    meshColors(corner, points, du, dv, smooth);
+                for (int k = 0; k < 4; k++) {
+                    points[k] = corners[index[k]];
+                    du[k] = bicubic ? horizontalSlopes[index[k]] : Color{};
+                    dv[k] = bicubic ? verticalSlopes[index[k]] : Color{};
                 }
 
                 int nu = along[c];
@@ -19946,23 +19968,12 @@ namespace {
                         }
 
                         if (bicubic) {
-                            int x = b == nu ? 7 : b * 8 / nu;
-                            int y = a == nv ? 7 : a * 8 / nv;
-                            R fx = u * R(8.) - (R)x;
-                            R fy = v * R(8.) - (R)y;
-                            R weights[4] = {(R(1.) - fx) * (R(1.) - fy), fx * (R(1.) - fy), (R(1.) - fx) * fy, fx * fy};
+                            Color hermite = meshColor(corner, points, du, dv, u, v);
 
-                            color[0] = R(0.);
-                            color[1] = R(0.);
-                            color[2] = R(0.);
-
-                            for (int k = 0; k < 4; k++) {
-                                const Color& sample = smooth[(y + k / 2) * 9 + x + k % 2];
-
-                                color[0] += sample.r * weights[k];
-                                color[1] += sample.g * weights[k];
-                                color[2] += sample.b * weights[k];
-                            }
+                            color[0] = hermite.r;
+                            color[1] = hermite.g;
+                            color[2] = hermite.b;
+                            color[3] = hermite.a;
                         }
 
                         vertex.p = apply(local, p);

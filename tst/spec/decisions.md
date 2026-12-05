@@ -838,32 +838,35 @@ is. `fe-distant-light-transform` tests reflections, a quarter turn, diffuse
 and specular light, the point-light case and retained scale. Before, the
 azimuth was fixed in the output frame.
 
-## D57. Retain the authored mesh paint from the SVG 2 2016 draft
+## D57. Meshes are drawn as the SVG 2 draft of 2016 defines them
 
-The current SVG 2 paint-server chapter omits meshes. The renderer retains
-its existing mesh support for real Inkscape exports that use the
-[2016 Candidate Recommendation](https://www.w3.org/TR/2016/CR-SVG2-20160915/pservers.html#MeshGradients):
-Coons geometry and bilinear or monotone bicubic corner colors. Ignoring
-these definitions, as Chromium does, removes the authored fills entirely.
-This is support for an established document format, not an attempt to
-make a transparent Chromium image the intended drawing.
+The current SVG 2 paint-server chapter omits meshes; its Candidate
+Recommendation of 15 September 2016 defines them, and that chapter is kept
+in `dev/spec/svg2-2016/pservers.md`. The renderer draws meshes as it says,
+each patch a Coons patch, `S = S_C + S_D - S_B`, its corner colours
+interpolated over the unit square bilinearly or bicubically
+(`#MeshPatchPainting`). Bicubic takes the draft's derivatives along the
+grid's rows and columns: the secants over the distances between corners,
+their mean inside, none at an extremum, at most three times either secant;
+at the ends the derivative of the quadratic through the end and the next
+corner, and along a line of one patch the secant; the cross derivatives
+none; each corner's derivative times the patch's side there, in the Hermite
+patch, opacity a channel as the colours are. The draft's end formulas carry
+two slips, a condition of n > 2 that leaves n = 2 out and a first index of
+1, whose evident meaning the renderer takes. The first stop of every patch
+past the first has its corner's colour from a patch before (`#MeshStructure`)
+and a stop of no colour is black, as stop-color's initial value. In box
+units a percentage of x or y is of the box. The draft names the mesh's own
+transform `transform`; the other gradients' name for it, gradientTransform,
+which real files write, is read where transform is not given (README, the
+goal, rule 3). `mesh-reference-bilinear` and `mesh-reference-bicubic`
+compare with the formulas at pixel centres, written independently.
 
-The selected harvest contains fifteen such documents. Every original pair
-was inspected; replacing only the mesh with the same constant paint in
-both renderers removes the structural difference in fourteen documents
-(one retains struct 0.000076). The remaining document also uses turbulence:
-neutralizing that input per D25 leaves struct 0. Independent analytic PNG
-controls in `mesh-reference-bilinear` check corner colors, opacity,
-transforms, objectBoundingBox coordinates and referencing-shape clips.
-The existing mesh units retain curved sides, shared patch boundaries,
-invalid inputs and Inkscape's bicubic behavior. No mesh renderer behavior
-was changed in making this record.
-
-The coordinate-precision fix also checks large translated and reflected
-mesh coordinates with analytic bilinear colors. The small-saddle control
-bounds triangular color interpolation independently: its mixed coefficient
-is 510 byte levels, and four subdivisions give a maximum error of
-510/(4*4^2), with one further level allowed for color quantization.
+Before, the renderer took Inkscape's bicubic, Hermite colours sampled on an
+eight by eight grid between which it interpolated bilinearly, doubled the
+end derivative of a line of one patch, let a later patch's first stop
+recolour a corner, made a stop of no colour transparent, read percentages
+of the viewport and no transform attribute.
 
 ## D58. A row whose exact sweep costs too much is sampled
 
