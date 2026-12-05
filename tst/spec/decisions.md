@@ -1029,10 +1029,16 @@ its focus and the leading term of its quadratic) and the edges a border
 image's slices cut through its texels. An angle is read in double and its
 whole turns taken off before it rounds, as a dash offset is its whole
 patterns, of the pattern's length as authored: rounded first, a large one
-would turn or move by its rounding. An angle in degrees a millionth of a
-quarter turn from one is a quarter turn, its sine and cosine exactly 0 and
-±1, as browsers have them: of a transform, an arc's axis, a marker, a
-distant light, a spot light's cone, a hue rotation and a CSS gradient. A parsed
+would turn or move by its rounding. A coordinate of path data past the
+floats' range, of which the spec asks a viewer for the finite floats at
+least (`svg2/types.md`), is drawn as it is, as is an arc within the range
+though a float's squares of its radii overflow: double holds them, and
+float notes that it lacks the range (`stroke-infinite`,
+`path-arc-infinite`). An angle in degrees within the double's rounding of
+a multiple of 90, as a unit's conversion leaves 100grad, is that multiple,
+its sine and cosine exactly 0 and ±1: of a transform, an arc's axis, a
+marker, a distant light, a spot light's cone, a hue rotation and a CSS
+gradient. A marker's direction along an axis is a multiple of 90 exactly. A parsed
 number, point or matrix entry that is finite and not zero but that the
 mode holds no normal number for is noted.
 
@@ -1075,16 +1081,16 @@ directions' sum, where 1 + dot has no digits left near a turn back. An
 arc's centre comes from how far apart its ends are for its radii, past 1
 the chord's middle exactly, within it from 1 - s and 1 + s. A radial
 gradient's roots are taken from the one whose terms add. A marker's
-bisector turns the way the directions' cross product does; one within a
-millionth of a radian of a turn back is one, a quarter turn short of the
-way in. A plane within a millionth of its column of edge on shows its
-front to backface-visibility. An image's inverse and a vector effect's
+bisector turns the way the directions' cross product does; one within the
+rounding in double of its points of a turn back is one, a quarter turn
+short of the way in. A plane within the rounding in double of its column
+of edge on shows its front to backface-visibility. An image's inverse and a vector effect's
 area take invert's determinant. An edge past the floats' range is cut
-along its line where it leaves it, not clamped at its ends. A whole
-number by rounding that a half could have gone either way, a stroke's
-device width of one to a millionth for crispEdges, and a morphology
-radius of a half within the coverage tolerance are taken alike in every
-mode.
+along its line where it leaves it, not clamped at its ends. Thresholds
+of ours that are no mathematics, a stroke's device width of one past which
+crispEdges samples centres and a morphology radius of a half rounded up,
+are recognized within a millionth and the coverage tolerance, and taken
+alike in every mode.
 
 Where a value's rounding can still carry a decision, the mode notes it: a
 vector's length whose square leaves the normal numbers; a corner's or an

@@ -7,24 +7,19 @@ that kind is written down in `decisions.md`, to be looked at again.
 
 ## The goal
 
-Real files drawn as their authors meant. The spec decides what a document
-means; how renderers commonly read real files decides what counts as a
-document.
+The best drawing of a document there is: what the spec says it means, drawn
+as exactly as the numbers allow. What other renderers draw is no measure.
 
-1. Valid input that the spec states plainly is drawn as the spec says, even
-   against every browser; only a proven cost, real files all renderers draw
-   alike otherwise and whose authors counted on it, moves it, by a decision.
-2. Sloppy or invalid input is accepted when its meaning is plain, Chromium
-   and resvg (and Firefox) accept it alike, and real files use it; else the
-   spec's error handling.
-3. Where the spec is silent or contradicts itself, what the authors saw:
-   the renderers' common behaviour; where they differ, the spec's intent.
-4. One renderer's quirk is not copied.
-5. The renderer grows no stricter than every other without cause: new
-   strictness on input is a regression on real files.
-
-That real files count on something is shown by a count over the corpus and
-the wide harvest, not guessed.
+1. Valid input that the spec states plainly is drawn as the spec says.
+2. Where the spec is silent or contradicts itself, the drawing is what exact
+   mathematics gives, as if nothing were rounded; where the question is not
+   one of mathematics, what the spec evidently means. A decision says which.
+3. Sloppy or invalid input is accepted where its meaning is plain, read as
+   the spec would read it; else the spec's error handling.
+4. Neither one renderer's quirk nor every renderer's common behaviour is an
+   argument, nor is how files look in them: a file is drawn as it says.
+5. An approximation the spec permits for speed is kept within the leeway it
+   gives (D1); exactness is not otherwise traded (D61).
 
 ## Scope
 

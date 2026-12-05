@@ -3867,15 +3867,15 @@ namespace {
     }
 
     // Whether a 3D transform turns the plane z = 0 to show its back, m33
-    // negative (css-transforms-2.md, backface-visibility). One within a
-    // millionth of its column of none is edge on, as quarter turns nested
-    // in all leave it to the roundings of their sums, and shows its front
-    // as at none exactly (D61).
+    // negative (css-transforms-2.md, backface-visibility). One within the
+    // rounding of its column in double of none is edge on, as quarter turns
+    // nested in all leave it to the roundings of their sums, and shows its
+    // front as at none exactly (D61).
     template <class M>
     bool Render<M>::turnedBack(const Matrix4& t) {
         R column = fabs(t.m[0][2]) + fabs(t.m[1][2]) + fabs(t.m[2][2]);
 
-        return above(-t.m[2][2], R(0x1p-20) * column, slack * R(4.) * column);
+        return above(-t.m[2][2], R(0x1p-44) * column, slack * R(4.) * column);
     }
 
     // The plane z = 0 seen through a 3D transform: the first, second and
@@ -12323,17 +12323,18 @@ namespace {
     // The sine and cosine of an angle in degrees, its whole turns taken off
     // first, exactly, in double: an angle is the document's, and rounded to
     // this precision first a large one would turn by its rounding. Exact at
-    // its multiples of 90 as browsers have them: a quarter turn keeps the
-    // axes. An angle a millionth of a quarter turn from one, as its rounding
-    // has it, is one (D61).
+    // its multiples of 90, as they are exactly: a quarter turn keeps the
+    // axes. One within the rounding of the double, as a unit's conversion
+    // leaves 100grad, is one (D61).
     template <class M>
     void Render<M>::sinCosDegrees(double degrees, R& sn, R& cs) {
         double turn = fmod(degrees, 360.);
-        R quarters = (R)(turn / 90.);
+        double quarters = turn / 90.;
+        double nearest = round(quarters);
 
-        if (whole(quarters, R(0x1p-20))) {
+        if (fabs(quarters - nearest) <= 0x1p-48) {
             static const R turns[4][2] = {{R(0.), R(1.)}, {R(1.), R(0.)}, {R(0.), -R(1.)}, {-R(1.), R(0.)}};
-            int k = ((int)round(quarters) % 4 + 4) % 4;
+            int k = ((int)nearest % 4 + 4) % 4;
 
             sn = turns[k][0];
             cs = turns[k][1];
@@ -15732,8 +15733,9 @@ namespace {
         flat.measured = style.dashCount > 0;
         flatten(path, identity(), s.tol, s.half, flat);
 
-        // A path past the finite numbers has no stroke, as browsers draw it:
-        // the sum of a point's coordinates less itself is then no zero.
+        // A path past this precision's finite numbers has a stroke it cannot
+        // draw, the sum of a point's coordinates less itself no zero there:
+        // the mode lacks the range, and draws none (D61).
         for (const Point& p : flat.points) {
             R sum = p.x + p.y;
 
@@ -19222,7 +19224,9 @@ namespace {
                     }
                 }
 
-                int n = (int)ceil(minf(maxf(extent * R(3.) / R(2.), R(1.)), R(128.)));
+                // A count whole within its rounding is that count, as each
+                // precision has it (D61).
+                int n = (int)wholeCeil(minf(maxf(extent * R(3.) / R(2.), R(1.)), R(128.)), coverageTolerance);
 
                 if (bicubic) {
                     n = (n + 7) / 8 * 8;
@@ -22100,6 +22104,15 @@ namespace {
 
     template <class M>
     auto Render<M>::angleOf(Point d) -> R {
+        // Along an axis exactly, a multiple of 90 exactly.
+        if (d.y == R(0.)) {
+            return d.x < R(0.) ? R(180.) : R(0.);
+        }
+
+        if (d.x == R(0.)) {
+            return d.y < R(0.) ? -R(90.) : R(90.);
+        }
+
         return atan2(d.y, d.x) * R(180.) / pi;
     }
 
@@ -22114,16 +22127,16 @@ namespace {
             // Which way a turn of over a quarter goes is the sign of the
             // directions' cross product, not of the difference of their
             // angles, whose roundings carry a turn back across the half
-            // circle. One within a millionth of a radian of a turn back is
-            // one, its bisector a quarter turn short of the way in, as the
-            // angles' halves have it exactly (D61).
+            // circle. One within the rounding of its points in double of a
+            // turn back is one, its bisector a quarter turn short of the
+            // way in, as the angles' halves have it exactly (D61).
             R cross = v.in.x * v.out.y - v.in.y * v.out.x;
 
             if (v.in.x * v.out.x + v.in.y * v.out.y < R(0.)) {
                 R scale = hypot(v.in.x, v.in.y) * hypot(v.out.x, v.out.y);
-                R error = slack * ((fabs(v.p.x) + fabs(v.p.y)) * (fabs(v.in.x) + fabs(v.in.y) + fabs(v.out.x) + fabs(v.out.y)) + scale);
+                R reach = (fabs(v.p.x) + fabs(v.p.y)) * (fabs(v.in.x) + fabs(v.in.y) + fabs(v.out.x) + fabs(v.out.y)) + scale;
 
-                if (!above(fabs(cross), R(0x1p-20) * scale, error)) {
+                if (!above(fabs(cross), R(0x1p-48) * reach, slack * reach)) {
                     turn = -R(180.);
                 } else if ((cross > R(0.)) != (turn > R(0.))) {
                     turn += cross > R(0.) ? R(360.) : -R(360.);
@@ -22606,9 +22619,10 @@ namespace {
                     // Rendering hints permit retaining its area coverage;
                     // wider strokes and fills keep their crisp sampling.
                     const Matrix& strokeMatrix = style.nonScaling ? l.host : m;
-                    // A device width within a millionth of a pixel of one,
-                    // as a scale and a width that multiply to one exactly
-                    // round to, is one (D61).
+                    // The width past which crispEdges keeps its centre
+                    // sampling is a threshold of ours, not the spec's: one
+                    // within a millionth of a pixel of it, as a scale and a
+                    // width that multiply to one exactly round to, is it.
                     R deviceWidth = style.strokeWidth * minimumScale(strokeMatrix);
                     bool aliased = style.aliased && !above(R(1.0) - R(0x1p-20), deviceWidth, slack * deviceWidth);
 
@@ -25796,23 +25810,30 @@ namespace {
 
         const Matrix& m = paint.inverse;
 
-        if (paint.type == PaintType::Linear && paint.spread != SpreadPad) {
-            R dx = (R)paint.x2 - paint.x1;
-            R dy = (R)paint.y2 - paint.y1;
-            R length2 = dx * dx + dy * dy;
+        // At 256 t units per pixel even reflect has 128 cycles. A partial
+        // cycle changes the mean by less than 2/255. A radial one's t runs
+        // at least a pixel's step over its growth and the focus's offset
+        // somewhere along every step: an ellipse as thin as the doubles
+        // hold takes its mean too, as one too thin for a float did.
+        if (paint.spread != SpreadPad && (paint.type == PaintType::Linear || paint.type == PaintType::Radial)) {
+            bool mean;
 
-            if (length2 > R(0.0)) {
-                R tx = ((R)m.a * dx + (R)m.b * dy) / length2;
-                R ty = ((R)m.c * dx + (R)m.d * dy) / length2;
+            if (paint.type == PaintType::Linear) {
+                R tx = m.a * paint.ux + m.b * paint.uy;
+                R ty = m.c * paint.ux + m.d * paint.uy;
 
-                // At 256 t units per pixel even reflect has 128 cycles.
-                // A partial cycle changes the mean by less than 2/255.
-                if (fabs(tx) >= R(256.0) || fabs(ty) >= R(256.0)) {
-                    gradientMean(paint, paint.color16);
-                    paint.type = PaintType::Solid;
+                mean = fabs(tx) >= R(256.0) || fabs(ty) >= R(256.0);
+            } else {
+                R step = maxf(hypot(m.a, m.b), hypot(m.c, m.d));
 
-                    return;
-                }
+                mean = step >= R(256.0) * (fabs(paint.dr) + hypot(paint.cdx, paint.cdy));
+            }
+
+            if (mean) {
+                gradientMean(paint, paint.color16);
+                paint.type = PaintType::Solid;
+
+                return;
             }
         }
 
