@@ -488,6 +488,45 @@ namespace {
         QSP::Context<I, C>(f, (void*)&*b).qSort(b, e);
     }
 
+    // Sorts count items stably by before, merging runs through scratch of
+    // as many.
+    template <typename T, typename C>
+    void stableSort(T* data, T* scratch, size_t count, C&& before) {
+        T* from = data;
+        T* to = scratch;
+
+        for (size_t width = 1; width < count; width *= 2) {
+            for (size_t start = 0; start < count; start += 2 * width) {
+                size_t middle = start + width < count ? start + width : count;
+                size_t end = start + 2 * width < count ? start + 2 * width : count;
+                size_t i = start;
+                size_t j = middle;
+                size_t k = start;
+
+                while (i < middle && j < end) {
+                    to[k++] = before(from[j], from[i]) ? from[j++] : from[i++];
+                }
+
+                while (i < middle) {
+                    to[k++] = from[i++];
+                }
+
+                while (j < end) {
+                    to[k++] = from[j++];
+                }
+            }
+
+            T* t = from;
+
+            from = to;
+            to = t;
+        }
+
+        if (from != data) {
+            memcpy((void*)data, (const void*)from, sizeof(T) * count);
+        }
+    }
+
     struct Disposable {
         Disposable* prev = 0;
 
@@ -1254,14 +1293,949 @@ namespace {
         using Type = u64;
     };
 
+    // A double-double's bits sort by its parts apart, not as one key: its
+    // sorts compare instead, and this type only lets their code compile.
+    struct DoubleDouble;
+
+    template <>
+    struct BitsOf<DoubleDouble> {
+        using Type = unsigned __int128;
+    };
+
+    // A number of two doubles, its value their exact sum, the second within
+    // half an ulp of the first: some 106 bits, which the best mode computes
+    // in (D61). Its sums and products are double's error-free
+    // transformations, the product by Dekker's split, which constant
+    // expressions take as well as code compiled without fused multiply-add.
+    // A value past double's finite numbers is the first double alone.
+    struct DoubleDouble {
+        double hi;
+        double lo;
+
+        constexpr DoubleDouble()
+            : hi(0.)
+            , lo(0.)
+        {
+        }
+
+        constexpr DoubleDouble(double v)
+            : hi(v)
+            , lo(0.)
+        {
+        }
+
+        constexpr DoubleDouble(float v)
+            : hi(v)
+            , lo(0.)
+        {
+        }
+
+        constexpr DoubleDouble(int v)
+            : hi(v)
+            , lo(0.)
+        {
+        }
+
+        constexpr DoubleDouble(unsigned v)
+            : hi(v)
+            , lo(0.)
+        {
+        }
+
+        constexpr DoubleDouble(long v)
+            : hi((double)v)
+            , lo((double)(v - (long)(double)v))
+        {
+        }
+
+        constexpr DoubleDouble(unsigned long v)
+            : hi((double)v)
+            , lo(v >= (unsigned long)(double)v ? (double)(v - (unsigned long)(double)v) : -(double)((unsigned long)(double)v - v))
+        {
+        }
+
+        constexpr DoubleDouble(long long v)
+            : hi((double)v)
+            , lo((double)(v - (long long)(double)v))
+        {
+        }
+
+        constexpr DoubleDouble(unsigned long long v)
+            : hi((double)v)
+            , lo(v >= (unsigned long long)(double)v ? (double)(v - (unsigned long long)(double)v) : -(double)((unsigned long long)(double)v - v))
+        {
+        }
+
+        static constexpr DoubleDouble raw(double h, double l) {
+            DoubleDouble d;
+
+            d.hi = h;
+            d.lo = l;
+
+            return d;
+        }
+
+        explicit constexpr operator double() const {
+            return hi + lo;
+        }
+
+        explicit constexpr operator float() const {
+            return (float)(hi + lo);
+        }
+
+        explicit constexpr operator bool() const {
+            return hi != 0.;
+        }
+
+        // The integer the value truncates to: the first part's, where it
+        // is not whole, for the second is less than its fraction; else the
+        // first part moved by the second's whole part toward zero.
+        long long truncated() const {
+            double t = __builtin_trunc(hi);
+
+            if (t != hi) {
+                return (long long)t;
+            }
+
+            if (hi > 0.) {
+                return (long long)hi + (long long)__builtin_floor(lo);
+            }
+
+            return hi < 0. ? (long long)hi + (long long)__builtin_ceil(lo) : 0;
+        }
+
+        explicit operator int() const {
+            return (int)truncated();
+        }
+
+        explicit operator unsigned() const {
+            return (unsigned)truncated();
+        }
+
+        explicit operator long() const {
+            return (long)truncated();
+        }
+
+        explicit operator unsigned long() const {
+            return hi >= 0x1p63 ? (unsigned long)hi + (unsigned long)(long)__builtin_floor(lo) : (unsigned long)truncated();
+        }
+
+        explicit operator long long() const {
+            return truncated();
+        }
+
+        explicit operator unsigned long long() const {
+            return hi >= 0x1p63 ? (unsigned long long)hi + (unsigned long long)(long long)__builtin_floor(lo) : (unsigned long long)truncated();
+        }
+
+        explicit operator unsigned char() const {
+            return (unsigned char)truncated();
+        }
+
+        explicit operator unsigned short() const {
+            return (unsigned short)truncated();
+        }
+
+        constexpr DoubleDouble operator-() const {
+            return raw(-hi, -lo);
+        }
+
+        constexpr DoubleDouble operator+() const {
+            return *this;
+        }
+
+        constexpr DoubleDouble& operator+=(const DoubleDouble& b);
+        constexpr DoubleDouble& operator-=(const DoubleDouble& b);
+        constexpr DoubleDouble& operator*=(const DoubleDouble& b);
+        constexpr DoubleDouble& operator/=(const DoubleDouble& b);
+    };
+
+    // The C library's functions stay in sight beside the overloads below.
+    using ::acos;
+    using ::asin;
+    using ::atan;
+    using ::atan2;
+    using ::cbrt;
+    using ::ceil;
+    using ::copysign;
+    using ::cos;
+    using ::exp;
+    using ::fabs;
+    using ::floor;
+    using ::fma;
+    using ::fmax;
+    using ::fmin;
+    using ::fmod;
+    using ::hypot;
+    using ::ilogb;
+    using ::isfinite;
+    using ::isinf;
+    using ::isnan;
+    using ::isnormal;
+    using ::ldexp;
+    using ::log;
+    using ::log2;
+    using ::pow;
+    using ::rint;
+    using ::round;
+    using ::signbit;
+    using ::sin;
+    using ::sqrt;
+    using ::tan;
+    using ::trunc;
+
+    // s + e = a + b exactly.
+    constexpr void twoSum(double a, double b, double& s, double& e) {
+        s = a + b;
+
+        double bb = s - a;
+
+        e = (a - (s - bb)) + (b - bb);
+    }
+
+    // The same where |a| >= |b|.
+    constexpr void quickTwoSum(double a, double b, double& s, double& e) {
+        s = a + b;
+        e = b - (s - a);
+    }
+
+    // hi + lo = a, each of 26 bits.
+    constexpr void split(double a, double& hi, double& lo) {
+        constexpr double splitter = 134217729.;
+        constexpr double threshold = 6.69692879491417e+299;
+
+        if (a > threshold || a < -threshold) {
+            a *= 3.7252902984619140625e-09;
+
+            double t = splitter * a;
+
+            hi = t - (t - a);
+            lo = a - hi;
+            hi *= 268435456.;
+            lo *= 268435456.;
+        } else {
+            double t = splitter * a;
+
+            hi = t - (t - a);
+            lo = a - hi;
+        }
+    }
+
+    // p + e = a b exactly.
+    constexpr void twoProduct(double a, double b, double& p, double& e) {
+        double ah = 0.;
+        double al = 0.;
+        double bh = 0.;
+        double bl = 0.;
+
+        p = a * b;
+        split(a, ah, al);
+        split(b, bh, bl);
+        e = ((ah * bh - p) + ah * bl + al * bh) + al * bl;
+    }
+
+    // A pair from s and e, or s alone past double's finite numbers.
+    constexpr DoubleDouble pairOf(double s, double e) {
+        return s - s == 0. ? DoubleDouble::raw(s, e) : DoubleDouble::raw(s, 0.);
+    }
+
+    constexpr DoubleDouble operator+(const DoubleDouble& a, const DoubleDouble& b) {
+        double s1 = 0.;
+        double s2 = 0.;
+        double t1 = 0.;
+        double t2 = 0.;
+
+        twoSum(a.hi, b.hi, s1, s2);
+
+        if (!(s1 - s1 == 0.)) {
+            return DoubleDouble::raw(s1, 0.);
+        }
+
+        twoSum(a.lo, b.lo, t1, t2);
+        s2 += t1;
+        quickTwoSum(s1, s2, s1, s2);
+        s2 += t2;
+        quickTwoSum(s1, s2, s1, s2);
+
+        // A sum of zero is signed as double's sum of the first parts is.
+        if (s1 == 0.) {
+            return DoubleDouble::raw(a.hi + b.hi, 0.);
+        }
+
+        return pairOf(s1, s2);
+    }
+
+    constexpr DoubleDouble operator-(const DoubleDouble& a, const DoubleDouble& b) {
+        return a + (-b);
+    }
+
+    constexpr DoubleDouble operator*(const DoubleDouble& a, const DoubleDouble& b) {
+        double p1 = 0.;
+        double p2 = 0.;
+
+        twoProduct(a.hi, b.hi, p1, p2);
+
+        if (!(p1 - p1 == 0.) || p1 == 0.) {
+            return DoubleDouble::raw(p1, 0.);
+        }
+
+        p2 += a.hi * b.lo + a.lo * b.hi;
+        quickTwoSum(p1, p2, p1, p2);
+
+        return pairOf(p1, p2);
+    }
+
+    constexpr DoubleDouble operator/(const DoubleDouble& a, const DoubleDouble& b) {
+        double q1 = a.hi / b.hi;
+
+        if (!(q1 - q1 == 0.) || q1 == 0. || !(b.hi - b.hi == 0.)) {
+            return DoubleDouble::raw(q1, 0.);
+        }
+
+        DoubleDouble r = a - b * DoubleDouble(q1);
+        double q2 = r.hi / b.hi;
+
+        r = r - b * DoubleDouble(q2);
+
+        double q3 = r.hi / b.hi;
+        double s = 0.;
+        double e = 0.;
+
+        quickTwoSum(q1, q2, s, e);
+
+        return DoubleDouble::raw(s, e) + DoubleDouble(q3);
+    }
+
+    constexpr DoubleDouble& DoubleDouble::operator+=(const DoubleDouble& b) {
+        return *this = *this + b;
+    }
+
+    constexpr DoubleDouble& DoubleDouble::operator-=(const DoubleDouble& b) {
+        return *this = *this - b;
+    }
+
+    constexpr DoubleDouble& DoubleDouble::operator*=(const DoubleDouble& b) {
+        return *this = *this * b;
+    }
+
+    constexpr DoubleDouble& DoubleDouble::operator/=(const DoubleDouble& b) {
+        return *this = *this / b;
+    }
+
+    constexpr bool operator==(const DoubleDouble& a, const DoubleDouble& b) {
+        return a.hi == b.hi && a.lo == b.lo;
+    }
+
+    constexpr bool operator!=(const DoubleDouble& a, const DoubleDouble& b) {
+        return !(a == b);
+    }
+
+    constexpr bool operator<(const DoubleDouble& a, const DoubleDouble& b) {
+        return a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo);
+    }
+
+    constexpr bool operator>(const DoubleDouble& a, const DoubleDouble& b) {
+        return b < a;
+    }
+
+    constexpr bool operator<=(const DoubleDouble& a, const DoubleDouble& b) {
+        return a.hi < b.hi || (a.hi == b.hi && a.lo <= b.lo);
+    }
+
+    constexpr bool operator>=(const DoubleDouble& a, const DoubleDouble& b) {
+        return b <= a;
+    }
+
+    inline DoubleDouble fabs(const DoubleDouble& a) {
+        return a.hi < 0. || (a.hi == 0. && __builtin_signbit(a.hi)) ? -a : a;
+    }
+
+    inline bool isfinite(const DoubleDouble& a) {
+        return __builtin_isfinite(a.hi);
+    }
+
+    inline bool isnan(const DoubleDouble& a) {
+        return __builtin_isnan(a.hi) || __builtin_isnan(a.lo);
+    }
+
+    inline bool isinf(const DoubleDouble& a) {
+        return __builtin_isinf(a.hi);
+    }
+
+    [[maybe_unused]] inline bool signbit(const DoubleDouble& a) {
+        return __builtin_signbit(a.hi);
+    }
+
+    inline DoubleDouble copysign(const DoubleDouble& a, const DoubleDouble& b) {
+        return __builtin_signbit(a.hi) == __builtin_signbit(b.hi) ? a : -a;
+    }
+
+    inline DoubleDouble ldexp(const DoubleDouble& a, int e) {
+        return DoubleDouble::raw(__builtin_ldexp(a.hi, e), __builtin_ldexp(a.lo, e));
+    }
+
+    inline DoubleDouble floor(const DoubleDouble& a) {
+        double f = __builtin_floor(a.hi);
+
+        if (f != a.hi || a.lo == 0.) {
+            return DoubleDouble(f);
+        }
+
+        double s;
+        double e;
+
+        quickTwoSum(f, __builtin_floor(a.lo), s, e);
+
+        return pairOf(s, e);
+    }
+
+    inline DoubleDouble ceil(const DoubleDouble& a) {
+        return -floor(-a);
+    }
+
+    inline DoubleDouble trunc(const DoubleDouble& a) {
+        return a.hi < 0. ? ceil(a) : floor(a);
+    }
+
+    // Halves away from zero, as round does; a zero, an infinity or not a
+    // number as it is.
+    inline DoubleDouble round(const DoubleDouble& a) {
+        if (a.hi == 0. || !(a.hi - a.hi == 0.)) {
+            return a;
+        }
+
+        return a.hi < 0. ? -floor(-a + DoubleDouble(0.5)) : floor(a + DoubleDouble(0.5));
+    }
+
+    // The remainder of a by b, of a's sign, as C's is: exact by a double,
+    // each part's remainder exact and their sum within a divisor of it;
+    // by two parts, by the divisor's multiples a power of two apart, each
+    // within a factor two of what is left, the long division's steps.
+    inline DoubleDouble fmod(const DoubleDouble& a, const DoubleDouble& b) {
+        if (!isfinite(a) || b.hi == 0. || isnan(b)) {
+            return DoubleDouble(__builtin_nan(""));
+        }
+
+        if (!isfinite(b) || a.hi == 0.) {
+            return a;
+        }
+
+        bool negative = __builtin_signbit(a.hi);
+        DoubleDouble r;
+
+        if (b.lo == 0.) {
+            double m = __builtin_fabs(b.hi);
+
+            r = DoubleDouble(__builtin_fmod(a.hi, m)) + DoubleDouble(__builtin_fmod(a.lo, m));
+
+            if (!negative) {
+                r = r < DoubleDouble(0.) ? r + DoubleDouble(m) : r;
+                r = r >= DoubleDouble(m) ? r - DoubleDouble(m) : r;
+            } else {
+                r = r > DoubleDouble(0.) ? r - DoubleDouble(m) : r;
+                r = r <= DoubleDouble(-m) ? r + DoubleDouble(m) : r;
+            }
+
+            return r;
+        }
+
+        DoubleDouble m = fabs(b);
+
+        r = fabs(a);
+
+        while (r >= m) {
+            DoubleDouble step = ldexp(m, __builtin_ilogb(r.hi) - __builtin_ilogb(m.hi));
+
+            r -= step > r ? ldexp(step, -1) : step;
+        }
+
+        return negative ? -r : r;
+    }
+
+    inline DoubleDouble fma(const DoubleDouble& a, const DoubleDouble& b, const DoubleDouble& c) {
+        return a * b + c;
+    }
+
+    inline DoubleDouble fmax(const DoubleDouble& a, const DoubleDouble& b) {
+        return isnan(a) ? b : (isnan(b) ? a : (a < b ? b : a));
+    }
+
+    inline DoubleDouble fmin(const DoubleDouble& a, const DoubleDouble& b) {
+        return isnan(a) ? b : (isnan(b) ? a : (b < a ? b : a));
+    }
+
+    // Halves to even, as rint does in the default rounding.
+    inline DoubleDouble rint(const DoubleDouble& a) {
+        DoubleDouble t = a + DoubleDouble(0.5);
+        DoubleDouble f = floor(t);
+
+        if (f == t && fmod(f, DoubleDouble(2.)) != DoubleDouble(0.)) {
+            f = f - DoubleDouble(1.);
+        }
+
+        return f;
+    }
+
+    // The exponent of the value, one less than the first double's where it
+    // is a power of two the second takes below.
+    inline int ilogb(const DoubleDouble& a) {
+        int e = __builtin_ilogb(a.hi);
+
+        if (__builtin_fabs(a.hi) == __builtin_ldexp(1., e) && a.lo != 0. && __builtin_signbit(a.lo) != __builtin_signbit(a.hi)) {
+            e--;
+        }
+
+        return e;
+    }
+
+    inline bool isnormal(const DoubleDouble& a) {
+        return __builtin_isnormal(a.hi);
+    }
+
+    inline DoubleDouble sqrt(const DoubleDouble& a) {
+        if (!(a.hi > 0.)) {
+            return DoubleDouble(a.hi == 0. ? a.hi : __builtin_nan(""));
+        }
+
+        if (!isfinite(a)) {
+            return a;
+        }
+
+        double x = 1. / __builtin_sqrt(a.hi);
+        double ax = a.hi * x;
+        DoubleDouble square = DoubleDouble(ax) * DoubleDouble(ax);
+        double s;
+        double e;
+
+        twoSum(ax, (a - square).hi * (x * 0.5), s, e);
+
+        return pairOf(s, e);
+    }
+
+    // sqrt(a^2 + b^2), scaled by a power of two out of overflow and
+    // underflow.
+    inline DoubleDouble hypot(const DoubleDouble& a, const DoubleDouble& b) {
+        double m = __builtin_fmax(__builtin_fabs(a.hi), __builtin_fabs(b.hi));
+
+        if (m == 0. || !__builtin_isfinite(m)) {
+            return DoubleDouble(__builtin_isinf(a.hi) || __builtin_isinf(b.hi) ? __builtin_inf() : m);
+        }
+
+        int e;
+
+        __builtin_frexp(m, &e);
+
+        DoubleDouble x = ldexp(a, -e);
+        DoubleDouble y = ldexp(b, -e);
+
+        return ldexp(sqrt(x * x + y * y), e);
+    }
+
+    constexpr DoubleDouble ddLog2 = DoubleDouble::raw(6.931471805599452862e-01, 2.319046813846299558e-17);
+
+    inline DoubleDouble exp(const DoubleDouble& a) {
+        if (a.hi <= -745.) {
+            return DoubleDouble(0.);
+        }
+
+        if (a.hi >= 709.8) {
+            return DoubleDouble(__builtin_inf());
+        }
+
+        if (!isfinite(a)) {
+            return a;
+        }
+
+        // e^a = 2^m e^r, r within half ln 2, taken a 512th of to sum.
+        double m = __builtin_floor(a.hi / ddLog2.hi + 0.5);
+        DoubleDouble r = ldexp(a - ddLog2 * DoubleDouble(m), -9);
+        DoubleDouble term = r;
+        DoubleDouble sum = r;
+
+        for (int k = 2; k < 30 && __builtin_fabs(term.hi) > 1e-36; k++) {
+            term = term * r / DoubleDouble(k);
+            sum = sum + term;
+        }
+
+        // (1 + s)^2 - 1, nine times, keeps the small part's digits.
+        for (int k = 0; k < 9; k++) {
+            sum = sum * DoubleDouble(2.) + sum * sum;
+        }
+
+        return ldexp(sum + DoubleDouble(1.), (int)m);
+    }
+
+    inline DoubleDouble log(const DoubleDouble& a) {
+        if (!(a.hi > 0.)) {
+            return DoubleDouble(a.hi == 0. ? -__builtin_inf() : __builtin_nan(""));
+        }
+
+        if (!isfinite(a)) {
+            return a;
+        }
+
+        // A step of Newton's from double's: x + a e^-x - 1.
+        DoubleDouble x(__builtin_log(a.hi));
+
+        return x + a * exp(-x) - DoubleDouble(1.);
+    }
+
+    inline DoubleDouble log2(const DoubleDouble& a) {
+        return log(a) / ddLog2;
+    }
+
+    inline DoubleDouble pow(const DoubleDouble& a, const DoubleDouble& b) {
+        if (b == DoubleDouble(0.)) {
+            return DoubleDouble(1.);
+        }
+
+        // A whole power by squares: a negative base too, and exactly where
+        // the factors are.
+        if (b == trunc(b) && __builtin_fabs(b.hi) <= 1e9) {
+            long long n = (long long)b.hi + (long long)b.lo;
+            unsigned long long k = n < 0 ? (unsigned long long)-n : (unsigned long long)n;
+            DoubleDouble result(1.);
+            DoubleDouble base = a;
+
+            while (k) {
+                if (k & 1) {
+                    result = result * base;
+                }
+
+                base = base * base;
+                k >>= 1;
+            }
+
+            return n < 0 ? DoubleDouble(1.) / result : result;
+        }
+
+        if (a.hi == 0.) {
+            return DoubleDouble(b.hi > 0. ? 0. : __builtin_inf());
+        }
+
+        if (a.hi < 0.) {
+            return DoubleDouble(__builtin_nan(""));
+        }
+
+        return exp(b * log(a));
+    }
+
+    [[maybe_unused]] inline DoubleDouble cbrt(const DoubleDouble& a) {
+        if (a.hi == 0. || !isfinite(a)) {
+            return a;
+        }
+
+        // A step of Newton's from double's: x - (x^3 - a) / 3x^2.
+        DoubleDouble x(__builtin_cbrt(a.hi));
+
+        return x - (x * x * x - a) / (DoubleDouble(3.) * x * x);
+    }
+
+    // sin and cos of j pi / 16, j from 0 to 8, to their second parts.
+    constexpr DoubleDouble sinSixteenths[9] = {
+        DoubleDouble::raw(0.0, 0.0),
+        DoubleDouble::raw(0.19509032201612828, -7.991079068461731e-18),
+        DoubleDouble::raw(0.3826834323650898, -1.0050772696461588e-17),
+        DoubleDouble::raw(0.5555702330196022, 4.709410940561677e-17),
+        DoubleDouble::raw(0.7071067811865476, -4.833646656726457e-17),
+        DoubleDouble::raw(0.8314696123025452, 1.4073856984728024e-18),
+        DoubleDouble::raw(0.9238795325112867, 1.7645047084336677e-17),
+        DoubleDouble::raw(0.9807852804032304, 1.8546939997825006e-17),
+        DoubleDouble::raw(1.0, 0.0),
+    };
+
+    constexpr DoubleDouble cosSixteenths[9] = {
+        DoubleDouble::raw(1.0, 0.0),
+        DoubleDouble::raw(0.9807852804032304, 1.8546939997825006e-17),
+        DoubleDouble::raw(0.9238795325112867, 1.7645047084336677e-17),
+        DoubleDouble::raw(0.8314696123025452, 1.4073856984728024e-18),
+        DoubleDouble::raw(0.7071067811865476, -4.833646656726457e-17),
+        DoubleDouble::raw(0.5555702330196022, 4.709410940561677e-17),
+        DoubleDouble::raw(0.3826834323650898, -1.0050772696461588e-17),
+        DoubleDouble::raw(0.19509032201612828, -7.991079068461731e-18),
+        DoubleDouble::raw(0.0, 0.0),
+    };
+
+    constexpr DoubleDouble ddTwoOverPi = DoubleDouble::raw(0.6366197723675814, -3.935735335036497e-17);
+
+    // a less k c, for c the sum of three doubles, as a double-double: each
+    // product of k exact, by its two parts, taken off from the largest.
+    inline DoubleDouble reduced(const DoubleDouble& a, double k, double c0, double c1, double c2) {
+        double p0 = 0.;
+        double e0 = 0.;
+        double p1 = 0.;
+        double e1 = 0.;
+
+        twoProduct(k, c0, p0, e0);
+        twoProduct(k, c1, p1, e1);
+
+        return (((a - DoubleDouble(p0)) - DoubleDouble(e0)) - DoubleDouble(p1)) - DoubleDouble(e1 + k * c2);
+    }
+
+    constexpr DoubleDouble ddSixteenOverPi = DoubleDouble::raw(5.092958178940651, -3.1485882680291977e-16);
+
+    // 1 / k! for k up to 21, each from the one before.
+    struct InverseFactorials {
+        DoubleDouble v[22];
+    };
+
+    constexpr InverseFactorials inverseFactorialsOf() {
+        InverseFactorials out{};
+
+        out.v[0] = DoubleDouble(1.);
+
+        for (int k = 1; k < 22; k++) {
+            out.v[k] = out.v[k - 1] / DoubleDouble((double)k);
+        }
+
+        return out;
+    }
+
+    constexpr InverseFactorials inverseFactorials = inverseFactorialsOf();
+
+    // sin and cos of t within pi / 32 of zero, by their series in Horner's
+    // form to the terms of t^19 and t^18, past which the rest is under the
+    // second part's last bit.
+    inline void sinCosSeries(const DoubleDouble& t, DoubleDouble& s, DoubleDouble& c) {
+        DoubleDouble x = t * t;
+        DoubleDouble ps = -inverseFactorials.v[19];
+        DoubleDouble pc = inverseFactorials.v[18];
+
+        for (int i = 8; i >= 0; i--) {
+            DoubleDouble odd = inverseFactorials.v[2 * i + 1];
+            DoubleDouble even = inverseFactorials.v[2 * i];
+
+            ps = ps * x + (i % 2 ? -odd : odd);
+            pc = pc * x + (i % 2 ? -even : even);
+        }
+
+        s = t * ps;
+        c = pc;
+    }
+
+    // The nearest quarter turn off, the nearest sixteenth of a half turn off
+    // that, and the rest by the series: the sixteenth's sine and cosine,
+    // known, turned by the rest's.
+    inline void sinCos(const DoubleDouble& a, DoubleDouble& s, DoubleDouble& c) {
+        if (!isfinite(a)) {
+            s = DoubleDouble(__builtin_nan(""));
+            c = s;
+
+            return;
+        }
+
+        double k = __builtin_floor((a * ddTwoOverPi).hi + 0.5);
+        DoubleDouble r = reduced(a, k, 1.5707963267948966, 6.123233995736766e-17, -1.4973849048591698e-33);
+        double j = __builtin_floor((r * ddSixteenOverPi).hi + 0.5);
+
+        j = j < -4. ? -4. : (j > 4. ? 4. : j);
+
+        DoubleDouble t = reduced(r, j, 0.19634954084936207, 7.654042494670958e-18, -1.8717311310739623e-34);
+        DoubleDouble ts;
+        DoubleDouble tc;
+
+        sinCosSeries(t, ts, tc);
+
+        int m = (int)__builtin_fabs(j);
+        DoubleDouble sj = j < 0. ? -sinSixteenths[m] : sinSixteenths[m];
+        DoubleDouble cj = cosSixteenths[m];
+        DoubleDouble rs = sj * tc + cj * ts;
+        DoubleDouble rc = cj * tc - sj * ts;
+        long quarter = (long)__builtin_fmod(k, 4.);
+
+        quarter = quarter < 0 ? quarter + 4 : quarter;
+        s = quarter == 0 ? rs : (quarter == 1 ? rc : (quarter == 2 ? -rs : -rc));
+        c = quarter == 0 ? rc : (quarter == 1 ? -rs : (quarter == 2 ? -rc : rs));
+    }
+
+    inline DoubleDouble sin(const DoubleDouble& a) {
+        DoubleDouble s;
+        DoubleDouble c;
+
+        sinCos(a, s, c);
+
+        return s;
+    }
+
+    inline DoubleDouble cos(const DoubleDouble& a) {
+        DoubleDouble s;
+        DoubleDouble c;
+
+        sinCos(a, s, c);
+
+        return c;
+    }
+
+    inline DoubleDouble tan(const DoubleDouble& a) {
+        DoubleDouble s;
+        DoubleDouble c;
+
+        sinCos(a, s, c);
+
+        return s / c;
+    }
+
+    // From double's angle a step of Newton's on the angle's sine and cosine:
+    // z + (y cos z - x sin z) / (x cos z + y sin z). Zeros, infinities and
+    // NaNs are double's.
+    inline DoubleDouble atan2(const DoubleDouble& y, const DoubleDouble& x) {
+        double z = __builtin_atan2(y.hi, x.hi);
+
+        if (!isfinite(x) || !isfinite(y) || (x.hi == 0. && y.hi == 0.) || !__builtin_isfinite(z)) {
+            return DoubleDouble(z);
+        }
+
+        DoubleDouble angle(z);
+        DoubleDouble s;
+        DoubleDouble c;
+
+        sinCos(angle, s, c);
+
+        return angle + (y * c - x * s) / (x * c + y * s);
+    }
+
+    [[maybe_unused]] inline DoubleDouble atan(const DoubleDouble& a) {
+        return atan2(a, DoubleDouble(1.));
+    }
+
+    inline DoubleDouble asin(const DoubleDouble& a) {
+        if (fabs(a) > DoubleDouble(1.)) {
+            return DoubleDouble(__builtin_nan(""));
+        }
+
+        return atan2(a, sqrt((DoubleDouble(1.) - a) * (DoubleDouble(1.) + a)));
+    }
+
+    inline DoubleDouble acos(const DoubleDouble& a) {
+        if (fabs(a) > DoubleDouble(1.)) {
+            return DoubleDouble(__builtin_nan(""));
+        }
+
+        return atan2(sqrt((DoubleDouble(1.) - a) * (DoubleDouble(1.) + a)), a);
+    }
+
+    // pi and e in a real type, a double-double's to its second part.
+    template <typename T>
+    constexpr T piOf() {
+        return T(3.14159265358979323846);
+    }
+
+    template <>
+    constexpr DoubleDouble piOf<DoubleDouble>() {
+        return DoubleDouble::raw(3.141592653589793116e+00, 1.224646799147353207e-16);
+    }
+
+    template <typename T>
+    constexpr T eOf() {
+        return T(2.71828182845904523536);
+    }
+
+    template <>
+    constexpr DoubleDouble eOf<DoubleDouble>() {
+        return DoubleDouble::raw(2.718281828459045091e+00, 1.4456468917292502e-16);
+    }
+
+    // A decimal constant as written, its digits over a power of ten, which
+    // each mode takes rounded once to its own numbers: float and double as
+    // their literals are, a double-double to its 106 bits, where double's
+    // rounding of the same digits would be off past them (D61). Written
+    // 0.213_d; up to 19 digits, and up to 22 of them past the point.
+    struct Decimal {
+        unsigned long long digits;
+        int scale;
+
+        constexpr DoubleDouble exact() const {
+            DoubleDouble power(1.);
+
+            for (int k = 0; k < scale; k++) {
+                power = power * DoubleDouble(10.);
+            }
+
+            return DoubleDouble(digits) / power;
+        }
+
+        // Below 2^53 the digits and the power are doubles, and their
+        // quotient double's rounding of the decimal, as a literal's is.
+        explicit constexpr operator double() const {
+            double power = 1.;
+
+            for (int k = 0; k < scale; k++) {
+                power *= 10.;
+            }
+
+            return digits < (1ull << 53) ? (double)digits / power : exact().hi;
+        }
+
+        explicit constexpr operator float() const {
+            return (float)(double)*this;
+        }
+
+        constexpr operator DoubleDouble() const {
+            return exact();
+        }
+    };
+
+    template <char... text>
+    constexpr Decimal decimalOf() {
+        const char s[] = {text...};
+        Decimal out{0, 0};
+        bool point = false;
+        int exponent = 0;
+        int sign = 1;
+        size_t k = 0;
+
+        for (; k < sizeof(s) && s[k] != 'e' && s[k] != 'E'; k++) {
+            if (s[k] == '.') {
+                point = true;
+            } else if (out.digits > 999999999999999999ull || s[k] < '0' || s[k] > '9') {
+                throw "a decimal constant of more than 19 digits";
+            } else {
+                out.digits = out.digits * 10 + (unsigned long long)(s[k] - '0');
+                out.scale += point ? 1 : 0;
+            }
+        }
+
+        if (k < sizeof(s)) {
+            k++;
+
+            if (k < sizeof(s) && (s[k] == '-' || s[k] == '+')) {
+                sign = s[k] == '-' ? -1 : 1;
+                k++;
+            }
+
+            for (; k < sizeof(s); k++) {
+                exponent = exponent * 10 + (s[k] - '0');
+            }
+        }
+
+        out.scale -= sign * exponent;
+
+        if (out.scale < 0 || out.scale > 22) {
+            throw "a decimal constant of a power of ten past 22 places";
+        }
+
+        return out;
+    }
+
+    template <char... text>
+    struct DecimalConstant {
+        static constexpr Decimal value = decimalOf<text...>();
+    };
+
+    template <char... text>
+    constexpr Decimal operator""_d() {
+        return DecimalConstant<text...>::value;
+    }
+
     // The modes a drawing computes in, each in one real type throughout:
-    // float, double, and double with the more exact algorithms. Their index
+    // float, double and double-double, with the same algorithms. Their index
     // keeps what a document caches for each apart. A fallible mode fails a
     // drawing whose decisions or positions its precision cannot make as the
-    // next mode would; the best mode makes them by the values it has.
-    // Roundoff is the unit roundoff of Real; margin, how much more a value
-    // rounds than in the next mode: none for double, while best computes as
-    // it does (D61). Smallest is its least normal number.
+    // next mode would; the best mode makes them by the values it has, the
+    // ones within its rounding of a bound at it. Roundoff is the unit
+    // roundoff of Real; margin, how much more a value rounds than in the
+    // next mode (D61). Smallest is its least normal number, a double-double's
+    // that whose second part is still normal.
     struct Float32 {
         using Real = float;
         static constexpr u32 index = 0;
@@ -1276,17 +2250,17 @@ namespace {
         static constexpr u32 index = 1;
         static constexpr bool fallible = true;
         static constexpr Real roundoff = 0x1p-53;
-        static constexpr Real margin = 0.;
+        static constexpr Real margin = 0x1p-53 - 0x1p-106;
         static constexpr Real smallest = 0x1p-1022;
     };
 
-    struct Best64 {
-        using Real = double;
+    struct Best106 {
+        using Real = DoubleDouble;
         static constexpr u32 index = 2;
         static constexpr bool fallible = false;
-        static constexpr Real roundoff = 0x1p-53;
+        static constexpr Real roundoff = 0x1p-106;
         static constexpr Real margin = 0.;
-        static constexpr Real smallest = 0x1p-1022;
+        static constexpr Real smallest = 0x1p-969;
     };
 
     // The mode the parser computes the values it validates in.
@@ -1380,16 +2354,23 @@ namespace {
     struct Render {
         using R = typename M::Real;
 
+        // What a value derived from the document's computes in: double, as
+        // the document's values are read in every mode, or this mode's own
+        // numbers where they are wider (D61).
+        using Wide = decltype(R() + 0.);
+
         // The constants the renderer computes with, in its numbers.
-        static constexpr R pi = R(3.14159265358979323846);
+        static constexpr R pi = piOf<R>();
         static constexpr R tolerance = R(0.025);
         static constexpr R maxDashes = R(1 << 20);
         static constexpr R maxOutline = R(1 << 23);
 
         // A value computed in R from terms of a total magnitude is within
         // slack times that magnitude of what the next mode computes: a few
-        // roundings of the margin each (D61).
-        static constexpr R slack = R(8) * M::margin;
+        // roundings of the margin each (D61). The best mode has no next one:
+        // its slack is a few of its own roundings, within which a value at a
+        // bound is taken for the bound, an exact tie, decided as the tie is.
+        static constexpr R slack = R(8) * (M::fallible ? M::margin : M::roundoff);
         // An exact case of computed geometry is recognized within a distance
         // in device pixels, set by what taking it wrongly would draw (D61):
         // where a false match moves coverage by no more than the distance, a
@@ -1481,17 +2462,18 @@ namespace {
         struct Vector3;
 
         static bool wholePlacement(const Matrix& m, R width, R height, R tolerance);
-        static void sinCosDegrees(double degrees, R& sn, R& cs);
-        static R narrowed(double v);
+        static void sinCosDegrees(Wide degrees, R& sn, R& cs);
+        static R radians(Wide degrees);
+        static R narrowed(Wide v);
         template <typename Number>
-        static Number numberFrom(double v);
+        static Number numberFrom(Wide v);
         template <class From>
         static Matrix matrixFrom(const From& m);
         template <class From>
         static void settle(Projective& out, const From& p);
         template <class From>
         static Matrix4 matrix4From(const From& m);
-        static double paintBudget(const Raster& r);
+        static Wide paintBudget(const Raster& r);
         static R clampUnit(R value);
         static void loadSpan(const u16* s, R* d, size_t count);
         static void storeSpan(u16* d, const R* s, size_t count);
@@ -1506,7 +2488,7 @@ namespace {
         static Matrix multiply(const Matrix& m, const Matrix& n);
         static R linearReach(const Matrix& m);
         static R shiftReach(const Matrix& m);
-        static void positioned(const Matrix& m, R extent);
+        static bool positioned(const Matrix& m, R extent);
         static void turned(R half, R scale, R amplify, R wobble);
         static void resolved(R at, R extent);
         static Point apply(const Matrix& m, Point p);
@@ -1532,7 +2514,7 @@ namespace {
         static Box joinBoxes(const Box& a, const Box& b);
         static Box allBox();
         static bool boxValid(const Box& box);
-        static bool cssAngle(Tokens word, double& out);
+        static bool cssAngle(Tokens word, Wide& out);
         static bool gradientLine(Tokens item, CssGradient& out);
         static bool gradientCone(Tokens item, CssGradient& out);
         static bool gradientShape(Tokens item, CssGradient& out);
@@ -1574,13 +2556,13 @@ namespace {
         static bool validOutline(Tokens value);
         static u32* cascadeNode(Document& doc, Node* node, const Node* boundary, u32 inherited);
         static void cascade(Document& doc);
-        static double mathMin(double a, double b);
-        static double mathMax(double a, double b);
-        static double snapLineWidth(double v);
-        static double mathRound(int strategy, double a, double b);
-        static double mathModulo(bool mod, double a, double b);
-        static double mathPow(double a, double b);
-        static double mathLog(double a, double b);
+        static Wide mathMin(Wide a, Wide b);
+        static Wide mathMax(Wide a, Wide b);
+        static Wide snapLineWidth(Wide v);
+        static Wide mathRound(int strategy, Wide a, Wide b);
+        static Wide mathModulo(bool mod, Wide a, Wide b);
+        static Wide mathPow(Wide a, Wide b);
+        static Wide mathLog(Wide a, Wide b);
         static bool mathTerm(const Token*& p, const Token* end, MathContext& c, u32 depth, MathValue& out);
         static bool mathProduct(const Token*& p, const Token* end, MathContext& c, u32 depth, MathValue& out);
         static bool mathSum(const Token*& p, const Token* end, MathContext& c, u32 depth, MathValue& out);
@@ -1597,29 +2579,30 @@ namespace {
         static bool readLength(const Token*& p, const Token* end, Length& out);
         static bool parseLength(Tokens value, Length& out);
         static bool nonNegative(Length& length);
-        static double mathLength(Length length, double basis, Viewport vp, double fontSize);
-        static double resolveLength(Length length, Axis axis, Viewport vp, double fontSize);
-        static double resolveAgainst(Length length, double reference, Viewport vp, double fontSize);
-        static double boxFraction(Length length, Viewport vp, double fontSize);
+        static Wide mathLength(Length length, Wide basis, Viewport vp, Wide fontSize);
+        static Wide resolveLength(Length length, Axis axis, Viewport vp, Wide fontSize);
+        static Wide unitLength(Wide value, Unit unit, Viewport vp, Wide fontSize);
+        static Wide resolveAgainst(Length length, Wide reference, Viewport vp, Wide fontSize);
+        static Wide boxFraction(Length length, Viewport vp, Wide fontSize);
         static bool attributeLength(const Document& doc, u32 atom, Length& out);
         template <typename Number>
         static bool lengthAttribute(const Document& doc, const Node* node, u32 name, Axis axis, Viewport vp, R fontSize, Number& out);
         static R lengthOr(const Document& doc, const Node* node, u32 name, Axis axis, Viewport vp, R fontSize, R fallback);
         static R computedFontSize(const Document& doc, u32 value, R parent, Viewport vp);
         static bool referenceOf(const Document& doc, const Node* node, u32 name, Axis axis, Viewport vp, R fontSize, R size, R& out);
-        static const double xyzToLinearSrgb[9];
-        static const double linearSrgbToXyz[9];
-        static const double d50ToD65[9];
-        static void colorMatrix(const double (&m)[9], double (&v)[3]);
-        static double signedSrgbToLinear(double c);
-        static double signedLinearToSrgb(double c);
-        static void xyzToOklab(double (&v)[3]);
-        static void oklabToXyz(double (&v)[3]);
-        static void labToXyz(double (&v)[3]);
-        static void xyzToSrgb(double (&v)[3]);
-        static void srgbToOklab(double (&v)[3]);
-        static void gamutMap(double (&rgb)[3]);
-        static double hueDegrees(double h);
+        static const Wide xyzToLinearSrgb[9];
+        static const Wide linearSrgbToXyz[9];
+        static const Wide d50ToD65[9];
+        static void colorMatrix(const Wide (&m)[9], Wide (&v)[3]);
+        static Wide signedSrgbToLinear(Wide c);
+        static Wide signedLinearToSrgb(Wide c);
+        static void xyzToOklab(Wide (&v)[3]);
+        static void oklabToXyz(Wide (&v)[3]);
+        static void labToXyz(Wide (&v)[3]);
+        static void xyzToSrgb(Wide (&v)[3]);
+        static void srgbToOklab(Wide (&v)[3]);
+        static void gamutMap(Wide (&rgb)[3]);
+        static Wide hueDegrees(Wide h);
         static bool parseFunctionColor(const Token* function, Color& out);
         static bool parseColor(Tokens value, Color& out);
         static bool parsePaint(const Document& doc, Tokens value, PaintValue& out);
@@ -1641,7 +2624,7 @@ namespace {
         static void lineTo(Path& path, Point p);
         static void cubicTo(Path& path, Point c1, Point c2, Point p);
         static void closePath(Path& path);
-        static void arcTo(Path& path, Point p0, R rxIn, R ryIn, double angle, bool large, bool sweep, Point p1);
+        static void arcTo(Path& path, Point p0, R rxIn, R ryIn, Wide angle, bool large, bool sweep, Point p1);
         static bool parsePathData(StringView text, Path& path);
         static void parsePoints(ObjPool& pool, StringView text, Vector<Point>& out);
         static void ellipseQuarter(Path& path, DPoint center, DPoint u, DPoint v);
@@ -1653,7 +2636,7 @@ namespace {
         static R shapeLengthOr(const Pass& l, const Node* node, u32 property, Axis axis, Viewport vp, R fontSize, R fallback);
         static bool buildShape(const Pass& l, const Node* node, const ComputedStyle& style, Viewport vp, Path& path);
         static Point cubicAt(Point p0, Point p1, Point p2, Point p3, R t);
-        static bool straightCubic(Point p0, Point p1, Point p2, Point p3, bool stroked);
+        static bool straightCubic(Point p0, Point p1, Point p2, Point p3, bool stroked, R scale = R(1.));
         static void flattenCubic(Point p0, Point p1, Point p2, Point p3, R tol, Vector<Point>& points);
         static Powers powers(Point p0, Point p1, Point p2, Point p3);
         static DPoint powerAt(const Powers& q, R t);
@@ -1704,11 +2687,11 @@ namespace {
         static bool parseOpacity(Tokens value, R& out);
         static ComputedStyle initialStyle();
         static bool readFilterAmount(Tokens args, R& out);
-        static bool readAngle(const Token*& p, const Token* end, double& out, bool& unit);
-        static bool readFilterAngle(Tokens args, double& out);
+        static bool readAngle(const Token*& p, const Token* end, Wide& out, bool& unit);
+        static bool readFilterAngle(Tokens args, Wide& out);
         static bool readFilterLength(Tokens value, bool unitless, const ComputedStyle& style, Viewport vp, R& out);
         static void amountMatrix(StringView name, R a, R* m);
-        static void hueMatrix(double degrees, R* m);
+        static void hueMatrix(Wide degrees, R* m);
         static bool parseDropShadow(Tokens args, const ComputedStyle& style, Viewport vp, FilterItem& item);
         static bool parseFilterList(const Document& doc, Tokens value, const ComputedStyle& style, Viewport vp, Vector<FilterItem>& out);
         static bool parsePosition(Tokens value, Length& x, Length& y);
@@ -1744,10 +2727,10 @@ namespace {
         static const PatternProgram* findPatternProgram(const Lowering& l, const PatternProgramKey& key, u64 hash);
         static void rememberPatternProgram(Lowering& l, const PatternProgramKey& key, u64 hash, u32 first, u32 count);
         static DevicePaint* patternPaint(Lowering& l, Node* pattern, R opacity, Box bbox, const Matrix& ctm, Viewport vp, bool& disabled);
-        static double gradientLength(Lowering& l, Node* gradient, u32 name, bool boxUnits, Axis axis, Viewport vp, double fallback);
+        static Wide gradientLength(Lowering& l, Node* gradient, u32 name, bool boxUnits, Axis axis, Viewport vp, Wide fallback);
         static bool singularTransform(const Document& doc, Node* server);
         static DevicePaint* gradientPaint(Lowering& l, Node* gradient, R opacity, Box bbox, const Matrix& ctm, Viewport vp, bool& invalid);
-        static bool meshEdge(StringView text, const double* start, double* out);
+        static bool meshEdge(StringView text, const Wide* start, Wide* out);
         static Point bezierAt(const Point* c, R t);
         static R meshSlope(R before, R value, R after, R left, R right);
         static void meshSlopes(const Vector<Point>& points, const Vector<Color>& colors, u32 lines, u32 count, u32 stride, u32 step, Vector<Color>& slopes);
@@ -1778,6 +2761,7 @@ namespace {
         static bool rectangularClipProgram(Lowering& l, const Vector<Op>& program, Op& op);
         static bool resolveClip(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp, Op& op);
         static void roundedRectPath(Path& path, R x0, R y0, R x1, R y1, const Length* radii, R w, R h, Viewport vp, R fs);
+        static void roundedRectPath(Path& path, R x0, R y0, R x1, R y1, R* rx, R* ry);
         static bool rootCornerClip(Lowering& l, const ComputedStyle& style, const Matrix& m, Viewport vp, R x, R y, R w, R h);
         static void shapeCommandsPath(const BasicShape& shape, R w, R h, Viewport vp, R fs, Path& path);
         static void shapeClip(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp, Op& op);
@@ -1834,7 +2818,7 @@ namespace {
         static void releaseImage(ImageSource& source);
         static bool imageGridAxis(R along, R across, R origin, R first, u64 count, R otherFirst, u64 other);
         static bool imageNativeGrid(const Matrix& inverse, const Matrix& place, const Box& part);
-        static DevicePaint* rasterPaint(Lowering& l, CachedImage* cached, const Matrix& place, u8 rendering, bool tent, u8 wraps, const Box& part, const double* exact = nullptr);
+        static DevicePaint* rasterPaint(Lowering& l, CachedImage* cached, const Matrix& place, u8 rendering, bool tent, u8 wraps, const Box& part, const Wide* exact = nullptr);
         static void drawImage(Lowering& l, Node* node, const ImageSource& source, const Matrix& m, Viewport vp, R x, R y, R w, R h, u8 rendering, const Box* concrete = nullptr, bool clip = true);
         static bool imageRect(Pass& p, Node* node, const ComputedStyle& style, Viewport vp, ImageSource& source, R& x, R& y, R& w, R& h);
         static void lowerImage(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp);
@@ -1878,6 +2862,7 @@ namespace {
         static R linearT(R x1, R y1, R ux, R uy, R x, R y);
         static Radial radialOf(const DevicePaint& paint);
         static bool radialT(const Radial& g, R pdx, R pdy, R& t, bool& unsure);
+        static R conicTurn(const DevicePaint& paint, R dx, R dy);
         static bool gradientT(const DevicePaint& paint, Point p, R& t);
         static void bilinear(const u16* c00, const u16* c10, const u16* c01, const u16* c11, R tx, R ty, u16* out);
         static R texelCoordinate(R v, int lo, int hi, bool wrap);
@@ -2697,7 +3682,7 @@ namespace {
         u8 radii;
         bool sweep;
         bool large;
-        double angle;
+        Wide angle;
         ShapePoint end;
         ShapePoint control[2];
         Length radius[2];
@@ -2715,8 +3700,8 @@ namespace {
         R miterLimit;
         // The document's, rounded only once its whole patterns are off, of
         // a pattern as long as the document's dashes add up to.
-        double dashOffset;
-        double dashPeriod;
+        Wide dashOffset;
+        Wide dashPeriod;
         R opacity;
         R stopOpacity;
         R fontSize;
@@ -2899,6 +3884,9 @@ namespace {
         // the average of its colours (pservers.md, RadialGradientNotes).
         bool beyond;
         u16 beyond16[4];
+        // Whether a gradient's positions are within the position tolerance,
+        // where the best mode's t within its rounding of a jump is at it.
+        bool placed;
         // The device bounds of the fill a pattern paints and whether a filter
         // samples it everywhere; the tile pixels its tile is drawn over,
         // unwrapped.
@@ -3225,7 +4213,7 @@ namespace {
         Vector<u32> reach;
         // The area its fills may still paint, in pixels: 2^11 times its
         // own, over six times the most any file of the corpus paints (D59).
-        double paintLeft = 0.0;
+        Wide paintLeft = 0.0;
         bool fullCoverage = false;
         // The backdrop a layer drawn apart inherits, which its own filters
         // read as their background.
@@ -3237,8 +4225,8 @@ namespace {
     };
 
     template <class M>
-    double Render<M>::paintBudget(const Raster& r) {
-        return (double)((size_t)1 << 11) * r.width * r.height;
+    auto Render<M>::paintBudget(const Raster& r) -> Wide {
+        return (Wide)((size_t)1 << 11) * r.width * r.height;
     }
 
     struct NamedColor {
@@ -3736,13 +4724,20 @@ namespace {
     // Geometry within extent of the origin of its space, mapped by m: its
     // device positions are off by the mode's rounding of the terms that
     // make them, which past the position tolerance needs more precision.
+    // Whether they are within it: where the best mode's are, a value of
+    // them within its rounding of a bound is at the bound; where they are
+    // not, its precision is short, and the value decides (D61).
     template <class M>
-    void Render<M>::positioned(const Matrix& m, R extent) {
+    bool Render<M>::positioned(const Matrix& m, R extent) {
         R error = slack * (linearReach(m) * extent + shiftReach(m));
 
         if (!(error <= positionTolerance)) {
             imprecise = true;
+
+            return false;
         }
+
+        return true;
     }
 
     // How far a turn at p between segments of the lengths in and out can
@@ -3832,8 +4827,13 @@ namespace {
             return false;
         }
 
+        // The best mode's determinant within its rounding of zero is zero.
         if (fabs(det) <= slack * (fabs(a * d) + fabs(bc))) {
             imprecise = true;
+
+            if constexpr (!M::fallible) {
+                return false;
+            }
         }
 
         out.a = ldexp(d / det, -k0);
@@ -3979,6 +4979,10 @@ namespace {
 
         if (fabs(determinant) <= slack * terms) {
             imprecise = true;
+
+            if constexpr (!M::fallible) {
+                return false;
+            }
         }
 
         out.on = true;
@@ -6772,6 +7776,10 @@ namespace {
     struct Render<M>::CssStop {
         Color color;
         Length at;
+        // A conic's place given as an angle, in degrees, which its share
+        // of the turn is computed from where it is placed.
+        Wide degrees;
+        bool angular;
         bool placed;
         bool hint;
     };
@@ -6786,7 +7794,7 @@ namespace {
         bool radial;
         bool conic;
         bool repeating;
-        double angle;
+        Wide angle;
         u8 corner;
         bool circle;
         u8 extent;
@@ -6797,7 +7805,7 @@ namespace {
 
     // An angle of CSS, a word: its unit, but zero; in degrees.
     template <class M>
-    bool Render<M>::cssAngle(Tokens word, double& out) {
+    bool Render<M>::cssAngle(Tokens word, Wide& out) {
         Tokens v = trimmed(word);
         const Token* p = v.begin;
         bool unit;
@@ -6867,8 +7875,8 @@ namespace {
 
         out.circle = false;
         out.extent = 3;
-        out.center[0] = Length{R(50.), Unit::Percent};
-        out.center[1] = Length{R(50.), Unit::Percent};
+        out.center[0] = Length{50., Unit::Percent};
+        out.center[1] = Length{50., Unit::Percent};
 
         for (Tokens word = nextWord(p, item.end); !empty(word); word = nextWord(p, item.end)) {
             int extent = keywordIndex(word, extents, 4);
@@ -6922,20 +7930,14 @@ namespace {
         out.corner = 0;
         out.circle = false;
         out.extent = 3;
-        out.center[0] = Length{R(50.), Unit::Percent};
-        out.center[1] = Length{R(50.), Unit::Percent};
+        out.center[0] = Length{50., Unit::Percent};
+        out.center[1] = Length{50., Unit::Percent};
 
-        // A conic's places are angles, kept as the turn's percentages.
-        auto place = [&](Tokens word, Length& at) {
-            double angle;
+        // A conic's places are angles, or the turn's percentages.
+        auto place = [&](Tokens word, CssStop& stop) {
+            stop.angular = out.conic && cssAngle(word, stop.degrees);
 
-            if (out.conic && cssAngle(word, angle)) {
-                at = Length{angle / 3.6, Unit::Percent};
-
-                return true;
-            }
-
-            return parseLength(word, at) && (!out.conic || percentLength(at));
+            return stop.angular || (parseLength(word, stop.at) && (!out.conic || percentLength(stop.at)));
         };
 
         commaItems(contents(function), items);
@@ -6950,7 +7952,7 @@ namespace {
             // The first item may be the line, the shape or the cone.
             if (first && (out.conic ? gradientCone(item, out) : (out.radial ? gradientShape(item, out) : gradientLine(item, out)))) {
                 first = false;
-            } else if (place(item, stop.at)) {
+            } else if (place(item, stop)) {
                 stop.hint = true;
                 stop.placed = true;
                 out.stops.pushBack(stop);
@@ -6971,7 +7973,7 @@ namespace {
                         break;
                     }
 
-                    if (!place(spot, stop.at)) {
+                    if (!place(spot, stop)) {
                         return false;
                     }
 
@@ -7132,7 +8134,7 @@ namespace {
             Length offset;
             bool given = i + 1 < count && parseLength(words[i + 1], offset);
 
-            out.position[axis] = given ? offset : Length{R(0.), Unit::Percent};
+            out.position[axis] = given ? offset : Length{0., Unit::Percent};
             i += given;
             set[axis] = true;
             out.far[axis] = keyword % 2 == 1;
@@ -7141,7 +8143,7 @@ namespace {
         // center is of the axis no side names.
         for (int axis = 0; axis < 2; axis++) {
             if (!set[axis]) {
-                out.position[axis] = Length{R(50.), Unit::Percent};
+                out.position[axis] = Length{50., Unit::Percent};
             }
         }
 
@@ -7444,7 +8446,7 @@ namespace {
 
             if (kind == 1 && isKeyword(word, SV("auto"))) {
                 autos |= (u8)(1 << count);
-                side = Length{R(0.), Unit::Number};
+                side = Length{0., Unit::Number};
             } else if (!parseLength(word, side) || !nonNegative(side) || (kind == 0 && side.unit != Unit::Number && !percentLength(side)) || (kind == 2 && percentLength(side))) {
                 return false;
             }
@@ -8265,7 +9267,7 @@ namespace {
             if (equalsIgnoreCase(p->text, SV("dpi"))) {
                 out /= R(96.);
             } else if (equalsIgnoreCase(p->text, SV("dpcm"))) {
-                out *= R(2.54) / R(96.);
+                out *= R(2.54_d) / R(96.);
             } else if (!equalsIgnoreCase(p->text, SV("dppx")) && !equalsIgnoreCase(p->text, SV("x"))) {
                 return false;
             }
@@ -9975,7 +10977,7 @@ namespace {
     // whichever the other words leave.
     template <class M>
     bool Render<M>::validOutline(Tokens value) {
-        static const char* const styles[] = {"none", "dotted", "dashed", "solid", "double", "groove", "ridge", "inset", "outset"};
+        static const char* const styles[] = {"none", "dotted", "dashed", "solid", "Wide", "groove", "ridge", "inset", "outset"};
         static const char* const widths[] = {"thin", "medium", "thick"};
         const Token* p = value.begin;
         bool width = false;
@@ -10597,7 +11599,7 @@ namespace {
 
     template <class M>
     struct Render<M>::MathValue {
-        double value;
+        Wide value;
         MathType type;
     };
 
@@ -10608,8 +11610,8 @@ namespace {
     template <class M>
     struct Render<M>::MathContext {
         Viewport vp;
-        double fontSize;
-        double basis;
+        Wide fontSize;
+        Wide basis;
         bool percent;
         bool relative;
     };
@@ -10684,18 +11686,18 @@ namespace {
 
     // min() and max() of two values: NaN when either is, 0⁻ below 0⁺.
     template <class M>
-    auto Render<M>::mathMin(double a, double b) -> double {
+    auto Render<M>::mathMin(Wide a, Wide b) -> Wide {
         return a != a || b != b ? a + b : (a < b || (a == b && signbit(a)) ? a : b);
     }
 
     template <class M>
-    auto Render<M>::mathMax(double a, double b) -> double {
+    auto Render<M>::mathMax(Wide a, Wide b) -> Wide {
         return a != a || b != b ? a + b : (a > b || (a == b && !signbit(a)) ? a : b);
     }
 
     // A length snapped as a line width, a device pixel being a px.
     template <class M>
-    auto Render<M>::snapLineWidth(double v) -> double {
+    auto Render<M>::snapLineWidth(Wide v) -> Wide {
         if (v == floor(v)) {
             return v;
         }
@@ -10706,7 +11708,7 @@ namespace {
     // round() of a to a multiple of b by a strategy: 0 nearest, 1 up, 2
     // down, 3 to-zero, 4 line-width, with its argument ranges (10.3.1).
     template <class M>
-    auto Render<M>::mathRound(int strategy, double a, double b) -> double {
+    auto Render<M>::mathRound(int strategy, Wide a, Wide b) -> Wide {
         if (a != a || b != b || b == 0.0 || (isinf(a) && isinf(b))) {
             return NAN;
         }
@@ -10729,9 +11731,9 @@ namespace {
 
         // The multiples below and above; a zero below is 0⁺ and one above
         // 0⁻, as floor and ceil give them.
-        double step = fabs(b);
-        double lower = floor(a / step) * step;
-        double upper = ceil(a / step) * step;
+        Wide step = fabs(b);
+        Wide lower = floor(a / step) * step;
+        Wide upper = ceil(a / step) * step;
 
         if (lower == upper) {
             return a;
@@ -10754,7 +11756,7 @@ namespace {
     // mod() (mod) or rem() of a by b, with their argument ranges: mod()'s
     // result takes b's sign, rem()'s a's.
     template <class M>
-    auto Render<M>::mathModulo(bool mod, double a, double b) -> double {
+    auto Render<M>::mathModulo(bool mod, Wide a, Wide b) -> Wide {
         if (a != a || b != b || b == 0.0 || isinf(a)) {
             return NAN;
         }
@@ -10763,7 +11765,7 @@ namespace {
             return mod && signbit(a) != signbit(b) ? NAN : a;
         }
 
-        double r = fmod(a, b);
+        Wide r = fmod(a, b);
 
         if (mod && signbit(r) != signbit(b)) {
             r = r == 0.0 ? -r : r + b;
@@ -10775,13 +11777,13 @@ namespace {
     // pow() as JS has it, but NaN in every argument and for 1 or -1 to an
     // infinite power.
     template <class M>
-    auto Render<M>::mathPow(double a, double b) -> double {
+    auto Render<M>::mathPow(Wide a, Wide b) -> Wide {
         return a != a || b != b || (isinf(b) && fabs(a) == 1.0) ? NAN : pow(a, b);
     }
 
     // log() of a in base b, with its argument ranges.
     template <class M>
-    auto Render<M>::mathLog(double a, double b) -> double {
+    auto Render<M>::mathLog(Wide a, Wide b) -> Wide {
         if (a != a || b != b || a < 0.0 || b <= 0.0 || b == 1.0) {
             return NAN;
         }
@@ -10802,28 +11804,28 @@ namespace {
         static const struct {
             const char* name;
             u8 base;
-            double scale;
+            Wide scale;
         } units[] = {
             {"deg", MathAngle, 1.0},
-            {"grad", MathAngle, 0.9},
-            {"rad", MathAngle, 180.0 / 3.14159265358979323846},
+            {"grad", MathAngle, Wide(0.9_d)},
+            {"rad", MathAngle, 180.0 / piOf<Wide>()},
             {"turn", MathAngle, 360.0},
             {"s", MathTime, 1.0},
-            {"ms", MathTime, 0.001},
+            {"ms", MathTime, Wide(0.001_d)},
             {"hz", MathFrequency, 1.0},
             {"khz", MathFrequency, 1000.0},
-            {"dpi", MathResolution, 1.0 / 96.0},
-            {"dpcm", MathResolution, 2.54 / 96.0},
+            {"dpi", MathResolution, Wide(1.0) / 96.0},
+            {"dpcm", MathResolution, Wide(2.54_d) / 96.0},
             {"dppx", MathResolution, 1.0},
             {"x", MathResolution, 1.0},
         };
 
         static const struct {
             const char* name;
-            double value;
+            Wide value;
         } constants[] = {
-            {"e", 2.71828182845904523536},
-            {"pi", 3.14159265358979323846},
+            {"e", eOf<Wide>()},
+            {"pi", piOf<Wide>()},
             {"infinity", INFINITY},
             {"-infinity", -INFINITY},
             {"nan", NAN},
@@ -10879,7 +11881,7 @@ namespace {
             Unit unit;
 
             if (lengthUnitOf(t->text, unit)) {
-                out.value = resolveLength(Length{(double)out.value, unit}, Axis::Other, c.vp, c.fontSize);
+                out.value = unitLength(out.value, unit, c.vp, c.fontSize);
                 out.type.power[MathLength] = 1;
                 c.relative = c.relative || !(unit == Unit::Px || (unit >= Unit::In && unit <= Unit::Q));
 
@@ -11009,7 +12011,7 @@ namespace {
 
         static const char* const names[] = {"calc", "min", "max", "clamp", "round", "mod", "rem", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "pow", "sqrt", "hypot", "log", "exp", "abs", "sign"};
         static const char* const strategies[] = {"nearest", "up", "down", "to-zero", "line-width"};
-        const double degree = 3.14159265358979323846 / 180.0;
+        const Wide degree = piOf<Wide>() / 180.0;
         int f = 0;
         int strategy = 0;
 
@@ -11096,7 +12098,7 @@ namespace {
                 }
 
                 MathType type = b.type;
-                double value = none[2] ? b.value : mathMin(b.value, values[2].value);
+                Wide value = none[2] ? b.value : mathMin(b.value, values[2].value);
 
                 if ((!none[0] && !addTypes(type, a.type)) || (!none[2] && !addTypes(type, values[2].type))) {
                     return false;
@@ -11133,16 +12135,16 @@ namespace {
                     return false;
                 }
 
-                out = MathValue{f == Pow ? mathPow(a.value, b.value) : mathLog(a.value, single ? 2.71828182845904523536 : b.value), a.type};
+                out = MathValue{f == Pow ? mathPow(a.value, b.value) : mathLog(a.value, single ? eOf<Wide>() : b.value), a.type};
 
                 return true;
             case Sin:
             case Cos:
             case Tan: {
                 bool angle = mathOf(a.type, MathAngle);
-                double turn = fmod(a.value, 360.0);
-                double radians = angle ? a.value * degree : a.value;
-                double value = f == Sin ? sin(radians) : (f == Cos ? cos(radians) : tan(radians));
+                Wide turn = fmod(a.value, 360.0);
+                Wide radians = angle ? a.value * degree : a.value;
+                Wide value = f == Sin ? sin(radians) : (f == Cos ? cos(radians) : tan(radians));
 
                 // tan() at its asymptotes, which degrees hold exactly.
                 if (f == Tan && angle && (turn == 90.0 || turn == -270.0 || turn == -90.0 || turn == 270.0)) {
@@ -11157,7 +12159,7 @@ namespace {
                 // asin(), acos(), atan(), sqrt() and exp() of a number, sign()
                 // of anything.
                 bool arc = f == Asin || f == Acos || f == Atan;
-                double value = f == Asin ? asin(a.value) : (f == Acos ? acos(a.value) : (f == Atan ? atan(a.value) : (f == Sqrt ? sqrt(a.value) : (f == Exp ? exp(a.value) : (a.value > 0.0 ? 1.0 : (a.value < 0.0 ? -1.0 : a.value))))));
+                Wide value = f == Asin ? asin(a.value) : (f == Acos ? acos(a.value) : (f == Atan ? atan(a.value) : (f == Sqrt ? sqrt(a.value) : (f == Exp ? exp(a.value) : (a.value > 0.0 ? 1.0 : (a.value < 0.0 ? -1.0 : a.value))))));
 
                 out = MathValue{arc ? value / degree : value, MathType{{0, arc ? 1 : 0, 0, 0, 0, 0}, a.type.hint}};
 
@@ -11189,7 +12191,7 @@ namespace {
     template <class M>
     template <typename Number>
     bool Render<M>::readMathQuantity(const Token*& p, const Token* end, Number& out, u8& base) {
-        MathContext c{Viewport{R(0.), R(0.), R(0.), R(0.), R(16.)}, R(16.), R(0.), false, false};
+        MathContext c{Viewport{R(0.), R(0.), R(0.), R(0.), R(16.)}, 16., 0., false, false};
         MathValue math;
         const Token* s = p;
 
@@ -11286,7 +12288,7 @@ namespace {
     // use else.
     template <class M>
     bool Render<M>::readMathLength(const Token*& p, const Token* end, Length& out) {
-        MathContext c{Viewport{R(0.), R(0.), R(0.), R(0.), R(16.)}, R(16.), R(0.), true, false};
+        MathContext c{Viewport{R(0.), R(0.), R(0.), R(0.), R(16.)}, 16., 0., true, false};
         MathValue math;
         const Token* s = p;
 
@@ -11302,7 +12304,7 @@ namespace {
 
         Unit relative = math.type.hint == MathLength ? Unit::CalcPercent : Unit::Calc;
 
-        out = Length{c.relative ? R(0.) : (R)math.value, c.relative ? relative : (number ? Unit::Number : Unit::Px), false, p};
+        out = Length{c.relative ? 0. : (double)(R)math.value, c.relative ? relative : (number ? Unit::Number : Unit::Px), false, p};
         p = s;
 
         return true;
@@ -11356,7 +12358,7 @@ namespace {
             return length.value >= R(0.);
         }
 
-        length.value = maxf(length.value, R(0.));
+        length.value = maxf(length.value, 0.);
         length.floor = true;
 
         return true;
@@ -11365,7 +12367,7 @@ namespace {
     // A Calc or CalcPercent length in user units, a percentage in it a
     // share of basis.
     template <class M>
-    auto Render<M>::mathLength(Length length, double basis, Viewport vp, double fontSize) -> double {
+    auto Render<M>::mathLength(Length length, Wide basis, Viewport vp, Wide fontSize) -> Wide {
         MathContext c{vp, fontSize, basis, true, false};
         MathValue math{0.0, MathType{{0, 0, 0, 0, 0, 0}, MathBases}};
         const Token* p = length.calc;
@@ -11376,53 +12378,67 @@ namespace {
     }
 
     template <class M>
-    auto Render<M>::resolveLength(Length length, Axis axis, Viewport vp, double fontSize) -> double {
-        switch (length.unit) {
-            case Unit::Number:
-            case Unit::Px:
-                return length.value;
-            case Unit::Em:
-                return length.value * fontSize;
-            case Unit::Ex:
-                return length.value * fontSize * 0.5;
-            case Unit::In:
-                return length.value * 96.0;
-            case Unit::Cm:
-                return length.value * 96.0 / 2.54;
-            case Unit::Mm:
-                return length.value * 96.0 / 25.4;
-            case Unit::Pt:
-                return length.value * 4.0 / 3.0;
-            case Unit::Pc:
-                return length.value * 16.0;
-            case Unit::Q:
-                return length.value * 96.0 / 101.6;
-            case Unit::Rem:
-                return length.value * (vp.rootFontSize > 0.0 ? vp.rootFontSize : 16.0);
-            case Unit::Rex:
-                return length.value * (vp.rootFontSize > 0.0 ? vp.rootFontSize : 16.0) * 0.5;
-            case Unit::Vw:
-                return length.value * vp.screenWidth / 100.0;
-            case Unit::Vh:
-                return length.value * vp.screenHeight / 100.0;
-            case Unit::Vmin:
-                return length.value * minf(vp.screenWidth, vp.screenHeight) / 100.0;
-            case Unit::Vmax:
-                return length.value * maxf(vp.screenWidth, vp.screenHeight) / 100.0;
-            default: {
-                // Unit::Percent, Unit::Calc and Unit::CalcPercent.
-                double basis = axis == Axis::X ? vp.width : (axis == Axis::Y ? vp.height : sqrt((vp.width * vp.width + vp.height * vp.height) / 2.0));
-
-                return length.unit == Unit::Percent ? length.value * basis / 100.0 : mathLength(length, basis, vp, fontSize);
+    auto Render<M>::resolveLength(Length length, Axis axis, Viewport vp, Wide fontSize) -> Wide {
+        if (length.unit != Unit::Percent && length.unit != Unit::Calc && length.unit != Unit::CalcPercent) {
+            // A math function evaluated where it was read, in double, is
+            // evaluated again in a mode wider (D61).
+            if constexpr (sizeof(Wide) > sizeof(double)) {
+                if (length.calc) {
+                    return mathLength(length, 0.0, vp, fontSize);
+                }
             }
+
+            return unitLength(length.value, length.unit, vp, fontSize);
+        }
+
+        Wide basis = (Wide)(axis == Axis::X ? vp.width : (axis == Axis::Y ? vp.height : sqrt((vp.width * vp.width + vp.height * vp.height) / 2.0)));
+
+        return length.unit == Unit::Percent ? length.value * basis / 100.0 : mathLength(length, basis, vp, fontSize);
+    }
+
+    // A value in a unit of length, in user units.
+    template <class M>
+    auto Render<M>::unitLength(Wide value, Unit unit, Viewport vp, Wide fontSize) -> Wide {
+        switch (unit) {
+            case Unit::Em:
+                return value * fontSize;
+            case Unit::Ex:
+                return value * fontSize * 0.5;
+            case Unit::In:
+                return value * 96.0;
+            case Unit::Cm:
+                return value * 96.0 / Wide(2.54_d);
+            case Unit::Mm:
+                return value * 96.0 / Wide(25.4_d);
+            case Unit::Pt:
+                return value * 4.0 / 3.0;
+            case Unit::Pc:
+                return value * 16.0;
+            case Unit::Q:
+                return value * 96.0 / Wide(101.6_d);
+            case Unit::Rem:
+                return value * (vp.rootFontSize > 0.0 ? (Wide)vp.rootFontSize : 16.0);
+            case Unit::Rex:
+                return value * (vp.rootFontSize > 0.0 ? (Wide)vp.rootFontSize : 16.0) * 0.5;
+            case Unit::Vw:
+                return value * (Wide)vp.screenWidth / 100.0;
+            case Unit::Vh:
+                return value * (Wide)vp.screenHeight / 100.0;
+            case Unit::Vmin:
+                return value * (Wide)minf(vp.screenWidth, vp.screenHeight) / 100.0;
+            case Unit::Vmax:
+                return value * (Wide)maxf(vp.screenWidth, vp.screenHeight) / 100.0;
+            default:
+                // Unit::Number and Unit::Px.
+                return value;
         }
     }
 
     // A length in user units, a percentage in it, or in its math function,
     // a share of reference.
     template <class M>
-    auto Render<M>::resolveAgainst(Length length, double reference, Viewport vp, double fontSize) -> double {
-        double value;
+    auto Render<M>::resolveAgainst(Length length, Wide reference, Viewport vp, Wide fontSize) -> Wide {
+        Wide value;
 
         if (length.unit == Unit::Percent) {
             value = length.value * reference / 100.0;
@@ -11445,12 +12461,12 @@ namespace {
     // matrix scales (coords.md, ObjectBoundingBoxUnits), its em of the
     // element it is given on.
     template <class M>
-    auto Render<M>::boxFraction(Length length, Viewport vp, double fontSize) -> double {
+    auto Render<M>::boxFraction(Length length, Viewport vp, Wide fontSize) -> Wide {
         if (length.unit == Unit::Calc || length.unit == Unit::CalcPercent) {
             return mathLength(length, 1.0, vp, fontSize);
         }
 
-        return length.unit == Unit::Percent ? length.value / 100.0 : resolveLength(length, Axis::Other, vp, fontSize);
+        return length.unit == Unit::Percent ? (Wide)length.value / 100.0 : resolveLength(length, Axis::Other, vp, fontSize);
     }
 
     // An attribute's value read as one length (svg2/types.md): of its text,
@@ -11472,7 +12488,7 @@ namespace {
             return false;
         }
 
-        out = resolveLength(length, axis, vp, fontSize);
+        out = (Number)resolveLength(length, axis, vp, (Wide)fontSize);
 
         return true;
     }
@@ -11503,7 +12519,7 @@ namespace {
         Token one;
         Length length;
 
-        return parseLength(valueTokens(doc, value, one), length) && nonNegative(length) ? resolveAgainst(length, parent, vp, parent) : parent;
+        return parseLength(valueTokens(doc, value, one), length) && nonNegative(length) ? R(resolveAgainst(length, (Wide)parent, vp, (Wide)parent)) : parent;
     }
 
     // A refX or refY: a length, or a keyword for 0%, 50% or 100% of the
@@ -11558,8 +12574,8 @@ namespace {
 
     // A 3 by 3 matrix of a colour conversion, rows by columns, times v.
     template <class M>
-    void Render<M>::colorMatrix(const double (&m)[9], double (&v)[3]) {
-        double out[3];
+    void Render<M>::colorMatrix(const Wide (&m)[9], Wide (&v)[3]) {
+        Wide out[3];
 
         for (int r = 0; r < 3; r++) {
             out[r] = m[r * 3] * v[0] + m[r * 3 + 1] * v[1] + m[r * 3 + 2] * v[2];
@@ -11570,36 +12586,36 @@ namespace {
 
     // The sRGB curve each way, odd about zero (css-color-4.md, predefined-sRGB).
     template <class M>
-    auto Render<M>::signedSrgbToLinear(double c) -> double {
-        double a = fabs(c);
+    auto Render<M>::signedSrgbToLinear(Wide c) -> Wide {
+        Wide a = fabs(c);
 
-        return a <= 0.04045 ? c / 12.92 : copysign(pow((a + 0.055) / 1.055, 2.4), c);
+        return a <= Wide(0.04045_d) ? c / Wide(12.92_d) : copysign(pow((a + Wide(0.055_d)) / Wide(1.055_d), Wide(2.4_d)), c);
     }
 
     template <class M>
-    auto Render<M>::signedLinearToSrgb(double c) -> double {
-        double a = fabs(c);
+    auto Render<M>::signedLinearToSrgb(Wide c) -> Wide {
+        Wide a = fabs(c);
 
-        return a > 0.0031308 ? copysign(1.055 * pow(a, 1.0 / 2.4) - 0.055, c) : 12.92 * c;
+        return a > Wide(0.0031308_d) ? copysign(Wide(1.055_d) * pow(a, Wide(1.0) / Wide(2.4_d)) - Wide(0.055_d), c) : Wide(12.92_d) * c;
     }
 
     // XYZ (D65) and linear sRGB, and Oklab, by the matrices CSS Color 4's
     // sample code gives.
     template <class M>
-    const double Render<M>::xyzToLinearSrgb[9] = {12831.0 / 3959.0, -329.0 / 214.0, -1974.0 / 3959.0, -851781.0 / 878810.0, 1648619.0 / 878810.0, 36519.0 / 878810.0, 705.0 / 12673.0, -2585.0 / 12673.0, 705.0 / 667.0};
+    const typename Render<M>::Wide Render<M>::xyzToLinearSrgb[9] = {Wide(12831.0) / 3959.0, -Wide(329.0) / 214.0, -Wide(1974.0) / 3959.0, -Wide(851781.0) / 878810.0, Wide(1648619.0) / 878810.0, Wide(36519.0) / 878810.0, Wide(705.0) / 12673.0, -Wide(2585.0) / 12673.0, Wide(705.0) / 667.0};
     template <class M>
-    const double Render<M>::linearSrgbToXyz[9] = {506752.0 / 1228815.0, 87881.0 / 245763.0, 12673.0 / 70218.0, 87098.0 / 409605.0, 175762.0 / 245763.0, 12673.0 / 175545.0, 7918.0 / 409605.0, 87881.0 / 737289.0, 1001167.0 / 1053270.0};
+    const typename Render<M>::Wide Render<M>::linearSrgbToXyz[9] = {Wide(506752.0) / 1228815.0, Wide(87881.0) / 245763.0, Wide(12673.0) / 70218.0, Wide(87098.0) / 409605.0, Wide(175762.0) / 245763.0, Wide(12673.0) / 175545.0, Wide(7918.0) / 409605.0, Wide(87881.0) / 737289.0, Wide(1001167.0) / 1053270.0};
     template <class M>
-    const double Render<M>::d50ToD65[9] = {0.955473421488075, -0.02309845494876471, 0.06325924320057072, -0.0283697093338637, 1.0099953980813041, 0.021041441191917323, 0.012314014864481998, -0.020507649298898964, 1.330365926242124};
+    const typename Render<M>::Wide Render<M>::d50ToD65[9] = {Wide(0.955473421488075_d), -Wide(0.02309845494876471_d), Wide(0.06325924320057072_d), -Wide(0.0283697093338637_d), Wide(1.0099953980813041_d), Wide(0.021041441191917323_d), Wide(0.012314014864481998_d), -Wide(0.020507649298898964_d), Wide(1.330365926242124_d)};
 
     template <class M>
-    void Render<M>::xyzToOklab(double (&v)[3]) {
-        static const double toLms[9] = {0.8190224379967030, 0.3619062600528904, -0.1288737815209879, 0.0329836539323885, 0.9292868615863434, 0.0361446663506424, 0.0481771893596242, 0.2642395317527308, 0.6335478284694309};
-        static const double toLab[9] = {0.2104542683093140, 0.7936177747023054, -0.0040720430116193, 1.9779985324311684, -2.4285922420485799, 0.4505937096174110, 0.0259040424655478, 0.7827717124575296, -0.8086757549230774};
+    void Render<M>::xyzToOklab(Wide (&v)[3]) {
+        static const Wide toLms[9] = {Wide(0.8190224379967030_d), Wide(0.3619062600528904_d), -Wide(0.1288737815209879_d), Wide(0.0329836539323885_d), Wide(0.9292868615863434_d), Wide(0.0361446663506424_d), Wide(0.0481771893596242_d), Wide(0.2642395317527308_d), Wide(0.6335478284694309_d)};
+        static const Wide toLab[9] = {Wide(0.2104542683093140_d), Wide(0.7936177747023054_d), -Wide(0.0040720430116193_d), Wide(1.9779985324311684_d), -Wide(2.4285922420485799_d), Wide(0.4505937096174110_d), Wide(0.0259040424655478_d), Wide(0.7827717124575296_d), -Wide(0.8086757549230774_d)};
 
         colorMatrix(toLms, v);
 
-        for (double& c : v) {
+        for (Wide& c : v) {
             c = cbrt(c);
         }
 
@@ -11607,13 +12623,13 @@ namespace {
     }
 
     template <class M>
-    void Render<M>::oklabToXyz(double (&v)[3]) {
-        static const double toLms[9] = {1.0, 0.3963377773761749, 0.2158037573099136, 1.0, -0.1055613458156586, -0.0638541728258133, 1.0, -0.0894841775298119, -1.2914855480194092};
-        static const double toXyz[9] = {1.2268798758459243, -0.5578149944602171, 0.2813910456659647, -0.0405757452148008, 1.1122868032803170, -0.0717110580655164, -0.0763729366746601, -0.4214933324022432, 1.5869240198367816};
+    void Render<M>::oklabToXyz(Wide (&v)[3]) {
+        static const Wide toLms[9] = {1.0, Wide(0.3963377773761749_d), Wide(0.2158037573099136_d), 1.0, -Wide(0.1055613458156586_d), -Wide(0.0638541728258133_d), 1.0, -Wide(0.0894841775298119_d), -Wide(1.2914855480194092_d)};
+        static const Wide toXyz[9] = {Wide(1.2268798758459243_d), -Wide(0.5578149944602171_d), Wide(0.2813910456659647_d), -Wide(0.0405757452148008_d), Wide(1.1122868032803170_d), -Wide(0.0717110580655164_d), -Wide(0.0763729366746601_d), -Wide(0.4214933324022432_d), Wide(1.5869240198367816_d)};
 
         colorMatrix(toLms, v);
 
-        for (double& c : v) {
+        for (Wide& c : v) {
             c = c * c * c;
         }
 
@@ -11622,14 +12638,14 @@ namespace {
 
     // CIE Lab to XYZ, both D50.
     template <class M>
-    void Render<M>::labToXyz(double (&v)[3]) {
-        const double kappa = 24389.0 / 27.0;
-        const double epsilon = 216.0 / 24389.0;
-        const double white[3] = {0.3457 / 0.3585, 1.0, (1.0 - 0.3457 - 0.3585) / 0.3585};
-        double f1 = (v[0] + 16.0) / 116.0;
-        double f0 = v[1] / 500.0 + f1;
-        double f2 = f1 - v[2] / 200.0;
-        double xyz[3] = {f0 * f0 * f0 > epsilon ? f0 * f0 * f0 : (116.0 * f0 - 16.0) / kappa, v[0] > kappa * epsilon ? f1 * f1 * f1 : v[0] / kappa, f2 * f2 * f2 > epsilon ? f2 * f2 * f2 : (116.0 * f2 - 16.0) / kappa};
+    void Render<M>::labToXyz(Wide (&v)[3]) {
+        const Wide kappa = Wide(24389.0) / 27.0;
+        const Wide epsilon = Wide(216.0) / 24389.0;
+        const Wide white[3] = {Wide(0.3457_d) / Wide(0.3585_d), 1.0, (Wide(1.0) - Wide(0.3457_d) - Wide(0.3585_d)) / Wide(0.3585_d)};
+        Wide f1 = (v[0] + 16.0) / 116.0;
+        Wide f0 = v[1] / 500.0 + f1;
+        Wide f2 = f1 - v[2] / 200.0;
+        Wide xyz[3] = {f0 * f0 * f0 > epsilon ? f0 * f0 * f0 : (116.0 * f0 - 16.0) / kappa, v[0] > kappa * epsilon ? f1 * f1 * f1 : v[0] / kappa, f2 * f2 * f2 > epsilon ? f2 * f2 * f2 : (116.0 * f2 - 16.0) / kappa};
 
         for (int k = 0; k < 3; k++) {
             v[k] = xyz[k] * white[k];
@@ -11638,18 +12654,18 @@ namespace {
 
     // sRGB, unclamped, from XYZ D65.
     template <class M>
-    void Render<M>::xyzToSrgb(double (&v)[3]) {
+    void Render<M>::xyzToSrgb(Wide (&v)[3]) {
         colorMatrix(xyzToLinearSrgb, v);
 
-        for (double& c : v) {
+        for (Wide& c : v) {
             c = signedLinearToSrgb(c);
         }
     }
 
     // Oklab of an sRGB colour, unclamped.
     template <class M>
-    void Render<M>::srgbToOklab(double (&v)[3]) {
-        for (double& c : v) {
+    void Render<M>::srgbToOklab(Wide (&v)[3]) {
+        for (Wide& c : v) {
             c = signedSrgbToLinear(c);
         }
 
@@ -11662,14 +12678,14 @@ namespace {
     // lightness and hue with local MINDE, a JND of 0.02 and an epsilon of
     // 0.0001 (css-color-4.md, GMA-Binary-local-MINDE).
     template <class M>
-    void Render<M>::gamutMap(double (&rgb)[3]) {
-        auto inside = [](const double (&c)[3]) {
-            const double slack = 1e-9;
+    void Render<M>::gamutMap(Wide (&rgb)[3]) {
+        auto inside = [](const Wide(&c)[3]) {
+            const Wide slack = 1e-9;
 
             return c[0] >= -slack && c[0] <= 1.0 + slack && c[1] >= -slack && c[1] <= 1.0 + slack && c[2] >= -slack && c[2] <= 1.0 + slack;
         };
-        auto clip = [](double (&c)[3]) {
-            for (double& v : c) {
+        auto clip = [](Wide(&c)[3]) {
+            for (Wide& v : c) {
                 v = v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
             }
         };
@@ -11680,26 +12696,26 @@ namespace {
             return;
         }
 
-        double lab[3] = {rgb[0], rgb[1], rgb[2]};
+        Wide lab[3] = {rgb[0], rgb[1], rgb[2]};
 
         srgbToOklab(lab);
 
         if (lab[0] >= 1.0 || lab[0] <= 0.0) {
-            double grey = lab[0] >= 1.0 ? 1.0 : 0.0;
+            Wide grey = lab[0] >= 1.0 ? 1.0 : 0.0;
 
             rgb[0] = rgb[1] = rgb[2] = grey;
 
             return;
         }
 
-        double chroma = sqrt(lab[1] * lab[1] + lab[2] * lab[2]);
-        double hue = atan2(lab[2], lab[1]);
+        Wide chroma = sqrt(lab[1] * lab[1] + lab[2] * lab[2]);
+        Wide hue = atan2(lab[2], lab[1]);
         // The colour at a chroma, in sRGB as it is, and clipped; the distance
         // between them in Oklab.
-        double current[3];
-        double clipped[3];
-        auto distanceAt = [&](double c) {
-            double v[3] = {lab[0], c * cos(hue), c * sin(hue)};
+        Wide current[3];
+        Wide clipped[3];
+        auto distanceAt = [&](Wide c) {
+            Wide v[3] = {lab[0], c * cos(hue), c * sin(hue)};
 
             oklabToXyz(v);
             xyzToSrgb(v);
@@ -11707,24 +12723,24 @@ namespace {
             memcpy(clipped, v, sizeof(v));
             clip(clipped);
 
-            double a[3] = {current[0], current[1], current[2]};
-            double b[3] = {clipped[0], clipped[1], clipped[2]};
+            Wide a[3] = {current[0], current[1], current[2]};
+            Wide b[3] = {clipped[0], clipped[1], clipped[2]};
 
             srgbToOklab(a);
             srgbToOklab(b);
 
             return sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
         };
-        const double jnd = 0.02;
-        const double epsilon = 0.0001;
-        double low = 0.0;
-        double high = chroma;
+        const Wide jnd = Wide(0.02_d);
+        const Wide epsilon = Wide(0.0001_d);
+        Wide low = 0.0;
+        Wide high = chroma;
         bool lowInside = true;
 
         if (distanceAt(chroma) >= jnd) {
             while (high - low > epsilon) {
-                double middle = (low + high) / 2.0;
-                double e = distanceAt(middle);
+                Wide middle = (low + high) / 2.0;
+                Wide e = distanceAt(middle);
 
                 if (lowInside && inside(current)) {
                     low = middle;
@@ -11750,7 +12766,7 @@ namespace {
     // A hue in degrees, in [0, 360): one an infinity was clamped to at the
     // top of its calculation is 0 (css-color-4.md, hue-syntax).
     template <class M>
-    auto Render<M>::hueDegrees(double h) -> double {
+    auto Render<M>::hueDegrees(Wide h) -> Wide {
         if (!(fabs(h) < 3.0e38)) {
             return 0.0;
         }
@@ -11811,7 +12827,7 @@ namespace {
             }
 
             ColorArgument& arg = args[count++];
-            double number;
+            Wide number;
             u8 base;
 
             if (p->type == TokenType::Comma || isDelim(p, '/')) {
@@ -11845,7 +12861,7 @@ namespace {
                 arg.kind = ColorToken::Angle;
             } else if (p->type == TokenType::Dimension && (equalsIgnoreCase(p->text, SV("rad")) || equalsIgnoreCase(p->text, SV("grad")) || equalsIgnoreCase(p->text, SV("turn")))) {
                 arg.kind = ColorToken::Angle;
-                arg.value *= equalsIgnoreCase(p->text, SV("rad")) ? 180.0 / pi : (equalsIgnoreCase(p->text, SV("grad")) ? 0.9 : 360.0);
+                arg.value *= equalsIgnoreCase(p->text, SV("rad")) ? 180.0 / piOf<Wide>() : (equalsIgnoreCase(p->text, SV("grad")) ? Wide(0.9_d) : Wide(360.0));
             } else {
                 return false;
             }
@@ -11910,41 +12926,41 @@ namespace {
 
         // A component: a percentage of its reference range, a number as it
         // is; none is zero.
-        auto component = [&](u32 k, double range) {
-            return values[k].kind == ColorToken::Percent ? values[k].value / 100.0 * range : values[k].value;
+        auto component = [&](u32 k, Wide range) {
+            return (Wide)(values[k].kind == ColorToken::Percent ? values[k].value / 100.0 * range : values[k].value);
         };
-        double alpha = n == 4 ? component(3, 1.0) : 1.0;
-        double c[3];
+        Wide alpha = n == 4 ? component(3, 1.0) : 1.0;
+        Wide c[3];
 
         alpha = alpha < 0.0 ? 0.0 : (alpha > 1.0 ? 1.0 : alpha);
 
         if (rgb) {
             for (int k = 0; k < 3; k++) {
-                double v = component((u32)k, 255.0) / 255.0;
+                Wide v = component((u32)k, 255.0) / 255.0;
 
                 c[k] = v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
             }
         } else if (hsl || kind == 4) {
-            double h = hueDegrees(component(0, 1.0));
-            double second = component(1, 100.0) / 100.0;
-            double third = component(2, 100.0) / 100.0;
+            Wide h = hueDegrees(component(0, 1.0));
+            Wide second = component(1, 100.0) / 100.0;
+            Wide third = component(2, 100.0) / 100.0;
 
             // hwb's whiteness and blackness over a pure hue; hsl's.
-            double saturation = hsl ? (second < 0.0 ? 0.0 : second) : 1.0;
-            double lightness = hsl ? third : 0.5;
-            double a = saturation * (lightness < 1.0 - lightness ? lightness : 1.0 - lightness);
+            Wide saturation = hsl ? (second < 0.0 ? 0.0 : second) : 1.0;
+            Wide lightness = hsl ? third : 0.5;
+            Wide a = saturation * (lightness < 1.0 - lightness ? lightness : 1.0 - lightness);
 
             for (int k = 0; k < 3; k++) {
-                double t = fmod((double)(k == 0 ? 0 : (k == 1 ? 8 : 4)) + h / 30.0, 12.0);
-                double step = t - 3.0 < 9.0 - t ? t - 3.0 : 9.0 - t;
+                Wide t = fmod((Wide)(k == 0 ? 0 : (k == 1 ? 8 : 4)) + h / 30.0, 12.0);
+                Wide step = t - 3.0 < 9.0 - t ? t - 3.0 : 9.0 - t;
 
                 c[k] = lightness - a * (step < -1.0 ? -1.0 : (step > 1.0 ? 1.0 : step));
             }
 
             if (!hsl) {
-                double sum = second + third;
+                Wide sum = second + third;
 
-                for (double& v : c) {
+                for (Wide& v : c) {
                     v = sum >= 1.0 ? second / sum : v * (1.0 - second - third) + second;
                 }
             }
@@ -11952,17 +12968,17 @@ namespace {
             // Lab and LCH in D50, Oklab and OkLCh in D65; L clamped, a
             // chroma no less than zero.
             bool ok = kind >= 7;
-            double l = component(0, ok ? 1.0 : 100.0);
-            double top = ok ? 1.0 : 100.0;
+            Wide l = component(0, ok ? 1.0 : 100.0);
+            Wide top = ok ? 1.0 : 100.0;
 
             c[0] = l < 0.0 ? 0.0 : (l > top ? top : l);
 
             if (kind == 5 || kind == 7) {
-                c[1] = component(1, ok ? 0.4 : 125.0);
-                c[2] = component(2, ok ? 0.4 : 125.0);
+                c[1] = component(1, ok ? Wide(0.4_d) : Wide(125.0));
+                c[2] = component(2, ok ? Wide(0.4_d) : Wide(125.0));
             } else {
-                double chroma = component(1, ok ? 0.4 : 150.0);
-                double h = hueDegrees(component(2, 1.0)) * pi / 180.0;
+                Wide chroma = component(1, ok ? Wide(0.4_d) : Wide(150.0));
+                Wide h = hueDegrees(component(2, 1.0)) * (Wide)pi / 180.0;
 
                 chroma = chroma < 0.0 ? 0.0 : chroma;
                 c[1] = chroma * cos(h);
@@ -11984,15 +13000,15 @@ namespace {
                 const char* name;
                 int curve;
                 bool d50;
-                double toXyz[9];
+                Wide toXyz[9];
             } spaces[] = {
-                {"srgb", 1, false, {506752.0 / 1228815.0, 87881.0 / 245763.0, 12673.0 / 70218.0, 87098.0 / 409605.0, 175762.0 / 245763.0, 12673.0 / 175545.0, 7918.0 / 409605.0, 87881.0 / 737289.0, 1001167.0 / 1053270.0}},
-                {"srgb-linear", 0, false, {506752.0 / 1228815.0, 87881.0 / 245763.0, 12673.0 / 70218.0, 87098.0 / 409605.0, 175762.0 / 245763.0, 12673.0 / 175545.0, 7918.0 / 409605.0, 87881.0 / 737289.0, 1001167.0 / 1053270.0}},
-                {"display-p3", 1, false, {608311.0 / 1250200.0, 189793.0 / 714400.0, 198249.0 / 1000160.0, 35783.0 / 156275.0, 247089.0 / 357200.0, 198249.0 / 2500400.0, 0.0, 32229.0 / 714400.0, 5220557.0 / 5000800.0}},
-                {"display-p3-linear", 0, false, {608311.0 / 1250200.0, 189793.0 / 714400.0, 198249.0 / 1000160.0, 35783.0 / 156275.0, 247089.0 / 357200.0, 198249.0 / 2500400.0, 0.0, 32229.0 / 714400.0, 5220557.0 / 5000800.0}},
-                {"a98-rgb", 2, false, {573536.0 / 994567.0, 263643.0 / 1420810.0, 187206.0 / 994567.0, 591459.0 / 1989134.0, 6239551.0 / 9945670.0, 374412.0 / 4972835.0, 53769.0 / 1989134.0, 351524.0 / 4972835.0, 4929758.0 / 4972835.0}},
-                {"prophoto-rgb", 3, true, {0.79776664490064230, 0.13518129740053308, 0.03134773412839220, 0.28807482881940130, 0.71183523424187300, 0.00008993693872564, 0.0, 0.0, 0.82510460251046020}},
-                {"rec2020", 4, false, {63426534.0 / 99577255.0, 20160776.0 / 139408157.0, 47086771.0 / 278816314.0, 26158966.0 / 99577255.0, 472592308.0 / 697040785.0, 8267143.0 / 139408157.0, 0.0, 19567812.0 / 697040785.0, 295819943.0 / 278816314.0}},
+                {"srgb", 1, false, {Wide(506752.0) / 1228815.0, Wide(87881.0) / 245763.0, Wide(12673.0) / 70218.0, Wide(87098.0) / 409605.0, Wide(175762.0) / 245763.0, Wide(12673.0) / 175545.0, Wide(7918.0) / 409605.0, Wide(87881.0) / 737289.0, Wide(1001167.0) / 1053270.0}},
+                {"srgb-linear", 0, false, {Wide(506752.0) / 1228815.0, Wide(87881.0) / 245763.0, Wide(12673.0) / 70218.0, Wide(87098.0) / 409605.0, Wide(175762.0) / 245763.0, Wide(12673.0) / 175545.0, Wide(7918.0) / 409605.0, Wide(87881.0) / 737289.0, Wide(1001167.0) / 1053270.0}},
+                {"display-p3", 1, false, {Wide(608311.0) / 1250200.0, Wide(189793.0) / 714400.0, Wide(198249.0) / 1000160.0, Wide(35783.0) / 156275.0, Wide(247089.0) / 357200.0, Wide(198249.0) / 2500400.0, 0.0, Wide(32229.0) / 714400.0, Wide(5220557.0) / 5000800.0}},
+                {"display-p3-linear", 0, false, {Wide(608311.0) / 1250200.0, Wide(189793.0) / 714400.0, Wide(198249.0) / 1000160.0, Wide(35783.0) / 156275.0, Wide(247089.0) / 357200.0, Wide(198249.0) / 2500400.0, 0.0, Wide(32229.0) / 714400.0, Wide(5220557.0) / 5000800.0}},
+                {"a98-rgb", 2, false, {Wide(573536.0) / 994567.0, Wide(263643.0) / 1420810.0, Wide(187206.0) / 994567.0, Wide(591459.0) / 1989134.0, Wide(6239551.0) / 9945670.0, Wide(374412.0) / 4972835.0, Wide(53769.0) / 1989134.0, Wide(351524.0) / 4972835.0, Wide(4929758.0) / 4972835.0}},
+                {"prophoto-rgb", 3, true, {Wide(0.79776664490064230_d), Wide(0.13518129740053308_d), Wide(0.03134773412839220_d), Wide(0.28807482881940130_d), Wide(0.71183523424187300_d), Wide(0.00008993693872564_d), 0.0, 0.0, Wide(0.82510460251046020_d)}},
+                {"rec2020", 4, false, {Wide(63426534.0) / 99577255.0, Wide(20160776.0) / 139408157.0, Wide(47086771.0) / 278816314.0, Wide(26158966.0) / 99577255.0, Wide(472592308.0) / 697040785.0, Wide(8267143.0) / 139408157.0, 0.0, Wide(19567812.0) / 697040785.0, Wide(295819943.0) / 278816314.0}},
                 {"xyz", 0, false, {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0}},
                 {"xyz-d65", 0, false, {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0}},
                 {"xyz-d50", 0, true, {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0}},
@@ -12011,13 +13027,13 @@ namespace {
             }
 
             for (int k = 0; k < 3; k++) {
-                double v = component((u32)k, 1.0);
-                double a = fabs(v);
+                Wide v = component((u32)k, 1.0);
+                Wide a = fabs(v);
                 int curve = spaces[found].curve;
 
                 // The curves: sRGB's, a98's 563/256, ProPhoto's 1.8 with its
                 // linear foot, rec2020's 2.4.
-                c[k] = curve == 1 ? signedSrgbToLinear(v) : (curve == 2 ? copysign(pow(a, 563.0 / 256.0), v) : (curve == 3 ? (a <= 16.0 / 512.0 ? v / 16.0 : copysign(pow(a, 1.8), v)) : (curve == 4 ? copysign(pow(a, 2.4), v) : v)));
+                c[k] = curve == 1 ? signedSrgbToLinear(v) : (curve == 2 ? copysign(pow(a, 563.0 / 256.0), v) : (curve == 3 ? (a <= 16.0 / 512.0 ? v / 16.0 : copysign(pow(a, Wide(1.8_d)), v)) : (curve == 4 ? copysign(pow(a, 2.4), v) : v)));
             }
 
             colorMatrix(spaces[found].toXyz, c);
@@ -12281,7 +13297,7 @@ namespace {
             bool translate = equalsIgnoreCase(name, SV("translate")) || equalsIgnoreCase(name, SV("translate3d"));
             bool vertical = equalsIgnoreCase(name, SV("translateY")) || (translate && i == 1);
             bool along = (translate && i < 2) || equalsIgnoreCase(name, SV("translateX")) || vertical;
-            MathContext c{box, fontSize, vertical ? box.height : box.width, along, false};
+            MathContext c{box, (Wide)fontSize, (Wide)(vertical ? box.height : box.width), along, false};
             MathValue math;
             Unit unit;
 
@@ -12320,7 +13336,7 @@ namespace {
 
             if (equalsIgnoreCase(t->text, SV("deg")) || equalsIgnoreCase(t->text, SV("rad")) || equalsIgnoreCase(t->text, SV("grad")) || equalsIgnoreCase(t->text, SV("turn"))) {
                 units[i] = 2;
-                args[i] *= equalsIgnoreCase(t->text, SV("rad")) ? R(180.) / pi : (equalsIgnoreCase(t->text, SV("grad")) ? R(0.9) : (equalsIgnoreCase(t->text, SV("turn")) ? R(360.) : R(1.)));
+                args[i] *= equalsIgnoreCase(t->text, SV("rad")) ? R(180.) / pi : (equalsIgnoreCase(t->text, SV("grad")) ? R(0.9_d) : (equalsIgnoreCase(t->text, SV("turn")) ? R(360.) : R(1.)));
             } else if (lengthUnitOf(t->text, unit)) {
                 // A length of any unit, in pixels: font-relative ones of the
                 // element's font, viewport ones of the screen.
@@ -12413,7 +13429,7 @@ namespace {
             R z = axis[2];
             // The half angle's sine times its cosine, and its sine squared,
             // of the whole angle's.
-            sinCosDegrees(rotation ? args[0] : args[3], sn, cs);
+            sinCosDegrees((Wide)(rotation ? args[0] : args[3]), sn, cs);
 
             R sc = sn / R(2.);
             R sq = (R(1.) - cs) / R(2.);
@@ -12447,7 +13463,7 @@ namespace {
             R cs;
             R sn;
 
-            sinCosDegrees(args[0], sn, cs);
+            sinCosDegrees((Wide)args[0], sn, cs);
 
             m = Matrix{cs, sn, -sn, cs, R(0.), R(0.)};
 
@@ -12601,11 +13617,11 @@ namespace {
     static To viewportAs(const From& v) {
         To out;
 
-        out.width = v.width;
-        out.height = v.height;
-        out.screenWidth = v.screenWidth;
-        out.screenHeight = v.screenHeight;
-        out.rootFontSize = v.rootFontSize;
+        out.width = (decltype(out.width))v.width;
+        out.height = (decltype(out.height))v.height;
+        out.screenWidth = (decltype(out.screenWidth))v.screenWidth;
+        out.screenHeight = (decltype(out.screenHeight))v.screenHeight;
+        out.rootFontSize = (decltype(out.rootFontSize))v.rootFontSize;
 
         return out;
     }
@@ -12617,10 +13633,10 @@ namespace {
     // axes. One within the rounding of the double, as a unit's conversion
     // leaves 100grad, is one (D61).
     template <class M>
-    void Render<M>::sinCosDegrees(double degrees, R& sn, R& cs) {
-        double turn = fmod(degrees, 360.);
-        double quarters = turn / 90.;
-        double nearest = round(quarters);
+    void Render<M>::sinCosDegrees(Wide degrees, R& sn, R& cs) {
+        Wide turn = fmod(degrees, 360.);
+        Wide quarters = turn / 90.;
+        Wide nearest = round(quarters);
 
         if (fabs(quarters - nearest) <= 0x1p-48) {
             static const R turns[4][2] = {{R(0.), R(1.)}, {R(1.), R(0.)}, {R(0.), -R(1.)}, {-R(1.), R(0.)}};
@@ -12632,17 +13648,28 @@ namespace {
             return;
         }
 
-        R angle = (R)(turn * (3.14159265358979323846 / 180.));
+        R angle = radians(turn);
 
         sn = sin(angle);
         cs = cos(angle);
+    }
+
+    // Degrees in radians: in double, rounded once, for a mode as narrow,
+    // and in the mode's own precision for a wider one.
+    template <class M>
+    auto Render<M>::radians(Wide degrees) -> R {
+        if constexpr (sizeof(R) > sizeof(Wide)) {
+            return R(degrees) * pi / R(180.);
+        } else {
+            return (R)(degrees * (3.14159265358979323846 / 180.));
+        }
     }
 
     // A value of the parse precision in this one: a finite nonzero one it
     // holds no normal number for, past its range or below it, needs more
     // (D61).
     template <class M>
-    auto Render<M>::narrowed(double v) -> R {
+    auto Render<M>::narrowed(Wide v) -> R {
         R r = (R)v;
 
         if (v != 0.0 && isfinite(v) && !isnormal(r)) {
@@ -12656,8 +13683,8 @@ namespace {
     // reals guarded as narrowed has it.
     template <class M>
     template <typename Number>
-    auto Render<M>::numberFrom(double v) -> Number {
-        if constexpr (Number(0.5) != Number(0) && sizeof(Number) < sizeof(double)) {
+    auto Render<M>::numberFrom(Wide v) -> Number {
+        if constexpr (Number(0.5) != Number(0) && sizeof(Number) < sizeof(Wide)) {
             return (Number)narrowed(v);
         } else {
             return (Number)v;
@@ -12707,7 +13734,7 @@ namespace {
     // would set is left as it was.
     template <class M>
     bool Render<M>::parseTransform(Tokens value, Matrix& out, TransformGrammar grammar, Projective* perspective, const TransformBasis* basis, Matrix4* full) {
-        if constexpr (M::index != ParseMode::index) {
+        if constexpr (sizeof(R) < sizeof(Wide)) {
             using Parse = Render<ParseMode>;
             typename Parse::Matrix m;
             typename Parse::Projective kind{};
@@ -12715,7 +13742,7 @@ namespace {
             typename Parse::TransformBasis given;
 
             if (basis) {
-                given = typename Parse::TransformBasis{viewportAs<typename Parse::Viewport>(basis->box), basis->fontSize};
+                given = typename Parse::TransformBasis{viewportAs<typename Parse::Viewport>(basis->box), (Wide)basis->fontSize};
             }
 
             if (!Parse::parseTransform(value, m, grammar, perspective ? &kind : nullptr, basis ? &given : nullptr, full ? &whole : nullptr)) {
@@ -12843,9 +13870,9 @@ namespace {
             return parseNumber(w, v);
         };
         auto constant = [](const char* text) {
-            static Token zero{StringView(), R(0.0), 0, TokenType::Number, TokenInteger};
-            static Token one{StringView(), R(1.0), 0, TokenType::Number, TokenInteger};
-            static Token zeroPx{SV("px"), R(0.0), 0, TokenType::Dimension, TokenInteger};
+            static Token zero{StringView(), 0.0, 0, TokenType::Number, TokenInteger};
+            static Token one{StringView(), 1.0, 0, TokenType::Number, TokenInteger};
+            static Token zeroPx{SV("px"), 0.0, 0, TokenType::Dimension, TokenInteger};
             Token* t = text[0] == '1' ? &one : (text[1] == 'p' ? &zeroPx : &zero);
 
             return Tokens{t, t + 1};
@@ -13174,7 +14201,7 @@ namespace {
     // Its ends and radii are finite: path data takes numbers within a
     // float's range, and shape()'s lengths are clamped as they compute.
     template <class M>
-    void Render<M>::arcTo(Path& path, Point p0, R rxIn, R ryIn, double angle, bool large, bool sweep, Point p1) {
+    void Render<M>::arcTo(Path& path, Point p0, R rxIn, R ryIn, Wide angle, bool large, bool sweep, Point p1) {
         if (p0.x == p1.x && p0.y == p1.y) {
             // SVG 2 omits this arc entirely. A zero-length line would
             // instead add geometry and, with round/square caps, paint.
@@ -13738,7 +14765,7 @@ namespace {
                             imprecise = true;
                         }
 
-                        if constexpr (M::index != ParseMode::index) {
+                        if constexpr (sizeof(R) < sizeof(Wide)) {
                             // Its pieces are the data's too: made in double,
                             // each point rounded once as the others are.
                             typename Render<ParseMode>::Path arc;
@@ -13752,7 +14779,7 @@ namespace {
 
                             path.points.pushBack(end);
                         } else {
-                            arcTo(path, from, v[0], v[1], v[2], largeArc, sweepArc, end);
+                            arcTo(path, from, (double)v[0], (double)v[1], (double)v[2], largeArc, sweepArc, end);
                         }
                     }
 
@@ -13812,8 +14839,10 @@ namespace {
     // One that ends at end, the point center+v is as its outline has it.
     template <class M>
     void Render<M>::ellipseQuarter(Path& path, DPoint center, DPoint u, DPoint v, Point end) {
-        const R diagonal = R(0.7071067811865475244);
-        const R k = R(0.2652164898395440093);
+        // The quarter's middle, at the half of its turn, and the arms of the
+        // cubics of its halves, 4/3 tan(pi/16), as this mode has them.
+        const R diagonal = sizeof(R) > sizeof(double) ? sqrt(R(0.5)) : R(0.7071067811865475244);
+        const R k = sizeof(R) > sizeof(double) ? R(4.) / R(3.) * tan(pi / R(16.)) : R(0.2652164898395440093);
         DPoint middle{center.x + (u.x + v.x) * diagonal, center.y + (u.y + v.y) * diagonal};
         DPoint tangent{(v.x - u.x) * diagonal, (v.y - u.y) * diagonal};
 
@@ -13882,7 +14911,7 @@ namespace {
             fontSize = geometryFontSize(l, source, vp);
         }
 
-        out = resolveLength(length, axis, vp, fontSize);
+        out = (R)resolveLength(length, axis, vp, (Wide)fontSize);
 
         return true;
     }
@@ -14082,7 +15111,7 @@ namespace {
     }
 
     template <class M>
-    bool Render<M>::straightCubic(Point p0, Point p1, Point p2, Point p3, bool stroked) {
+    bool Render<M>::straightCubic(Point p0, Point p1, Point p2, Point p3, bool stroked, R scale) {
         R dx = (R)p3.x - p0.x;
         R dy = (R)p3.y - p0.y;
         R length = dx * dx + dy * dy;
@@ -14107,6 +15136,16 @@ namespace {
 
         if (stroked && ((off1 != R(0.) && fabs(off1) <= error) || (off2 != R(0.) && fabs(off2) <= error))) {
             imprecise = true;
+
+            // The best mode's control point within its rounding of the
+            // chord is on it, where that rounding, scaled to device pixels,
+            // is within the position tolerance.
+            if constexpr (!M::fallible) {
+                if (error / sqrt(length) * scale <= positionTolerance) {
+                    off1 = fabs(off1) <= error ? R(0.) : off1;
+                    off2 = fabs(off2) <= error ? R(0.) : off2;
+                }
+            }
         }
 
         return off1 == R(0.) && off2 == R(0.) && along1 >= R(0.0) && along2 >= along1 && along2 <= length;
@@ -14632,7 +15671,7 @@ namespace {
 
                     // Subdividing a straight cubic with a stationary endpoint
                     // can round its final chord into a false stroke-join tangent.
-                    if (straightCubic(p0, p1, p2, p3, half > R(0.))) {
+                    if (straightCubic(p0, p1, p2, p3, half > R(0.), tolerance / tol)) {
                         out.points.pushBack(p3);
                         last = p3;
                         pi += 3;
@@ -16291,7 +17330,7 @@ namespace {
         // The offset into the dashes, its whole patterns taken off in
         // double first: a large one rounded first would move the dashes by
         // its rounding (D61).
-        double period = style.dashPeriod;
+        Wide period = style.dashPeriod;
         R phase = style.dashCount && period > 0. ? (R)fmod(style.dashOffset, period) : R(0.);
 
         flat.measured = style.dashCount > 0;
@@ -16530,7 +17569,7 @@ namespace {
     // math function of an angle, or a number, which unit says is one
     // without a unit; in degrees.
     template <class M>
-    bool Render<M>::readAngle(const Token*& p, const Token* end, double& out, bool& unit) {
+    bool Render<M>::readAngle(const Token*& p, const Token* end, Wide& out, bool& unit) {
         u8 base;
 
         if (p >= end) {
@@ -16539,7 +17578,7 @@ namespace {
 
         if (p->type == TokenType::Function) {
             const Token* q = p;
-            double value;
+            Wide value;
 
             if (!readMathQuantity(q, end, value, base) || (base != MathBases && base != MathAngle)) {
                 return false;
@@ -16552,7 +17591,7 @@ namespace {
             return true;
         }
 
-        double value = p->number;
+        Wide value = p->number;
 
         if (p->type == TokenType::Number) {
             out = value;
@@ -16567,9 +17606,9 @@ namespace {
         }
 
         if (equalsIgnoreCase(p->text, SV("rad"))) {
-            value *= 180. / 3.14159265358979323846;
+            value *= 180. / piOf<Wide>();
         } else if (equalsIgnoreCase(p->text, SV("grad"))) {
-            value *= 0.9;
+            value *= Wide(0.9_d);
         } else if (equalsIgnoreCase(p->text, SV("turn"))) {
             value *= 360.;
         } else if (!equalsIgnoreCase(p->text, SV("deg"))) {
@@ -16585,7 +17624,7 @@ namespace {
 
     // An angle of a filter: one with its unit, or zero written without.
     template <class M>
-    bool Render<M>::readFilterAngle(Tokens args, double& out) {
+    bool Render<M>::readFilterAngle(Tokens args, Wide& out) {
         const Token* p = args.begin;
         bool unit;
 
@@ -16612,7 +17651,7 @@ namespace {
             return false;
         }
 
-        out = resolveLength(length, Axis::Other, vp, style.fontSize);
+        out = resolveLength(length, Axis::Other, vp, (Wide)style.fontSize);
 
         return true;
     }
@@ -16625,15 +17664,15 @@ namespace {
         memcpy(m, identity, sizeof(identity));
 
         if (name == SV("grayscale")) {
-            R t[20] = {R(0.2126) + R(0.7874) * b, R(0.7152) - R(0.7152) * b, R(0.0722) - R(0.0722) * b, 0, 0, R(0.2126) - R(0.2126) * b, R(0.7152) + R(0.2848) * b, R(0.0722) - R(0.0722) * b, 0, 0, R(0.2126) - R(0.2126) * b, R(0.7152) - R(0.7152) * b, R(0.0722) + R(0.9278) * b, 0, 0, 0, 0, 0, 1, 0};
+            R t[20] = {R(0.2126_d) + R(0.7874_d) * b, R(0.7152_d) - R(0.7152_d) * b, R(0.0722_d) - R(0.0722_d) * b, 0, 0, R(0.2126_d) - R(0.2126_d) * b, R(0.7152_d) + R(0.2848_d) * b, R(0.0722_d) - R(0.0722_d) * b, 0, 0, R(0.2126_d) - R(0.2126_d) * b, R(0.7152_d) - R(0.7152_d) * b, R(0.0722_d) + R(0.9278_d) * b, 0, 0, 0, 0, 0, 1, 0};
 
             memcpy(m, t, sizeof(t));
         } else if (name == SV("sepia")) {
-            R t[20] = {R(0.393) + R(0.607) * b, R(0.769) - R(0.769) * b, R(0.189) - R(0.189) * b, 0, 0, R(0.349) - R(0.349) * b, R(0.686) + R(0.314) * b, R(0.168) - R(0.168) * b, 0, 0, R(0.272) - R(0.272) * b, R(0.534) - R(0.534) * b, R(0.131) + R(0.869) * b, 0, 0, 0, 0, 0, 1, 0};
+            R t[20] = {R(0.393_d) + R(0.607_d) * b, R(0.769_d) - R(0.769_d) * b, R(0.189_d) - R(0.189_d) * b, 0, 0, R(0.349_d) - R(0.349_d) * b, R(0.686_d) + R(0.314_d) * b, R(0.168_d) - R(0.168_d) * b, 0, 0, R(0.272_d) - R(0.272_d) * b, R(0.534_d) - R(0.534_d) * b, R(0.131_d) + R(0.869_d) * b, 0, 0, 0, 0, 0, 1, 0};
 
             memcpy(m, t, sizeof(t));
         } else if (name == SV("saturate")) {
-            R t[20] = {R(0.213) + R(0.787) * a, R(0.715) - R(0.715) * a, R(0.072) - R(0.072) * a, 0, 0, R(0.213) - R(0.213) * a, R(0.715) + R(0.285) * a, R(0.072) - R(0.072) * a, 0, 0, R(0.213) - R(0.213) * a, R(0.715) - R(0.715) * a, R(0.072) + R(0.928) * a, 0, 0, 0, 0, 0, 1, 0};
+            R t[20] = {R(0.213_d) + R(0.787_d) * a, R(0.715_d) - R(0.715_d) * a, R(0.072_d) - R(0.072_d) * a, 0, 0, R(0.213_d) - R(0.213_d) * a, R(0.715_d) + R(0.285_d) * a, R(0.072_d) - R(0.072_d) * a, 0, 0, R(0.213_d) - R(0.213_d) * a, R(0.715_d) - R(0.715_d) * a, R(0.072_d) + R(0.928_d) * a, 0, 0, 0, 0, 0, 1, 0};
 
             memcpy(m, t, sizeof(t));
         } else if (name == SV("invert")) {
@@ -16657,25 +17696,25 @@ namespace {
     }
 
     template <class M>
-    void Render<M>::hueMatrix(double degrees, R* m) {
+    void Render<M>::hueMatrix(Wide degrees, R* m) {
         R cs;
         R sn;
 
         sinCosDegrees(degrees, sn, cs);
         R t[20] = {
-            R(0.213) + cs * R(0.787) - sn * R(0.213),
-            R(0.715) - cs * R(0.715) - sn * R(0.715),
-            R(0.072) - cs * R(0.072) + sn * R(0.928),
+            R(0.213_d) + cs * R(0.787_d) - sn * R(0.213_d),
+            R(0.715_d) - cs * R(0.715_d) - sn * R(0.715_d),
+            R(0.072_d) - cs * R(0.072_d) + sn * R(0.928_d),
             0,
             0,
-            R(0.213) - cs * R(0.213) + sn * R(0.143),
-            R(0.715) + cs * R(0.285) + sn * R(0.140),
-            R(0.072) - cs * R(0.072) - sn * R(0.283),
+            R(0.213_d) - cs * R(0.213_d) + sn * R(0.143_d),
+            R(0.715_d) + cs * R(0.285_d) + sn * R(0.140_d),
+            R(0.072_d) - cs * R(0.072_d) - sn * R(0.283_d),
             0,
             0,
-            R(0.213) - cs * R(0.213) - sn * R(0.787),
-            R(0.715) - cs * R(0.715) + sn * R(0.715),
-            R(0.072) + cs * R(0.928) + sn * R(0.072),
+            R(0.213_d) - cs * R(0.213_d) - sn * R(0.787_d),
+            R(0.715_d) - cs * R(0.715_d) + sn * R(0.715_d),
+            R(0.072_d) + cs * R(0.928_d) + sn * R(0.072_d),
             0,
             0,
             0,
@@ -16791,7 +17830,7 @@ namespace {
                     return false;
                 }
             } else if (equalsIgnoreCase(name, SV("hue-rotate"))) {
-                double angle;
+                Wide angle;
 
                 if (!readFilterAngle(args, angle)) {
                     return false;
@@ -16844,8 +17883,8 @@ namespace {
         Tokens words[4];
         u32 count = 0;
 
-        x = Length{R(50.), Unit::Percent};
-        y = Length{R(50.), Unit::Percent};
+        x = Length{50., Unit::Percent};
+        y = Length{50., Unit::Percent};
 
         for (;;) {
             Tokens word = shapeWord(p, value.end);
@@ -16894,14 +17933,14 @@ namespace {
                     return false;
                 }
 
-                x = Length{isKeyword(word, SV("left")) ? R(0.) : R(100.), Unit::Percent};
+                x = Length{isKeyword(word, SV("left")) ? 0. : 100., Unit::Percent};
                 xSet = true;
             } else if (isKeyword(word, SV("top")) || isKeyword(word, SV("bottom"))) {
                 if (ySet) {
                     return false;
                 }
 
-                y = Length{isKeyword(word, SV("top")) ? R(0.) : R(100.), Unit::Percent};
+                y = Length{isKeyword(word, SV("top")) ? 0. : 100., Unit::Percent};
                 ySet = true;
             } else if (isKeyword(word, SV("center"))) {
                 // The first word finds nothing set.
@@ -16944,7 +17983,7 @@ namespace {
         out.commandCount = 0;
 
         for (Length& radius : out.radii) {
-            radius = Length{R(0.), Unit::Number};
+            radius = Length{0., Unit::Number};
         }
 
         for (Tokens word = nextWord(p, value.end); !empty(word); word = nextWord(p, value.end)) {
@@ -16977,7 +18016,7 @@ namespace {
             out.kind = ShapeKind::Inset;
 
             for (Length& v : out.values) {
-                v = Length{R(0.), Unit::Number};
+                v = Length{0., Unit::Number};
             }
         }
 
@@ -17041,7 +18080,7 @@ namespace {
 
             if (autos && isKeyword(word, SV("auto"))) {
                 out.autos |= (u8)(1u << count);
-                out.values[count] = Length{R(0.), Unit::Number};
+                out.values[count] = Length{0., Unit::Number};
             } else if (!parseLength(word, out.values[count])) {
                 return false;
             }
@@ -17084,7 +18123,7 @@ namespace {
             }
 
             separator = side == 1 ? commas : separator;
-            out.values[side] = Length{R(0.), Unit::Number};
+            out.values[side] = Length{0., Unit::Number};
 
             if (isKeyword(word, SV("auto"))) {
                 out.autos |= (u8)(1u << side);
@@ -17230,7 +18269,7 @@ namespace {
             }
 
             if (at >= R(0.)) {
-                value = Length{at, Unit::Percent};
+                value = Length{(double)at, Unit::Percent};
             } else if (!(to || isKeyword(how, SV("by"))) || !parseLength(word, value)) {
                 return false;
             }
@@ -17434,8 +18473,8 @@ namespace {
             u32 radii = 0;
 
             out.kind = circle ? ShapeKind::Circle : ShapeKind::Ellipse;
-            out.values[0] = Length{-R(1.), Unit::Number};
-            out.values[1] = Length{-R(1.), Unit::Number};
+            out.values[0] = Length{-1., Unit::Number};
+            out.values[1] = Length{-1., Unit::Number};
 
             for (;;) {
                 Tokens word = shapeWord(p, end);
@@ -17455,9 +18494,9 @@ namespace {
                 Length radius;
 
                 if (isKeyword(word, SV("closest-side"))) {
-                    radius = Length{-R(1.), Unit::Number};
+                    radius = Length{-1., Unit::Number};
                 } else if (isKeyword(word, SV("farthest-side"))) {
-                    radius = Length{-R(2.), Unit::Number};
+                    radius = Length{-2., Unit::Number};
                 } else if (!parseLength(word, radius) || !nonNegative(radius)) {
                     return false;
                 }
@@ -17469,8 +18508,8 @@ namespace {
                 return false;
             }
 
-            out.values[2] = Length{R(50.), Unit::Percent};
-            out.values[3] = Length{R(50.), Unit::Percent};
+            out.values[2] = Length{50., Unit::Percent};
+            out.values[3] = Length{50., Unit::Percent};
 
             return true;
         }
@@ -17519,7 +18558,7 @@ namespace {
             Vector<Length> points;
 
             out.kind = ShapeKind::Polygon;
-            out.values[0] = Length{R(0.), Unit::Number};
+            out.values[0] = Length{0., Unit::Number};
             commaItems(args, items);
 
             // A fill rule and a rounding, round and a length, may come
@@ -17593,7 +18632,7 @@ namespace {
 
     template <class M>
     auto Render<M>::resolveHeld(const HeldLength& held, Viewport vp) -> R {
-        return resolveLength(held.length, Axis::Other, vp, held.fontSize);
+        return resolveLength(held.length, Axis::Other, vp, (Wide)held.fontSize);
     }
 
     // Held dashes resolved against an element's viewport.
@@ -17606,7 +18645,7 @@ namespace {
         style.dashPeriod = 0.;
 
         for (u32 i = 0; i < held.count; i++) {
-            double length = resolveLength(held.lengths[i].length, Axis::Other, vp, held.lengths[i].fontSize);
+            Wide length = resolveLength(held.lengths[i].length, Axis::Other, vp, held.lengths[i].fontSize);
 
             style.dashes[i] = (R)length;
             style.dashPeriod += length;
@@ -17659,7 +18698,7 @@ namespace {
         }
 
         if (style.offsetHeld) {
-            style.dashOffset = resolveLength(style.offsetHeld->length, Axis::Other, vp, style.offsetHeld->fontSize);
+            style.dashOffset = resolveLength(style.offsetHeld->length, Axis::Other, vp, (Wide)style.offsetHeld->fontSize);
         }
 
         if (style.dashesHeld) {
@@ -17780,7 +18819,7 @@ namespace {
 
                         parseLength(value, length);
                         nonNegative(length);
-                        style.strokeWidth = resolveLength(length, Axis::Other, vp, style.fontSize);
+                        style.strokeWidth = resolveLength(length, Axis::Other, vp, (Wide)style.fontSize);
                         style.widthHeld = holdLength(l, length, style.fontSize);
                     }
 
@@ -17852,7 +18891,7 @@ namespace {
                             }
 
                             readLength(p, end, length);
-                            sum += resolveLength(length, Axis::Other, vp, style.fontSize);
+                            sum += resolveLength(length, Axis::Other, vp, (Wide)style.fontSize);
                             held = held || percentLength(length);
                             lengths.pushBack(length);
                             skipComma(p, end);
@@ -17873,7 +18912,7 @@ namespace {
                         style.dashPeriod = 0.;
 
                         for (u32 i = 0; i < count; i++) {
-                            double dash = resolveLength(lengths[i % lengths.length()], Axis::Other, vp, style.fontSize);
+                            Wide dash = resolveLength(lengths[i % lengths.length()], Axis::Other, vp, (Wide)style.fontSize);
 
                             style.dashes[i] = (R)dash;
                             style.dashPeriod += dash;
@@ -17902,7 +18941,7 @@ namespace {
                         Length length;
 
                         if (parseLength(value, length)) {
-                            style.dashOffset = resolveLength(length, Axis::Other, vp, style.fontSize);
+                            style.dashOffset = resolveLength(length, Axis::Other, vp, (Wide)style.fontSize);
                             style.offsetHeld = holdLength(l, length, style.fontSize);
                         }
                     }
@@ -18094,7 +19133,7 @@ namespace {
                         } else if (isKeyword(word, SV("thick"))) {
                             width = R(5.);
                         } else if (parseLength(word, length) && !percentLength(length)) {
-                            width = resolveLength(length, Axis::Other, vp, style.fontSize);
+                            width = resolveLength(length, Axis::Other, vp, (Wide)style.fontSize);
                         } else if (!parseColor(word, color)) {
                             solid = false;
                             automatic = false;
@@ -18118,7 +19157,7 @@ namespace {
                         // validDeclaration already accepted this length,
                         // including after custom-property substitution.
                         parseLength(value, length);
-                        style.outlineOffset = resolveLength(length, Axis::Other, vp, style.fontSize);
+                        style.outlineOffset = resolveLength(length, Axis::Other, vp, (Wide)style.fontSize);
                     }
 
                     break;
@@ -18252,7 +19291,7 @@ namespace {
                         Length length;
 
                         parseLength(value, length);
-                        style.perspective = maxf(resolveLength(length, Axis::Other, vp, style.fontSize), R(1.));
+                        style.perspective = maxf(resolveLength(length, Axis::Other, vp, (Wide)style.fontSize), R(1.));
                     }
 
                     break;
@@ -18693,7 +19732,7 @@ namespace {
         R sides[4];
 
         for (u32 side = 0; side < 4; side++) {
-            sides[side] = resolveLength(rect.values[side], Axis::Other, vp, style.fontSize);
+            sides[side] = resolveLength(rect.values[side], Axis::Other, vp, (Wide)style.fontSize);
         }
 
         out = Box{rect.autos & 8 ? R(0.) : sides[3], rect.autos & 1 ? R(0.) : sides[0], rect.autos & 2 ? w : sides[1], rect.autos & 4 ? h : sides[2]};
@@ -19078,7 +20117,7 @@ namespace {
     }
 
     template <class M>
-    auto Render<M>::gradientLength(Lowering& l, Node* gradient, u32 name, bool boxUnits, Axis axis, Viewport vp, double fallback) -> double {
+    auto Render<M>::gradientLength(Lowering& l, Node* gradient, u32 name, bool boxUnits, Axis axis, Viewport vp, Wide fallback) -> Wide {
         Node* owner = gradient;
         u32 value = gradientAttribute(*l.doc, gradient, name, &owner);
         Length length;
@@ -19095,7 +20134,7 @@ namespace {
     template <class M>
     bool Render<M>::singularTransform(const Document& doc, Node* server) {
         // As authored, in the parse precision (D61).
-        if constexpr (M::index != ParseMode::index) {
+        if constexpr (sizeof(R) < sizeof(Wide)) {
             return Render<ParseMode>::singularTransform(doc, server);
         }
 
@@ -19236,10 +20275,10 @@ namespace {
         Color last = stops.back().color;
 
         if (gradient->name == AtomLinearGradient) {
-            double x1 = gradientLength(l, gradient, AtomX1, boxUnits, Axis::X, vp, 0.0);
-            double y1 = gradientLength(l, gradient, AtomY1, boxUnits, Axis::Y, vp, 0.0);
-            double x2 = gradientLength(l, gradient, AtomX2, boxUnits, Axis::X, vp, boxUnits ? 1.0 : vp.width);
-            double y2 = gradientLength(l, gradient, AtomY2, boxUnits, Axis::Y, vp, 0.0);
+            Wide x1 = gradientLength(l, gradient, AtomX1, boxUnits, Axis::X, vp, 0.0);
+            Wide y1 = gradientLength(l, gradient, AtomY1, boxUnits, Axis::Y, vp, 0.0);
+            Wide x2 = (Wide)gradientLength(l, gradient, AtomX2, boxUnits, Axis::X, vp, boxUnits ? 1.0 : (Wide)vp.width);
+            Wide y2 = gradientLength(l, gradient, AtomY2, boxUnits, Axis::Y, vp, 0.0);
 
             paint->type = PaintType::Linear;
             paint->x1 = narrowed(x1);
@@ -19253,7 +20292,7 @@ namespace {
                 return solidPaint(l, Color{last.r, last.g, last.b, R(1.)}, last.a);
             }
 
-            double square = (x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1);
+            Wide square = (x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1);
 
             paint->ux = narrowed((x2 - x1) / square);
             paint->uy = narrowed((y2 - y1) / square);
@@ -19263,15 +20302,15 @@ namespace {
             }
 
             // Where its stops land (D61).
-            positioned(space, maxf(fabs(paint->x1), fabs(paint->x2)) + maxf(fabs(paint->y1), fabs(paint->y2)));
+            paint->placed = positioned(space, maxf(fabs(paint->x1), fabs(paint->x2)) + maxf(fabs(paint->y1), fabs(paint->y2)));
         } else {
             paint->type = PaintType::Radial;
-            double cx = gradientLength(l, gradient, AtomCx, boxUnits, Axis::X, vp, boxUnits ? 0.5 : vp.width / 2.);
-            double cy = gradientLength(l, gradient, AtomCy, boxUnits, Axis::Y, vp, boxUnits ? 0.5 : vp.height / 2.);
-            double r = gradientLength(l, gradient, AtomR, boxUnits, Axis::Other, vp, boxUnits ? 0.5 : resolveLength(Length{50.0, Unit::Percent}, Axis::Other, vp, 16.0));
-            double fr = gradientLength(l, gradient, AtomFr, boxUnits, Axis::Other, vp, 0.0);
-            double fx = gradientLength(l, gradient, AtomFx, boxUnits, Axis::X, vp, cx);
-            double fy = gradientLength(l, gradient, AtomFy, boxUnits, Axis::Y, vp, cy);
+            Wide cx = gradientLength(l, gradient, AtomCx, boxUnits, Axis::X, vp, boxUnits ? 0.5 : (Wide)(vp.width / 2.));
+            Wide cy = gradientLength(l, gradient, AtomCy, boxUnits, Axis::Y, vp, boxUnits ? 0.5 : (Wide)(vp.height / 2.));
+            Wide r = gradientLength(l, gradient, AtomR, boxUnits, Axis::Other, vp, boxUnits ? 0.5 : resolveLength(Length{50.0, Unit::Percent}, Axis::Other, vp, 16.0));
+            Wide fr = gradientLength(l, gradient, AtomFr, boxUnits, Axis::Other, vp, 0.0);
+            Wide fx = gradientLength(l, gradient, AtomFx, boxUnits, Axis::X, vp, cx);
+            Wide fy = gradientLength(l, gradient, AtomFy, boxUnits, Axis::Y, vp, cy);
 
             paint->cx = narrowed(cx);
             paint->cy = narrowed(cy);
@@ -19297,15 +20336,15 @@ namespace {
             }
 
             // Where its stops land (D61).
-            positioned(space, maxf(fabs(paint->cx) + paint->r, fabs(paint->fx) + paint->fr) + maxf(fabs(paint->cy) + paint->r, fabs(paint->fy) + paint->fr));
+            paint->placed = positioned(space, maxf(fabs(paint->cx) + paint->r, fabs(paint->fx) + paint->fr) + maxf(fabs(paint->cy) + paint->r, fabs(paint->fy) + paint->fr));
 
-            double apart = hypot(cx - fx, cy - fy);
+            Wide apart = hypot(cx - fx, cy - fy);
 
             // A start circle over the whole end circle draws nothing; a focal
             // circle touching the end circle from inside paints past it. Both
             // are of the circles as resolved, exactly but for the double's
             // rounding of their distance (D50, D61).
-            double rounding = 0x1p-50 * (apart + r + fr);
+            Wide rounding = 0x1p-50 * (apart + r + fr);
 
             if (apart + r <= fr + rounding) {
                 return nullptr;
@@ -19368,7 +20407,7 @@ namespace {
     }
 
     template <class M>
-    bool Render<M>::meshEdge(StringView text, const double* start, double* out) {
+    bool Render<M>::meshEdge(StringView text, const Wide* start, Wide* out) {
         const u8* p = text.begin();
         const u8* end = text.end();
 
@@ -19380,19 +20419,19 @@ namespace {
 
         u8 command = *p++;
         bool relative = command == 'c' || command == 'l';
-        double v[6];
+        Wide v[6];
         int count = command == 'c' || command == 'C' ? 6 : (command == 'l' || command == 'L' ? 2 : 0);
 
         for (int k = 0; k < count; k++) {
+            double read;
+
             skipSeparator(p, end);
 
-            if (!readDouble(p, end, v[k])) {
+            if (!readDouble(p, end, read)) {
                 return false;
             }
 
-            if (relative) {
-                v[k] += start[k % 2];
-            }
+            v[k] = relative ? start[k % 2] + read : (Wide)read;
         }
 
         out[0] = start[0];
@@ -19613,6 +20652,17 @@ namespace {
 
                 unsure |= fabs(ea) <= reach[0] || fabs(eb) <= reach[1] || fabs(ec) <= reach[2];
 
+                // The best mode's centre within its rounding of an edge is
+                // on it, which the edge's owner takes, where its points are
+                // within the position tolerance.
+                if constexpr (!M::fallible) {
+                    if (error <= positionTolerance) {
+                        ea = fabs(ea) <= reach[0] ? R(0.) : ea;
+                        eb = fabs(eb) <= reach[1] ? R(0.) : eb;
+                        ec = fabs(ec) <= reach[2] ? R(0.) : ec;
+                    }
+                }
+
                 if (ea < R(0.) || eb < R(0.) || ec < R(0.) || (ea == R(0.) && !edgeOwns(b.p, c.p, turn)) || (eb == R(0.) && !edgeOwns(c.p, a.p, turn)) || (ec == R(0.) && !edgeOwns(a.p, b.p, turn))) {
                     continue;
                 }
@@ -19710,7 +20760,7 @@ namespace {
         // The corners as the data has them, in double, each rounded once
         // where it is stored: an edge's relative ends add up along a row of
         // patches as path data does (D61).
-        Vector<double> exact;
+        Vector<Wide> exact;
 
         corners.zero((size_t)(rows + 1) * stride);
         exact.zero((size_t)(rows + 1) * stride * 2);
@@ -19760,7 +20810,7 @@ namespace {
                     u32 finish = starts[(edge + 1) % 4];
                     u32 path = attribute(stop, AtomPath);
                     Point curve[4];
-                    double spots[8];
+                    Wide spots[8];
 
                     if (!path || !meshEdge(textOf(doc, path), exact.data() + (size_t)start * 2, spots)) {
                         return nullptr;
@@ -20817,14 +21867,21 @@ namespace {
     void Render<M>::roundedRectPath(Path& path, R x0, R y0, R x1, R y1, const Length* radii, R w, R h, Viewport vp, R fs) {
         R rx[4];
         R ry[4];
-        R width = x1 - x0;
-        R height = y1 - y0;
-        R scale = R(1.);
 
         for (int k = 0; k < 4; k++) {
             rx[k] = shapeLength(radii[k], w, vp, fs);
             ry[k] = shapeLength(radii[4 + k], h, vp, fs);
         }
+
+        roundedRectPath(path, x0, y0, x1, y1, rx, ry);
+    }
+
+    // The same of radii resolved, the corners' in rx and ry.
+    template <class M>
+    void Render<M>::roundedRectPath(Path& path, R x0, R y0, R x1, R y1, R* rx, R* ry) {
+        R width = x1 - x0;
+        R height = y1 - y0;
+        R scale = R(1.);
 
         // The corners by sides: top 0 1, right 1 2, bottom 2 3, left 3 0.
         for (int k = 0; k < 4; k++) {
@@ -20865,20 +21922,16 @@ namespace {
             return false;
         }
 
-        Length radii[8];
+        R rx[4];
+        R ry[4];
         bool curved = false;
 
         vp.rootFontSize = style.fontSize;
 
         for (u32 k = 0; k < 4; k++) {
-            for (u32 axis = 0; axis < 2; axis++) {
-                const HeldLength& held = style.borderRadii[2 * k + axis];
-                R value = resolveAgainst(held.length, axis ? h : w, vp, held.fontSize);
-
-                radii[k + axis * 4] = Length{value, Unit::Px};
-            }
-
-            curved = curved || (radii[k].value > R(0.) && radii[k + 4].value > R(0.));
+            rx[k] = resolveAgainst(style.borderRadii[2 * k].length, w, vp, style.borderRadii[2 * k].fontSize);
+            ry[k] = resolveAgainst(style.borderRadii[2 * k + 1].length, h, vp, style.borderRadii[2 * k + 1].fontSize);
+            curved = curved || (rx[k] > R(0.) && ry[k] > R(0.));
         }
 
         if (!curved) {
@@ -20887,7 +21940,7 @@ namespace {
 
         Path path;
 
-        roundedRectPath(path, x, y, x + w, y + h, radii, w, h, vp, style.fontSize);
+        roundedRectPath(path, x, y, x + w, y + h, rx, ry);
         addClipShape(l, path, m, WindingNonZero);
 
         return true;
@@ -21094,7 +22147,7 @@ namespace {
                 }
 
                 if (d > R(0.)) {
-                    arcTo(path, t1, r, r, R(0.), false, a.x * b.y - a.y * b.x < R(0.), t2);
+                    arcTo(path, t1, r, r, 0., false, a.x * b.y - a.y * b.x < R(0.), t2);
                 }
             }
 
@@ -21116,7 +22169,7 @@ namespace {
             return fallback;
         }
 
-        return boxFraction(length, vp, fontSize);
+        return boxFraction(length, vp, (Wide)fontSize);
     }
 
     // A mask element as a mask layer: its region in the user space of the
@@ -21151,17 +22204,17 @@ namespace {
             R bw = box.x1 - box.x0;
             R bh = box.y1 - box.y0;
 
-            x = box.x0 + unitFraction(doc, mask, AtomX, vp, maskStyle.fontSize, -R(0.1)) * bw;
-            y = box.y0 + unitFraction(doc, mask, AtomY, vp, maskStyle.fontSize, -R(0.1)) * bh;
-            w = unitFraction(doc, mask, AtomWidth, vp, maskStyle.fontSize, R(1.2)) * bw;
-            h = unitFraction(doc, mask, AtomHeight, vp, maskStyle.fontSize, R(1.2)) * bh;
+            x = box.x0 + unitFraction(doc, mask, AtomX, vp, maskStyle.fontSize, -R(0.1_d)) * bw;
+            y = box.y0 + unitFraction(doc, mask, AtomY, vp, maskStyle.fontSize, -R(0.1_d)) * bh;
+            w = unitFraction(doc, mask, AtomWidth, vp, maskStyle.fontSize, R(1.2_d)) * bw;
+            h = unitFraction(doc, mask, AtomHeight, vp, maskStyle.fontSize, R(1.2_d)) * bh;
         } else {
             R fs = maskStyle.fontSize;
 
-            x = lengthOr(doc, mask, AtomX, Axis::X, vp, fs, -R(0.1) * vp.width);
-            y = lengthOr(doc, mask, AtomY, Axis::Y, vp, fs, -R(0.1) * vp.height);
-            w = lengthOr(doc, mask, AtomWidth, Axis::X, vp, fs, R(1.2) * vp.width);
-            h = lengthOr(doc, mask, AtomHeight, Axis::Y, vp, fs, R(1.2) * vp.height);
+            x = lengthOr(doc, mask, AtomX, Axis::X, vp, fs, -R(0.1_d) * vp.width);
+            y = lengthOr(doc, mask, AtomY, Axis::Y, vp, fs, -R(0.1_d) * vp.height);
+            w = lengthOr(doc, mask, AtomWidth, Axis::X, vp, fs, R(1.2_d) * vp.width);
+            h = lengthOr(doc, mask, AtomHeight, Axis::Y, vp, fs, R(1.2_d) * vp.height);
         }
 
         // The clip property cuts the region at its offsets.
@@ -21221,7 +22274,13 @@ namespace {
         for (size_t i = 0; i < n; i++) {
             const CssStop& s = g.stops[i];
 
-            at.mut(i) = s.placed ? (s.at.unit == Unit::Percent ? s.at.value / R(100.) : resolveAgainst(s.at, length, vp, fs) / length) : (i == 0 ? R(0.) : (i + 1 == n ? R(1.) : -R(1e30)));
+            if (!s.placed) {
+                at.mut(i) = i == 0 ? R(0.) : (i + 1 == n ? R(1.) : -R(1e30));
+            } else if (s.angular) {
+                at.mut(i) = (R)(s.degrees / 360.);
+            } else {
+                at.mut(i) = s.at.unit == Unit::Percent ? s.at.value / R(100.) : resolveAgainst(s.at, length, vp, fs) / length;
+            }
         }
 
         // No place before the largest before it; the unplaced spread evenly.
@@ -21504,7 +22563,7 @@ namespace {
 
         // An ellipse too thin for a float draws as one of no height.
         // Where its stops land over the image (D61).
-        positioned(space, w + h);
+        paint->placed = positioned(space, w + h);
 
         return invert(multiply(space, ellipse), paint->inverse) ? paint : flatGradient(l, g, R(1048576.), vp, fs);
     }
@@ -21857,14 +22916,14 @@ namespace {
         R width[4];
         // The slices as resolved, in double: where they cut the image is
         // the document's (D61).
-        double exact[4];
+        Wide exact[4];
 
         for (int k = 0; k < 4; k++) {
             int axis = k % 2 ? 0 : 1;
             const Length& at = border.slice[k];
             const Length& given = border.width[k];
 
-            exact[k] = fmin(percentLength(at) ? resolveAgainst(at, size[axis], vp, fs) : at.value, (double)size[axis]);
+            exact[k] = fmin(percentLength(at) ? resolveAgainst(at, size[axis], vp, fs) : at.value, (Wide)size[axis]);
             slice[k] = (R)exact[k];
             width[k] = (border.autos >> k) & 1 ? (natural[axis] > R(0.) ? slice[k] : R(0.)) : (given.unit == Unit::Number ? R(0.) : resolveAgainst(given, span[axis], vp, fs));
         }
@@ -21880,9 +22939,9 @@ namespace {
         R dy[4] = {area.y0, area.y0 + width[0], area.y1 - width[2], area.y1};
         R sx[4] = {R(0.), slice[3], size[0] - slice[1], size[0]};
         R sy[4] = {R(0.), slice[0], size[1] - slice[2], size[1]};
-        double ex[4] = {0., exact[3], (double)size[0] - exact[1], (double)size[0]};
-        double ey[4] = {0., exact[0], (double)size[1] - exact[2], (double)size[1]};
-        double cut[4] = {0., 0., 0., 0.};
+        Wide ex[4] = {0., exact[3], (Wide)size[0] - exact[1], (Wide)size[0]};
+        Wide ey[4] = {0., exact[0], (Wide)size[1] - exact[2], (Wide)size[1]};
+        Wide cut[4] = {0., 0., 0., 0.};
         // Device pixels to a unit along each axis, for the tolerance of the
         // tiles' decisions.
         R unit[2] = {hypot(m.a, m.b), hypot(m.c, m.d)};
@@ -21906,9 +22965,9 @@ namespace {
                 R sx = image->width / size[0];
                 R sy = image->height / size[1];
 
-                double ratioX = (double)image->width / size[0];
-                double ratioY = (double)image->height / size[1];
-                double texels[4] = {cut[0] * ratioX, cut[1] * ratioY, cut[2] * ratioX, cut[3] * ratioY};
+                Wide ratioX = (Wide)((Wide)image->width / size[0]);
+                Wide ratioY = (Wide)((Wide)image->height / size[1]);
+                Wide texels[4] = {cut[0] * ratioX, cut[1] * ratioY, cut[2] * ratioX, cut[3] * ratioY};
 
                 fillBox(l, part, space, rasterPaint(l, image->cached, multiply(space, scaling(R(1.) / sx, R(1.) / sy)), style.imageRendering, true, 0, Box{part.x0 * sx, part.y0 * sy, part.x1 * sx, part.y1 * sy}, texels));
             } else {
@@ -22279,15 +23338,15 @@ namespace {
         R fs = documentStyle(l, filterNode, vp).fontSize;
 
         if (boxRegion) {
-            region.x0 = bbox.x0 + filterLength(doc, attribute(filterNode, AtomX), true, Axis::X, vp, fs, -R(0.1)) * bw;
-            region.y0 = bbox.y0 + filterLength(doc, attribute(filterNode, AtomY), true, Axis::Y, vp, fs, -R(0.1)) * bh;
-            region.x1 = region.x0 + filterLength(doc, attribute(filterNode, AtomWidth), true, Axis::X, vp, fs, R(1.2)) * bw;
-            region.y1 = region.y0 + filterLength(doc, attribute(filterNode, AtomHeight), true, Axis::Y, vp, fs, R(1.2)) * bh;
+            region.x0 = bbox.x0 + filterLength(doc, attribute(filterNode, AtomX), true, Axis::X, vp, fs, -R(0.1_d)) * bw;
+            region.y0 = bbox.y0 + filterLength(doc, attribute(filterNode, AtomY), true, Axis::Y, vp, fs, -R(0.1_d)) * bh;
+            region.x1 = region.x0 + filterLength(doc, attribute(filterNode, AtomWidth), true, Axis::X, vp, fs, R(1.2_d)) * bw;
+            region.y1 = region.y0 + filterLength(doc, attribute(filterNode, AtomHeight), true, Axis::Y, vp, fs, R(1.2_d)) * bh;
         } else {
-            region.x0 = filterLength(doc, attribute(filterNode, AtomX), false, Axis::X, vp, fs, -R(0.1) * vp.width);
-            region.y0 = filterLength(doc, attribute(filterNode, AtomY), false, Axis::Y, vp, fs, -R(0.1) * vp.height);
-            region.x1 = region.x0 + filterLength(doc, attribute(filterNode, AtomWidth), false, Axis::X, vp, fs, R(1.2) * vp.width);
-            region.y1 = region.y0 + filterLength(doc, attribute(filterNode, AtomHeight), false, Axis::Y, vp, fs, R(1.2) * vp.height);
+            region.x0 = filterLength(doc, attribute(filterNode, AtomX), false, Axis::X, vp, fs, -R(0.1_d) * vp.width);
+            region.y0 = filterLength(doc, attribute(filterNode, AtomY), false, Axis::Y, vp, fs, -R(0.1_d) * vp.height);
+            region.x1 = region.x0 + filterLength(doc, attribute(filterNode, AtomWidth), false, Axis::X, vp, fs, R(1.2_d) * vp.width);
+            region.y1 = region.y0 + filterLength(doc, attribute(filterNode, AtomHeight), false, Axis::Y, vp, fs, R(1.2_d) * vp.height);
         }
 
         // An empty region, or one of no number where a box past the floats
@@ -22828,7 +23887,7 @@ namespace {
             return false;
         }
 
-        double angle = 0.;
+        Wide angle = 0.;
         bool unit;
         const MarkerVertex& angled = shapeStyle.nonScaling ? deviceVertex : userVertex;
         R autoAngle = vertexAngle(angled);
@@ -22843,10 +23902,10 @@ namespace {
 
             // The attribute's keywords are SVG's, of their case.
             if (keyword == SV("auto")) {
-                angle = autoAngle;
+                angle = (Wide)autoAngle;
                 automatic = true;
             } else if (keyword == SV("auto-start-reverse")) {
-                angle = start ? autoAngle + R(180.) : autoAngle;
+                angle = (Wide)(start ? autoAngle + R(180.) : autoAngle);
                 automatic = true;
             } else if (!readAngle(p, value.end, angle, unit) || p != value.end) {
                 angle = 0.;
@@ -23162,7 +24221,7 @@ namespace {
             return dashed;
         }
 
-        R author = resolveLength(length, Axis::Other, vp, style.fontSize);
+        R author = resolveLength(length, Axis::Other, vp, (Wide)style.fontSize);
 
         R total = pathLength(path);
 
@@ -23182,8 +24241,8 @@ namespace {
             dashed.dashes[k] = style.dashes[k] * scale;
         }
 
-        dashed.dashOffset = style.dashOffset * scale;
-        dashed.dashPeriod = style.dashPeriod * scale;
+        dashed.dashOffset = (Wide)(style.dashOffset * scale);
+        dashed.dashPeriod = (Wide)(style.dashPeriod * scale);
 
         return dashed;
     }
@@ -24222,7 +25281,7 @@ namespace {
     // device: of a CSS image, sampled so and round the sides wraps names;
     // reading the part's pixels alone; null for a matrix of no inverse.
     template <class M>
-    auto Render<M>::rasterPaint(Lowering& l, CachedImage* cached, const Matrix& place, u8 rendering, bool tent, u8 wraps, const Box& part, const double* exact) -> DevicePaint* {
+    auto Render<M>::rasterPaint(Lowering& l, CachedImage* cached, const Matrix& place, u8 rendering, bool tent, u8 wraps, const Box& part, const Wide* exact) -> DevicePaint* {
         DevicePaint* paint = l.pool->template make<DevicePaint>();
         Matrix inverse;
 
@@ -24725,11 +25784,11 @@ namespace {
     // the mode's once (D61).
     template <class M>
     auto Render<M>::evaluateTransform(const Document& doc, const Node* node, const TransformBasis& basis, Projective* perspective, Matrix4* full) -> Matrix {
-        if constexpr (M::index != ParseMode::index) {
+        if constexpr (sizeof(R) < sizeof(Wide)) {
             using Parse = Render<ParseMode>;
             typename Parse::Projective kind{};
             typename Parse::Matrix4 whole;
-            Matrix m = matrixFrom(Parse::evaluateTransform(doc, node, typename Parse::TransformBasis{viewportAs<typename Parse::Viewport>(basis.box), basis.fontSize}, perspective ? &kind : nullptr, full ? &whole : nullptr));
+            Matrix m = matrixFrom(Parse::evaluateTransform(doc, node, typename Parse::TransformBasis{viewportAs<typename Parse::Viewport>(basis.box), (Wide)basis.fontSize}, perspective ? &kind : nullptr, full ? &whole : nullptr));
 
             if (perspective) {
                 settle(*perspective, kind);
@@ -26678,11 +27737,12 @@ namespace {
         R dr;
         R a;
         bool beyond;
+        bool placed;
     };
 
     template <class M>
     auto Render<M>::radialOf(const DevicePaint& paint) -> Radial {
-        return Radial{paint.cdx, paint.cdy, paint.fr, paint.dr, paint.qa, paint.beyond};
+        return Radial{paint.cdx, paint.cdy, paint.fr, paint.dr, paint.qa, paint.beyond, paint.placed};
     }
 
     // The t of a radial gradient at pdx, pdy from its focus, not spread;
@@ -26706,11 +27766,19 @@ namespace {
             // The roots from the one whose terms add, and their product
             // c / a, rather than one whose terms cancel.
             R disc = b * b - g.a * c;
-            R root = sqrt(disc);
 
             // Whether it paints at all, at the edge of its cone, is the
-            // sign of a difference its rounding can carry (D61).
-            unsure |= fabs(disc) < slack * (b * b + fabs(g.a * c));
+            // sign of a difference its rounding can carry (D61): the best
+            // mode's within it is the edge, of no difference.
+            bool tangent = fabs(disc) < slack * (b * b + fabs(g.a * c));
+
+            unsure |= tangent;
+
+            if constexpr (!M::fallible) {
+                disc = tangent && g.placed ? R(0.) : disc;
+            }
+
+            R root = sqrt(disc);
             R q = b + copysign(root, b);
             R t1 = q / g.a;
             R t2 = q != R(0.) ? c / q : t1;
@@ -26721,22 +27789,33 @@ namespace {
         }
 
         R edge = g.fr + t * g.dr;
+        bool rim = fabs(edge) < slack * (fabs(g.fr) + fabs(t * g.dr));
 
-        unsure |= fabs(edge) < slack * (fabs(g.fr) + fabs(t * g.dr));
+        unsure |= rim;
+
+        // The best mode's circle within its rounding of no radius has none.
+        if constexpr (!M::fallible) {
+            edge = rim && g.placed ? R(0.) : edge;
+        }
 
         return kept && !(edge < R(0.));
+    }
+
+    // A conic's turn from straight up, clockwise, past its start, at an
+    // offset from its centre: from 0 up to 1.
+    template <class M>
+    auto Render<M>::conicTurn(const DevicePaint& paint, R dx, R dy) -> R {
+        R turn = atan2(dx, dy) / (R(2.) * pi) - paint.x1 / R(360.);
+
+        return turn - floor(turn);
     }
 
     // The t of a gradient at a point of its space, spread; false where a
     // radial gradient paints nothing.
     template <class M>
     bool Render<M>::gradientT(const DevicePaint& paint, Point p, R& t) {
-        // A conic's turn from straight up, clockwise, past its start.
         if (paint.type == PaintType::Conic) {
-            R turn = atan2(p.x - paint.cx, paint.cy - p.y) / (R(2.) * pi) - paint.x1 / R(360.);
-
-            turn -= floor(turn);
-            t = spreadT((turn - paint.fr) / (paint.r - paint.fr), paint.spread);
+            t = spreadT((conicTurn(paint, p.x - paint.cx, paint.cy - p.y) - paint.fr) / (paint.r - paint.fr), paint.spread);
 
             return true;
         }
@@ -27073,26 +28152,44 @@ namespace {
             dir = 0ull - 0x100000000ull;
         }
 
-        // Rows and columns clamp to the raster; one that is not a number
-        // takes its start.
-        int y0 = (int)minf(maxf(floor(e.y0 + R(0.5)), R(0.)), (R)height);
-        int y1 = (int)minf(maxf(floor(e.y1 + R(0.5)), R(0.)), (R)height);
-
         // A pixel is in or out by its centre: an end within its rounding,
         // error, of a row's centre, or a crossing within its own of a
-        // column's, could fall either side (D61).
+        // column's, could fall either side (D61). The best mode's is on
+        // the centre.
         bool unsure = false;
         R across = error * (R(1.) + fabs((e.x1 - e.x0) / (e.y1 - e.y0)));
+        R top = e.y0 + R(0.5);
+        R bottom = e.y1 + R(0.5);
 
         if (error > R(0.)) {
-            unsure = fabs(e.y0 + R(0.5) - round(e.y0 + R(0.5))) <= error || fabs(e.y1 + R(0.5) - round(e.y1 + R(0.5))) <= error;
+            bool onTop = fabs(top - round(top)) <= error;
+            bool onBottom = fabs(bottom - round(bottom)) <= error;
+
+            unsure = onTop || onBottom;
+
+            if constexpr (!M::fallible) {
+                top = onTop && error <= positionTolerance ? round(top) : top;
+                bottom = onBottom && error <= positionTolerance ? round(bottom) : bottom;
+            }
         }
+
+        // Rows and columns clamp to the raster; one that is not a number
+        // takes its start.
+        int y0 = (int)minf(maxf(floor(top), R(0.)), (R)height);
+        int y1 = (int)minf(maxf(floor(bottom), R(0.)), (R)height);
 
         for (int y = y0; y < y1; y++) {
             R x = edgeX(e.x0, e.y0, e.x1, e.y1, (R)y + R(.5)) + R(0.5);
+            bool onColumn = fabs(x - round(x)) <= across;
+
+            unsure |= onColumn;
+
+            if constexpr (!M::fallible) {
+                x = onColumn && error <= positionTolerance ? round(x) : x;
+            }
+
             int column = (int)minf(maxf(floor(x), R(0.)), (R)width);
 
-            unsure |= fabs(x - round(x)) <= across;
             acc[(size_t)y * stride + column] += dir;
         }
 
@@ -27152,7 +28249,19 @@ namespace {
             data[i].x = data[i].x < R(0.) ? R(0.) : (data[i].x > width ? width : data[i].x);
         }
 
-        for (int pass = -1; pass < (int)sizeof(R); pass++) {
+        // A double-double sorts by x and then by direction, as the passes of
+        // the others' bytes come out.
+        if constexpr (M::index == Best106::index) {
+            if (count > 1) {
+                stableSort(data, other, count, [](const Crossing& a, const Crossing& b) {
+                    return a.x < b.x || (a.x == b.x && (a.dir > 0) < (b.dir > 0));
+                });
+            }
+
+            return;
+        }
+
+        for (int pass = -1; pass < (M::index == Best106::index ? -1 : (int)sizeof(R)); pass++) {
             auto key = [&](const Crossing& c) {
                 if (pass < 0) {
                     return (size_t)(c.dir > 0);
@@ -27490,6 +28599,15 @@ namespace {
         }
 
         scratch.zero(n);
+
+        // A double-double sorts by y comparing, its parts apart.
+        if constexpr (M::index == Best106::index) {
+            stableSort(v, scratch.mutData(), n, [](const SweepEvent& a, const SweepEvent& b) {
+                return a.y < b.y;
+            });
+
+            return;
+        }
 
         SweepEvent* from = v;
         SweepEvent* to = scratch.mutData();
@@ -28795,6 +29913,7 @@ namespace {
     template <class M>
     struct Render<M>::PaintRows {
         Vector<R> t;
+        Vector<R> error;
         Vector<u8> painted;
         Vector<u32> step;
         Vector<u16> between;
@@ -28864,30 +29983,69 @@ namespace {
                 imprecise = true;
             }
         } else {
+            // A conic's t is its turn's share of the stops' span, spread
+            // below as the others' are. Its turn is off by as much as its
+            // point over its distance from the centre: where that leaves
+            // the direction open, the value decides, and where it could
+            // carry the turn across its start, a seam of the colour, the
+            // best mode's turn is the start (D61).
+            rows.error.zero(count);
+
+            R* errors = rows.error.mutData();
+            R along = (R)count + fabs((R)x) + R(1.);
+            R reach = R(2.) * slack * (fabs(m.a) * along + fabs(rowX) + fabs(m.e) + fabs(m.b) * along + fabs(rowY) + fabs(m.f) + fabs(paint.cx) + fabs(paint.cy));
+            R span = paint.r - paint.fr;
+            bool unsure = false;
+
             for (u32 i = 0; i < count; i++) {
                 R px = (R)(x + (int)i) + R(0.5);
+                R dx = m.a * px + rowX + m.e - paint.cx;
+                R dy = paint.cy - (m.b * px + rowY + m.f);
+                R turn = conicTurn(paint, dx, dy);
+                R distance = hypot(dx, dy);
 
-                painted[i] = gradientT(paint, Point{m.a * px + rowX + m.e, m.b * px + rowY + m.f}, ts[i]);
+                if (!(distance > reach)) {
+                    unsure = true;
+                } else {
+                    R error = R(3.) * (reach / (R(2.) * pi * distance) + slack * (R(2.) + fabs(paint.x1) / R(360.)));
+
+                    if (fabs(turn - round(turn)) <= error) {
+                        unsure = true;
+
+                        if constexpr (!M::fallible) {
+                            turn = paint.placed ? R(0.) : turn;
+                        }
+                    }
+
+                    errors[i] = (error + R(3.) * slack * (R(1.) + fabs(paint.fr))) / fabs(span);
+                }
+
+                ts[i] = (turn - paint.fr) / span;
+                painted[i] = 1;
+            }
+
+            if (unsure) {
+                imprecise = true;
             }
         }
 
-        // How far a linear or radial gradient's t may be off, from the
-        // magnitudes it is computed from over the span: a pixel it could
-        // carry across a jump of the colour, or that moves its colour by
-        // half a level along its steepest stops, needs more (D61).
-        R error = R(0.);
+        // How far a gradient's t may be off, from the magnitudes it is
+        // computed from over the span, a conic's for each pixel: a pixel it
+        // could carry across a jump of the colour, or that moves its colour
+        // by half a level along its steepest stops, needs more (D61).
+        R spanError = R(0.);
 
-        if (slack > R(0.) && paint.type != PaintType::Conic) {
+        if (slack > R(0.)) {
             R along = (R)count + fabs((R)x) + R(1.);
             R far = fabs(m.a) * along + fabs(rowX) + fabs(m.e);
             R down = fabs(m.b) * along + fabs(rowY) + fabs(m.f);
 
             if (paint.type == PaintType::Linear) {
-                error = R(3.) * slack * (fabs(paint.ux) * (far + fabs(paint.x1)) + fabs(paint.uy) * (down + fabs(paint.y1)));
-            } else {
+                spanError = R(3.) * slack * (fabs(paint.ux) * (far + fabs(paint.x1)) + fabs(paint.uy) * (down + fabs(paint.y1)));
+            } else if (paint.type == PaintType::Radial) {
                 R opening = fabs(paint.dr) - hypot(paint.cdx, paint.cdy);
 
-                error = R(4.) * slack * (far + down + fabs(paint.fx) + fabs(paint.fy) + fabs(paint.fr)) / maxf(opening > R(0.) ? opening : fabs(paint.dr), M::smallest);
+                spanError = R(4.) * slack * (far + down + fabs(paint.fx) + fabs(paint.fy) + fabs(paint.fr)) / maxf(opening > R(0.) ? opening : fabs(paint.dr), M::smallest);
             }
 
             bool unsure = false;
@@ -28897,16 +30055,48 @@ namespace {
                     continue;
                 }
 
+                R error = paint.type == PaintType::Conic ? rows.error[i] : spanError;
+
                 // Its t as the stops take it: a padded one past the ends is
                 // clamped there exactly, and needs none of this.
                 R t = paint.spread == SpreadPad ? ts[i] : spreadT(ts[i], paint.spread);
 
-                if (paint.restarts) {
-                    unsure |= fabs(ts[i] - round(ts[i])) <= error;
+                if (paint.restarts && fabs(ts[i] - round(ts[i])) <= error) {
+                    unsure = true;
+
+                    // The best mode's t at a restart, to its rounding, is
+                    // the restart.
+                    if constexpr (!M::fallible) {
+                        if (paint.placed) {
+                            ts[i] = round(ts[i]);
+                            t = paint.spread == SpreadPad ? ts[i] : spreadT(ts[i], paint.spread);
+                        }
+                    }
                 }
 
+                // And at a jump, the jump nearest: t moved by as much as t
+                // as the stops take it is off.
+                R nearestJump = R(0.);
+                R nearestOff = R(INFINITY);
+
                 for (u32 k = 0; k < paint.jumpCount; k++) {
-                    unsure |= fabs(t - paint.jumps[k]) <= error;
+                    R off = fabs(t - paint.jumps[k]);
+
+                    if (off <= error && off < nearestOff) {
+                        nearestJump = paint.jumps[k];
+                        nearestOff = off;
+                    }
+                }
+
+                if (nearestOff <= error) {
+                    unsure = true;
+
+                    if constexpr (!M::fallible) {
+                        if (paint.placed) {
+                            ts[i] += nearestJump - t;
+                            t = nearestJump;
+                        }
+                    }
                 }
 
                 // Along a stop steep enough for the error to move its
@@ -28934,16 +30124,14 @@ namespace {
             }
         }
 
-        // A linear or radial gradient's t spread; a conic one's is.
-        if (paint.type != PaintType::Conic) {
-            if (paint.spread == SpreadPad) {
-                for (u32 i = 0; i < count; i++) {
-                    ts[i] = clampUnit(ts[i]);
-                }
-            } else {
-                for (u32 i = 0; i < count; i++) {
-                    ts[i] = spreadT(ts[i], paint.spread);
-                }
+        // The t spread.
+        if (paint.spread == SpreadPad) {
+            for (u32 i = 0; i < count; i++) {
+                ts[i] = clampUnit(ts[i]);
+            }
+        } else {
+            for (u32 i = 0; i < count; i++) {
+                ts[i] = spreadT(ts[i], paint.spread);
             }
         }
 
@@ -29055,7 +30243,7 @@ namespace {
             return emptyBox();
         }
 
-        r.paintLeft -= width * height;
+        r.paintLeft -= (Wide)(width * height);
         preparePaint(l, *op.paint);
 
         u32 ix0;
@@ -29495,12 +30683,12 @@ namespace {
 
     template <class M>
     auto Render<M>::srgbToLinear(R c) -> R {
-        return c <= R(0.04045) ? c / R(12.92) : pow((c + R(0.055)) / R(1.055), R(2.4));
+        return c <= R(0.04045_d) ? c / R(12.92_d) : pow((c + R(0.055_d)) / R(1.055_d), R(2.4_d));
     }
 
     template <class M>
     auto Render<M>::linearToSrgb(R c) -> R {
-        return c <= R(0.0031308) ? c * R(12.92) : R(1.055) * pow(c, R(1.) / R(2.4)) - R(0.055);
+        return c <= R(0.0031308_d) ? c * R(12.92_d) : R(1.055_d) * pow(c, R(1.) / R(2.4_d)) - R(0.055_d);
     }
 
     template <class M>
@@ -30712,7 +31900,7 @@ namespace {
             memcpy(m, p.params, sizeof(m));
         } else if (kind == SV("saturate")) {
             R s = hasValues && values.length() == 1 ? values[0] : R(1.);
-            R t[20] = {R(0.213) + R(0.787) * s, R(0.715) - R(0.715) * s, R(0.072) - R(0.072) * s, 0, 0, R(0.213) - R(0.213) * s, R(0.715) + R(0.285) * s, R(0.072) - R(0.072) * s, 0, 0, R(0.213) - R(0.213) * s, R(0.715) - R(0.715) * s, R(0.072) + R(0.928) * s, 0, 0, 0, 0, 0, 1, 0};
+            R t[20] = {R(0.213_d) + R(0.787_d) * s, R(0.715_d) - R(0.715_d) * s, R(0.072_d) - R(0.072_d) * s, 0, 0, R(0.213_d) - R(0.213_d) * s, R(0.715_d) + R(0.285_d) * s, R(0.072_d) - R(0.072_d) * s, 0, 0, R(0.213_d) - R(0.213_d) * s, R(0.715_d) - R(0.715_d) * s, R(0.072_d) + R(0.928_d) * s, 0, 0, 0, 0, 0, 1, 0};
 
             memcpy(m, t, sizeof(m));
         } else if (kind == SV("hueRotate")) {
@@ -30723,19 +31911,19 @@ namespace {
 
             sinCosDegrees(Render<ParseMode>::numberList(doc, p.node, AtomValues, degrees) && degrees.length() == 1 ? degrees[0] : 0., sn, cs);
             R t[20] = {
-                R(0.213) + cs * R(0.787) - sn * R(0.213),
-                R(0.715) - cs * R(0.715) - sn * R(0.715),
-                R(0.072) - cs * R(0.072) + sn * R(0.928),
+                R(0.213_d) + cs * R(0.787_d) - sn * R(0.213_d),
+                R(0.715_d) - cs * R(0.715_d) - sn * R(0.715_d),
+                R(0.072_d) - cs * R(0.072_d) + sn * R(0.928_d),
                 0,
                 0,
-                R(0.213) - cs * R(0.213) + sn * R(0.143),
-                R(0.715) + cs * R(0.285) + sn * R(0.140),
-                R(0.072) - cs * R(0.072) - sn * R(0.283),
+                R(0.213_d) - cs * R(0.213_d) + sn * R(0.143_d),
+                R(0.715_d) + cs * R(0.285_d) + sn * R(0.140_d),
+                R(0.072_d) - cs * R(0.072_d) - sn * R(0.283_d),
                 0,
                 0,
-                R(0.213) - cs * R(0.213) - sn * R(0.787),
-                R(0.715) - cs * R(0.715) + sn * R(0.715),
-                R(0.072) + cs * R(0.928) + sn * R(0.072),
+                R(0.213_d) - cs * R(0.213_d) - sn * R(0.787_d),
+                R(0.715_d) - cs * R(0.715_d) + sn * R(0.715_d),
+                R(0.072_d) + cs * R(0.928_d) + sn * R(0.072_d),
                 0,
                 0,
                 0,
@@ -30747,7 +31935,7 @@ namespace {
 
             memcpy(m, t, sizeof(m));
         } else if (kind == SV("luminanceToAlpha")) {
-            R t[20] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, R(0.2125), R(0.7154), R(0.0721), 0, 0};
+            R t[20] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, R(0.2125_d), R(0.7154_d), R(0.0721_d), 0, 0};
 
             memcpy(m, t, sizeof(m));
         } else if (hasValues && values.length() == 20) {
@@ -31880,19 +33068,19 @@ namespace {
         // of their magnitude. The sum and the divisor are those parsed, in
         // the parse precision in every mode (D61).
         Vector<double> parsed;
-        double total = 0.0;
-        double magnitude = 0.0;
+        Wide total = 0.0;
+        Wide magnitude = 0.0;
 
         Render<ParseMode>::numberList(doc, p.node, AtomKernelMatrix, parsed);
 
-        for (double k : parsed) {
+        for (Wide k : parsed) {
             total += k;
             magnitude += fabs(k);
         }
 
-        double whole = fabs(total) <= magnitude * 0x1p-20 ? 0.0 : total;
-        double given = Render<ParseMode>::numberOf(doc, p.node, AtomDivisor, whole == 0.0 ? 1.0 : whole);
-        R divisor = narrowed(given == 0.0 ? (whole == 0.0 ? 1.0 : whole) : given);
+        Wide whole = fabs(total) <= magnitude * 0x1p-20 ? 0.0 : total;
+        Wide given = Render<ParseMode>::numberOf(doc, p.node, AtomDivisor, NAN);
+        R divisor = narrowed(given == given && given != 0.0 ? given : (whole == 0.0 ? 1.0 : whole));
 
         R bias = numberOf(doc, p.node, AtomBias, R(0.));
         int targetX = (int)numberOf(doc, p.node, AtomTargetX, (R)(orderX / 2));
@@ -32692,10 +33880,10 @@ namespace {
                 // A cone given, of any angle, leaves no light past it; one
                 // of half a turn or more leaves out nothing.
                 if (attribute(light, AtomLimitingConeAngle)) {
-                    double angle = fabs(Render<ParseMode>::numberOf(doc, light, AtomLimitingConeAngle, 90.));
+                    Wide angle = fabs(Render<ParseMode>::numberOf(doc, light, AtomLimitingConeAngle, 90.));
 
                     limited = angle < 180.;
-                    outer = limited ? (R)(angle * (3.14159265358979323846 / 180.)) : pi;
+                    outer = limited ? radians(angle) : pi;
                 }
             }
         }
@@ -33607,8 +34795,18 @@ namespace {
                 for (u32 c = 0; c < op.cutCount; c++) {
                     const R* cut = op.cuts + c * 4;
                     R side = cut[0] * ((R)x + R(0.5)) + cut[1] * ((R)y + R(0.5)) + cut[2];
+                    R reach = R(4.) * slack * (fabs(cut[0] * ((R)x + R(0.5))) + fabs(cut[1] * ((R)y + R(0.5))) + fabs(cut[2]));
+                    bool onCut = fabs(side) <= reach;
 
-                    unsure |= fabs(side) <= R(4.) * slack * (fabs(cut[0] * ((R)x + R(0.5))) + fabs(cut[1] * ((R)y + R(0.5))) + fabs(cut[2]));
+                    unsure |= onCut;
+
+                    // The best mode's centre within its rounding of the cut
+                    // is on it, which the cut gives the piece it owns to,
+                    // where that rounding is within the position tolerance.
+                    if constexpr (!M::fallible) {
+                        side = onCut && reach <= positionTolerance * hypot(cut[0], cut[1]) ? R(0.) : side;
+                    }
+
                     front &= cut[3] != R(0.) ? side > R(0.) : side >= R(0.);
                 }
 
@@ -33903,7 +35101,8 @@ namespace {
 
     // Whether value is above bound, its error at most error. Where the error
     // could carry it across, the drawing's precision cannot tell: the value
-    // decides, and the drawing is marked imprecise.
+    // decides, and the drawing is marked imprecise. The best mode's error is
+    // its own rounding, within which the value is the bound, not above it.
     template <class M>
     bool Render<M>::above(R value, R bound, R error) {
         if (value - error > bound) {
@@ -33916,7 +35115,7 @@ namespace {
 
         imprecise = true;
 
-        return value > bound;
+        return M::fallible ? value > bound : false;
     }
 
     // Whether distance is within tolerance, its error at most error, decided
@@ -33959,6 +35158,14 @@ namespace {
     auto Render<M>::nearest(R value) -> R {
         if (fabs(value - floor(value) - R(0.5)) <= slack * fabs(value)) {
             imprecise = true;
+
+            // The best mode's half, to its rounding, is a half: away from
+            // zero, as round takes one.
+            if constexpr (!M::fallible) {
+                R half = floor(value) + R(0.5);
+
+                return half < R(0.) ? half - R(0.5) : half + R(0.5);
+            }
         }
 
         return round(value);
@@ -34004,7 +35211,7 @@ namespace {
         // 110 MB at twice that. Vector capacity may round up, but repeated
         // use, clips, pattern programs and dashes cannot multiply edge
         // storage without a bound.
-        l.edgeBytes = doc.edgeBudget + (size_t)((double)((size_t)1 << 26) * fmax(sqrt((double)width * height) / 256.0, 1.0));
+        l.edgeBytes = doc.edgeBudget + (size_t)((Wide)((size_t)1 << 26) * fmax(sqrt((Wide)width * height) / 256.0, 1.0));
         l.width = width;
         l.height = height;
         l.docWidth = document.width;
@@ -34156,7 +35363,7 @@ SvgImage* svg_document_render(SvgDocument* document, uint32_t width, uint32_t he
             Render<Float64>::draw(*document, scratch, base, width, height);
             break;
         default:
-            Render<Best64>::draw(*document, scratch, base, width, height);
+            Render<Best106>::draw(*document, scratch, base, width, height);
             break;
     }
 
