@@ -1261,13 +1261,14 @@ namespace {
     // next mode would; the best mode makes them by the values it has.
     // Roundoff is the unit roundoff of Real; margin, how much more a value
     // rounds than in the next mode: none for double, while best computes as
-    // it does (D61).
+    // it does (D61). Smallest is its least normal number.
     struct Float32 {
         using Real = float;
         static constexpr u32 index = 0;
         static constexpr bool fallible = true;
         static constexpr Real roundoff = 0x1p-24f;
         static constexpr Real margin = 0x1p-24f - (Real)0x1p-53;
+        static constexpr Real smallest = 0x1p-126f;
     };
 
     struct Float64 {
@@ -1276,6 +1277,7 @@ namespace {
         static constexpr bool fallible = true;
         static constexpr Real roundoff = 0x1p-53;
         static constexpr Real margin = 0.;
+        static constexpr Real smallest = 0x1p-1022;
     };
 
     struct Best64 {
@@ -1284,6 +1286,7 @@ namespace {
         static constexpr bool fallible = false;
         static constexpr Real roundoff = 0x1p-53;
         static constexpr Real margin = 0.;
+        static constexpr Real smallest = 0x1p-1022;
     };
 
     // The mode the parser computes the values it validates in.
@@ -1407,6 +1410,7 @@ namespace {
         static bool coincident(R a, R b);
         static bool atMost(R a, R b);
         static bool whole(R value, R tolerance);
+        static R nearest(R value);
         static R wholeCeil(R value, R tolerance);
         static R wholeFloor(R value, R tolerance);
 
@@ -1477,7 +1481,7 @@ namespace {
         struct Vector3;
 
         static bool wholePlacement(const Matrix& m, R width, R height, R tolerance);
-        static void sinCosDegrees(R degrees, R& sn, R& cs);
+        static void sinCosDegrees(double degrees, R& sn, R& cs);
         static R narrowed(double v);
         template <typename Number>
         static Number numberFrom(double v);
@@ -1512,6 +1516,7 @@ namespace {
         static Matrix4 matrix4Of(const Matrix& m);
         static Matrix4 translation4(R x, R y, R z);
         static Matrix4 multiply4(const Matrix4& a, const Matrix4& b);
+        static bool turnedBack(const Matrix4& t);
         static Projective projectiveOf4(const Matrix4& t);
         static bool affine4(const Matrix4& t);
         static Matrix affineOf4(const Matrix4& t);
@@ -1527,7 +1532,7 @@ namespace {
         static Box joinBoxes(const Box& a, const Box& b);
         static Box allBox();
         static bool boxValid(const Box& box);
-        static bool cssAngle(Tokens word, R& out);
+        static bool cssAngle(Tokens word, double& out);
         static bool gradientLine(Tokens item, CssGradient& out);
         static bool gradientCone(Tokens item, CssGradient& out);
         static bool gradientShape(Tokens item, CssGradient& out);
@@ -1634,10 +1639,11 @@ namespace {
         static void lineTo(Path& path, Point p);
         static void cubicTo(Path& path, Point c1, Point c2, Point p);
         static void closePath(Path& path);
-        static void arcTo(Path& path, Point p0, R rxIn, R ryIn, R angle, bool large, bool sweep, Point p1);
+        static void arcTo(Path& path, Point p0, R rxIn, R ryIn, double angle, bool large, bool sweep, Point p1);
         static bool parsePathData(StringView text, Path& path);
         static void parsePoints(ObjPool& pool, StringView text, Vector<Point>& out);
         static void ellipseQuarter(Path& path, DPoint center, DPoint u, DPoint v);
+        static void ellipseQuarter(Path& path, DPoint center, DPoint u, DPoint v, Point end);
         static void ellipsePath(Path& path, R cx, R cy, R rx, R ry);
         static const Node* geometryParent(const Pass& l, const Node* node);
         static R geometryFontSize(const Pass& l, const Node* node, Viewport vp, u32 depth = 0);
@@ -1653,6 +1659,8 @@ namespace {
         static DPoint powerAcceleration(const Powers& q, R t);
         static DPoint powerChord(const Powers& q, R t, R h);
         static Point unitOf(DPoint d);
+        static R lengthOf(R dx, R dy);
+        static R armAt(const Flat& flat, size_t k);
         static R deviation(DPoint a, DPoint b);
         static DPoint leaving(const Powers& q, R t, R side, bool cusp);
         static int refinements(const Powers& q, R t, R step, R side, bool cusp, R turn, R tol);
@@ -1681,7 +1689,7 @@ namespace {
         static void addOutline(Flat& out, const Vector<Point>& points);
         static bool nonZero(Point d);
         static Point direction(Point from, Point to);
-        static void strokePolyline(Flat& out, const StrokeParams& s, const Point* points, const u8* kinds, const Point* into, size_t count, bool closed);
+        static void strokePolyline(Flat& out, const StrokeParams& s, const Point* points, const u8* kinds, const Point* into, size_t count, bool closed, const R* arms = nullptr);
         static bool strokeOutside(const StrokeParams& s, const Point* points, size_t count, const Box* cull);
         static R arcLength(const Powers& q, R t0, R t1);
         static R lengthParameter(const Powers& q, R t0, R t1, R length, R whole);
@@ -1691,11 +1699,11 @@ namespace {
         static bool parseOpacity(Tokens value, R& out);
         static ComputedStyle initialStyle();
         static bool readFilterAmount(Tokens args, R& out);
-        static bool readAngle(const Token*& p, const Token* end, R& out, bool& unit);
-        static bool readFilterAngle(Tokens args, R& out);
+        static bool readAngle(const Token*& p, const Token* end, double& out, bool& unit);
+        static bool readFilterAngle(Tokens args, double& out);
         static bool readFilterLength(Tokens value, bool unitless, const ComputedStyle& style, Viewport vp, R& out);
         static void amountMatrix(StringView name, R a, R* m);
-        static void hueMatrix(R degrees, R* m);
+        static void hueMatrix(double degrees, R* m);
         static bool parseDropShadow(Tokens args, const ComputedStyle& style, Viewport vp, FilterItem& item);
         static bool parseFilterList(const Document& doc, Tokens value, const ComputedStyle& style, Viewport vp, Vector<FilterItem>& out);
         static bool parsePosition(Tokens value, Length& x, Length& y);
@@ -1734,7 +1742,7 @@ namespace {
         static double gradientLength(Lowering& l, Node* gradient, u32 name, bool boxUnits, Axis axis, Viewport vp, double fallback);
         static bool singularTransform(const Document& doc, Node* server);
         static DevicePaint* gradientPaint(Lowering& l, Node* gradient, R opacity, Box bbox, const Matrix& ctm, Viewport vp, bool& invalid);
-        static bool meshEdge(StringView text, Point start, Point* out);
+        static bool meshEdge(StringView text, const double* start, double* out);
         static Point bezierAt(const Point* c, R t);
         static R meshSlope(R before, R value, R after, R left, R right);
         static void meshSlopes(const Vector<Point>& points, const Vector<Color>& colors, u32 lines, u32 count, u32 stride, u32 step, Vector<Color>& slopes);
@@ -1742,7 +1750,7 @@ namespace {
         static void meshColors(const Color* colors, const Point* points, const Color* horizontal, const Color* vertical, Color* grid);
         static R edgeSide(Point u, Point v, R px, R py);
         static bool edgeOwns(Point u, Point v, R turn);
-        static void meshTriangle(u16* buffer, int width, int height, const MeshVertex& a, const MeshVertex& b, const MeshVertex& c);
+        static void meshTriangle(u16* buffer, int width, int height, const MeshVertex& a, const MeshVertex& b, const MeshVertex& c, u8 outer, R error);
         static DevicePaint* meshPaint(Lowering& l, Node* mesh, R opacity, Box bbox, const Matrix& ctm, Viewport vp);
         static DevicePaint* devicePaint(Lowering& l, Node* node, u32 property, const PaintValue& value, R opacity, const ComputedStyle& style, Box bbox, const Matrix& ctm, Viewport vp);
         static void extendBy(Box& box, const Matrix& m, const Box& inner);
@@ -1818,7 +1826,7 @@ namespace {
         static void releaseImage(ImageSource& source);
         static bool imageGridAxis(R along, R across, R origin, R first, u64 count, R otherFirst, u64 other);
         static bool imageNativeGrid(const Matrix& inverse, const Matrix& place, const Box& part);
-        static DevicePaint* rasterPaint(Lowering& l, CachedImage* cached, const Matrix& place, u8 rendering, bool tent, u8 wraps, const Box& part);
+        static DevicePaint* rasterPaint(Lowering& l, CachedImage* cached, const Matrix& place, u8 rendering, bool tent, u8 wraps, const Box& part, const double* exact = nullptr);
         static void drawImage(Lowering& l, Node* node, const ImageSource& source, const Matrix& m, Viewport vp, R x, R y, R w, R h, u8 rendering, const Box* concrete = nullptr, bool clip = true);
         static bool imageRect(Pass& p, Node* node, const ComputedStyle& style, Viewport vp, ImageSource& source, R& x, R& y, R& w, R& h);
         static void lowerImage(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp);
@@ -1859,15 +1867,15 @@ namespace {
         static void prepareGradient(const Lowering& l, DevicePaint& paint);
         static u32 tableStep(const DevicePaint& paint, R t, u32& f);
         static void gradientAt(const DevicePaint& paint, R t, u16* out);
-        static R linearT(R x1, R y1, R dx, R dy, R x, R y);
+        static R linearT(R x1, R y1, R ux, R uy, R x, R y);
         static Radial radialOf(const DevicePaint& paint);
-        static bool radialT(const Radial& g, R pdx, R pdy, R& t);
+        static bool radialT(const Radial& g, R pdx, R pdy, R& t, bool& unsure);
         static bool gradientT(const DevicePaint& paint, Point p, R& t);
         static void bilinear(const u16* c00, const u16* c10, const u16* c01, const u16* c11, R tx, R ty, u16* out);
         static R texelCoordinate(R v, int lo, int hi, bool wrap);
         static bool paintAt(const DevicePaint& paint, R x, R y, u16* out);
         static R edgeX(R x0, R y0, R x1, R y1, R y);
-        static void addAliasedEdge(u64* acc, u32 stride, u32 width, u32 height, Edge e);
+        static void addAliasedEdge(u64* acc, u32 stride, u32 width, u32 height, Edge e, R error);
         static R bandX(const BandEdge& e, R y);
         static void countCrossings(Vector<Crossing>& crossings, R width, Vector<Crossing>& scratch);
         static void sortCrossings(Vector<Crossing>& crossings, R width, Vector<Crossing>& scratch);
@@ -1875,6 +1883,7 @@ namespace {
         static bool spansRows(const Edge& e);
         static R bandCoordinate(R v);
         static BandEdge bandEdge(Edge e, R ox, R oy);
+        static void bandEdges(Edge e, R ox, R oy, i64 weight, Vector<BandEdge>& out);
         static void addSpan(u64* acc, u32 w, R x0, R x1, i64 weight);
         static void sampleRow(u64* line, u32 w, const BandEdge* edges, Vector<u32>& order, R top, u8 rule, Vector<Crossing>& crossings, Vector<Crossing>& scratch, Vector<u32>& rest, R& low, R& high);
         static void sortEvents(Vector<SweepEvent>& events, Vector<SweepEvent>& scratch);
@@ -2553,6 +2562,10 @@ namespace {
         // the rounded points, none where it has no length.
         Vector<u8> kinds;
         Vector<Point> dirs;
+        // For a stroke, per point, where the direction that comes to it is
+        // a cubic's at an end, the length of the control arm it is taken
+        // along, which its points' rounding turns it over (D61); else none.
+        Vector<R> arms;
         // For a dashed stroke, per point: the cubic it lies on, an index into
         // curves or none, and its parameter there, so that dashes are
         // measured and cut on the cubic, not on its chords.
@@ -2663,7 +2676,7 @@ namespace {
         u8 radii;
         bool sweep;
         bool large;
-        R angle;
+        double angle;
         ShapePoint end;
         ShapePoint control[2];
         Length radius[2];
@@ -2679,7 +2692,10 @@ namespace {
         R strokeOpacity;
         R strokeWidth;
         R miterLimit;
-        R dashOffset;
+        // The document's, rounded only once its whole patterns are off, of
+        // a pattern as long as the document's dashes add up to.
+        double dashOffset;
+        double dashPeriod;
         R opacity;
         R stopOpacity;
         R fontSize;
@@ -2813,6 +2829,17 @@ namespace {
         R fx;
         R fy;
         R fr;
+        // A linear gradient's vector over its length squared; a radial
+        // one's centre from its focus, how its radius grows from the focal
+        // one's, and the leading term of its quadratic. Each is made from
+        // the values as resolved and rounded once, so that a short vector
+        // keeps its direction and no square leaves the range (D61).
+        R ux;
+        R uy;
+        R cdx;
+        R cdy;
+        R dr;
+        R qa;
         u8 spread;
         GradientStop* stops;
         u32 stopCount;
@@ -2839,6 +2866,13 @@ namespace {
         u16* table;
         u8* kinks;
         u32 tableSize;
+        // Where a gradient's colour jumps, at stops of one offset, and
+        // whether it jumps where a repeat starts over; how fast its colour
+        // turns, in stored units a unit of t at most (D61).
+        R* jumps;
+        u32 jumpCount;
+        bool restarts;
+        R steep;
         // Of a radial gradient whose focal point lies on its end circle, the
         // colour past the focal point, stored: its last stop's padded, else
         // the average of its colours (pservers.md, RadialGradientNotes).
@@ -3456,17 +3490,19 @@ namespace {
 
     // A colour stored, each channel as a unit value.
     // A stored pixel not premultiplied: each colour channel, clamped to the
-    // alpha, over it through one reciprocal. Any alpha but none keeps its
-    // colour.
+    // alpha, over it through one reciprocal. A map of stored values to
+    // stored values, it is the same at every precision, the canon's in
+    // floats: a blend that divides by what is left of a channel would turn
+    // a unit of difference into levels. Any alpha but none keeps its colour.
     template <class M>
     void Render<M>::unpremultiplyStored(const u16* s, u32* c) {
         u32 a = s[3];
-        R inverse = a ? R(65535.) / (R)a : R(0.);
+        float inverse = a ? 65535.f / (float)a : 0.f;
 
         for (int k = 0; k < 3; k++) {
             u32 v = s[k] < a ? s[k] : a;
 
-            c[k] = (u32)((R)v * inverse + R(0.5));
+            c[k] = (u32)((float)v * inverse + 0.5f);
         }
 
         c[3] = a;
@@ -3830,14 +3866,26 @@ namespace {
         return out;
     }
 
+    // Whether a 3D transform turns the plane z = 0 to show its back, m33
+    // negative (css-transforms-2.md, backface-visibility). One within a
+    // millionth of its column of none is edge on, as quarter turns nested
+    // in all leave it to the roundings of their sums, and shows its front
+    // as at none exactly (D61).
+    template <class M>
+    bool Render<M>::turnedBack(const Matrix4& t) {
+        R column = fabs(t.m[0][2]) + fabs(t.m[1][2]) + fabs(t.m[2][2]);
+
+        return above(-t.m[2][2], R(0x1p-20) * column, slack * R(4.) * column);
+    }
+
     // The plane z = 0 seen through a 3D transform: the first, second and
     // last columns of its first, second and last rows; turned to show its
-    // back where m33 is negative (css-transforms-2.md, backface-visibility).
+    // back as turnedBack has it.
     template <class M>
     auto Render<M>::projectiveOf4(const Matrix4& t) -> Projective {
         const R(*m)[4] = t.m;
 
-        return Projective{{m[0][0], m[0][1], m[0][3], m[1][0], m[1][1], m[1][3], m[3][0], m[3][1], m[3][3]}, true, true, m[2][2] < R(0.)};
+        return Projective{{m[0][0], m[0][1], m[0][3], m[1][0], m[1][1], m[1][3], m[3][0], m[3][1], m[3][3]}, true, true, turnedBack(t)};
     }
 
     // Whether a 3D transform keeps z = 0 affine: a weight the same
@@ -3964,8 +4012,8 @@ namespace {
 
     template <class M>
     auto Render<M>::matrixScale(const Matrix& m) -> R {
-        R sx = sqrt(m.a * m.a + m.b * m.b);
-        R sy = sqrt(m.c * m.c + m.d * m.d);
+        R sx = hypot(m.a, m.b);
+        R sy = hypot(m.c, m.d);
 
         return maxf(sx, sy);
     }
@@ -6659,7 +6707,7 @@ namespace {
         bool radial;
         bool conic;
         bool repeating;
-        R angle;
+        double angle;
         u8 corner;
         bool circle;
         u8 extent;
@@ -6670,12 +6718,12 @@ namespace {
 
     // An angle of CSS, a word: its unit, but zero; in degrees.
     template <class M>
-    bool Render<M>::cssAngle(Tokens word, R& out) {
+    bool Render<M>::cssAngle(Tokens word, double& out) {
         Tokens v = trimmed(word);
         const Token* p = v.begin;
         bool unit;
 
-        return readAngle(p, v.end, out, unit) && (unit || (out == R(0.) && v.begin->type == TokenType::Number));
+        return readAngle(p, v.end, out, unit) && (unit || (out == 0. && v.begin->type == TokenType::Number));
     }
 
     // The line of a linear gradient: an angle with its unit, zero without,
@@ -6791,7 +6839,7 @@ namespace {
         out.repeating = startsWithIgnoreCase(name, SV("repeating-"));
         out.radial = equalsIgnoreCase(name, out.repeating ? SV("repeating-radial-gradient") : SV("radial-gradient"));
         out.conic = equalsIgnoreCase(name, out.repeating ? SV("repeating-conic-gradient") : SV("conic-gradient"));
-        out.angle = out.conic ? R(0.) : R(180.);
+        out.angle = out.conic ? 0. : 180.;
         out.corner = 0;
         out.circle = false;
         out.extent = 3;
@@ -6800,10 +6848,10 @@ namespace {
 
         // A conic's places are angles, kept as the turn's percentages.
         auto place = [&](Tokens word, Length& at) {
-            R angle;
+            double angle;
 
             if (out.conic && cssAngle(word, angle)) {
-                at = Length{angle / R(3.6), Unit::Percent};
+                at = Length{angle / 3.6, Unit::Percent};
 
                 return true;
             }
@@ -12272,17 +12320,20 @@ namespace {
         return out;
     }
 
-    // The sine and cosine of an angle in degrees, exact at its multiples of
-    // 90 as browsers have them: a quarter turn keeps the axes. An angle a
-    // millionth of a quarter turn from one, as its rounding has it, is one
-    // (D61).
+    // The sine and cosine of an angle in degrees, its whole turns taken off
+    // first, exactly, in double: an angle is the document's, and rounded to
+    // this precision first a large one would turn by its rounding. Exact at
+    // its multiples of 90 as browsers have them: a quarter turn keeps the
+    // axes. An angle a millionth of a quarter turn from one, as its rounding
+    // has it, is one (D61).
     template <class M>
-    void Render<M>::sinCosDegrees(R degrees, R& sn, R& cs) {
-        R quarters = degrees / R(90.);
+    void Render<M>::sinCosDegrees(double degrees, R& sn, R& cs) {
+        double turn = fmod(degrees, 360.);
+        R quarters = (R)(turn / 90.);
 
         if (whole(quarters, R(0x1p-20))) {
             static const R turns[4][2] = {{R(0.), R(1.)}, {R(1.), R(0.)}, {R(0.), -R(1.)}, {-R(1.), R(0.)}};
-            int k = ((int)fmod(round(quarters), R(4.)) + 4) % 4;
+            int k = ((int)round(quarters) % 4 + 4) % 4;
 
             sn = turns[k][0];
             cs = turns[k][1];
@@ -12290,7 +12341,7 @@ namespace {
             return;
         }
 
-        R angle = degrees * pi / R(180.);
+        R angle = (R)(turn * (3.14159265358979323846 / 180.));
 
         sn = sin(angle);
         cs = cos(angle);
@@ -12832,7 +12883,7 @@ namespace {
     // Its ends and radii are finite: path data takes numbers within a
     // float's range, and shape()'s lengths are clamped as they compute.
     template <class M>
-    void Render<M>::arcTo(Path& path, Point p0, R rxIn, R ryIn, R angle, bool large, bool sweep, Point p1) {
+    void Render<M>::arcTo(Path& path, Point p0, R rxIn, R ryIn, double angle, bool large, bool sweep, Point p1) {
         if (p0.x == p1.x && p0.y == p1.y) {
             // SVG 2 omits this arc entirely. A zero-length line would
             // instead add geometry and, with round/square caps, paint.
@@ -12851,23 +12902,35 @@ namespace {
         R cs;
         R sn;
 
-        sinCosDegrees(fmod((R)angle, R(360.0)), sn, cs);
+        sinCosDegrees(angle, sn, cs);
         R dx2 = (p0.x - p1.x) / R(2.0);
         R dy2 = (p0.y - p1.y) / R(2.0);
         R x1p = cs * dx2 + sn * dy2;
         R y1p = -sn * dx2 + cs * dy2;
-        R lambda = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
+        // How far apart the ends are for the radii: past 1 the radii grow
+        // to fit and the centre is the chord's middle, exactly; within it
+        // the centre is off the middle by sqrt(1 - s^2) / s of the radii,
+        // from 1 - s and 1 + s, which do not cancel. Ratios, not squares,
+        // so that no radius of the floats underflows or overflows them. One
+        // so far beyond the chord that the ratio is no number is a line.
+        R s = hypot(x1p / rx, y1p / ry);
+        R coef = R(0.0);
 
-        if (lambda > R(1.0)) {
-            rx *= sqrt(lambda);
-            ry *= sqrt(lambda);
+        if (!(s > R(0.0))) {
+            lineTo(path, p1);
+
+            return;
         }
 
-        R num = rx * rx * ry * ry - rx * rx * y1p * y1p - ry * ry * x1p * x1p;
-        R den = rx * rx * y1p * y1p + ry * ry * x1p * x1p;
-        // The ends differ, so x1p and y1p are not both zero, and of floats
-        // they square, as the radii do, to no underflow: den is positive.
-        R coef = sqrt(fmax(num / den, R(0.0)));
+        if (s >= R(1.0)) {
+            R grownX = hypot(x1p, y1p * (rx / ry));
+            R grownY = hypot(x1p * (ry / rx), y1p);
+
+            rx = grownX;
+            ry = grownY;
+        } else {
+            coef = sqrt((R(1.0) - s) * (R(1.0) + s)) / s;
+        }
 
         if (large == sweep) {
             coef = -coef;
@@ -13340,7 +13403,22 @@ namespace {
                             imprecise = true;
                         }
 
-                        arcTo(path, from, narrowed(v[0]), narrowed(v[1]), (R)v[2], largeArc, sweepArc, end);
+                        if constexpr (M::index != ParseMode::index) {
+                            // Its pieces are the data's too: made in double,
+                            // each point rounded once as the others are.
+                            typename Render<ParseMode>::Path arc;
+
+                            Render<ParseMode>::arcTo(arc, {current.x, current.y}, v[0], v[1], v[2], largeArc, sweepArc, {to.x, to.y});
+                            path.verbs.append(arc.verbs.data(), arc.verbs.length());
+
+                            for (size_t k = 0; k + 1 < arc.points.length(); k++) {
+                                path.points.pushBack(Point{narrowed(arc.points[k].x), narrowed(arc.points[k].y)});
+                            }
+
+                            path.points.pushBack(end);
+                        } else {
+                            arcTo(path, from, v[0], v[1], v[2], largeArc, sweepArc, end);
+                        }
                     }
 
                     current = to;
@@ -13393,6 +13471,12 @@ namespace {
     // authored vertex at which a marker belongs.
     template <class M>
     void Render<M>::ellipseQuarter(Path& path, DPoint center, DPoint u, DPoint v) {
+        ellipseQuarter(path, center, u, v, Point{center.x + v.x, center.y + v.y});
+    }
+
+    // One that ends at end, the point center+v is as its outline has it.
+    template <class M>
+    void Render<M>::ellipseQuarter(Path& path, DPoint center, DPoint u, DPoint v, Point end) {
         const R diagonal = R(0.7071067811865475244);
         const R k = R(0.2652164898395440093);
         DPoint middle{center.x + (u.x + v.x) * diagonal, center.y + (u.y + v.y) * diagonal};
@@ -13400,7 +13484,7 @@ namespace {
 
         cubicTo(path, Point{center.x + u.x + k * v.x, center.y + u.y + k * v.y}, Point{middle.x - k * tangent.x, middle.y - k * tangent.y}, Point{middle.x, middle.y});
         path.verbs.mutData()[path.verbs.length() - 1] = VerbArcCubic;
-        cubicTo(path, Point{middle.x + k * tangent.x, middle.y + k * tangent.y}, Point{center.x + v.x + k * u.x, center.y + v.y + k * u.y}, Point{center.x + v.x, center.y + v.y});
+        cubicTo(path, Point{middle.x + k * tangent.x, middle.y + k * tangent.y}, Point{center.x + v.x + k * u.x, center.y + v.y + k * u.y}, end);
         path.verbs.mutData()[path.verbs.length() - 1] = VerbConicCubic;
     }
 
@@ -13546,15 +13630,26 @@ namespace {
                 if (rx > R(0.) && ry > R(0.)) {
                     resolved(x, rx);
                     resolved(y, ry);
-                    moveTo(path, Point{x + rx, y});
-                    lineTo(path, Point{x + w - rx, y});
-                    ellipseQuarter(path, DPoint{x + w - rx, y + ry}, DPoint{R(0.0), -ry}, DPoint{rx, R(0.0)});
-                    lineTo(path, Point{x + w, y + h - ry});
-                    ellipseQuarter(path, DPoint{x + w - rx, y + h - ry}, DPoint{rx, R(0.0)}, DPoint{R(0.0), ry});
-                    lineTo(path, Point{x + rx, y + h});
-                    ellipseQuarter(path, DPoint{x + rx, y + h - ry}, DPoint{R(0.0), ry}, DPoint{-rx, R(0.0)});
-                    lineTo(path, Point{x, y + ry});
-                    ellipseQuarter(path, DPoint{x + rx, y + ry}, DPoint{-rx, R(0.0)}, DPoint{R(0.0), -ry});
+
+                    // Each side's ends taken once, the far one no nearer
+                    // than the near one: a radius of half the side leaves
+                    // the side no length, which two roundings would turn
+                    // back on itself, and each quarter ends where the side
+                    // after it starts.
+                    R x0 = x + rx;
+                    R x1 = maxf(x0, x + w - rx);
+                    R y0 = y + ry;
+                    R y1 = maxf(y0, y + h - ry);
+
+                    moveTo(path, Point{x0, y});
+                    lineTo(path, Point{x1, y});
+                    ellipseQuarter(path, DPoint{x1, y0}, DPoint{R(0.0), -ry}, DPoint{rx, R(0.0)}, Point{x + w, y0});
+                    lineTo(path, Point{x + w, y1});
+                    ellipseQuarter(path, DPoint{x1, y1}, DPoint{rx, R(0.0)}, DPoint{R(0.0), ry}, Point{x1, y + h});
+                    lineTo(path, Point{x0, y + h});
+                    ellipseQuarter(path, DPoint{x0, y1}, DPoint{R(0.0), ry}, DPoint{-rx, R(0.0)}, Point{x, y1});
+                    lineTo(path, Point{x, y0});
+                    ellipseQuarter(path, DPoint{x0, y0}, DPoint{-rx, R(0.0)}, DPoint{R(0.0), -ry}, Point{x0, y});
                     closePath(path);
                 } else {
                     moveTo(path, Point{x, y});
@@ -13756,9 +13851,30 @@ namespace {
         return DPoint{((q.c.x * h + R(3.0) * wx) * h + R(3.0) * v.x) * h, ((q.c.y * h + R(3.0) * wy) * h + R(3.0) * v.y) * h};
     }
 
+    // The length of a vector, whose square this precision is to hold as a
+    // normal number: one past its range or below it, of a vector that is
+    // not none, needs more (D61).
+    template <class M>
+    auto Render<M>::lengthOf(R dx, R dy) -> R {
+        R square = dx * dx + dy * dy;
+
+        if ((dx != R(0.) || dy != R(0.)) && !isnormal(square)) {
+            imprecise = true;
+        }
+
+        return sqrt(square);
+    }
+
+    // The control arm a stroke's direction to point k is taken along, at a
+    // cubic's end; none elsewhere.
+    template <class M>
+    auto Render<M>::armAt(const Flat& flat, size_t k) -> R {
+        return k < flat.arms.length() ? flat.arms[k] : R(0.);
+    }
+
     template <class M>
     auto Render<M>::unitOf(DPoint d) -> Point {
-        R length = sqrt(d.x * d.x + d.y * d.y);
+        R length = lengthOf(d.x, d.y);
 
         return Point{(d.x / length), (d.y / length)};
     }
@@ -13790,7 +13906,7 @@ namespace {
     template <class M>
     int Render<M>::refinements(const Powers& q, R t, R step, R side, bool cusp, R turn, R tol) {
         DPoint way = leaving(q, t, side, cusp);
-        R length = sqrt(way.x * way.x + way.y * way.y);
+        R length = lengthOf(way.x, way.y);
         int k = 0;
 
         while (k < 40) {
@@ -13926,7 +14042,7 @@ namespace {
     void Render<M>::addCurvePoint(Flat& out, Point p0, Point p3, const Powers& q, R from, R t) {
         DPoint at = powerAt(q, t);
         DPoint d = powerChord(q, from, t - from);
-        R length = sqrt(d.x * d.x + d.y * d.y);
+        R length = lengthOf(d.x, d.y);
 
         out.points.pushBack(t == R(1.0) ? p3 : Point{(p0.x + at.x), (p0.y + at.y)});
         out.kinds.pushBack(PointSmooth);
@@ -14125,7 +14241,7 @@ namespace {
                 Point before = k ? out.points[k - 1] : out.points[k];
                 R dx = (R)out.points[k].x - before.x;
                 R dy = (R)out.points[k].y - before.y;
-                R length = sqrt(dx * dx + dy * dy);
+                R length = lengthOf(dx, dy);
 
                 out.kinds.pushBack(PointCorner);
                 out.dirs.pushBack(length > R(0.0) ? Point{(dx / length), (dy / length)} : Point{R(0.), R(0.)});
@@ -14189,7 +14305,25 @@ namespace {
                     }
 
                     if (half > R(0.)) {
+                        size_t first = out.points.length();
+
                         strokeCurve(out, p0, p1, p2, p3, tol, half, capped && path.verbs[v - 1] == VerbMove, capped && (v + 1 == verbCount || path.verbs[v + 1] == VerbMove), verb != VerbCubic);
+
+                        // Its end tangents run along its first arm of any
+                        // length from each end.
+                        R start0 = hypot(p1.x - p0.x, p1.y - p0.y);
+                        R start1 = hypot(p2.x - p0.x, p2.y - p0.y);
+                        R end0 = hypot(p3.x - p2.x, p3.y - p2.y);
+                        R end1 = hypot(p3.x - p1.x, p3.y - p1.y);
+
+                        while (out.arms.length() < out.points.length()) {
+                            out.arms.pushBack(R(0.));
+                        }
+
+                        if (out.points.length() > first) {
+                            out.arms.mut(first) = start0 > R(0.) ? start0 : (start1 > R(0.) ? start1 : hypot(p3.x - p0.x, p3.y - p0.y));
+                            out.arms.mut(out.points.length() - 1) = end0 > R(0.) ? end0 : (end1 > R(0.) ? end1 : hypot(p3.x - p0.x, p3.y - p0.y));
+                        }
                     } else {
                         flattenCubic(p0, p1, p2, p3, verb == VerbCubic ? tol : tol * R(0.5), out.points);
                     }
@@ -14416,7 +14550,6 @@ namespace {
     template <class M>
     void Render<M>::addJoin(Vector<Point>& out, const StrokeParams& s, Point p, Point d0, Point d1, R wobble) {
         R cross = d0.x * d1.y - d0.y * d1.x;
-        R dot = d0.x * d1.x + d0.y * d1.y;
         R side = cross > R(0.) ? -R(1.) : R(1.);
         Point n0{-d0.y * side, d0.x * side};
         Point n1{-d1.y * side, d1.x * side};
@@ -14431,9 +14564,11 @@ namespace {
         }
 
         if (s.join == JoinMiter || s.join == JoinMiterClip) {
-            R cosHalf = sqrt(maxf(R(0.), (R(1.) + dot) / R(2.)));
+            // The cosine of half the turn is half the normals' sum, which
+            // keeps its digits where 1 + dot, near a turn back, has none.
             Point m{n0.x + n1.x, n0.y + n1.y};
             R length = sqrt(m.x * m.x + m.y * m.y);
+            R cosHalf = length / R(2.);
 
             // The normals do not cancel when the turn leaves a half angle.
             // The limit is decided past the turn's wobble, half of which
@@ -14542,10 +14677,11 @@ namespace {
     // the inner offset edges do not cross, the inner side runs along the
     // points and the normals' sweep there goes in polygons of its own.
     template <class M>
-    void Render<M>::strokePolyline(Flat& out, const StrokeParams& s, const Point* points, const u8* kinds, const Point* into, size_t count, bool closed) {
+    void Render<M>::strokePolyline(Flat& out, const StrokeParams& s, const Point* points, const u8* kinds, const Point* into, size_t count, bool closed, const R* arms) {
         Vector<Point> pts;
         Vector<u8> kind;
         Vector<Point> came;
+        Vector<R> armOf;
 
         // Each point after the first comes along the direction of its
         // segment, which may be shorter than the floats can tell; one come
@@ -14556,6 +14692,7 @@ namespace {
                 pts.pushBack(points[i]);
                 kind.pushBack(kinds[i]);
                 came.pushBack(into[i]);
+                armOf.pushBack(arms ? arms[i] : R(0.));
             }
         }
 
@@ -14563,11 +14700,13 @@ namespace {
         // or where its last point is at the start, along that point's own.
         bool returned = closed && pts.length() > 1 && pts.back().x == pts[0].x && pts.back().y == pts[0].y;
         Point closing{R(0.), R(0.)};
+        R closingArm = R(0.);
 
         if (returned) {
             pts.popBack();
             kind.popBack();
             closing = came.popBack();
+            closingArm = armOf.popBack();
         }
 
         // A run of two or more points at one place: its caps make a dot, a
@@ -14599,7 +14738,7 @@ namespace {
             Point b = pts[(i + 1) % n];
             R dx = b.x - a.x;
             R dy = b.y - a.y;
-            R length = (R)sqrt((R)dx * dx + (R)dy * dy);
+            R length = lengthOf(dx, dy);
 
             dirs.pushBack(i + 1 < n ? came[i + 1] : (returned ? closing : Point{dx / length, dy / length}));
             lengths.pushBack(length);
@@ -14623,8 +14762,12 @@ namespace {
             // The inner offset edges cross where each is cut back by half
             // tan(turn / 2); past either one's length the side runs through
             // the point instead. Where they cross, the two quads hold the
-            // sector a smooth point sweeps.
-            R back = R(1.) + dot > R(1e-6) ? s.half * fabs(cross) / (R(1.) + dot) : lengths[in] + R(1.);
+            // sector a smooth point sweeps. 1 + dot is half the square of
+            // the directions' sum, which keeps its digits near a turn back.
+            R sumX = d0.x + d1.x;
+            R sumY = d0.y + d1.y;
+            R twice = sumX * sumX + sumY * sumY;
+            R back = twice > R(2e-6) ? R(2.) * s.half * fabs(cross) / twice : lengths[in] + R(1.);
 
             // Inside a curve tighter than the half width, h times the turn
             // past a segment's length, the crossing lies beyond the centre of
@@ -14742,13 +14885,16 @@ namespace {
         int runSide = 0;
 
         auto addPositive = [&](Vector<Point>& shape) {
+            // Its area from its first point, so that its sign is the
+            // shape's own and not the roundings of where it lies.
             R area = R(0.0);
+            Point o = shape[0];
 
-            for (size_t i = 0; i < shape.length(); i++) {
+            for (size_t i = 1; i + 1 < shape.length(); i++) {
                 Point a = shape[i];
-                Point b = shape[(i + 1) % shape.length()];
+                Point b = shape[i + 1];
 
-                area += (R)a.x * b.y - (R)a.y * b.x;
+                area += (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
             }
 
             if (area < R(0.0)) {
@@ -14970,7 +15116,12 @@ namespace {
                 size_t before = k == 0 ? n - 1 : k - 1;
                 size_t after = k + 1 == n ? 0 : k + 1;
 
-                addJoin(sides[outer], s, p, d0, d1, wobbleAt(p, kind[before] == PointSmooth ? R(0.) : lengths[k == 0 ? segments - 1 : k - 1], kind[after] == PointSmooth ? R(0.) : lengths[k == segments ? k - 1 : k]));
+                // A curve's side turns over the arm its end tangent runs
+                // along, a line's over its length.
+                R armIn = k == 0 ? closingArm : armOf[k];
+                R armOut = armOf[after];
+
+                addJoin(sides[outer], s, p, d0, d1, wobbleAt(p, kind[before] == PointSmooth ? armIn : lengths[k == 0 ? segments - 1 : k - 1], kind[after] == PointSmooth ? armOut : lengths[k == segments ? k - 1 : k]));
             }
 
             sides[outer].pushBack(offset(p, d1, side));
@@ -15233,7 +15384,7 @@ namespace {
             extend(box, points[i]);
         }
 
-        R reach = s.half * maxf(s.miterLimit, R(1.)) + s.tol;
+        R reach = s.half * maxf(s.miterLimit, s.cap == CapSquare ? R(1.41421357) : R(1.)) + s.tol;
 
         return box.x1 + reach < cull->x0 || box.x0 - reach > cull->x1 || box.y1 + reach < cull->y0 || box.y0 - reach > cull->y1;
     }
@@ -15287,7 +15438,7 @@ namespace {
         if (closed) {
             R dx = (R)points[0].x - points[count - 1].x;
             R dy = (R)points[0].y - points[count - 1].y;
-            R length = sqrt(dx * dx + dy * dy);
+            R length = lengthOf(dx, dy);
 
             loop.pushBack(points[0]);
             kind.pushBack(PointCorner);
@@ -15306,7 +15457,7 @@ namespace {
             R dx = loop[i + 1].x - loop[i].x;
             R dy = loop[i + 1].y - loop[i].y;
 
-            extent += sqrt(dx * dx + dy * dy);
+            extent += lengthOf(dx, dy);
         }
 
         // Skia gives up dashing past a million dashes and draws the stroke
@@ -15343,6 +15494,10 @@ namespace {
             // How far the remainder has run since its entry began, whose
             // rounding it carries, and the device pixels to a unit (D61).
             R spanned = R(0.);
+            // And the roundings of the points of the segments it spans,
+            // which their lengths carry: apart from one another, they add
+            // as squares, and along a straight run they cancel.
+            R carried = R(0.);
             R scale = tolerance / s.tol;
             // A dash's points, their kinds and the directions they come
             // along; its ends are cuts.
@@ -15385,10 +15540,13 @@ namespace {
                 Point b = loop[i + 1];
                 R dx = b.x - a.x;
                 R dy = b.y - a.y;
-                R length = sqrt(dx * dx + dy * dy);
+                R length = lengthOf(dx, dy);
                 // A small dash may advance a long segment thousands of times.
                 // Keep its distance and the remainder in the path's precision.
                 R travelled = R(0.0);
+                // What its ends' rounding moves its length by, each end
+                // by as much as a position of its size.
+                R ends = slack * (maxf(fabs(a.x), fabs(a.y)) + maxf(fabs(b.x), fabs(b.y)));
                 // The rounding the distance gathers as dashes advance it.
                 R drift = R(0.);
                 // A chord of a cubic is measured along the cubic, from t0,
@@ -15415,19 +15573,21 @@ namespace {
                 }
 
                 // A dash that ends within the coverage tolerance of the
-                // segment's end ends at the vertex, as on the next segment
-                // (D61): its join there is the same in every precision.
-                while (above(length - travelled, remaining + coverageTolerance, slack * (length + remaining) + drift + M::margin * spanned)) {
+                // segment's end, in device pixels, ends at the vertex, as on
+                // the next segment (D61): its join there is the same in
+                // every precision.
+                while (above(length - travelled, remaining + coverageTolerance / scale, slack * (length + remaining) + drift + M::margin * spanned + sqrt(carried) + ends)) {
                     travelled += remaining;
                     drift += M::margin * travelled;
 
                     // A cut its distance's rounding moves past the position
                     // tolerance needs more precision.
-                    if (!((drift + M::margin * spanned) * scale <= positionTolerance)) {
+                    if (!((drift + M::margin * spanned + sqrt(carried) + ends) * scale <= positionTolerance)) {
                         imprecise = true;
                     }
 
                     spanned = R(0.);
+                    carried = R(0.);
 
                     R at = R(0.0);
                     Point cut{a.x + dx * travelled / length, a.y + dy * travelled / length};
@@ -15445,7 +15605,7 @@ namespace {
                         // along the one before, its cap that way, and takes
                         // the join there as the segment it ends in is the
                         // later one: a segment holds its start, not its end.
-                        bool corner = coincident(travelled, R(0.));
+                        bool corner = within(travelled, coverageTolerance / scale, slack * travelled);
 
                         if (curve && (run == c || !corner)) {
                             leave(c, run == c ? from : t0, at, PointCorner, capped, true);
@@ -15490,6 +15650,7 @@ namespace {
 
                 remaining = maxf(remaining - (length - travelled), R(0.));
                 spanned += length;
+                carried += ends * ends;
 
                 if (on && curve) {
                     from = run == c ? from : t0;
@@ -15562,6 +15723,12 @@ namespace {
 
         Flat flat;
         StrokeParams s{style.strokeWidth / R(2.), style.cap, style.join, style.miterLimit, tolerance / maxf(scale, R(1e-6))};
+        // The offset into the dashes, its whole patterns taken off in
+        // double first: a large one rounded first would move the dashes by
+        // its rounding (D61).
+        double period = style.dashPeriod;
+        R phase = style.dashCount && period > 0. ? (R)fmod(style.dashOffset, period) : R(0.);
+
         flat.measured = style.dashCount > 0;
         flatten(path, identity(), s.tol, s.half, flat);
 
@@ -15598,8 +15765,8 @@ namespace {
                 Point p = flat.points[k];
                 bool first = k == from;
                 bool last = k + 1 == end;
-                R in = first || flat.kinds[k - 1] == PointSmooth ? R(0.) : hypot(p.x - flat.points[k - 1].x, p.y - flat.points[k - 1].y);
-                R out = last || flat.kinds[k + 1] == PointSmooth ? R(0.) : hypot(flat.points[k + 1].x - p.x, flat.points[k + 1].y - p.y);
+                R in = first ? R(0.) : (flat.kinds[k - 1] == PointSmooth ? armAt(flat, k) : hypot(p.x - flat.points[k - 1].x, p.y - flat.points[k - 1].y));
+                R out = last ? R(0.) : (flat.kinds[k + 1] == PointSmooth ? armAt(flat, k + 1) : hypot(flat.points[k + 1].x - p.x, flat.points[k + 1].y - p.y));
                 R amplify;
 
                 if ((first || last) && !flat.closed[i]) {
@@ -15611,7 +15778,7 @@ namespace {
                 } else {
                     Point d0 = flat.dirs[k];
                     Point d1 = flat.dirs[k + 1];
-                    R bend = R(1.) + d0.x * d1.x + d0.y * d1.y;
+                    R bend = ((d0.x + d1.x) * (d0.x + d1.x) + (d0.y + d1.y) * (d0.y + d1.y)) / R(2.);
 
                     amplify = bend * s.miterLimit * s.miterLimit >= R(2.) ? maxf(R(1.), R(1.) / bend) : R(1.);
                 }
@@ -15635,7 +15802,7 @@ namespace {
             Point first{R(0.), R(0.)};
             Point last{R(0.), R(0.)};
             Point back = direction(flat.points[end - 1], flat.points[begin]);
-            R length = sqrt((R)back.x * back.x + (R)back.y * back.y);
+            R length = lengthOf(back.x, back.y);
 
             for (u32 k = begin + 1; k < end; k++) {
                 if (nonZero(flat.dirs[k])) {
@@ -15673,30 +15840,36 @@ namespace {
             const Point* into = flat.dirs.data() + begin;
             size_t count = end - begin;
 
+            while (flat.arms.length() < flat.points.length()) {
+                flat.arms.pushBack(R(0.));
+            }
+
+            const R* arms = flat.arms.data() + begin;
+
             if (count >= 2) {
                 if (style.dashCount) {
-                    dashPolyline(out, s, points, kinds, into, flat.curveOf.data() + begin, flat.paramOf.data() + begin, flat.curves.data(), count, flat.closed[i], style.dashes, style.dashCount, style.dashOffset, cull);
+                    dashPolyline(out, s, points, kinds, into, flat.curveOf.data() + begin, flat.paramOf.data() + begin, flat.curves.data(), count, flat.closed[i], style.dashes, style.dashCount, phase, cull);
                 } else if (cull && !flat.closed[i]) {
                     // A join wholly beyond the raster cannot contribute to
                     // it. Leave such turns out of the same stroke contour:
                     // with very distant points, its two sides can otherwise
                     // collapse onto each other in float precision and fill
                     // the space between visible, separate legs.
-                    R reach = s.half * maxf(s.miterLimit, R(1.)) + s.tol;
+                    R reach = s.half * maxf(s.miterLimit, s.cap == CapSquare ? R(1.41421357) : R(1.)) + s.tol;
                     size_t from = 0;
 
                     for (size_t k = 1; k + 1 < count; k++) {
                         Point p = points[k];
 
                         if (p.x < cull->x0 - reach || p.x > cull->x1 + reach || p.y < cull->y0 - reach || p.y > cull->y1 + reach) {
-                            strokePolyline(out, s, points + from, kinds + from, into + from, k - from + 1, false);
+                            strokePolyline(out, s, points + from, kinds + from, into + from, k - from + 1, false, arms + from);
                             from = k;
                         }
                     }
 
-                    strokePolyline(out, s, points + from, kinds + from, into + from, count - from, false);
+                    strokePolyline(out, s, points + from, kinds + from, into + from, count - from, false, arms + from);
                 } else {
-                    strokePolyline(out, s, points, kinds, into, count, flat.closed[i]);
+                    strokePolyline(out, s, points, kinds, into, count, flat.closed[i], arms);
                 }
             }
 
@@ -15781,7 +15954,7 @@ namespace {
     // math function of an angle, or a number, which unit says is one
     // without a unit; in degrees.
     template <class M>
-    bool Render<M>::readAngle(const Token*& p, const Token* end, R& out, bool& unit) {
+    bool Render<M>::readAngle(const Token*& p, const Token* end, double& out, bool& unit) {
         u8 base;
 
         if (p >= end) {
@@ -15790,7 +15963,7 @@ namespace {
 
         if (p->type == TokenType::Function) {
             const Token* q = p;
-            R value;
+            double value;
 
             if (!readMathQuantity(q, end, value, base) || (base != MathBases && base != MathAngle)) {
                 return false;
@@ -15803,7 +15976,7 @@ namespace {
             return true;
         }
 
-        R value = (R)p->number;
+        double value = p->number;
 
         if (p->type == TokenType::Number) {
             out = value;
@@ -15818,11 +15991,11 @@ namespace {
         }
 
         if (equalsIgnoreCase(p->text, SV("rad"))) {
-            value *= R(180.) / pi;
+            value *= 180. / 3.14159265358979323846;
         } else if (equalsIgnoreCase(p->text, SV("grad"))) {
-            value *= R(0.9);
+            value *= 0.9;
         } else if (equalsIgnoreCase(p->text, SV("turn"))) {
-            value *= R(360.);
+            value *= 360.;
         } else if (!equalsIgnoreCase(p->text, SV("deg"))) {
             return false;
         }
@@ -15836,17 +16009,17 @@ namespace {
 
     // An angle of a filter: one with its unit, or zero written without.
     template <class M>
-    bool Render<M>::readFilterAngle(Tokens args, R& out) {
+    bool Render<M>::readFilterAngle(Tokens args, double& out) {
         const Token* p = args.begin;
         bool unit;
 
-        out = R(0.);
+        out = 0.;
 
         if (p == args.end) {
             return true;
         }
 
-        return readAngle(p, args.end, out, unit) && p == args.end && (unit || (out == R(0.) && args.begin->type == TokenType::Number));
+        return readAngle(p, args.end, out, unit) && p == args.end && (unit || (out == 0. && args.begin->type == TokenType::Number));
     }
 
     template <class M>
@@ -15908,7 +16081,7 @@ namespace {
     }
 
     template <class M>
-    void Render<M>::hueMatrix(R degrees, R* m) {
+    void Render<M>::hueMatrix(double degrees, R* m) {
         R cs;
         R sn;
 
@@ -16042,7 +16215,7 @@ namespace {
                     return false;
                 }
             } else if (equalsIgnoreCase(name, SV("hue-rotate"))) {
-                R angle;
+                double angle;
 
                 if (!readFilterAngle(args, angle)) {
                     return false;
@@ -16853,9 +17026,13 @@ namespace {
 
         style.dashes = (R*)l.pool->allocate(sizeof(R) * held.count);
         style.dashCount = held.count;
+        style.dashPeriod = 0.;
 
         for (u32 i = 0; i < held.count; i++) {
-            style.dashes[i] = resolveHeld(held.lengths[i], vp);
+            double length = resolveLength(held.lengths[i].length, Axis::Other, vp, held.lengths[i].fontSize);
+
+            style.dashes[i] = (R)length;
+            style.dashPeriod += length;
         }
     }
 
@@ -16905,7 +17082,7 @@ namespace {
         }
 
         if (style.offsetHeld) {
-            style.dashOffset = resolveHeld(*style.offsetHeld, vp);
+            style.dashOffset = resolveLength(style.offsetHeld->length, Axis::Other, vp, style.offsetHeld->fontSize);
         }
 
         if (style.dashesHeld) {
@@ -17116,9 +17293,13 @@ namespace {
 
                         style.dashes = (R*)l.pool->allocate(sizeof(R) * count);
                         style.dashCount = count;
+                        style.dashPeriod = 0.;
 
                         for (u32 i = 0; i < count; i++) {
-                            style.dashes[i] = resolveLength(lengths[i % lengths.length()], Axis::Other, vp, style.fontSize);
+                            double dash = resolveLength(lengths[i % lengths.length()], Axis::Other, vp, style.fontSize);
+
+                            style.dashes[i] = (R)dash;
+                            style.dashPeriod += dash;
                         }
 
                         if (held) {
@@ -18103,8 +18284,8 @@ namespace {
             inner = scaling(bw, bh);
         }
 
-        R sx = sqrt(space.a * space.a + space.b * space.b);
-        R sy = sqrt(space.c * space.c + space.d * space.d);
+        R sx = hypot(space.a, space.b);
+        R sy = hypot(space.c, space.d);
         R tw = wholeCeil(w * sx, coverageTolerance);
         R th = wholeCeil(h * sy, coverageTolerance);
 
@@ -18433,6 +18614,11 @@ namespace {
                 return solidPaint(l, Color{last.r, last.g, last.b, R(1.)}, last.a);
             }
 
+            double square = (x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1);
+
+            paint->ux = narrowed((x2 - x1) / square);
+            paint->uy = narrowed((y2 - y1) / square);
+
             if (paint->x1 == paint->x2 && paint->y1 == paint->y2) {
                 imprecise = true;
             }
@@ -18441,14 +18627,18 @@ namespace {
             positioned(space, maxf(fabs(paint->x1), fabs(paint->x2)) + maxf(fabs(paint->y1), fabs(paint->y2)));
         } else {
             paint->type = PaintType::Radial;
-            paint->cx = gradientLength(l, gradient, AtomCx, boxUnits, Axis::X, vp, boxUnits ? R(0.5) : vp.width / R(2.));
-            paint->cy = gradientLength(l, gradient, AtomCy, boxUnits, Axis::Y, vp, boxUnits ? R(0.5) : vp.height / R(2.));
+            double cx = gradientLength(l, gradient, AtomCx, boxUnits, Axis::X, vp, boxUnits ? 0.5 : vp.width / 2.);
+            double cy = gradientLength(l, gradient, AtomCy, boxUnits, Axis::Y, vp, boxUnits ? 0.5 : vp.height / 2.);
             double r = gradientLength(l, gradient, AtomR, boxUnits, Axis::Other, vp, boxUnits ? 0.5 : resolveLength(Length{50.0, Unit::Percent}, Axis::Other, vp, 16.0));
             double fr = gradientLength(l, gradient, AtomFr, boxUnits, Axis::Other, vp, 0.0);
+            double fx = gradientLength(l, gradient, AtomFx, boxUnits, Axis::X, vp, cx);
+            double fy = gradientLength(l, gradient, AtomFy, boxUnits, Axis::Y, vp, cy);
 
+            paint->cx = narrowed(cx);
+            paint->cy = narrowed(cy);
             paint->r = narrowed(r);
-            paint->fx = gradientLength(l, gradient, AtomFx, boxUnits, Axis::X, vp, paint->cx);
-            paint->fy = gradientLength(l, gradient, AtomFy, boxUnits, Axis::Y, vp, paint->cy);
+            paint->fx = narrowed(fx);
+            paint->fy = narrowed(fy);
             paint->fr = narrowed(fr);
 
             // A negative radius is an error (pservers.md,
@@ -18470,17 +18660,22 @@ namespace {
             // Where its stops land (D61).
             positioned(space, maxf(fabs(paint->cx) + paint->r, fabs(paint->fx) + paint->fr) + maxf(fabs(paint->cy) + paint->r, fabs(paint->fy) + paint->fr));
 
-            R apart = hypot(paint->cx - paint->fx, paint->cy - paint->fy);
+            double apart = hypot(cx - fx, cy - fy);
 
             // A start circle over the whole end circle draws nothing; a focal
             // circle touching the end circle from inside paints past it,
             // touching within 1/4096 of the radius, as Chromium, Firefox and
-            // resvg take a focal point an editor rounded just outside.
-            if (apart + paint->r <= paint->fr * (R(1.) + R(1e-6))) {
+            // resvg take a focal point an editor rounded just outside. Both
+            // are of the circles as resolved (D61).
+            if (apart + r <= fr * (1. + 1e-6)) {
                 return nullptr;
             }
 
-            paint->beyond = paint->r > paint->fr && fabs(apart - (paint->r - paint->fr)) <= paint->r / R(4096.);
+            paint->beyond = r > fr && fabs(apart - (r - fr)) <= r / 4096.;
+            paint->cdx = narrowed(cx - fx);
+            paint->cdy = narrowed(cy - fy);
+            paint->dr = narrowed(r - fr);
+            paint->qa = narrowed((cx - fx) * (cx - fx) + (cy - fy) * (cy - fy) - (r - fr) * (r - fr));
         }
 
         for (u32 i = 0; i < paint->stopCount; i++) {
@@ -18533,7 +18728,7 @@ namespace {
     }
 
     template <class M>
-    bool Render<M>::meshEdge(StringView text, Point start, Point* out) {
+    bool Render<M>::meshEdge(StringView text, const double* start, double* out) {
         const u8* p = text.begin();
         const u8* end = text.end();
 
@@ -18545,35 +18740,36 @@ namespace {
 
         u8 command = *p++;
         bool relative = command == 'c' || command == 'l';
-        R v[6];
+        double v[6];
         int count = command == 'c' || command == 'C' ? 6 : (command == 'l' || command == 'L' ? 2 : 0);
 
         for (int k = 0; k < count; k++) {
-            double number;
-
             skipSeparator(p, end);
 
-            if (!readDouble(p, end, number)) {
+            if (!readDouble(p, end, v[k])) {
                 return false;
             }
 
-            v[k] = number;
-
             if (relative) {
-                v[k] += k % 2 ? start.y : start.x;
+                v[k] += start[k % 2];
             }
         }
 
-        out[0] = start;
+        out[0] = start[0];
+        out[1] = start[1];
 
         if (count == 6) {
-            out[1] = Point{v[0], v[1]};
-            out[2] = Point{v[2], v[3]};
-            out[3] = Point{v[4], v[5]};
+            for (int k = 0; k < 6; k++) {
+                out[2 + k] = v[k];
+            }
         } else if (count == 2) {
-            out[3] = Point{v[0], v[1]};
-            out[1] = Point{start.x + (out[3].x - start.x) / R(3.), start.y + (out[3].y - start.y) / R(3.)};
-            out[2] = Point{start.x + (out[3].x - start.x) * R(2.) / R(3.), start.y + (out[3].y - start.y) * R(2.) / R(3.)};
+            out[6] = v[0];
+            out[7] = v[1];
+
+            for (int k = 0; k < 2; k++) {
+                out[2 + k] = start[k] + (v[k] - start[k]) / 3.;
+                out[4 + k] = start[k] + (v[k] - start[k]) * 2. / 3.;
+            }
         } else {
             return false;
         }
@@ -18723,7 +18919,7 @@ namespace {
     }
 
     template <class M>
-    void Render<M>::meshTriangle(u16* buffer, int width, int height, const MeshVertex& a, const MeshVertex& b, const MeshVertex& c) {
+    void Render<M>::meshTriangle(u16* buffer, int width, int height, const MeshVertex& a, const MeshVertex& b, const MeshVertex& c, u8 outer, R error) {
         R area = ((R)b.p.x - a.p.x) * ((R)c.p.y - a.p.y) - ((R)c.p.x - a.p.x) * ((R)b.p.y - a.p.y);
 
         if (!isfinite(area) || fabs(area) < R(1e-12)) {
@@ -18731,6 +18927,23 @@ namespace {
         }
 
         R turn = area > R(0.) ? R(1.) : -R(1.);
+
+        // A centre within its points' rounding, error, of an edge on the
+        // mesh's outside, bits 1, 2 and 4 for bc, ca and ab, could fall
+        // either side of it, which inside the mesh the next triangle's
+        // colour hides (D61).
+        R reach[3] = {R(-1.), R(-1.), R(-1.)};
+        bool unsure = false;
+
+        if (error > R(0.)) {
+            const Point* ends[3][2] = {{&b.p, &c.p}, {&c.p, &a.p}, {&a.p, &b.p}};
+
+            for (int k = 0; k < 3; k++) {
+                if (outer & (1 << k)) {
+                    reach[k] = error * hypot(ends[k][1]->x - ends[k][0]->x, ends[k][1]->y - ends[k][0]->y);
+                }
+            }
+        }
 
         int x0 = (int)floor(minf(maxf(minf(a.p.x, minf(b.p.x, c.p.x)), R(0.)), (R)width));
         int y0 = (int)floor(minf(maxf(minf(a.p.y, minf(b.p.y, c.p.y)), R(0.)), (R)height));
@@ -18745,6 +18958,8 @@ namespace {
                 R eb = edgeSide(c.p, a.p, px, py) * turn;
                 R ec = edgeSide(a.p, b.p, px, py) * turn;
 
+                unsure |= fabs(ea) <= reach[0] || fabs(eb) <= reach[1] || fabs(ec) <= reach[2];
+
                 if (ea < R(0.) || eb < R(0.) || ec < R(0.) || (ea == R(0.) && !edgeOwns(b.p, c.p, turn)) || (eb == R(0.) && !edgeOwns(c.p, a.p, turn)) || (ec == R(0.) && !edgeOwns(a.p, b.p, turn))) {
                     continue;
                 }
@@ -18758,6 +18973,10 @@ namespace {
 
                 storePixel(buffer + ((size_t)y * width + x) * 4, d);
             }
+        }
+
+        if (unsure) {
+            imprecise = true;
         }
     }
 
@@ -18828,7 +19047,13 @@ namespace {
         Vector<Point> horizontal;
         Vector<Point> vertical;
 
+        // The corners as the data has them, in double, each rounded once
+        // where it is stored: an edge's relative ends add up along a row of
+        // patches as path data does (D61).
+        Vector<double> exact;
+
         corners.zero((size_t)(rows + 1) * stride);
+        exact.zero((size_t)(rows + 1) * stride * 2);
         colors.zero((size_t)(rows + 1) * stride);
         horizontal.zero((size_t)(rows + 1) * columns * 4);
         vertical.zero((size_t)rows * stride * 4);
@@ -18837,7 +19062,9 @@ namespace {
         u32 xValue = meshAttribute(doc, mesh, AtomX);
         u32 yValue = meshAttribute(doc, mesh, AtomY);
 
-        corners.mutData()[0] = Point{xValue && attributeLength(doc, xValue, length) ? (R)resolveLength(length, Axis::X, vp, R(16.)) : R(0.), yValue && attributeLength(doc, yValue, length) ? (R)resolveLength(length, Axis::Y, vp, R(16.)) : R(0.)};
+        exact.mutData()[0] = xValue && attributeLength(doc, xValue, length) ? resolveLength(length, Axis::X, vp, 16.) : 0.;
+        exact.mutData()[1] = yValue && attributeLength(doc, yValue, length) ? resolveLength(length, Axis::Y, vp, 16.) : 0.;
+        corners.mutData()[0] = Point{narrowed(exact[0]), narrowed(exact[1])};
 
         u32 i = 0;
 
@@ -18866,10 +19093,19 @@ namespace {
                     u32 finish = starts[(edge + 1) % 4];
                     u32 path = attribute(stop, AtomPath);
                     Point curve[4];
+                    double spots[8];
 
-                    if (!path || !meshEdge(textOf(doc, path), corners[start], curve)) {
+                    if (!path || !meshEdge(textOf(doc, path), exact.data() + (size_t)start * 2, spots)) {
                         return nullptr;
                     }
+
+                    for (int k = 0; k < 4; k++) {
+                        curve[k] = Point{narrowed(spots[k * 2]), narrowed(spots[k * 2 + 1])};
+                    }
+
+                    curve[0] = corners[start];
+                    exact.mutData()[(size_t)finish * 2] = spots[6];
+                    exact.mutData()[(size_t)finish * 2 + 1] = spots[7];
 
                     if (stop->style[AtomStopColor - firstProperty] || stop->style[AtomStopOpacity - firstProperty]) {
                         const ComputedStyle& stopStyle = documentStyle(l, stop, vp);
@@ -18949,6 +19185,17 @@ namespace {
         int height = y1 - y0;
         u16* buffer = (u16*)l.pool->allocate(sizeof(u16) * (size_t)width * height * 4);
         Matrix local = multiply(translation(-(R)x0, -(R)y0), space);
+        R magnitude = R(0.);
+
+        for (const Point& p : corners) {
+            magnitude = maxf(magnitude, fabs(p.x) + fabs(p.y));
+        }
+
+        // Where its points land, as every paint's (D61), and the rounding
+        // they carry there.
+        positioned(space, magnitude);
+
+        R error = slack * (linearReach(space) * magnitude + shiftReach(space));
 
         memset(buffer, 0, sizeof(u16) * (size_t)width * height * 4);
 
@@ -19091,8 +19338,13 @@ namespace {
                         const MeshVertex& p10 = grid[(size_t)(a + 1) * (nu + 1) + b];
                         const MeshVertex& p11 = grid[(size_t)(a + 1) * (nu + 1) + b + 1];
 
-                        meshTriangle(buffer, width, height, p00, p01, p11);
-                        meshTriangle(buffer, width, height, p00, p11, p10);
+                        bool top = r == 0 && a == 0;
+                        bool bottom = r + 1 == rows && a + 1 == nv;
+                        bool left = c == 0 && b == 0;
+                        bool right = c + 1 == columns && b + 1 == nu;
+
+                        meshTriangle(buffer, width, height, p00, p01, p11, (u8)((right ? 1 : 0) | (top ? 4 : 0)), error);
+                        meshTriangle(buffer, width, height, p00, p11, p10, (u8)((bottom ? 1 : 0) | (left ? 2 : 0)), error);
                     }
                 }
             }
@@ -20450,7 +20702,7 @@ namespace {
             paint->type = PaintType::Conic;
             paint->cx = shapeLength(g.center[0], w, vp, fs);
             paint->cy = shapeLength(g.center[1], h, vp, fs);
-            paint->x1 = g.angle;
+            paint->x1 = (R)fmod(g.angle, 360.);
             paint->x2 = R(2.) * pi * hypot(w, h);
         } else if (!g.radial) {
             // The line through the middle, as long as the box is across it.
@@ -20563,14 +20815,21 @@ namespace {
         } else if (!g.radial) {
             R x1 = paint->x1;
             R y1 = paint->y1;
+            R dx = paint->x2 - x1;
+            R dy = paint->y2 - y1;
+            R square = dx * dx + dy * dy;
 
-            paint->x1 = x1 + (paint->x2 - x1) * lo;
-            paint->y1 = y1 + (paint->y2 - y1) * lo;
-            paint->x2 = x1 + (paint->x2 - x1) * hi;
-            paint->y2 = y1 + (paint->y2 - y1) * hi;
+            paint->x1 = x1 + dx * lo;
+            paint->y1 = y1 + dy * lo;
+            paint->x2 = x1 + dx * hi;
+            paint->y2 = y1 + dy * hi;
+            paint->ux = dx / (square * (hi - lo));
+            paint->uy = dy / (square * (hi - lo));
         } else {
             paint->fr = paint->r * lo;
             paint->r *= hi;
+            paint->dr = paint->r - paint->fr;
+            paint->qa = -paint->dr * paint->dr;
         }
 
         paint->spread = g.repeating ? SpreadRepeat : SpreadPad;
@@ -20724,7 +20983,7 @@ namespace {
             R was = size[axis];
 
             if (layer.repeat[axis] == 2 && size[axis] > R(0.)) {
-                size[axis] = span[axis] / maxf(R(1.), round(span[axis] / size[axis]));
+                size[axis] = span[axis] / maxf(R(1.), nearest(span[axis] / size[axis]));
 
                 // The other side of auto keeps the ratio.
                 if (layer.fit[1 - axis] && layer.repeat[1 - axis] != 2) {
@@ -20833,6 +21092,20 @@ namespace {
             return kind == (u8)GeometryBox::View ? Box{R(0.), R(0.), vp.width, vp.height} : (kind == (u8)GeometryBox::Fill ? fill : stroke);
         };
         Box painted = layer.clip == 255 ? Box{-R(3e7), -R(3e7), R(3e7), R(3e7)} : boxOf(layer.clip);
+
+        // A layer clipped to nothing is clipped to the raster, two pixels
+        // round it, as its paint shows nowhere else: its far box would
+        // otherwise weigh its positions at 3e7 (D61).
+        if (layer.clip == 255) {
+            Matrix inverse;
+
+            if (invert(m, inverse)) {
+                Box seen = deviceBox(inverse, Box{-R(2.), -R(2.), (R)l.width + R(2.), (R)l.height + R(2.)});
+
+                painted = Box{maxf(painted.x0, seen.x0), maxf(painted.y0, seen.y0), minf(painted.x1, seen.x1), minf(painted.y1, seen.y1)};
+            }
+        }
+
         Vector<Op> program;
         Vector<Op>* saved = l.out;
 
@@ -20921,13 +21194,17 @@ namespace {
         // bottom one measures down, a left or right one across.
         R slice[4];
         R width[4];
+        // The slices as resolved, in double: where they cut the image is
+        // the document's (D61).
+        double exact[4];
 
         for (int k = 0; k < 4; k++) {
             int axis = k % 2 ? 0 : 1;
             const Length& at = border.slice[k];
             const Length& given = border.width[k];
 
-            slice[k] = minf(percentLength(at) ? resolveAgainst(at, size[axis], vp, fs) : at.value, size[axis]);
+            exact[k] = fmin(percentLength(at) ? resolveAgainst(at, size[axis], vp, fs) : at.value, (double)size[axis]);
+            slice[k] = (R)exact[k];
             width[k] = (border.autos >> k) & 1 ? (natural[axis] > R(0.) ? slice[k] : R(0.)) : (given.unit == Unit::Number ? R(0.) : resolveAgainst(given, span[axis], vp, fs));
         }
 
@@ -20942,6 +21219,9 @@ namespace {
         R dy[4] = {area.y0, area.y0 + width[0], area.y1 - width[2], area.y1};
         R sx[4] = {R(0.), slice[3], size[0] - slice[1], size[0]};
         R sy[4] = {R(0.), slice[0], size[1] - slice[2], size[1]};
+        double ex[4] = {0., exact[3], (double)size[0] - exact[1], (double)size[0]};
+        double ey[4] = {0., exact[0], (double)size[1] - exact[2], (double)size[1]};
+        double cut[4] = {0., 0., 0., 0.};
         // Device pixels to a unit along each axis, for the tolerance of the
         // tiles' decisions.
         R unit[2] = {hypot(m.a, m.b), hypot(m.c, m.d)};
@@ -20965,7 +21245,11 @@ namespace {
                 R sx = image->width / size[0];
                 R sy = image->height / size[1];
 
-                fillBox(l, part, space, rasterPaint(l, image->cached, multiply(space, scaling(R(1.) / sx, R(1.) / sy)), style.imageRendering, true, 0, Box{part.x0 * sx, part.y0 * sy, part.x1 * sx, part.y1 * sy}));
+                double ratioX = (double)image->width / size[0];
+                double ratioY = (double)image->height / size[1];
+                double texels[4] = {cut[0] * ratioX, cut[1] * ratioY, cut[2] * ratioX, cut[3] * ratioY};
+
+                fillBox(l, part, space, rasterPaint(l, image->cached, multiply(space, scaling(R(1.) / sx, R(1.) / sy)), style.imageRendering, true, 0, Box{part.x0 * sx, part.y0 * sy, part.x1 * sx, part.y1 * sy}, texels));
             } else {
                 Op op = groupOp(R(1.));
                 u32 index = (u32)l.out->length();
@@ -20989,6 +21273,11 @@ namespace {
                 Box region{dx[c], dy[r], dx[c + 1], dy[r + 1]};
                 Box part{sx[c], sy[r], sx[c + 1], sy[r + 1]};
                 R length[2] = {region.x1 - region.x0, region.y1 - region.y0};
+
+                cut[0] = ex[c];
+                cut[1] = ey[r];
+                cut[2] = ex[c + 1];
+                cut[3] = ey[r + 1];
 
                 if (!(length[0] > R(0.)) || !(length[1] > R(0.))) {
                     continue;
@@ -21025,7 +21314,7 @@ namespace {
                     } else if (repeat[axis] == 1) {
                         start[axis] += (length[axis] - tile[axis]) / R(2.);
                     } else if (repeat[axis] == 2) {
-                        tile[axis] = length[axis] / maxf(R(1.), round(length[axis] / tile[axis]));
+                        tile[axis] = length[axis] / maxf(R(1.), nearest(length[axis] / tile[axis]));
                     } else if (count >= R(1.)) {
                         gap[axis] = fills ? R(0.) : (length[axis] - count * tile[axis]) / (count + R(1.));
                         start[axis] += gap[axis];
@@ -21818,15 +22107,30 @@ namespace {
     auto Render<M>::vertexAngle(const MarkerVertex& v) -> R {
         if (v.hasIn && v.hasOut) {
             R a = angleOf(v.in);
-            R b = angleOf(v.out);
+            R turn = angleOf(v.out) - a;
 
-            if (a - b <= -R(180.)) {
-                a += R(360.);
-            } else if (a - b > R(180.)) {
-                a -= R(360.);
+            turn += turn <= -R(180.) ? R(360.) : (turn > R(180.) ? -R(360.) : R(0.));
+
+            // Which way a turn of over a quarter goes is the sign of the
+            // directions' cross product, not of the difference of their
+            // angles, whose roundings carry a turn back across the half
+            // circle. One within a millionth of a radian of a turn back is
+            // one, its bisector a quarter turn short of the way in, as the
+            // angles' halves have it exactly (D61).
+            R cross = v.in.x * v.out.y - v.in.y * v.out.x;
+
+            if (v.in.x * v.out.x + v.in.y * v.out.y < R(0.)) {
+                R scale = hypot(v.in.x, v.in.y) * hypot(v.out.x, v.out.y);
+                R error = slack * ((fabs(v.p.x) + fabs(v.p.y)) * (fabs(v.in.x) + fabs(v.in.y) + fabs(v.out.x) + fabs(v.out.y)) + scale);
+
+                if (!above(fabs(cross), R(0x1p-20) * scale, error)) {
+                    turn = -R(180.);
+                } else if ((cross > R(0.)) != (turn > R(0.))) {
+                    turn += cross > R(0.) ? R(360.) : -R(360.);
+                }
             }
 
-            return (a + b) / R(2.);
+            return a + turn / R(2.);
         }
 
         if (v.hasOut) {
@@ -21857,9 +22161,11 @@ namespace {
             return false;
         }
 
-        R angle = R(0.);
+        double angle = 0.;
         bool unit;
-        R autoAngle = vertexAngle(shapeStyle.nonScaling ? deviceVertex : userVertex);
+        const MarkerVertex& angled = shapeStyle.nonScaling ? deviceVertex : userVertex;
+        R autoAngle = vertexAngle(angled);
+        bool automatic = false;
         u32 orient = attribute(marker, AtomOrient);
 
         if (orient) {
@@ -21871,10 +22177,12 @@ namespace {
             // The attribute's keywords are SVG's, of their case.
             if (keyword == SV("auto")) {
                 angle = autoAngle;
+                automatic = true;
             } else if (keyword == SV("auto-start-reverse")) {
                 angle = start ? autoAngle + R(180.) : autoAngle;
+                automatic = true;
             } else if (!readAngle(p, value.end, angle, unit) || p != value.end) {
-                angle = R(0.);
+                angle = 0.;
             }
         }
 
@@ -21890,7 +22198,22 @@ namespace {
         Matrix placed = multiply(m, translation(at.x, at.y));
 
         sinCosDegrees(angle, sn, cs);
-        placed = multiply(placed, Matrix{cs, sn, -sn, cs, R(0.), R(0.)});
+
+        // An automatic angle turns with the directions it is taken from,
+        // as their ends' rounding turns them over their lengths: the turn's
+        // reach carries it, so that the content's positions weigh it (D61).
+        Matrix turn{cs, sn, -sn, cs, R(0.), R(0.)};
+
+        if (automatic) {
+            R magnitude = R(2.) * (fabs(angled.p.x) + fabs(angled.p.y));
+            R in = angled.hasIn ? hypot(angled.in.x, angled.in.y) : R(0.);
+            R out = angled.hasOut ? hypot(angled.out.x, angled.out.y) : R(0.);
+            R swing = (in > R(0.) ? (magnitude + in) / in : R(0.)) + (out > R(0.) ? (magnitude + out) / out : R(0.));
+
+            turn.reach = fabs(cs) + fabs(sn) + swing;
+        }
+
+        placed = multiply(placed, turn);
         placed = multiply(placed, scaling(scale, scale));
 
         Box viewBox;
@@ -22180,7 +22503,7 @@ namespace {
         if (total > R(0.) && author == R(0.)) {
             dashed.dashes = nullptr;
             dashed.dashCount = 0;
-            dashed.dashOffset = R(0.);
+            dashed.dashOffset = 0.;
 
             return dashed;
         }
@@ -22194,6 +22517,7 @@ namespace {
         }
 
         dashed.dashOffset = style.dashOffset * scale;
+        dashed.dashPeriod = style.dashPeriod * scale;
 
         return dashed;
     }
@@ -22282,7 +22606,11 @@ namespace {
                     // Rendering hints permit retaining its area coverage;
                     // wider strokes and fills keep their crisp sampling.
                     const Matrix& strokeMatrix = style.nonScaling ? l.host : m;
-                    bool aliased = style.aliased && (R)style.strokeWidth * minimumScale(strokeMatrix) >= R(1.0);
+                    // A device width within a millionth of a pixel of one,
+                    // as a scale and a width that multiply to one exactly
+                    // round to, is one (D61).
+                    R deviceWidth = style.strokeWidth * minimumScale(strokeMatrix);
+                    bool aliased = style.aliased && !above(R(1.0) - R(0x1p-20), deviceWidth, slack * deviceWidth);
 
                     emitFill(l, device, WindingNonZero, stroke, aliased, style.linearColors, true);
                 }
@@ -23208,7 +23536,7 @@ namespace {
     // device: of a CSS image, sampled so and round the sides wraps names;
     // reading the part's pixels alone; null for a matrix of no inverse.
     template <class M>
-    auto Render<M>::rasterPaint(Lowering& l, CachedImage* cached, const Matrix& place, u8 rendering, bool tent, u8 wraps, const Box& part) -> DevicePaint* {
+    auto Render<M>::rasterPaint(Lowering& l, CachedImage* cached, const Matrix& place, u8 rendering, bool tent, u8 wraps, const Box& part, const double* exact) -> DevicePaint* {
         DevicePaint* paint = l.pool->template make<DevicePaint>();
         Matrix inverse;
 
@@ -23223,7 +23551,7 @@ namespace {
             return nullptr;
         }
 
-        R scale = minf(sqrt(place.a * place.a + place.b * place.b), sqrt(place.c * place.c + place.d * place.d));
+        R scale = minf(hypot(place.a, place.b), hypot(place.c, place.d));
         // A unit scale, as a rotation's is, does not shrink, whatever its
         // computed length a hair below one (D61).
         bool shrinks = above(R(1.) - scale, samplingTolerance, slack * scale);
@@ -23239,8 +23567,8 @@ namespace {
         // neighbour, then smooths the rest of the way (css-images-3.md,
         // valdef-image-rendering-pixelated).
         if (rendering == 2 && !paint->smooth) {
-            R sx = sqrt(place.a * place.a + place.b * place.b);
-            R sy = sqrt(place.c * place.c + place.d * place.d);
+            R sx = hypot(place.a, place.b);
+            R sy = hypot(place.c, place.d);
             // A whole multiple within the sampling tolerance over the part
             // (D61).
             R w = part.x1 - part.x0;
@@ -23274,7 +23602,6 @@ namespace {
         cached->paintsLeft++;
 
         paint->inverse = multiply(scaling(ldexp(R(1.), -(int)kx), ldexp(R(1.), -(int)ky)), inverse);
-        R reciprocal = R(1.0) / ((R)place.a * place.d - (R)place.b * place.c);
         R sampleX = ldexp(R(1.0), -(int)kx);
         R sampleY = ldexp(R(1.0), -(int)ky);
 
@@ -23282,13 +23609,21 @@ namespace {
         // their reach from its origin let them be (D61).
         positioned(place, maxf(fabs(part.x0), fabs(part.x1)) + maxf(fabs(part.y0), fabs(part.y1)));
 
-        paint->imageInverse[0] = place.d * reciprocal * sampleX;
-        paint->imageInverse[1] = -place.b * reciprocal * sampleY;
-        paint->imageInverse[2] = -place.c * reciprocal * sampleX;
-        paint->imageInverse[3] = place.a * reciprocal * sampleY;
-        paint->imageInverse[4] = ((R)place.c * place.f - (R)place.d * place.e) * reciprocal * sampleX;
-        paint->imageInverse[5] = ((R)place.b * place.e - (R)place.a * place.f) * reciprocal * sampleY;
-        paint->texels = IntBox{(int)floor(ldexp(part.x0, -(int)kx)), (int)floor(ldexp(part.y0, -(int)ky)), (int)ceil(ldexp(part.x1, -(int)kx)), (int)ceil(ldexp(part.y1, -(int)ky))};
+        // The placement's inverse as invert has it, its determinant to the
+        // last bit, in texels of the level sampled.
+        paint->imageInverse[0] = inverse.a * sampleX;
+        paint->imageInverse[1] = inverse.b * sampleY;
+        paint->imageInverse[2] = inverse.c * sampleX;
+        paint->imageInverse[3] = inverse.d * sampleY;
+        paint->imageInverse[4] = inverse.e * sampleX;
+        paint->imageInverse[5] = inverse.f * sampleY;
+        // The texels the part holds, where sampling clamps: of a part the
+        // document's lengths cut, as they are resolved, in double (D61).
+        if (exact) {
+            paint->texels = IntBox{(int)floor(ldexp(exact[0], -(int)kx)), (int)floor(ldexp(exact[1], -(int)ky)), (int)ceil(ldexp(exact[2], -(int)kx)), (int)ceil(ldexp(exact[3], -(int)ky))};
+        } else {
+            paint->texels = IntBox{(int)floor(ldexp(part.x0, -(int)kx)), (int)floor(ldexp(part.y0, -(int)ky)), (int)ceil(ldexp(part.x1, -(int)kx)), (int)ceil(ldexp(part.y1, -(int)ky))};
+        }
 
         // The nearest texel of a sample on a texel boundary is the one after
         // it, within the sampling tolerance (texelCoordinate): a precision
@@ -23306,8 +23641,13 @@ namespace {
             }
 
             R magnitude = (fabs(paint->imageInverse[0]) + fabs(paint->imageInverse[1]) + fabs(paint->imageInverse[2]) + fabs(paint->imageInverse[3])) * reach + fabs(paint->imageInverse[4]) + fabs(paint->imageInverse[5]);
+            // On whole pixels or the native grid, at most a texel a pixel,
+            // the samples fall half a pixel's texels from any boundary.
+            R texels = maxf(fabs(paint->imageInverse[0]) + fabs(paint->imageInverse[2]), fabs(paint->imageInverse[1]) + fabs(paint->imageInverse[3]));
+            bool gridded = onPixels || (!tent && imageNativeGrid(inverse, place, part));
+            R clear = gridded && texels <= R(1.) + samplingTolerance ? R(0.5) * texels : samplingTolerance;
 
-            within(R(0.), samplingTolerance, slack * magnitude);
+            within(R(0.), clear, slack * magnitude);
         }
 
         return paint;
@@ -23975,8 +24315,8 @@ namespace {
         R reach = R(0.);
 
         for (const Filter* f = filter; f; f = f->next) {
-            R scaleX = sqrt(f->ctm.a * f->ctm.a + f->ctm.b * f->ctm.b);
-            R scaleY = sqrt(f->ctm.c * f->ctm.c + f->ctm.d * f->ctm.d);
+            R scaleX = hypot(f->ctm.a, f->ctm.b);
+            R scaleY = hypot(f->ctm.c, f->ctm.d);
 
             for (u32 k = 0; k < f->count; k++) {
                 if (!primitiveReach(*f, f->primitives[k], scaleX, scaleY, reach)) {
@@ -24031,8 +24371,8 @@ namespace {
     // lowered on the raster to be measured, as far as the raster's reach.
     template <class M>
     bool Render<M>::lowerFilteredLayer(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp, const Box* fixed, const Filter* measured) {
-        R sx = sqrt(m.a * m.a + m.b * m.b);
-        R sy = sqrt(m.c * m.c + m.d * m.d);
+        R sx = hypot(m.a, m.b);
+        R sy = hypot(m.c, m.d);
         Matrix toLayer = identity();
         R x0;
         R y0;
@@ -24415,7 +24755,7 @@ namespace {
 
         memset(&plane, 0, sizeof(plane));
         plane.matrix = acc;
-        plane.hidden = style.backfaceHidden && acc.m[2][2] < R(0.);
+        plane.hidden = style.backfaceHidden && turnedBack(acc);
         context.planes.pushBack(plane);
 
         if (!lowerOnLayer(l, node, parent, style, compose(projectiveOf(context.target), projectiveOf4(acc)), vp, &acc, layer)) {
@@ -24472,7 +24812,7 @@ namespace {
             }
         }
 
-        R length = fmax(sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]), R(1e-300));
+        R length = fmax(sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]), M::smallest);
 
         for (int k = 0; k < 3; k++) {
             n[k] /= length;
@@ -24608,7 +24948,7 @@ namespace {
             }
 
             Piece3D piece{i, 0, (R(*)[3])l.pool->allocate(sizeof(R) * 3 * 8), nullptr, {R(0.0), R(0.0), R(0.0), R(0.0)}};
-            R front = R(1e-300);
+            R front = M::smallest;
 
             for (int k = 0; k < 4; k++) {
                 front = fmax(front, homogeneous[k][3] * R(1e-6));
@@ -24730,7 +25070,10 @@ namespace {
         }
 
         Matrix ctm = multiply(hostInverse, m);
-        R area = fabs(ctm.a * ctm.d - ctm.b * ctm.c);
+        // Its area to the last bit, the products' difference as invert
+        // takes it: singular where that is none (D61).
+        R bc = ctm.b * ctm.c;
+        R area = fabs(fma(ctm.a, ctm.d, -bc) + fma(-ctm.b, ctm.c, bc));
         R root = sqrt(area);
         Matrix linear{ctm.a, ctm.b, ctm.c, ctm.d, R(0.), R(0.)};
 
@@ -24868,7 +25211,7 @@ namespace {
                 return;
             }
 
-            if (style.backfaceHidden && multiply4(through, full).m[2][2] < R(0.)) {
+            if (style.backfaceHidden && turnedBack(multiply4(through, full))) {
                 return;
             }
 
@@ -25504,13 +25847,43 @@ namespace {
         // any step of stops blended in linear light, which the sRGB curve bends.
         memset(paint.kinks, paint.linear ? 1 : 0, size);
 
-        // A stop at an entry ends the step before it and starts the one after.
+        // A stop at an entry ends the step before it and starts the one
+        // after; one within a thousandth of an entry, whose place among
+        // them is rounded apart from the entries' own t, is taken as at it,
+        // so that the step that holds it is a kink whichever it is.
         for (u32 k = 0; k < paint.stopCount; k++) {
             R at = paint.stops[k].offset * (R)(size - 1);
+            R entry = round(at);
 
-            paint.kinks[(u32)minf(floor(at), (R)(size - 2))] = 1;
-            paint.kinks[(u32)maxf(ceil(at) - R(1.), R(0.))] = 1;
+            if (fabs(at - entry) <= R(0x1p-10)) {
+                paint.kinks[(u32)minf(entry, (R)(size - 2))] = 1;
+                paint.kinks[(u32)maxf(entry - R(1.), R(0.))] = 1;
+            } else {
+                paint.kinks[(u32)minf(floor(at), (R)(size - 2))] = 1;
+            }
         }
+
+        paint.jumps = (R*)l.pool->allocate(sizeof(R) * paint.stopCount);
+        paint.jumpCount = 0;
+        paint.steep = R(0.);
+
+        for (u32 k = 1; k < paint.stopCount; k++) {
+            const GradientStop& a = paint.stops[k - 1];
+            const GradientStop& b = paint.stops[k];
+            R rise = R(0.);
+
+            for (int c = 0; c < 4; c++) {
+                rise = maxf(rise, fabs((R)b.stored[c] - (R)a.stored[c]));
+            }
+
+            if (b.offset > a.offset) {
+                paint.steep = maxf(paint.steep, rise / (b.offset - a.offset));
+            } else if (rise > R(0.)) {
+                paint.jumps[paint.jumpCount++] = b.offset;
+            }
+        }
+
+        paint.restarts = paint.spread == SpreadRepeat && paint.stopCount && memcmp(paint.stops[0].stored, paint.stops[paint.stopCount - 1].stored, sizeof(paint.stops[0].stored)) != 0;
     }
 
     // Where t falls in the gradient's table: the step and how far into it.
@@ -25575,11 +25948,11 @@ namespace {
         return ((a % m) + m) % m;
     }
 
-    // The t of a linear gradient from x1, y1 along dx, dy at a point of its
-    // space, not spread.
+    // The t of a linear gradient from x1, y1 along its vector over its
+    // length squared, ux, uy, at a point of its space, not spread.
     template <class M>
-    auto Render<M>::linearT(R x1, R y1, R dx, R dy, R x, R y) -> R {
-        return (R)(((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy));
+    auto Render<M>::linearT(R x1, R y1, R ux, R uy, R x, R y) -> R {
+        return (x - x1) * ux + (y - y1) * uy;
     }
 
     // A radial gradient's centre from its focus, its focal radius and how
@@ -25597,18 +25970,14 @@ namespace {
 
     template <class M>
     auto Render<M>::radialOf(const DevicePaint& paint) -> Radial {
-        R cdx = paint.cx - paint.fx;
-        R cdy = paint.cy - paint.fy;
-        R dr = paint.r - paint.fr;
-
-        return Radial{cdx, cdy, paint.fr, dr, cdx * cdx + cdy * cdy - dr * dr, paint.beyond};
+        return Radial{paint.cdx, paint.cdy, paint.fr, paint.dr, paint.qa, paint.beyond};
     }
 
     // The t of a radial gradient at pdx, pdy from its focus, not spread;
     // false where it paints nothing. Its choices are selects, so that a row
     // of points takes them in one pass.
     template <class M>
-    bool Render<M>::radialT(const Radial& g, R pdx, R pdy, R& t) {
+    bool Render<M>::radialT(const Radial& g, R pdx, R pdy, R& t, bool& unsure) {
         R b = pdx * g.cdx + pdy * g.cdy + g.fr * g.dr;
         R c = pdx * pdx + pdy * pdy - g.fr * g.fr;
         bool kept;
@@ -25622,17 +25991,28 @@ namespace {
             t = c / (R(2.) * b);
             kept = b != R(0.);
         } else {
+            // The roots from the one whose terms add, and their product
+            // c / a, rather than one whose terms cancel.
             R disc = b * b - g.a * c;
             R root = sqrt(disc);
-            R t1 = (b + root) / g.a;
-            R t2 = (b - root) / g.a;
+
+            // Whether it paints at all, at the edge of its cone, is the
+            // sign of a difference its rounding can carry (D61).
+            unsure |= fabs(disc) < slack * (b * b + fabs(g.a * c));
+            R q = b + copysign(root, b);
+            R t1 = q / g.a;
+            R t2 = q != R(0.) ? c / q : t1;
 
             t = maxf(t1, t2);
             t = g.fr + t * g.dr < R(0.) ? minf(t1, t2) : t;
             kept = !(disc < R(0.));
         }
 
-        return kept && !(g.fr + t * g.dr < R(0.));
+        R edge = g.fr + t * g.dr;
+
+        unsure |= fabs(edge) < slack * (fabs(g.fr) + fabs(t * g.dr));
+
+        return kept && !(edge < R(0.));
     }
 
     // The t of a gradient at a point of its space, spread; false where a
@@ -25650,12 +26030,19 @@ namespace {
         }
 
         if (paint.type == PaintType::Linear) {
-            t = spreadT(linearT(paint.x1, paint.y1, paint.x2 - paint.x1, paint.y2 - paint.y1, p.x, p.y), paint.spread);
+            t = spreadT(linearT(paint.x1, paint.y1, paint.ux, paint.uy, p.x, p.y), paint.spread);
 
             return true;
         }
 
-        if (!radialT(radialOf(paint), p.x - paint.fx, p.y - paint.fy, t)) {
+        bool unsure = false;
+        bool kept = radialT(radialOf(paint), p.x - paint.fx, p.y - paint.fy, t, unsure);
+
+        if (unsure) {
+            imprecise = true;
+        }
+
+        if (!kept) {
             return false;
         }
 
@@ -25966,7 +26353,7 @@ namespace {
     }
 
     template <class M>
-    void Render<M>::addAliasedEdge(u64* acc, u32 stride, u32 width, u32 height, Edge e) {
+    void Render<M>::addAliasedEdge(u64* acc, u32 stride, u32 width, u32 height, Edge e, R error) {
         u64 dir = 0x100000000ull;
 
         if (e.y0 > e.y1) {
@@ -25979,10 +26366,26 @@ namespace {
         int y0 = (int)minf(maxf(floor(e.y0 + R(0.5)), R(0.)), (R)height);
         int y1 = (int)minf(maxf(floor(e.y1 + R(0.5)), R(0.)), (R)height);
 
-        for (int y = y0; y < y1; y++) {
-            int column = (int)minf(maxf(floor(edgeX(e.x0, e.y0, e.x1, e.y1, (R)y + R(.5)) + R(0.5)), R(0.)), (R)width);
+        // A pixel is in or out by its centre: an end within its rounding,
+        // error, of a row's centre, or a crossing within its own of a
+        // column's, could fall either side (D61).
+        bool unsure = false;
+        R across = error * (R(1.) + fabs((e.x1 - e.x0) / (e.y1 - e.y0)));
 
+        if (error > R(0.)) {
+            unsure = fabs(e.y0 + R(0.5) - round(e.y0 + R(0.5))) <= error || fabs(e.y1 + R(0.5) - round(e.y1 + R(0.5))) <= error;
+        }
+
+        for (int y = y0; y < y1; y++) {
+            R x = edgeX(e.x0, e.y0, e.x1, e.y1, (R)y + R(.5)) + R(0.5);
+            int column = (int)minf(maxf(floor(x), R(0.)), (R)width);
+
+            unsure |= fabs(x - round(x)) <= across;
             acc[(size_t)y * stride + column] += dir;
+        }
+
+        if (unsure) {
+            imprecise = true;
         }
     }
 
@@ -26160,6 +26563,99 @@ namespace {
         }
 
         return BandEdge{x1, y1, x0, y0, -1};
+    }
+
+    // The band edges of an edge of the lowering, its winding times weight:
+    // the edge itself where it lies within the floats' range, as the raster
+    // takes coordinates; else its pieces along its line, cut where it
+    // leaves that range. A piece past it to the left or right runs up its
+    // side there, keeping its winding; one past it above or below crosses
+    // no row of any raster. Clamping its ends instead would turn it.
+    template <class M>
+    void Render<M>::bandEdges(Edge e, R ox, R oy, i64 weight, Vector<BandEdge>& out) {
+        constexpr R limit = R(3.40282347e38);
+        R x0 = e.x0 - ox;
+        R y0 = e.y0 - oy;
+        R x1 = e.x1 - ox;
+        R y1 = e.y1 - oy;
+        auto push = [&](R ax, R ay, R bx, R by) {
+            BandEdge edge = ay < by ? BandEdge{ax, ay, bx, by, 1} : BandEdge{bx, by, ax, ay, -1};
+
+            if (edge.y0 < edge.y1) {
+                edge.dir *= weight;
+                out.pushBack(edge);
+            }
+        };
+
+        if (!(fabs(x0) > limit || fabs(y0) > limit || fabs(x1) > limit || fabs(y1) > limit) || x0 != x0 || y0 != y0 || x1 != x1 || y1 != y1) {
+            BandEdge edge = bandEdge(e, ox, oy);
+
+            if (edge.y0 < edge.y1) {
+                edge.dir *= weight;
+                out.pushBack(edge);
+            }
+
+            return;
+        }
+
+        // Where the line of a to b crosses u = c, its other coordinate
+        // from the end nearer c, which keeps its digits.
+        auto crossing = [](R au, R av, R bu, R bv, R c) {
+            return fabs(au - c) <= fabs(bu - c) ? av + (c - au) * ((bv - av) / (bu - au)) : bv + (c - bu) * ((av - bv) / (au - bu));
+        };
+
+        // Its pieces across x = -limit and x = limit, in order from its
+        // start; then each piece's across the same in y.
+        R xs[4] = {x0};
+        R ys[4] = {y0};
+        int count = 1;
+        R sides[2] = {x0 < x1 ? -limit : limit, x0 < x1 ? limit : -limit};
+
+        for (R c : sides) {
+            if ((x0 < c) != (x1 < c)) {
+                xs[count] = c;
+                ys[count] = crossing(x0, y0, x1, y1, c);
+                count++;
+            }
+        }
+
+        xs[count] = x1;
+        ys[count] = y1;
+        count++;
+
+        for (int k = 0; k + 1 < count; k++) {
+            R ax = xs[k];
+            R ay = ys[k];
+            R bx = xs[k + 1];
+            R by = ys[k + 1];
+            R mid = ax / R(2.) + bx / R(2.);
+
+            // A piece past the range to a side runs up its side.
+            if (fabs(mid) > limit) {
+                ax = bx = mid < R(0.) ? -limit : limit;
+            }
+
+            // Of it, the part within the range in y.
+            if ((ay > limit && by > limit) || (ay < -limit && by < -limit)) {
+                continue;
+            }
+
+            if (fabs(ay) > limit) {
+                R c = ay < R(0.) ? -limit : limit;
+
+                ax = ax == bx ? ax : crossing(ay, ax, by, bx, c);
+                ay = c;
+            }
+
+            if (fabs(by) > limit) {
+                R c = by < R(0.) ? -limit : limit;
+
+                bx = ax == bx ? bx : crossing(by, bx, ay, ax, c);
+                by = c;
+            }
+
+            push(minf(maxf(ax, -limit), limit), ay, minf(maxf(bx, -limit), limit), by);
+        }
     }
 
     // A span of one scanline's coverage, weight its share of a pixel's
@@ -26894,7 +27390,10 @@ namespace {
                 // the edge after it too.
                 R ka = s.slope[c.a];
                 R kb = s.slope[c.b];
-                R py = ((R)edges[c.b].x0 - edges[c.a].x0 + edges[c.a].y0 * ka - edges[c.b].y0 * kb) / (ka - kb);
+                // Where they meet, within the stretch where both are: lines
+                // all but parallel meet anywhere for their roundings, and a
+                // point far off would draw edges pixels away into it.
+                R py = minf(maxf(((R)edges[c.b].x0 - edges[c.a].x0 + edges[c.a].y0 * ka - edges[c.b].y0 * kb) / (ka - kb), y), minf(edges[c.a].y1, edges[c.b].y1));
                 R px = sweepX(s, edges, fabs(ka) < fabs(kb) ? c.a : c.b, (R)py);
                 R near = R(0x1p-10) + (fabs(px) + fabs(py)) * R(0x1p-20);
                 auto through = [&](u32 e) {
@@ -27074,18 +27573,12 @@ namespace {
             Edge e = l.edges[i];
 
             if (spansRows(e)) {
-                BandEdge edge = bandEdge(e, ox, oy);
-
                 // The ordinary winding is bounded by its M edges. Bands
                 // contribute multiples of M+1, so the sum is zero exactly
                 // when both windings are zero. This gives their union,
                 // whatever sign the original folded outline has. With B
                 // band edges, M+(M+1)*B fits i64 since M+B fits u32.
-                if (bands && i - first >= bands) {
-                    edge.dir *= (i64)bands + 1;
-                }
-
-                edges.pushBack(edge);
+                bandEdges(e, ox, oy, bands && i - first >= bands ? (i64)bands + 1 : 1, edges);
             }
         }
 
@@ -27404,7 +27897,7 @@ namespace {
         for (u32 i = first; i < first + count; i++) {
             Edge e = l.edges[i];
 
-            addAliasedEdge(acc, stride, w, h, Edge{e.x0 - ix0, e.y0 - iy0, e.x1 - ix0, e.y1 - iy0});
+            addAliasedEdge(acc, stride, w, h, Edge{e.x0 - ix0, e.y0 - iy0, e.x1 - ix0, e.y1 - iy0}, slack * (fabs(e.x0) + fabs(e.y0) + fabs(e.x1) + fabs(e.y1)));
         }
 
         for (u32 y = 0; y < h; y++) {
@@ -27634,30 +28127,98 @@ namespace {
         if (paint.type == PaintType::Linear) {
             R x1 = paint.x1;
             R y1 = paint.y1;
-            R dx = paint.x2 - paint.x1;
-            R dy = paint.y2 - paint.y1;
+            R ux = paint.ux;
+            R uy = paint.uy;
 
             for (u32 i = 0; i < count; i++) {
                 R px = (R)(x + (int)i) + R(0.5);
 
-                ts[i] = linearT(x1, y1, dx, dy, m.a * px + rowX + m.e, m.b * px + rowY + m.f);
+                ts[i] = linearT(x1, y1, ux, uy, m.a * px + rowX + m.e, m.b * px + rowY + m.f);
                 painted[i] = 1;
             }
         } else if (paint.type == PaintType::Radial) {
             Radial g = radialOf(paint);
             R fx = paint.fx;
             R fy = paint.fy;
+            bool unsure = false;
 
             for (u32 i = 0; i < count; i++) {
                 R px = (R)(x + (int)i) + R(0.5);
 
-                painted[i] = radialT(g, m.a * px + rowX + m.e - fx, m.b * px + rowY + m.f - fy, ts[i]);
+                painted[i] = radialT(g, m.a * px + rowX + m.e - fx, m.b * px + rowY + m.f - fy, ts[i], unsure);
+            }
+
+            if (unsure) {
+                imprecise = true;
             }
         } else {
             for (u32 i = 0; i < count; i++) {
                 R px = (R)(x + (int)i) + R(0.5);
 
                 painted[i] = gradientT(paint, Point{m.a * px + rowX + m.e, m.b * px + rowY + m.f}, ts[i]);
+            }
+        }
+
+        // How far a linear or radial gradient's t may be off, from the
+        // magnitudes it is computed from over the span: a pixel it could
+        // carry across a jump of the colour, or that moves its colour by
+        // half a level along its steepest stops, needs more (D61).
+        R error = R(0.);
+
+        if (slack > R(0.) && paint.type != PaintType::Conic) {
+            R along = (R)count + fabs((R)x) + R(1.);
+            R far = fabs(m.a) * along + fabs(rowX) + fabs(m.e);
+            R down = fabs(m.b) * along + fabs(rowY) + fabs(m.f);
+
+            if (paint.type == PaintType::Linear) {
+                error = R(3.) * slack * (fabs(paint.ux) * (far + fabs(paint.x1)) + fabs(paint.uy) * (down + fabs(paint.y1)));
+            } else {
+                R opening = fabs(paint.dr) - hypot(paint.cdx, paint.cdy);
+
+                error = R(4.) * slack * (far + down + fabs(paint.fx) + fabs(paint.fy) + fabs(paint.fr)) / maxf(opening > R(0.) ? opening : fabs(paint.dr), M::smallest);
+            }
+
+            bool unsure = false;
+
+            for (u32 i = 0; i < count; i++) {
+                if (!painted[i]) {
+                    continue;
+                }
+
+                // Its t as the stops take it: a padded one past the ends is
+                // clamped there exactly, and needs none of this.
+                R t = paint.spread == SpreadPad ? ts[i] : spreadT(ts[i], paint.spread);
+
+                if (paint.restarts) {
+                    unsure |= fabs(ts[i] - round(ts[i])) <= error;
+                }
+
+                for (u32 k = 0; k < paint.jumpCount; k++) {
+                    unsure |= fabs(t - paint.jumps[k]) <= error;
+                }
+
+                // Along a stop steep enough for the error to move its
+                // colour by half a level.
+                if (error * paint.steep > R(128.)) {
+                    for (u32 k = 1; k < paint.stopCount; k++) {
+                        const GradientStop& a = paint.stops[k - 1];
+                        const GradientStop& b = paint.stops[k];
+
+                        if (b.offset > a.offset && t >= a.offset && t <= b.offset) {
+                            R rise = R(0.);
+
+                            for (int c = 0; c < 4; c++) {
+                                rise = maxf(rise, fabs((R)b.stored[c] - (R)a.stored[c]));
+                            }
+
+                            unsure |= error * rise > R(128.) * (b.offset - a.offset);
+                        }
+                    }
+                }
+            }
+
+            if (unsure) {
+                imprecise = true;
             }
         }
 
@@ -28870,7 +29431,7 @@ namespace {
             return (int)ceil(sigma * R(3.));
         }
 
-        int d = (int)minf(floor(sigma * R(3.) * sqrt(R(2.) * pi) / R(4.) + R(0.5)), (R)(1 << 26));
+        int d = (int)minf(nearest(sigma * R(3.) * sqrt(R(2.) * pi) / R(4.)), (R)(1 << 26));
 
         return 3 * (d / 2 + 1);
     }
@@ -28881,8 +29442,9 @@ namespace {
 
     // One box pass over a line: each output is the mean of the window from
     // left before to right after, rounded through a multiplier of 2^32 over
-    // the window; the line is zero past its ends.
-    static void boxPass(const u32* __restrict in, u32* __restrict out, int count, size_t lanes, int left, int right, u32* __restrict sum) {
+    // the window; the line is zero past its ends. The sums are of 64 bits,
+    // as a window of over 65537 stored values passes 32.
+    static void boxPass(const u32* __restrict in, u32* __restrict out, int count, size_t lanes, int left, int right, u64* __restrict sum) {
         u32 window = (u32)(left + right + 1);
         u64 multiplier = ((1ull << 32) + window / 2) / window;
 
@@ -28899,7 +29461,7 @@ namespace {
 
         for (int i = 0; i < count; i++) {
             for (size_t c = 0; c < lanes; c++) {
-                out[(size_t)i * lanes + c] = (u32)(((u64)sum[c] * multiplier + (1ull << 31)) >> 32);
+                out[(size_t)i * lanes + c] = (u32)((sum[c] * multiplier + (1ull << 31)) >> 32);
             }
 
             int gone = i - left;
@@ -28924,7 +29486,7 @@ namespace {
     struct BlurScratch {
         Vector<u32> first;
         Vector<u32> second;
-        Vector<u32> sum;
+        Vector<u64> sum;
     };
 
     // Where the lanes of a line lie: a position and a group step apart.
@@ -29003,7 +29565,7 @@ namespace {
             return;
         }
 
-        R window = floor(sigma * R(3.) * sqrt(R(2.) * pi) / R(4.) + R(0.5));
+        R window = nearest(sigma * R(3.) * sqrt(R(2.) * pi) / R(4.));
         bool boxes = sigma >= R(2.) && window < R(2.0) * count;
         // The boxes' length, which a window past the line's needs not, nor
         // could an int hold.
@@ -29086,7 +29648,7 @@ namespace {
             return;
         }
 
-        u32* sum = scratch.sum.mutData();
+        u64* sum = scratch.sum.mutData();
 
         if (d % 2 == 1) {
             int r = (d - 1) / 2;
@@ -29445,7 +30007,9 @@ namespace {
             R cs;
             R sn;
 
-            sinCosDegrees(hasValues && values.length() == 1 ? values[0] : R(0.), sn, cs);
+            Vector<double> degrees;
+
+            sinCosDegrees(Render<ParseMode>::numberList(doc, p.node, AtomValues, degrees) && degrees.length() == 1 ? degrees[0] : 0., sn, cs);
             R t[20] = {
                 R(0.213) + cs * R(0.787) - sn * R(0.213),
                 R(0.715) - cs * R(0.715) - sn * R(0.715),
@@ -30436,10 +31000,13 @@ namespace {
 
         int height = (int)run.raster->height;
         int width = (int)run.raster->width;
+        // The radii rounded to whole pixels, half up: one within the
+        // coverage tolerance of a half is one, as rational scales put it
+        // there, so that every precision takes the same pixel (D61).
         R ux = userX(f, rx) * run.scaleX + R(0.5);
         R uy = userY(f, ry) * run.scaleY + R(0.5);
-        int ix = (int)floor(minf(ux, (R)width));
-        int iy = (int)floor(minf(uy, (R)height));
+        int ix = (int)minf(wholeFloor(ux, coverageTolerance), (R)width);
+        int iy = (int)minf(wholeFloor(uy, coverageTolerance), (R)height);
         Point radius{(R)(dilate ? ix : -ix), (R)(dilate ? iy : -iy)};
         const IntBox& box = p.box;
         MorphologyScratch scratch;
@@ -30534,7 +31101,7 @@ namespace {
 
             // A tap whose pixel misses the clip has no area and reads nothing.
             for (int k = 0; k < 4; k++) {
-                pixel[k] = (u16)((R)(area > R(0.0)) * minf(R(65535.0), floor((R)source[k] / fmax(area, R(1e-300)) + R(0.5))));
+                pixel[k] = (u16)((R)(area > R(0.0)) * minf(R(65535.0), floor((R)source[k] / fmax(area, M::smallest) + R(0.5))));
             }
         };
 
@@ -31166,6 +31733,26 @@ namespace {
             stitchTiles(frequencyX, frequencyY, p.user.x0, p.user.y0, tileW, tileH, stitch);
         }
 
+        // A lattice coordinate keeps its fraction to the rounding of its
+        // magnitude past the lattice's offset of 4096. An octave's noise,
+        // of slope 2 at most, at twice the last one's frequency and half
+        // its weight, turns the rounding of its coordinate, twice the
+        // frequency's magnitude plus the offset, into colour: over all the
+        // octaves 4u (octaves reach + 8192), past a level of which the
+        // noise needs more (D61).
+        if (M::margin > R(0.)) {
+            R reach = R(0.);
+            Point ends[4] = {apply(inverse, Point{(R)box.x0, (R)box.y0}), apply(inverse, Point{(R)box.x1, (R)box.y0}), apply(inverse, Point{(R)box.x0, (R)box.y1}), apply(inverse, Point{(R)box.x1, (R)box.y1})};
+
+            for (const Point& e : ends) {
+                reach = maxf(reach, maxf(fabs(e.x) * frequencyX, fabs(e.y) * frequencyY));
+            }
+
+            if (R(4.) * M::margin * ((R)octaves * reach + R(8192.)) > R(1. / 255.)) {
+                imprecise = true;
+            }
+        }
+
         // The noise of a row at the pixel centres in its space, premultiplied
         // and stored at once.
         size_t n = (size_t)(box.x1 - box.x0);
@@ -31377,8 +31964,8 @@ namespace {
             R elevationSin;
             R elevationCos;
 
-            sinCosDegrees(numberOf(doc, light, AtomAzimuth, R(0.)), azimuthSin, azimuthCos);
-            sinCosDegrees(numberOf(doc, light, AtomElevation, R(0.)), elevationSin, elevationCos);
+            sinCosDegrees(Render<ParseMode>::numberOf(doc, light, AtomAzimuth, 0.), azimuthSin, azimuthCos);
+            sinCosDegrees(Render<ParseMode>::numberOf(doc, light, AtomElevation, 0.), elevationSin, elevationCos);
             direction = Vector3{azimuthCos * elevationCos, azimuthSin * elevationCos, elevationSin};
         } else {
             lightPosition = position(AtomX, AtomY, AtomZ);
@@ -31391,7 +31978,7 @@ namespace {
 
                 // A cone given, of any angle, leaves no light past it.
                 if (attribute(light, AtomLimitingConeAngle)) {
-                    R angle = fabs(numberOf(doc, light, AtomLimitingConeAngle, R(90.)));
+                    double angle = fabs(Render<ParseMode>::numberOf(doc, light, AtomLimitingConeAngle, 90.));
                     R sinOuter;
 
                     limited = true;
@@ -31589,10 +32176,17 @@ namespace {
                 Vector3 toLight = direction;
                 Color color = lightColor;
 
+                // How far the light's direction is off, from its position's
+                // magnitude over its distance.
+                R swing = R(0.);
+
                 if (light->name != AtomFeDistantLight) {
                     Point surface = apply(inverse, Point{(R)x + R(0.5), (R)y + R(0.5)});
+                    Vector3 apart{(R)(lightPosition.x - surface.x), (R)(lightPosition.y - surface.y), lightPosition.z - surfaceScale * (R)a11 * unit};
+                    R distance = sqrt(apart.x * apart.x + apart.y * apart.y + apart.z * apart.z);
 
-                    toLight = normalize3(Vector3{(R)(lightPosition.x - surface.x), (R)(lightPosition.y - surface.y), lightPosition.z - surfaceScale * (R)a11 * unit});
+                    swing = (fabs(lightPosition.x) + fabs(lightPosition.y) + fabs(lightPosition.z) + fabs(surface.x) + fabs(surface.y)) / maxf(distance, M::smallest);
+                    toLight = normalize3(apart);
                 }
 
                 if (light->name == AtomFeSpotLight) {
@@ -31601,7 +32195,9 @@ namespace {
 
                     // The focus is any exponent; past a float the light is
                     // as bright as it can be.
-                    if (!limited || cosAngle >= cosOuter) {
+                    // Its cone's edge cuts the light off: a pixel within the
+                    // rounding of the angle of it could fall either side.
+                    if (!limited || !Render::above(cosOuter, cosAngle, slack * (R(4.) + swing))) {
                         s = cosAngle > R(0.) ? minf(pow(cosAngle, spotExponent), R(3e38)) : R(0.);
                     }
 
@@ -31700,8 +32296,8 @@ namespace {
             // widened by its own reach, and is computed there alone: the rest
             // of its box cannot reach the visible result. A feTile reads its
             // whole input, which keeps its box.
-            R scaleX = sqrt(filter.ctm.a * filter.ctm.a + filter.ctm.b * filter.ctm.b);
-            R scaleY = sqrt(filter.ctm.c * filter.ctm.c + filter.ctm.d * filter.ctm.d);
+            R scaleX = hypot(filter.ctm.a, filter.ctm.b);
+            R scaleY = hypot(filter.ctm.c, filter.ctm.d);
             Vector<IntBox> need;
 
             need.zero(lowered.count);
@@ -31747,8 +32343,8 @@ namespace {
         run.filter = &filter;
         run.pool = &pool;
         run.canvas = IntBox{0, 0, (int)r.width, (int)r.height};
-        run.scaleX = sqrt(filter.ctm.a * filter.ctm.a + filter.ctm.b * filter.ctm.b);
-        run.scaleY = sqrt(filter.ctm.c * filter.ctm.c + filter.ctm.d * filter.ctm.d);
+        run.scaleX = hypot(filter.ctm.a, filter.ctm.b);
+        run.scaleY = hypot(filter.ctm.c, filter.ctm.d);
         run.sourceLinear = Plane{nullptr, IntBox{0, 0, 0, 0}};
         run.background = run.sourceLinear;
         run.backgroundLinear = run.sourceLinear;
@@ -32185,6 +32781,10 @@ namespace {
             return x < 0 || y < 0 || x >= lw || y >= lh ? zeroStored : content.data + ((size_t)y * lw + x) * 4;
         };
 
+        // A centre within the rounding of a cut, of its terms and of the
+        // planes it was made from, could fall to either piece (D61).
+        bool unsure = false;
+
         for (int y = drawn.y0; y < drawn.y1; y++) {
             u16* out = sample.mutData();
 
@@ -32202,6 +32802,7 @@ namespace {
                     const R* cut = op.cuts + c * 4;
                     R side = cut[0] * ((R)x + R(0.5)) + cut[1] * ((R)y + R(0.5)) + cut[2];
 
+                    unsure |= fabs(side) <= R(4.) * slack * (fabs(cut[0] * ((R)x + R(0.5))) + fabs(cut[1] * ((R)y + R(0.5))) + fabs(cut[2]));
                     front &= cut[3] != R(0.) ? side > R(0.) : side >= R(0.);
                 }
 
@@ -32217,6 +32818,10 @@ namespace {
             }
 
             overLayer(r, drawn.x0, y, sample.data(), count);
+        }
+
+        if (unsure) {
+            imprecise = true;
         }
 
         return bounds;
@@ -32540,6 +33145,17 @@ namespace {
         }
 
         return within(fabs(value - round(value)), tolerance, slack * fabs(value));
+    }
+
+    // The whole number nearest a value; one within its rounding of a half
+    // could round either way, and the count it makes needs more (D61).
+    template <class M>
+    auto Render<M>::nearest(R value) -> R {
+        if (fabs(value - floor(value) - R(0.5)) <= slack * fabs(value)) {
+            imprecise = true;
+        }
+
+        return round(value);
     }
 
     template <class M>

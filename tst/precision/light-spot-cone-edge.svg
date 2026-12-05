@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
+<filter id="f" x="0" y="0" width="200" height="200" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+<feDiffuseLighting surfaceScale="0" diffuseConstant="1" lighting-color="white"><feSpotLight x="100.5" y="100.5" z="25" pointsAtX="100.5" pointsAtY="100.5" pointsAtZ="0" limitingConeAngle="45"/></feDiffuseLighting></filter>
+<rect width="200" height="200" filter="url(#f)"/>
+</svg>

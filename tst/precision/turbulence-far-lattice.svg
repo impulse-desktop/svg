@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="200" height="16">
+<g transform="scale(0.001)">
+<filter id="f" x="0" y="0" width="200000" height="16000" filterUnits="userSpaceOnUse"><feTurbulence type="fractalNoise" baseFrequency="1.0137" numOctaves="4"/></filter>
+<rect width="200000" height="16000" filter="url(#f)"/>
+</g>
+</svg>

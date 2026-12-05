@@ -1022,10 +1022,17 @@ the rounding of zero, or whose inverse is past the range, is noted.
 
 CSS math, colours and transform functions compute in double in every mode,
 and path data keeps its points in double until they are stored: each
-rounds to the mode once. An angle in degrees a millionth of a quarter turn
-from one is a quarter turn, its sine and cosine exactly 0 and ±1, as
-browsers have them: of a transform, an arc's axis, a marker, a distant
-light, a spot light's cone, a hue rotation and a CSS gradient. A parsed
+rounds to the mode once. So do the cubics of a path's arcs, the corners of
+a mesh, which add relative edges along its rows, a gradient's frame (a
+linear one's vector over its length squared, a radial one's centre from
+its focus and the leading term of its quadratic) and the edges a border
+image's slices cut through its texels. An angle is read in double and its
+whole turns taken off before it rounds, as a dash offset is its whole
+patterns, of the pattern's length as authored: rounded first, a large one
+would turn or move by its rounding. An angle in degrees a millionth of a
+quarter turn from one is a quarter turn, its sine and cosine exactly 0 and
+±1, as browsers have them: of a transform, an arc's axis, a marker, a
+distant light, a spot light's cone, a hue rotation and a CSS gradient. A parsed
 number, point or matrix entry that is finite and not zero but that the
 mode holds no normal number for is noted.
 
@@ -1060,6 +1067,36 @@ the edge after it down the raster (`raster-level-rise`,
 `openclipart/314715` in double). Decided so, the sweep's roundings move an
 edge in the order by a rounding of its own width, and float needs no more
 than its edges.
+
+Computations that would lose their digits at any precision are taken
+another way in every mode. A miter's cosine of half the turn is half the
+normals' sum, and an inner corner's cut back over the square of the
+directions' sum, where 1 + dot has no digits left near a turn back. An
+arc's centre comes from how far apart its ends are for its radii, past 1
+the chord's middle exactly, within it from 1 - s and 1 + s. A radial
+gradient's roots are taken from the one whose terms add. A marker's
+bisector turns the way the directions' cross product does; one within a
+millionth of a radian of a turn back is one, a quarter turn short of the
+way in. A plane within a millionth of its column of edge on shows its
+front to backface-visibility. An image's inverse and a vector effect's
+area take invert's determinant. An edge past the floats' range is cut
+along its line where it leaves it, not clamped at its ends. A whole
+number by rounding that a half could have gone either way, a stroke's
+device width of one to a millionth for crispEdges, and a morphology
+radius of a half within the coverage tolerance are taken alike in every
+mode.
+
+Where a value's rounding can still carry a decision, the mode notes it: a
+vector's length whose square leaves the normal numbers; a corner's or an
+end's direction along a cubic's control arm, by the arm's length; a
+dash's ends by their points' rounding and that of the segments it spans,
+adding as squares; an automatic marker angle, through its turn's reach; a
+gradient's t within its error of a jump of the colour, or along a stop
+steep enough for it to move by half a level; a radial gradient's edge; an
+aliased fill's ends and crossings at pixel centres; a mesh's points and
+the centres along its outside; a spot light's cone; a blur's box size; a
+turbulence's lattice past a level over its octaves; and a 3D cut through
+pixel centres.
 
 The heuristic thresholds of D1 and their like (a blur's deviation of 2,
 a gradient's 256 stops per pixel, an image's mip levels, an arc's count of

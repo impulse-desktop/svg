@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
+<defs><marker id="m" markerUnits="userSpaceOnUse" markerWidth="200" markerHeight="200" refX="0" refY="100" orient="auto" viewBox="0 0 200 200"><rect x="0" y="98" width="90" height="4" fill="red"/></marker></defs>
+<g transform="translate(-1000,-950)">
+<path d="M 1000 1000 L 1100 1000 L 1100.001 1000.003" stroke="none" fill="none" marker-end="url(#m)"/>
+</g>
+</svg>

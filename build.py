@@ -86,7 +86,7 @@ install(svg)
 # A check imports canon, which imports the reference modules, so every
 # script under tst is an input of every check.
 checks = []
-for check in ["viewport_units", "canvas_scale", "cascade_priority", "curve_area", "straight_curves", "circle_coverage", "scale_check", "svgz_check", "render_boundaries"]:
+for check in ["viewport_units", "canvas_scale", "cascade_priority", "curve_area", "straight_curves", "circle_coverage", "scale_check", "svgz_check", "render_boundaries", "precision_probes"]:
     checks.append(command(
         name="check_" + check,
         inputs=build.glob("$(S)/tst/*.py"),
@@ -302,7 +302,7 @@ for path in sorted(build.glob("$(S)/tst/expect/*.svg")):
 
 # The C compatibility check and CLI regression checks run with units,
 # including the coverage run, rather than only with the whole corpus.
-group("unit", *units, *oracles, *(check for check in checks if check.name in {"check_c_api", "check_svgz_check", "check_render_boundaries"}))
+group("unit", *units, *oracles, *(check for check in checks if check.name in {"check_c_api", "check_svgz_check", "check_render_boundaries", "check_precision_probes"}))
 
 # Every case, check and unit and the smoke drawing, or one partition of them
 # with -Dgroup and -Dgroup_count: the sanitizer runs of CI split them this way.

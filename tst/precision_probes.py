@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""Drawings at the edge of a precision, each at every precision (D61).
+
+usage: precision_probes.py SVG
+
+Each tst/precision/X.svg is drawn at its own size at float, double and
+best. Double draws what best does. Float draws it too, within 2 of 255
+premultiplied, or fails for want of precision; never anything else. Where
+tst/precision/X.expect.svg is there, best draws X as it draws that, a
+plain drawing of the same thing. A dash along a long random walk is made
+here rather than kept: its rounding gathers over sixty thousand segments.
+"""
+import math
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+import canon
+
+HERE = Path(__file__).resolve().parent / 'precision'
+
+
+def walk():
+    # A walk of short steps near (1850, 1850), then a long run, dashed.
+    state = 12345
+    x, y = 1850.0, 1850.0
+    points = ['M 1600 1840']
+
+    for _ in range(60000):
+        state = (state * 1103515245 + 12345) % 2147483648
+        angle = state / 2147483648 * 6.283185307179586
+        x += 0.4 * math.cos(angle)
+        y += 0.4 * math.sin(angle)
+        points.append(f'L {x:.6f} {y:.6f}')
+
+    points.append('L 1910 2000 L 2090 2000')
+    return ('<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><g transform="translate(-1900,-1900)">'
+            f'<path d="{" ".join(points)}" fill="none" stroke="black" stroke-width="20" stroke-linejoin="round" stroke-dasharray="3.3 2.9"/></g></svg>')
+
+
+def size(path):
+    head = path.read_text()[:600]
+    found = [re.search(rf'<svg[^>]*?\s{name}="([\d.]+)', head) for name in ('width', 'height')]
+    return [str(int(float(f.group(1)))) if f else '256' for f in found]
+
+
+def differ(a, b):
+    _, _, x = canon.decode(a)
+    _, _, y = canon.decode(b)
+
+    for k in range(0, len(x), 4):
+        if abs(x[k + 3] - y[k + 3]) > 2 or any(abs(x[k + c] * x[k + 3] - y[k + c] * y[k + 3]) > 2 * 255 for c in range(3)):
+            return True
+
+    return False
+
+
+def main():
+    binary = str(Path(sys.argv[1]).resolve())
+    failures = []
+    count = 0
+
+    with tempfile.TemporaryDirectory(prefix='svg-precision-') as temporary:
+        root = Path(temporary)
+        probes = sorted(p for p in HERE.glob('*.svg') if not p.name.endswith('.expect.svg'))
+        generated = root / 'dash-random-walk.svg'
+        generated.write_text(walk())
+
+        for probe in probes + [generated]:
+            w, h = size(probe)
+
+            def draw(precision, path, out):
+                return subprocess.run([binary, f'--precision={precision}', 'render', str(path), str(out), w, h], capture_output=True, text=True, timeout=120)
+
+            best = root / 'best.png'
+            double = root / 'double.png'
+            single = root / 'float.png'
+
+            if draw('best', probe, best).returncode or draw('double', probe, double).returncode:
+                failures.append(probe.stem + ' (no drawing)')
+                continue
+
+            if differ(double, best):
+                failures.append(probe.stem + ' (double)')
+
+            done = draw('float', probe, single)
+
+            if done.returncode == 3 and 'needs more precision' in done.stderr:
+                pass
+            elif done.returncode or differ(single, best):
+                failures.append(probe.stem + ' (float)')
+
+            expect = probe.with_name(probe.stem + '.expect.svg')
+
+            if expect.exists():
+                plain = root / 'expect.png'
+
+                if draw('best', expect, plain).returncode or differ(plain, best):
+                    failures.append(probe.stem + ' (expected)')
+
+            count += 1
+
+    if failures:
+        sys.exit('precision_probes failed: ' + ', '.join(failures))
+
+    print(f'checked {count} drawings at every precision')
+
+
+if __name__ == '__main__':
+    main()

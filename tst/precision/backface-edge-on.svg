@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
+<g style="perspective: 300px; perspective-origin: 150px 100px">
+<g style="transform-style: preserve-3d; transform: rotateY(13deg)">
+<rect x="100" y="50" width="80" height="100" fill="blue" style="transform: rotateY(77deg); backface-visibility: hidden"/>
+</g></g>
+</svg>
