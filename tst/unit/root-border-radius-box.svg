@@ -2,6 +2,7 @@
 <!-- The root CSS box is the raster viewport, independent of viewBox.
 Its border-radius clips content even with visible overflow, and
 intersects an explicit root clip-path. The background is propagated to
-the canvas, so it is not rounded or clipped with the element. -->
+the canvas, painted into the root element group: the clip-path clips it,
+the radius does not round it (D52). -->
 <rect width="32" height="20" fill="lime"/>
 </svg>

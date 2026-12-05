@@ -30,7 +30,7 @@
 - [x] compositing-1.md#groupinvariance: with default attributes, adding or removing a group changes nothing: A+B+C = A+(B+C) = (A+B)+C; isolation, non-normal blending, or a non-source-over operator can break this invariance [blend-groups#invariance]
 - [x] compositing-1.md#isolatedgroups: an isolated group's initial backdrop is black and fully transparent, distinct from the group backdrop it is composited into afterward [blend-groups#isolate blend-groups#mask]
 - [x] compositing-1.md#pagebackdrop: the root element's isolated group (the root element group) takes the root element's own filter, clip-path, mask and opacity as one, after its content, before compositing into the root group [blend-root#root-group]
-- [-] compositing-1.md#pagebackdrop: the canvas background is painted into the root element group: the root's content blends with it as its backdrop, while the root's own opacity, filter, clip-path and mask leave it whole, as Chromium, Firefox and resvg draw them. (D52) [render-root-background-backdrop#child render-root-background-opacity#canvas]
+- [x] compositing-1.md#pagebackdrop: the canvas background is painted into the root element group, and the root's filter, clip-path, mask and opacity then apply to it with the root's content, which blends with it as its backdrop; the root's blend mode composites the group into the root group. (D52) [render-root-background-backdrop#child render-root-background-opacity#canvas render-root-background-blend#canvas root-border-radius-box#canvas-and-intersection]
 
 ## Simple alpha compositing formula: blend-mode-formulas, blend-porter-duff
 

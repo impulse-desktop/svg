@@ -5,7 +5,8 @@ belongs to the gently curved side: the normal equation changes sign for
 all four corners, its tangent never vanishes, and its restricted control
 polygon stays within the half width. This proves complete coverage
 without deriving an expectation from a renderer or its offset outline.
-The established stroke-wider-than-shape unit retains D49's tight circles.
+Curves tighter than the half width all round sweep their whole inside
+with their normals (D49).
 """
 import math
 
@@ -177,17 +178,18 @@ for j, (name, child) in enumerate([
     u.cell(name, (x, 72, 32, 24), test,
            f'<rect x="{x}" y="72" width="32" height="24" fill="lime"/>')
 
-# Fully inverted offsets keep D49. For both shapes h=3 exceeds every
-# radius of curvature, at most rx**2/ry=1.21. Their inner offset winds
-# round the origin at distance at least h-max(rx,ry)=1.9; the complete
-# probe is strictly in its hole, even with the old D1 approximation.
-assert 3 > 1.1**2 and math.hypot(.25, .05) < 3 - 1.1 - .025
+# Curves tighter than the half width all round. For both shapes h=3
+# exceeds every radius of curvature, at most rx**2/ry=1.21, and every
+# point of the probe is within 1.1+0.26 of the curve, less than h: the
+# normals sweep all of it (D49), even with the old D1 approximation.
+assert 3 > 1.1**2 and math.hypot(.25, .05) + 1.1 < 3 - .025
 for j, (name, shape) in enumerate([
-        ('D49-circle-hole', '<circle r="1"'),
-        ('D49-ellipse-hole', '<ellipse rx="1.1" ry="1"')]):
+        ('tight-circle', '<circle r="1"'),
+        ('tight-ellipse', '<ellipse rx="1.1" ry="1"')]):
     x = 64 + j * 32
     child = shape + ' fill="none" stroke="lime" stroke-width="6"/>'
     test = (f'<svg x="{x}" y="72" width="32" height="24" '
             'viewBox=".15 -.05 .1 .1" preserveAspectRatio="none">' + child + '</svg>')
-    u.cell(name, (x, 72, 32, 24), test, '')
+    u.cell(name, (x, 72, 32, 24), test,
+           f'<rect x="{x}" y="72" width="32" height="24" fill="lime"/>')
 u.write()

@@ -15,6 +15,6 @@ each cell's id is what the statement ledgers link to. -->
 <g id="non-scaling" data-box="96 48 32 24"><rect x="96" y="48" width="32" height="24" fill="lime" fill-opacity="1"/></g>
 <g id="mixed-ellipse" data-box="0 72 32 24"><rect x="0" y="72" width="32" height="24" fill="lime"/></g>
 <g id="mixed-cubic-reversed" data-box="32 72 32 24"><rect x="32" y="72" width="32" height="24" fill="lime"/></g>
-<g id="D49-circle-hole" data-box="64 72 32 24"></g>
-<g id="D49-ellipse-hole" data-box="96 72 32 24"></g>
+<g id="tight-circle" data-box="64 72 32 24"><rect x="64" y="72" width="32" height="24" fill="lime"/></g>
+<g id="tight-ellipse" data-box="96 72 32 24"><rect x="96" y="72" width="32" height="24" fill="lime"/></g>
 </svg>

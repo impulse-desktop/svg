@@ -1,5 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="16" height="8" style="background-color: white; mix-blend-mode: difference">
-<!-- The outermost svg's content blends with its background, the
-canvas's: red in difference with white is cyan. -->
+<!-- The outermost svg's blend mode composites the root element group,
+the canvas painted in it, into the root group, which is clear: in
+difference with nothing the white stays white and the red red (D52). -->
 <rect x="8" width="8" height="8" fill="red"/>
 </svg>

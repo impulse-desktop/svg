@@ -13,7 +13,7 @@ lime square; none of its earlier red paint remains. -->
 <g transform="translate(66 18)"><use href="#use-stroke" stroke="lime"/><use href="#use-stroke" x="8" stroke="blue"/></g>
 <g transform="translate(98 18)"><path d="M0 2H4" fill="lime" stroke="lime" stroke-width="4" marker-end="url(#marker-fill)"/><path d="M12 2H16" fill="blue" stroke="blue" stroke-width="4" marker-end="url(#marker-fill)"/></g>
 <g transform="translate(2 34)"><path d="M0 2H4" fill="lime" stroke="lime" stroke-width="4" marker-end="url(#marker-stroke)"/><path d="M12 2H16" fill="blue" stroke="blue" stroke-width="4" marker-end="url(#marker-stroke)"/></g>
-<g transform="translate(34 34)"><rect width="4" height="4" fill="url(#empty) lime"/></g>
+<g transform="translate(34 34)"><rect width="4" height="4" fill="lime"/><rect width="4" height="4" fill="url(#empty) red"/></g>
 <g transform="translate(66 34)"><rect width="4" height="4" fill="url(#cycle)"/></g>
 <g transform="translate(98 34)"><svg width="1" height="1" viewBox="0 0 20 20"><rect width="20" height="20" fill="url(#leaf)"/></svg></g>
 <g transform="translate(2 50)"><rect width="8" height="8" fill="url(#last)"/></g>

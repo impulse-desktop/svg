@@ -16,5 +16,5 @@ def both(reference):
     return f'<g stroke-width="4">{reference}<g transform="translate(-16 0)">{reference}</g></g>'
 
 
-NAMES = ["normal", "stroke-first", "markers-first", "markers-stroke", "invalid-inherits", "invalid-value"]
+NAMES = ["normal", "stroke-first", "markers-first", "markers-stroke", "invalid-initial", "invalid-value"]
 expect("paint-order-values", [(name, (32 * (k % 2), 14 * (k // 2), 32, 14 if k < 4 else 12), both(references[k])) for k, name in enumerate(NAMES)])

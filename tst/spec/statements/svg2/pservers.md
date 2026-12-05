@@ -21,7 +21,7 @@
 - [x] svg2/pservers.md#PaintServerTemplates: if the current element has no child elements other than descriptive elements, a shadow tree is generated for it, cloning the template's child content [gradient-templates#own-stops gradient-templates#chain-stops pattern-templates#copies-x]
 - [x] svg2/pservers.md#PaintServerTemplates: if the template itself has no such child content, the shadow tree instead clones the elements used, or that would be used, to build the template's own shadow tree [gradient-templates#chain-stops]
 - [x] svg2/pservers.md#PaintServerTemplates: the template's content is used as if it were the paint server's own children [gradient-templates#cloned-stops pattern-template-style#stock]
-- [-] svg2/pservers.md#PaintServerTemplates: the generated shadow tree behaves like a use-element shadow tree with the paint server as its host, so its content inherits from the paint server; it inherits from the template instead, as Inkscape, Chromium, Firefox, librsvg and resvg draw it (D44) [gradient-templates#cloned-stops pattern-template-style#pattern-style pattern-template-style#template-context]
+- [x] svg2/pservers.md#PaintServerTemplates: the generated shadow tree behaves like a use-element shadow tree with the paint server as its host, so its content inherits from the paint server (D9) [gradient-templates#cloned-stops pattern-template-style#stock pattern-template-style#pattern-style pattern-template-style#template-context]
 
 ## Linear gradient vector and coordinate system: gradient-linear-geometry, pserver-properties
 
@@ -66,9 +66,9 @@
 
 ## Radial gradient focal circle outside, or coincident with, the end circle: gradient-radial-focal
 
-- [x] svg2/pservers.md#RadialGradientNotes: if the start (focal) circle lies outside the end circle, the gradient is drawn as a cone touched by both circles, and areas outside the cone stay untouched (transparent black) [gradient-radial-focal#cone]
+- [x] svg2/pservers.md#RadialGradientNotes: if the start (focal) circle lies outside the end circle, the gradient is drawn as a cone touched by both circles, and areas outside the cone stay untouched (transparent black) [gradient-radial-focal#cone gradient-radial-focal#focal-rounded]
 - [x] svg2/pservers.md#RadialGradientNotes: if the start circle fully overlaps the end circle, no gradient is drawn and the area stays untouched (transparent black) [gradient-radial-focal#start-over-end gradient-start-covers-end#coincident-pad gradient-start-covers-end#coincident-repeat gradient-start-covers-end#coincident-reflect gradient-start-covers-end#contains-end gradient-start-covers-end#internal-tangent gradient-start-covers-end#shifted-equal-radii gradient-start-covers-end#smaller-start gradient-start-covers-end#template-percent]
-- [x] svg2/pservers.md#RadialGradientNotes: when the focal point lies exactly on the end circle's circumference, the area beyond that point on the gradient vector's extension is filled with the weighted average of the gradient's colors, not transparent black [gradient-radial-focal#focal-on-circle-repeat gradient-radial-focal#weighted-average gradient-radial-focal#focal-on-circle-pad gradient-radial-focal#tangent-centres gradient-radial-focal#focal-rounded]
+- [x] svg2/pservers.md#RadialGradientNotes: when the focal point lies exactly on the end circle's circumference, the area beyond that point on the gradient vector's extension is filled with the weighted average of the gradient's colors, not transparent black [gradient-radial-focal#focal-on-circle-repeat gradient-radial-focal#weighted-average gradient-radial-focal#focal-on-circle-pad gradient-radial-focal#tangent-centres]
 
 ## Gradient stop offsets: range, order, duplicates: gradient-stops
 
@@ -98,6 +98,7 @@
 - [x] svg2/pservers.md#PatternElementPatternTransformAttribute: patternTransform is post-multiplied after any bounding-box-to-user-space transform; initial value is the identity transform [pattern-tiles#transform pattern-tiles#css-transform]
 - [x] svg2/pservers.md#PatternNotes: if a viewBox is given, the pattern's content coordinate system is fit into the x/y/width/height/patternUnits region using the standard viewBox and preserveAspectRatio rules; otherwise the content coordinate system simply originates at (x, y) [pattern-tiles#view-box pattern-program-reuse#reflected pattern-program-reuse#tile-scale pattern-program-reuse#template-viewbox]
 - [x] svg2/pservers.md#PatternNotes: the UA style sheet sets overflow:hidden on pattern elements, clipping any content outside the pattern tile rectangle unless overflow is overridden (D7) [pattern-tiles#overflow-hidden pattern-program-reuse#minimum-tile]
+- [x] svg2/pservers.md#PatternNotes: with overflow visible on a pattern, which the text leaves undefined and encourages to render, the content past a tile is drawn, the tiles left to right in rows and the rows top to bottom (D7) [pattern-tiles#overflow-visible]
 
 ## Pattern href validity and dimension errors: pattern-tiles, pattern-templates
 
@@ -108,7 +109,6 @@
 
 ## Notes
 
-- svg2/pservers.md#PatternNotes: overflow:visible on a pattern is explicitly left undefined by the spec text itself ("currently undefined"), though implementers are "encouraged" to render it left-to-right, top-to-bottom; the renderer must pick one behavior.
 - svg2/pservers.md#RadialGradientNotes: the weighted-average fill beyond a focal point sitting exactly on the end circle is an expensive-to-notice edge case (a single-pixel boundary condition) kept only for SVG 1.1 compatibility; cheap rounding at that exact boundary is unlikely to be checked pixel-for-pixel.
 
 ## Zero and small radial circles: gradient-radial-zero

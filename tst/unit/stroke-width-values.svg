@@ -2,11 +2,11 @@
 <!-- Each stroke runs on into a bar of the width it should have, without a
 step; no red. A percentage is of the viewport's normalized diagonal, here 64;
 a number is in user units; zero paints no stroke; a negative width is
-invalid, so the parent's applies. -->
+invalid, so it is the initial 1, not the parent's (D16). -->
 <rect width="64" height="64" fill="white"/>
 <g fill="black">
 <rect x="32" y="2.8" width="30" height="6.4"/>
-<rect x="32" y="14" width="30" height="4"/>
+<rect x="32" y="15.5" width="30" height="1"/>
 <rect x="32" y="24" width="30" height="4"/>
 <rect x="32" y="33.1655" width="30" height="5.669"/>
 <rect x="32" y="44" width="30" height="4"/>

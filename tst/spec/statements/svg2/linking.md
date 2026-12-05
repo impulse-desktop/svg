@@ -12,7 +12,7 @@
 - [x] svg2/linking.md#processingURL-validity: an href on radialGradient must target a linearGradient or another radialGradient element, else the reference is invalid. [gradient-hrefs#radial-to-linear gradient-hrefs#radial-other]
 - [x] svg2/linking.md#processingURL-validity: an href on use must target an SVG-namespaced element, else the reference is invalid. [use-geometry#foreign]
 - [x] svg2/linking.md#processingURL-validity: marker, marker-start, marker-mid and marker-end must reference a marker element, else the reference is invalid. [marker-vertices#not-marker]
-- [-] svg2/linking.md#processingURL-validity: for a property that may target either an element or an image file (e.g. mask), a target of the wrong element type is instead treated as a reference to the whole file as an image, with any fragment used as for other images. (D20) [mask-values#missing]
+- [x] svg2/linking.md#processingURL-validity: for a property that may target either an element or an image file (e.g. mask), a target of the wrong element type is instead treated as a reference to the whole file as an image, with any fragment used as for other images: of the same document one that cannot be displayed, of another one not fetched, transparent black either way (D20) [mask-values#missing]
 - [x] svg2/linking.md#processingURL-validity: in all other cases, a reference whose target element or document type is not allowed for that reference is an invalid reference. [paint-fallback#not-server pattern-templates#to-gradient gradient-hrefs#linear-other]
 
 ## Structural href attribute: href-forms

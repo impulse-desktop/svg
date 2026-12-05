@@ -25,15 +25,15 @@
 
 - [x] css-masking-1.md#the-clip-path: a <clip-source> url that is invalid (target missing, or not a clipPath element) applies no clipping at all [clip-path-element#missing]
 - [x] css-masking-1.md#the-mask-image: a mask-image url reference that is empty, fails, or can't be displayed still counts as a transparent black image layer [mask-properties#unloadable]
-- [-] css-masking-1.md#the-mask-image: a reference that is not to a mask element counts as a transparent black layer too; the renderer takes it as none, drawing the element unmasked as Chromium, Firefox and librsvg do and real files count on (D20) [mask-values#not-a-mask mask-properties#not-a-mask]
-- [-] css-masking-1.md#the-mask-image: a reference to a non-existent object counts as a transparent black layer too; the renderer takes it as none, drawing the element unmasked as Chromium and resvg do (D20) [mask-values#missing]
+- [x] css-masking-1.md#the-mask-image: a reference that is not to a mask element counts as a transparent black layer too, hiding the element [mask-values#not-a-mask mask-properties#not-a-mask]
+- [x] css-masking-1.md#the-mask-image: a reference to a non-existent object counts as a transparent black layer too, hiding the element [mask-values#missing]
 
 ## clipPath element: clip-path-element, clip-path (exists)
 
 - [x] css-masking-1.md#ClipPathElement: clipPathUnits = userSpaceOnUse | objectBoundingBox, default userSpaceOnUse [clip-path-element#object-bounding-box clip-path-element#union]
 - [x] css-masking-1.md#ClipPathElement: userSpaceOnUse means the user coordinate system of the element referencing the clipPath, at reference time [mask-properties#user-space-clip]
 - [x] css-masking-1.md#ClipPathElement: objectBoundingBox origins at the referencing element's bounding box top-left, sized to its width/height, with user units equal to CSS px [clip-path-element#object-bounding-box]
-- [x] css-masking-1.md#ClipPathElement: on the outermost svg the bounding box is its content's mapped into its viewport by its viewBox, where the clip applies (D46) [root-effects-clip-units#root]
+- [x] css-masking-1.md#ClipPathElement: on the outermost svg the bounding box is its content's mapped into its box by its viewBox, where the clip applies (D46) [root-effects-clip-units#root]
 - [x] css-masking-1.md#ClipPathElement: CSS properties inherit into clipPath from its own ancestors, never from the element that references it [clip-path-element#inherit]
 - [x] css-masking-1.md#ClipPathElement: clipPath is never rendered directly regardless of display, and stays referenceable even when display:none on it or an ancestor [clip-path-element#display]
 - [x] css-masking-1.md#ClipPathElement: a use child of clipPath must directly reference a path, text, or basic-shape element; an indirect reference is an error that makes the whole clipPath ignored (D24) [clip-path-element#use-indirect clip-path-element#use-text clip-path-element#use]
@@ -104,7 +104,7 @@
 
 - [x] css-masking-1.md#MaskElement: maskUnits = userSpaceOnUse | objectBoundingBox for x/y/width/height, default objectBoundingBox [mask-properties#mask-units mask-values#region]
 - [x] css-masking-1.md#MaskElement: maskContentUnits = userSpaceOnUse | objectBoundingBox for the mask's content, default userSpaceOnUse [mask-values#content-units]
-- [x] css-masking-1.md#MaskElement: on the outermost svg the bounding box is its content's mapped into its viewport by its viewBox, where the mask applies (D46) [root-effects-mask-units#root]
+- [x] css-masking-1.md#MaskElement: on the outermost svg the bounding box is its content's mapped into its box by its viewBox, where the mask applies (D46) [root-effects-mask-units#root]
 - [x] css-masking-1.md#MaskElement: if x is unspecified but one of y/width/height is, x defaults to -10%; same rule in turn for y [mask-properties#mask-defaults]
 - [x] css-masking-1.md#MaskElement: if width is unspecified but one of x/y/height is, width defaults to 120%; same rule in turn for height [mask-properties#mask-defaults]
 - [x] css-masking-1.md#MaskElement: a negative or zero width or height on the mask element disables rendering of the element that references it [mask-values#zero-width mask-values#negative-width]

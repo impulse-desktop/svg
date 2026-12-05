@@ -64,8 +64,8 @@
 
 ## Link pseudo-classes: css-link-state
 
-- [x] selectors-4.md#any-link-pseudo: :any-link matches an element acting as a hyperlink's source anchor (equivalent to :is(:link, :visited)); :link matches it while unvisited and :visited once visited, and the two are mutually exclusive (D33) [css-link-state#never css-link-state#valid]
-- [x] selectors-4.md#link: a user agent may preserve privacy by always treating every hyperlink as unvisited, so that it always matches :link and never :visited; this is explicitly a conforming choice [css-link-state#never]
+- [x] selectors-4.md#any-link-pseudo: :any-link matches an element acting as a hyperlink's source anchor (equivalent to :is(:link, :visited)); :link matches it while unvisited and :visited once visited, and the two are mutually exclusive [css-link-state#links css-link-state#not-links]
+- [x] selectors-4.md#link: a user agent may preserve privacy by always treating every hyperlink as unvisited, so that it always matches :link and never :visited; this is explicitly a conforming choice [css-link-state#links]
 
 ## The language pseudo-class :lang(): css-lang
 

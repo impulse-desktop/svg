@@ -5,7 +5,8 @@ unit = Unit("css-url-syntax", 72, 0, """Each lime drawing fills its black
 outline, and nothing red shows. A url() takes its string quoted or not,
 with white space around it and escapes undone; src() takes a quoted string
 the same; an unquoted url with white space, a quote or a parenthesis in it
-is no url, so the presentation attribute is ignored and the fill inherits;
+is no url, so the presentation attribute is its initial value (D16), a
+stroke of none;
 an empty url is an invalid resource, so the fallback paints; of two
 elements of one id the first in tree order is the one; a fragment is the
 document's own whatever the base; clip-path, mask, mask-image, filter and
@@ -35,7 +36,9 @@ def item(x, y, value):
         return f'<rect x="{x}" y="{y}" width="10" height="6" {test}/>', whole.replace("/>", ' fill="lime"/>'), whole
 
     if kind == "ignored":
-        return f'<g fill="lime"><rect x="{x}" y="{y}" width="10" height="6" fill="red"/><rect x="{x}" y="{y}" width="10" height="6" {test}/></g>', whole.replace("/>", ' fill="lime"/>'), whole
+        stroke = test.replace("fill=", "stroke=", 1)
+
+        return f'<rect x="{x}" y="{y}" width="10" height="6" fill="lime"/><g stroke="red"><path d="M{x} {y + 3}h10" stroke-width="6" {stroke}/></g>', whole.replace("/>", ' fill="lime"/>'), whole
 
     if kind == "clipped":
         part = f'<rect x="{x + 4}" y="{y}" width="6" height="6"/>'

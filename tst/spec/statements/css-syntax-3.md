@@ -8,7 +8,7 @@
 - [x] css-syntax-3.md#consume-an-escaped-code-point: a backslash immediately followed by EOF is a parse error and is replaced by U+FFFD [css-escapes#eof css-calc-edges#url-close-3]
 - [x] css-syntax-3.md#consume-a-string-token: inside a quoted string, a backslash followed directly by a newline is a line continuation: both characters are consumed and nothing is appended [css-escapes#continuation css-calc-edges#url-newline]
 - [x] css-syntax-3.md#syntax-description: an identifier (a property name, at-rule name, class, id, or other keyword) may contain any code point, including ones CSS otherwise uses as syntax, by escaping it; an escaped delimiter is part of its token, so rgb\28 0 255 0\29 is an identifier and numbers, no colour (D32) [css-escapes#literal css-escapes#hex css-escapes#attributes]
-- [-] css-syntax-3.md#non-ascii-ident-code-point: of the code points past ASCII only those in the listed ranges are ident code points, so ×, a no-break space or U+2000 in a class name is a delim (D45) [css-sheet-recovery#non-ascii]
+- [x] css-syntax-3.md#non-ascii-ident-code-point: of the code points past ASCII only those in the listed ranges are ident code points, so ×, a no-break space or U+2000 in a class name is a delim [css-sheet-recovery#non-ascii]
 
 ## Stylesheet tokenizing and declaration recovery: css-sheet-recovery, css-sheet (exists)
 

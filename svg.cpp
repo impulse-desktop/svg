@@ -1551,7 +1551,7 @@ namespace {
         static bool radiusLength(Tokens value, Length& length);
         static bool cornerRadius(Tokens value, Length (&pair)[2]);
         static bool expandBorderRadius(const Document& doc, Tokens value, u32 (&out)[4]);
-        static void declare(Document& doc, const CssDeclaration& declaration, Vector<Declaration>& out, bool sheet);
+        static void declare(Document& doc, const CssDeclaration& declaration, Vector<Declaration>& out);
         static StringView mediaKeyword(Viewport view, StringView name);
         static bool mediaNumber(Viewport view, StringView name, R& out);
         static bool mediaCompare(R have, StringView op, R want);
@@ -1570,6 +1570,8 @@ namespace {
         static u32 resolvedValue(Document& doc, Vector<Applied>& applied, u32 index, u32 set);
         static bool validDashes(Tokens value);
         static bool validDeclaration(const Document& doc, u32 property, Tokens value);
+        static bool validDisplay(Tokens value);
+        static bool validOutline(Tokens value);
         static u32* cascadeNode(Document& doc, Node* node, const Node* boundary, u32 inherited);
         static void cascade(Document& doc);
         static double mathMin(double a, double b);
@@ -1738,7 +1740,7 @@ namespace {
         static u64 patternProgramHash(const PatternProgramKey& key, const Vector<Node*>& active);
         static const PatternProgram* findPatternProgram(const Lowering& l, const PatternProgramKey& key, u64 hash);
         static void rememberPatternProgram(Lowering& l, const PatternProgramKey& key, u64 hash, u32 first, u32 count);
-        static DevicePaint* patternPaint(Lowering& l, Node* pattern, R opacity, Box bbox, const Matrix& ctm, Viewport vp);
+        static DevicePaint* patternPaint(Lowering& l, Node* pattern, R opacity, Box bbox, const Matrix& ctm, Viewport vp, bool& disabled);
         static double gradientLength(Lowering& l, Node* gradient, u32 name, bool boxUnits, Axis axis, Viewport vp, double fallback);
         static bool singularTransform(const Document& doc, Node* server);
         static DevicePaint* gradientPaint(Lowering& l, Node* gradient, R opacity, Box bbox, const Matrix& ctm, Viewport vp, bool& invalid);
@@ -1818,6 +1820,9 @@ namespace {
         static bool explicitSide(const Document& doc, const Node* root, u32 name);
         static bool givenSide(const Document& doc, const Node* node, u32 name);
         static Matrix rootContent(Lowering& l, Node* node);
+        static Matrix rootStretch(const Lowering& l);
+        static Matrix rootUnstretch(const Lowering& l);
+        static Box rootBox(const Lowering& l);
         static void lowerSvg(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp);
         static void lowerUse(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp);
         static bool fragmentView(ObjPool& pool, StringView view, Box& viewBox, Matrix& transform);
@@ -2361,6 +2366,7 @@ namespace {
         Empty,
         Scope,
         Never,
+        Link,
         Lang,
         Not,
         Is,
@@ -2894,8 +2900,9 @@ namespace {
         // Whether a pattern or raster paint is filled outside patterns'
         // content, so drawn once: its tile or pixels go after the fill.
         bool once;
-        // A raster of a CSS image samples the four texels about a point, as
-        // browsers draw one, round the sides it repeats along: bit 1
+        // A raster of a CSS image samples the four texels about a point,
+        // bilinearly, the smooth scaling image-rendering auto asks for
+        // (css-images-3.md), round the sides it repeats along: bit 1
         // across, 2 down.
         bool tent;
         u8 wraps;
@@ -2956,7 +2963,6 @@ namespace {
     struct Render<M>::Filter {
         Document* doc;
         Matrix ctm;
-        Matrix deviceToLayer;
         Box bbox;
         bool boxPrimitives;
         IntBox region;
@@ -5359,7 +5365,7 @@ namespace {
         }
     }
 
-    // What an xi:include names, put in its place, as librsvg does: a
+    // What an xi:include names, put in its place, as XML Inclusions has it: a
     // document's root element as a child of the include's parent, or text,
     // with parse="text", into the parent's text if it keeps any. Without an
     // href nothing is included. The resources are data: URLs alone; another
@@ -5462,15 +5468,62 @@ namespace {
         return q == hex ? q + (q < end) : q + (q < end && isSpace(*q));
     }
 
-    // Whether c starts an ident code point (css-syntax-3 4.2): a letter, _,
-    // or a byte of a non-ASCII code point, every one of which is an ident
-    // code point here (D45).
-    static bool identStart(u8 c) {
-        return (u8)((c | 0x20) - 'a') < 26 || c == '_' || c >= 0x80;
+    // The code point at p in UTF-8 and its length; a byte that starts none,
+    // or a sequence cut short, is one code point of its own, U+FFFD.
+    static u32 codePointAt(const u8* p, const u8* end, u32& value) {
+        u8 c = *p;
+        u32 length = c < 0xc0 ? 1 : (c < 0xe0 ? 2 : (c < 0xf0 ? 3 : 4));
+
+        value = 0xfffd;
+
+        if (c < 0x80) {
+            value = c;
+
+            return 1;
+        }
+
+        if (c < 0xc0 || (size_t)(end - p) < length) {
+            return 1;
+        }
+
+        u32 code = c & (0x7f >> length);
+
+        for (u32 k = 1; k < length; k++) {
+            if ((p[k] & 0xc0) != 0x80) {
+                return 1;
+            }
+
+            code = code << 6 | (p[k] & 0x3f);
+        }
+
+        value = code;
+
+        return length;
     }
 
-    static bool identCode(u8 c) {
-        return identStart(c) || (u8)(c - '0') < 10 || c == '-';
+    // The length of the ident-start code point at p (css-syntax-3 4.2): a
+    // letter, _, or a non-ASCII ident code point, of the ranges the spec
+    // lists (D45); none, 0.
+    static u32 identStart(const u8* p, const u8* end) {
+        if (p >= end) {
+            return 0;
+        }
+
+        if (*p < 0x80) {
+            return (u8)((*p | 0x20) - 'a') < 26 || *p == '_' ? 1 : 0;
+        }
+
+        u32 v;
+        u32 length = codePointAt(p, end, v);
+        bool ident = v == 0xb7 || (v >= 0xc0 && v <= 0xd6) || (v >= 0xd8 && v <= 0xf6) || (v >= 0xf8 && v <= 0x37d) || (v >= 0x37f && v <= 0x1fff) || v == 0x200c || v == 0x200d || v == 0x203f || v == 0x2040 || (v >= 0x2070 && v <= 0x218f) || (v >= 0x2c00 && v <= 0x2fef) || (v >= 0x3001 && v <= 0xd7ff) || (v >= 0xf900 && v <= 0xfdcf) || (v >= 0xfdf0 && v <= 0xfffd) || v >= 0x10000;
+
+        return ident ? length : 0;
+    }
+
+    // The length of the ident code point at p: an ident-start one, a digit
+    // or -; none, 0.
+    static u32 identCode(const u8* p, const u8* end) {
+        return p < end && ((u8)(*p - '0') < 10 || *p == '-') ? 1 : identStart(p, end);
     }
 
     static bool isDigit(u8 c) {
@@ -5486,10 +5539,10 @@ namespace {
     // Whether p would start an ident sequence (4.3.9).
     static bool startsIdent(const u8* p, const u8* end) {
         if (p < end && *p == '-') {
-            return p + 1 < end && (identStart(p[1]) || p[1] == '-' || validEscape(p + 1, end));
+            return p + 1 < end && (identStart(p + 1, end) || p[1] == '-' || validEscape(p + 1, end));
         }
 
-        return (p < end && identStart(*p)) || validEscape(p, end);
+        return identStart(p, end) || validEscape(p, end);
     }
 
     // Whether p, before the end, would start a number (4.3.10).
@@ -5565,8 +5618,8 @@ namespace {
         bool escaped = false;
 
         while (x.p < x.end) {
-            if (identCode(*x.p)) {
-                x.p++;
+            if (u32 length = identCode(x.p, x.end)) {
+                x.p += length;
             } else if (validEscape(x.p, x.end)) {
                 escaped = true;
                 x.p = skipEscape(x.p, x.end);
@@ -5781,8 +5834,19 @@ namespace {
             return t;
         }
 
-        if (identStart(c) || ((c == '-' || c == '\\') && startsIdent(p, end))) {
+        if (identStart(p, end) || ((c == '-' || c == '\\') && startsIdent(p, end))) {
             consumeIdentLike(x, t);
+
+            return t;
+        }
+
+        // A code point past ASCII that is no ident code point is one delim,
+        // all its bytes.
+        if (c >= 0x80) {
+            u32 code;
+
+            x.p += codePointAt(p, end, code);
+            t.text = StringView(p, x.p);
 
             return t;
         }
@@ -5791,7 +5855,7 @@ namespace {
 
         switch (c) {
             case '#':
-                if (x.p < end && (identCode(*x.p) || validEscape(x.p, end))) {
+                if (identCode(x.p, end) || validEscape(x.p, end)) {
                     t.type = TokenType::Hash;
                     t.flags = startsIdent(x.p, end) ? TokenId : 0;
                     t.text = consumeName(x);
@@ -6283,9 +6347,9 @@ namespace {
     }
 
     // A pseudo-class of no arguments; only-of-type is two tests. False for
-    // one not known. A dynamic or link pseudo-class never matches: nothing
-    // points, focuses or navigates, and no link of an image is followed
-    // (D33).
+    // one not known. An a with an href is a link, every link unvisited; a
+    // dynamic pseudo-class never matches: nothing points, focuses or
+    // navigates (D33).
     static bool simplePseudo(StringView name, Vector<Condition>& conditions, Condition& condition, bool& structural) {
         static const struct {
             const char* name;
@@ -6300,8 +6364,8 @@ namespace {
             {"only-of-type", Test::NthOfType, true},
             {"root", Test::Root, false},
             {"empty", Test::Empty, false},
-            {"any-link", Test::Never, false},
-            {"link", Test::Never, false},
+            {"any-link", Test::Link, false},
+            {"link", Test::Link, false},
             {"visited", Test::Never, false},
             {"hover", Test::Never, false},
             {"active", Test::Never, false},
@@ -7853,16 +7917,6 @@ namespace {
         return true;
     }
 
-    // A width or height of a number other than 0: a style sheet's CSS
-    // takes no such length, as Chromium and Firefox drop it there, though
-    // Chromium takes it in a style attribute.
-    static bool unitlessSize(u32 property, Tokens value) {
-        // A size that validGeometry takes is one component value.
-        const Token* t = single(value);
-
-        return (property == AtomWidth || property == AtomHeight) && t->type == TokenType::Number && t->number != 0.0;
-    }
-
     // A declaration into out (css-cascade-5): of a custom property, its
     // name kept as written; of a property; or of a shorthand, as its
     // longhands; an invalid one is left out. A CSS-wide keyword sets every
@@ -7871,7 +7925,7 @@ namespace {
     // substitute them (css-variables-1 3); a shorthand's longhands keep the
     // shorthand's, to read it again then.
     template <class M>
-    void Render<M>::declare(Document& doc, const CssDeclaration& declaration, Vector<Declaration>& out, bool sheet) {
+    void Render<M>::declare(Document& doc, const CssDeclaration& declaration, Vector<Declaration>& out) {
         static const u32 geometries[] = {AtomX, AtomY, AtomWidth, AtomHeight, AtomCx, AtomCy, AtomR, AtomRx, AtomRy, AtomD, AtomTransform, AtomTransformOrigin, AtomTransformBox, AtomTranslate, AtomRotate, AtomScale, AtomPathLengthProperty};
         StringView name = declaration.name;
         Tokens tokens = trimmed(declaration.value);
@@ -8017,7 +8071,7 @@ namespace {
             out.pushBack(Declaration{AtomMarkerStart, value, 0, important, false});
             out.pushBack(Declaration{AtomMarkerMid, value, 0, important, false});
             out.pushBack(Declaration{AtomMarkerEnd, value, 0, important, false});
-        } else if (geometryProperty(property) ? validGeometry(property, tokens) && !(sheet && unitlessSize(property, tokens)) : validDeclaration(doc, property, tokens)) {
+        } else if (geometryProperty(property) ? validGeometry(property, tokens) : validDeclaration(doc, property, tokens)) {
             // An invalid declaration of geometry is dropped, as CSS drops
             // it: the attribute stays.
             out.pushBack(Declaration{property, value, 0, important, false});
@@ -8600,7 +8654,7 @@ namespace {
             CssDeclaration declaration;
 
             if (consumeDeclaration(p, end, declaration)) {
-                declare(doc, declaration, out, !list);
+                declare(doc, declaration, out);
                 continue;
             }
 
@@ -9120,6 +9174,8 @@ namespace {
                 return node == scope;
             case Test::Never:
                 return false;
+            case Test::Link:
+                return node->name == AtomA && attribute(node, AtomHref);
             case Test::Lang: {
                 // The empty range matches an untagged node alone; any other
                 // a well-formed language alone.
@@ -9594,7 +9650,7 @@ namespace {
                 return (geometryProperty(from.property) ? validGeometry(from.property, tokens) : validDeclaration(doc, from.property, tokens)) ? value : keywordValue(doc, SV("unset"));
             }
 
-            declare(doc, CssDeclaration{textOf(doc, from.shorthand), tokens, false}, parts, false);
+            declare(doc, CssDeclaration{textOf(doc, from.shorthand), tokens, false}, parts);
 
             for (const Declaration& part : parts) {
                 if (part.property == from.property) {
@@ -9712,9 +9768,227 @@ namespace {
             case AtomMaskBorderOutset:
             case AtomMaskBorderRepeat:
                 return maskBorderPartOf(property - AtomMaskBorderSource, value, border);
+            case AtomFillOpacity:
+            case AtomStrokeOpacity:
+            case AtomOpacity:
+            case AtomStopOpacity:
+            case AtomFloodOpacity: {
+                R opacity;
+
+                return parseOpacity(value, opacity);
+            }
+            case AtomFillRule:
+            case AtomClipRule:
+                return isKeyword(value, SV("nonzero")) || isKeyword(value, SV("evenodd"));
+            case AtomStrokeLinecap:
+                return isKeyword(value, SV("butt")) || isKeyword(value, SV("round")) || isKeyword(value, SV("square"));
+            case AtomStrokeLinejoin:
+                return isKeyword(value, SV("miter")) || isKeyword(value, SV("miter-clip")) || isKeyword(value, SV("arcs")) || isKeyword(value, SV("round")) || isKeyword(value, SV("bevel"));
+            case AtomStrokeMiterlimit: {
+                R limit;
+
+                return parseNumber(value, limit) && limit >= R(0.);
+            }
+            case AtomStrokeDashoffset:
+                return parseLength(value, length);
+            case AtomDisplay:
+                return validDisplay(value);
+            case AtomVisibility:
+                return isKeyword(value, SV("visible")) || isKeyword(value, SV("hidden")) || isKeyword(value, SV("collapse")) || isKeyword(value, SV("force-hidden"));
+            case AtomClipPathProperty: {
+                BasicShape shape;
+
+                return isKeyword(value, SV("none")) || (single(value) && parsePaint(doc, value, paint) && paint.kind == PaintKind::Server) || parseBasicShape(*doc.pool, value, shape);
+            }
+            case AtomClip: {
+                BasicShape rect;
+
+                return isKeyword(value, SV("auto")) || parseClipRect(value, rect);
+            }
+            case AtomFontSize: {
+                // The keywords are valid; the renderer draws no text, and a
+                // size of a keyword is the parent's.
+                static const char* const sizes[] = {"xx-small", "x-small", "small", "medium", "large", "x-large", "xx-large", "xxx-large", "larger", "smaller", "math"};
+
+                return (parseLength(value, length) && nonNegative(length)) || keywordIndex(value, sizes, 11) >= 0;
+            }
+            case AtomMaskType:
+                return isKeyword(value, SV("luminance")) || isKeyword(value, SV("alpha"));
+            case AtomColorInterpolation:
+            case AtomColorInterpolationFilters:
+                return isKeyword(value, SV("auto")) || isKeyword(value, SV("srgb")) || isKeyword(value, SV("linearrgb"));
+            case AtomFilter: {
+                Vector<FilterItem> items;
+
+                return isKeyword(value, SV("none")) || parseFilterList(doc, value, initialStyle(), Viewport{R(0.), R(0.), R(0.), R(0.), R(16.)}, items);
+            }
+            case AtomOverflow: {
+                // One or two of the keywords, for both axes or each.
+                static const char* const kinds[] = {"visible", "hidden", "clip", "scroll", "auto"};
+                const Token* p = value.begin;
+                u32 count = 0;
+
+                for (Tokens word = nextWord(p, value.end); !empty(word); word = nextWord(p, value.end)) {
+                    if (keywordIndex(word, kinds, 5) < 0 || ++count > 2) {
+                        return false;
+                    }
+                }
+
+                return count > 0;
+            }
+            case AtomMarkerStart:
+            case AtomMarkerMid:
+            case AtomMarkerEnd:
+                return isKeyword(value, SV("none")) || (single(value) && parsePaint(doc, value, paint) && paint.kind == PaintKind::Server);
+            case AtomVectorEffect: {
+                static const char* const effects[] = {"non-scaling-stroke", "non-scaling-size", "non-rotation", "fixed-position"};
+                const Token* p = value.begin;
+                u32 seen = 0;
+
+                if (isKeyword(value, SV("none"))) {
+                    return true;
+                }
+
+                for (Tokens word = nextWord(p, value.end); !empty(word); word = nextWord(p, value.end)) {
+                    int bit = keywordIndex(word, effects, 4);
+
+                    if (bit < 0 || (seen & (1u << bit))) {
+                        return false;
+                    }
+
+                    seen |= 1u << bit;
+                }
+
+                return seen != 0;
+            }
+            case AtomPaintOrder: {
+                static const char* const layers[] = {"fill", "stroke", "markers"};
+                const Token* p = value.begin;
+                u32 seen = 0;
+
+                if (isKeyword(value, SV("normal"))) {
+                    return true;
+                }
+
+                for (Tokens word = nextWord(p, value.end); !empty(word); word = nextWord(p, value.end)) {
+                    int layer = keywordIndex(word, layers, 3);
+
+                    if (layer < 0 || (seen & (1u << layer))) {
+                        return false;
+                    }
+
+                    seen |= 1u << layer;
+                }
+
+                return seen != 0;
+            }
+            case AtomMixBlendMode: {
+                static const char* const modes[] = {"normal", "multiply", "screen", "overlay", "darken", "lighten", "color-dodge", "color-burn", "hard-light", "soft-light", "difference", "exclusion", "hue", "saturation", "color", "luminosity", "plus-lighter"};
+
+                return keywordIndex(value, modes, 17) >= 0;
+            }
+            case AtomIsolation:
+                return isKeyword(value, SV("auto")) || isKeyword(value, SV("isolate"));
+            case AtomBackfaceVisibility:
+                return isKeyword(value, SV("visible")) || isKeyword(value, SV("hidden"));
+            case AtomObjectFit: {
+                static const char* const fits[] = {"fill", "contain", "cover", "none", "scale-down"};
+
+                return keywordIndex(value, fits, 5) >= 0;
+            }
+            case AtomObjectPosition: {
+                Length x;
+                Length y;
+
+                return parsePosition(value, x, y);
+            }
+            case AtomImageRendering: {
+                static const char* const kinds[] = {"auto", "smooth", "high-quality", "crisp-edges", "pixelated", "optimizespeed", "optimizequality"};
+
+                return keywordIndex(value, kinds, 7) >= 0;
+            }
+            case AtomZoom:
+                return isKeyword(value, SV("normal")) || isKeyword(value, SV("reset")) || (parseLength(value, length) && length.value > R(0.) && (length.unit == Unit::Number || length.unit == Unit::Percent));
+            case AtomOutline:
+                return validOutline(value);
             default:
                 return true;
         }
+    }
+
+    // Whether a display value is of css-display-3's grammar: a keyword
+    // alone, or an outer and an inner display, either order, or a list
+    // item, perhaps with an outer display and flow or flow-root.
+    template <class M>
+    bool Render<M>::validDisplay(Tokens value) {
+        static const char* const alone[] = {"none", "contents", "inline-block", "inline-table", "inline-flex", "inline-grid", "table-row-group", "table-header-group", "table-footer-group", "table-row", "table-cell", "table-column-group", "table-column", "table-caption", "ruby-base", "ruby-text", "ruby-base-container", "ruby-text-container"};
+        static const char* const outside[] = {"block", "inline", "run-in"};
+        static const char* const inside[] = {"flow", "flow-root", "table", "flex", "grid", "ruby"};
+        static const char* const item[] = {"list-item"};
+        const Token* p = value.begin;
+        int outer = -1;
+        int inner = -1;
+        bool listed = false;
+        u32 count = 0;
+
+        if (keywordIndex(value, alone, 18) >= 0) {
+            return true;
+        }
+
+        for (Tokens word = nextWord(p, value.end); !empty(word); word = nextWord(p, value.end)) {
+            int o = keywordIndex(word, outside, 3);
+            int i = keywordIndex(word, inside, 6);
+
+            if (o >= 0 && outer < 0) {
+                outer = o;
+            } else if (i >= 0 && inner < 0) {
+                inner = i;
+            } else if (keywordIndex(word, item, 1) == 0 && !listed) {
+                listed = true;
+            } else {
+                return false;
+            }
+
+            count++;
+        }
+
+        return count > 0 && (!listed || inner <= 1);
+    }
+
+    // Whether an outline is of css-ui-4's grammar: a width, a style and a
+    // colour, each at most once, in any order; auto is a style or a colour,
+    // whichever the other words leave.
+    template <class M>
+    bool Render<M>::validOutline(Tokens value) {
+        static const char* const styles[] = {"none", "dotted", "dashed", "solid", "double", "groove", "ridge", "inset", "outset"};
+        static const char* const widths[] = {"thin", "medium", "thick"};
+        const Token* p = value.begin;
+        bool width = false;
+        bool style = false;
+        bool colour = false;
+        u32 autos = 0;
+        u32 count = 0;
+
+        for (Tokens word = nextWord(p, value.end); !empty(word); word = nextWord(p, value.end)) {
+            Length length;
+            Color color;
+
+            if (isKeyword(word, SV("auto"))) {
+                autos++;
+            } else if (!style && keywordIndex(word, styles, 9) >= 0) {
+                style = true;
+            } else if (!width && (keywordIndex(word, widths, 3) >= 0 || (parseLength(word, length) && !percentLength(length) && nonNegative(length)))) {
+                width = true;
+            } else if (!colour && (isKeyword(word, SV("currentcolor")) || parseColor(word, color))) {
+                colour = true;
+            } else {
+                return false;
+            }
+
+            count++;
+        }
+
+        return count > 0 && autos <= (u32)!style + (u32)!colour;
     }
 
     // The attribute a geometry property sets on an element.
@@ -9880,23 +10154,24 @@ namespace {
 
             // mask is the presentation attribute of the shorthand, not of
             // its longhands, a CSS-wide keyword or a value waiting on var()
-            // each one's.
+            // each one's. An invalid presentation attribute is taken as
+            // given its initial value, which overrides what is below it, the
+            // user agent's rules and inheritance (svg2/types.md, D16).
             if (name == AtomMask) {
                 CssKeyword keyword = valueKeyword(doc, value);
                 bool pending = !keyword && valueSubstitutes(doc, value);
                 bool expanded = keyword || pending || expandMask(doc, valueTokens(doc, value, one), parts, nullptr);
 
-                for (u32 k = 0; expanded && k < MaskParts; k++) {
-                    apply(AtomMaskImage + k, keyword || pending ? value : parts[k], 1, 0, 0, presentationRule, pending ? AtomMask : 0, false);
+                for (u32 k = 0; k < MaskParts; k++) {
+                    apply(AtomMaskImage + k, !expanded ? keywordValue(doc, SV("initial")) : (keyword || pending ? value : parts[k]), 1, 0, 0, presentationRule, pending ? AtomMask : 0, false);
                 }
             }
 
             if (name >= firstProperty && name < firstProperty + propertyCount && name != AtomMixBlendMode && name != AtomIsolation && name != AtomBackfaceVisibility && name != AtomTransformStyle && name != AtomPerspective && name != AtomPerspectiveOrigin && name != AtomObjectFit && name != AtomObjectPosition && name != AtomOutline && name != AtomOutlineOffset && name < AtomBorderTopLeftRadius && name != AtomZoom && !(name >= AtomMaskImage && name <= AtomMaskBorderRepeat) && !(name >= AtomBackgroundColor && name <= AtomBackgroundSize)) {
                 bool pending = valueSubstitutes(doc, value);
+                bool valid = pending ? validSubstitutions(valueTokens(doc, value, one)) : validDeclaration(doc, name, valueTokens(doc, value, one));
 
-                if (pending ? validSubstitutions(valueTokens(doc, value, one)) : validDeclaration(doc, name, valueTokens(doc, value, one))) {
-                    apply(name, value, 1, 0, 0, presentationRule, 0, false);
-                }
+                apply(name, valid ? value : keywordValue(doc, SV("initial")), 1, 0, 0, presentationRule, 0, false);
             }
         }
 
@@ -12818,8 +13093,8 @@ namespace {
             text = trim(StringView(text.begin() + 5, text.end()));
         }
 
-        // An invalid value is as if not given, xMidYMid meet: Chromium,
-        // librsvg and resvg read a misspelt alignment or a word after it so.
+        // An invalid value, a misspelt alignment or a word after it, is the
+        // initial one, xMidYMid meet (svg2/types.md, D16).
         if (validAspect(text)) {
             none = startsWith(text, SV("none"));
 
@@ -13254,8 +13529,7 @@ namespace {
             };
 
             // A closepath takes no comma after it (paths.md, PathDataBNF):
-            // the comma is an error, as Chromium, Firefox, librsvg and resvg
-            // read it.
+            // the comma is an error.
             if (upper == 'Z') {
                 closePath(path);
                 current = start;
@@ -14672,8 +14946,9 @@ namespace {
     // the count of the segments' quads, joins and caps over a point less
     // the inner corners where two quads overlap, at least one inside their
     // union and none outside: the nonzero rule fills exactly the union.
-    // A cubic cusp that turns back sweeps a half-circle; a line corner
-    // keeps its join. At a smooth point inside a curve, the stroke sweeps
+    // A cusp, where a curve's speed is none, has one direction, and its
+    // normal one line: it takes neither join nor sweep, as a line corner
+    // takes its join (D55). At a smooth point inside a curve, the stroke sweeps
     // its normal round the turn: its outer end arcs whatever the join; where
     // the inner offset edges do not cross, the inner side runs along the
     // points and the normals' sweep there goes in polygons of its own.
@@ -14791,86 +15066,6 @@ namespace {
             inners.pushBack(d0.x * d1.y - d0.y * d1.x > R(0.) ? 0 : 1);
         }
 
-        // A tiny open path that curls back within the half width keeps its
-        // inverted inner offset, as a closed path does. Two opposite folds
-        // may cancel their signed turn while their end tangents face the
-        // same way; a one-way bend does not make the same opening. Its caps
-        // stay open.
-        R endDx = pts[0].x - pts[n - 1].x;
-        R endDy = pts[0].y - pts[n - 1].y;
-        bool looped = closed;
-
-        if (!looped && endDx * endDx + endDy * endDy <= s.half * s.half) {
-            Box centerline = emptyBox();
-
-            for (Point p : pts) {
-                extend(centerline, p);
-            }
-
-            if (centerline.x1 - centerline.x0 <= R(2.) * s.half && centerline.y1 - centerline.y0 <= R(2.) * s.half) {
-                R rotation = R(0.);
-                R turn = R(0.);
-
-                for (size_t k = 1; k + 1 < n; k++) {
-                    Point a = dirs[k - 1];
-                    Point b = dirs[k];
-                    R angle = atan2(a.x * b.y - a.y * b.x, a.x * b.x + a.y * b.y);
-
-                    rotation += angle;
-                    turn += fabs(angle);
-                }
-
-                Point first = dirs[0];
-                Point last = dirs[segments - 1];
-                bool sameHeading = first.x * last.x + first.y * last.y > R(0.);
-
-                looped = fabs(rotation) > pi + R(0.1) || (sameHeading && turn > pi + R(0.1));
-            }
-        }
-
-        // A long open path can turn back in only its short tip. Compare the
-        // tangents entering and leaving the part within a half width of its
-        // endpoint: a tight quarter turn is not a return along the stroke.
-        bool returningStart = false;
-        bool returningEnd = false;
-
-        if (!closed) {
-            R half2 = s.half * s.half;
-            size_t startEdge = 0;
-            size_t endEdge = segments - 1;
-
-            for (size_t k = 1; k + 1 < n; k++) {
-                R dx = pts[k].x - pts[0].x;
-                R dy = pts[k].y - pts[0].y;
-
-                if (dx * dx + dy * dy >= half2) {
-                    break;
-                }
-                startEdge = k;
-            }
-
-            for (size_t k = n - 2; k > 0; k--) {
-                R dx = pts[k].x - pts[n - 1].x;
-                R dy = pts[k].y - pts[n - 1].y;
-
-                if (dx * dx + dy * dy >= half2) {
-                    break;
-                }
-                endEdge = k - 1;
-            }
-
-            Point start = dirs[0];
-            Point fromStart = dirs[startEdge];
-            Point intoEnd = dirs[endEdge];
-            Point end = dirs[segments - 1];
-
-            returningStart = startEdge > 0 && start.x * fromStart.x + start.y * fromStart.y < R(0.);
-            returningEnd = endEdge + 1 < segments && intoEnd.x * end.x + intoEnd.y * end.y < R(0.);
-        }
-
-        bool keptInverted = false;
-        Vector<Point> folds;
-
         // A run of smooth points in a row whose inner side runs through
         // each, all on one side. A segment's normal is the curve's at its
         // anchor: its middle, or the end of a cubic whose tangent it takes
@@ -14911,10 +15106,9 @@ namespace {
         };
 
         // The anchor of the segment from point i, clear of the cuts of its
-        // ends on the side. A closed polyline keeps its inner side on its
-        // offset (D49), so runs are of an open one's inner points; a segment
-        // of one is smooth at an end, and at the other a corner only where
-        // it is a cubic's first or last and takes the tangent there.
+        // ends on the side; a segment of one is smooth at an end, and at the
+        // other a corner only where it is a cubic's first or last and takes
+        // the tangent there.
         auto anchorOf = [&](size_t i, int inner) {
             size_t next = i + 1;
             R at = (kind[i] == PointCorner ? R(0.) : (kind[next] == PointCorner ? R(1.) : R(0.5))) * lengths[i];
@@ -15107,12 +15301,6 @@ namespace {
                 if (arc) {
                     addArcPoints(sides[outer], p, s.half, from, sweep, s.tol);
                 }
-            } else if (kind[k] == PointCusp && dot < -R(0.99)) {
-                // A Bezier's internal reversal is smooth on both sides of
-                // its stationary point. Its normals sweep around the tip;
-                // an explicit line corner with the same legs stays flat.
-                sweep = normalSweep(Point{-d0.y * side, d0.x * side}, d0, d1, from);
-                addArcPoints(sides[outer], p, s.half, from, sweep, s.tol);
             } else if (kind[k] == PointCorner) {
                 size_t before = k == 0 ? n - 1 : k - 1;
                 size_t after = k + 1 == n ? 0 : k + 1;
@@ -15145,34 +15333,6 @@ namespace {
                 Point q = sides[inner].back();
 
                 sides[inner].mut(sides[inner].length() - 1) = Point{q.x - d0.x * back, q.y - d0.y * back};
-
-                return;
-            }
-
-            // A small loop's inner side keeps to its offset where the curve
-            // is tighter than the half width, and turns inside out there:
-            // its two sides, nonzero, leave a hole when the inner side has
-            // turned all the way round (D49).
-            // A tiny reversal at either end of a long open path has the
-            // same inverted inner offset as a tiny open loop.
-            R fromStartX = pts[0].x - p.x;
-            R fromStartY = pts[0].y - p.y;
-            R fromEndX = pts[n - 1].x - p.x;
-            R fromEndY = pts[n - 1].y - p.y;
-            bool nearTip = (returningStart && fromStartX * fromStartX + fromStartY * fromStartY < s.half * s.half) || (returningEnd && fromEndX * fromEndX + fromEndY * fromEndY < s.half * s.half);
-
-            // The mean chord length divided by the tangent turn estimates
-            // the local radius. A return tighter than the curve tolerance
-            // is unresolved: its inverted offset must not cancel ink that
-            // the normals cover. Resolved tips keep the D49 opening.
-            if (kind[k] == PointSmooth && (looped || (nearTip && lengths[in] + lengths[next] >= R(2.) * s.tol * fabs(atan2(cross, dot))))) {
-                keptInverted = true;
-
-                if (closed) {
-                    folds.pushBack(p);
-                }
-
-                sides[inner].pushBack(offset(p, d1, -side));
 
                 return;
             }
@@ -15215,118 +15375,6 @@ namespace {
         flushRun();
 
         Vector<Point> outline;
-
-        // A folded inner offset (D49) must not subtract the bands of regular
-        // portions elsewhere in the closed path. A curve's adjacent inner
-        // cuts must exist and leave length between them; a literal straight
-        // command has its band even where a join folds. Unite these bands
-        // separately, so an inverted contour cannot cancel them. A curve
-        // inverted all round, such as D49's tight circle, keeps its outline.
-        if (closed && keptInverted) {
-            Vector<u8> regulars;
-            Box folded = emptyBox();
-
-            for (Point p : folds) {
-                extend(folded, p);
-            }
-
-            // Keeping the two inner offsets instead of their sector changes
-            // winding only within a half-width of that turn. Extra bands
-            // elsewhere are redundant. Include the curve tolerance in this
-            // conservative box test, before preparing their union edges.
-            auto affected = [&](Box box) {
-                R reach = s.half + s.tol;
-
-                box.x0 -= reach;
-                box.y0 -= reach;
-                box.x1 += reach;
-                box.y1 += reach;
-
-                if (box.x1 < folded.x0 || box.y1 < folded.y0 || box.x0 > folded.x1 || box.y0 > folded.y1) {
-                    return false;
-                }
-
-                for (Point p : folds) {
-                    if (p.x >= box.x0 && p.x <= box.x1 && p.y >= box.y0 && p.y <= box.y1) {
-                        return true;
-                    }
-                }
-
-                return false;
-            };
-
-            for (size_t k = 0; k < segments; k++) {
-                size_t next = (k + 1) % n;
-
-                bool straight = kind[k] == PointCorner && kind[next] == PointCorner;
-                bool regular = cuts[k] >= R(0.) && cuts[next] >= R(0.) && (inners[k] != inners[next] || cuts[k] + cuts[next] <= lengths[k]);
-
-                regulars.pushBack(regular);
-
-                if ((straight || regular) && lengths[k] > R(0.)) {
-                    Point a = pts[k];
-                    Point b = pts[next];
-                    R nx = -dirs[k].y * s.half;
-                    R ny = dirs[k].x * s.half;
-
-                    if (!straight) {
-                        Box box = emptyBox();
-
-                        extend(box, Point{a.x + nx, a.y + ny});
-                        extend(box, Point{b.x + nx, b.y + ny});
-                        extend(box, Point{b.x - nx, b.y - ny});
-                        extend(box, Point{a.x - nx, a.y - ny});
-
-                        if (!affected(box)) {
-                            continue;
-                        }
-                    }
-
-                    out.bands.pushBack(Point{a.x + nx, a.y + ny});
-                    out.bands.pushBack(Point{b.x + nx, b.y + ny});
-                    out.bands.pushBack(Point{b.x - nx, b.y - ny});
-                    out.bands.pushBack(Point{a.x - nx, a.y - ny});
-                }
-            }
-
-            // Adjacent quads overlap inside a regular bend, but leave a
-            // sector outside it. The rotating normal sweeps that sector;
-            // unite it too, with the same winding as the quads. A repeated
-            // last vertex represents each triangle in the quad stream.
-            for (size_t k = 0; k < n; k++) {
-                size_t in = k == 0 ? segments - 1 : k - 1;
-
-                if (kind[k] != PointSmooth || !regulars[in] || !regulars[k]) {
-                    continue;
-                }
-
-                Point p = pts[k];
-
-                if (!affected(Box{p.x - s.half, p.y - s.half, p.x + s.half, p.y + s.half})) {
-                    continue;
-                }
-
-                Point d0 = dirs[in];
-                Point d1 = dirs[k];
-                R cross = d0.x * d1.y - d0.y * d1.x;
-                R side = cross > R(0.) ? -R(1.) : R(1.);
-                R from;
-                R sweep = normalSweep(Point{-d0.y * side, d0.x * side}, d0, d1, from);
-                int steps = s.half * (R(1.) - cos(sweep / R(2.))) > s.tol ? arcSegments(sweep, s.half, s.tol) : 1;
-                Point a = offset(p, d0, side);
-
-                for (int j = 1; j <= steps; j++) {
-                    R angle = from + sweep * j / steps;
-                    Point b = j == steps ? offset(p, d1, side) : Point{p.x + s.half * cos(angle), p.y + s.half * sin(angle)};
-
-                    out.bands.pushBack(p);
-                    out.bands.pushBack(cross > R(0.) ? b : a);
-                    out.bands.pushBack(cross > R(0.) ? a : b);
-                    out.bands.pushBack(p);
-                    a = b;
-                }
-            }
-        }
 
         if (closed) {
             for (int i = 0; i < 2; i++) {
@@ -15461,8 +15509,8 @@ namespace {
             extent += lengthOf(dx, dy);
         }
 
-        // Skia gives up dashing past a million dashes and draws the stroke
-        // solid; so do we, instead of an outline that fits in no memory.
+        // Past a million dashes the stroke is drawn solid, instead of an
+        // outline that fits in no memory: a bound on work, as D54's.
         if (!(extent / total <= maxDashes)) {
             strokePolyline(out, s, points, kinds, into, count, closed);
 
@@ -15925,6 +15973,9 @@ namespace {
         style.lightingColor = Color{R(1.), R(1.), R(1.), R(1.)};
         style.linearFilters = true;
         style.zoom = R(1.);
+        // overflow's initial value is visible; the user agent's hidden for
+        // some elements is a rule of its sheet, which initial overrides.
+        style.overflowVisible = true;
 
         return style;
     }
@@ -16735,8 +16786,9 @@ namespace {
                     const Token* a = angle.begin;
                     bool unit;
 
-                    // An angle takes a unit, zero too, as browsers read it;
-                    // one is a word whole.
+                    // An angle takes a unit, zero too: only legacy uses of
+                    // <angle> take a bare 0 (css-values-4.md, angles); one
+                    // is a word whole.
                     if (!readAngle(a, angle.end, out.angle, unit) || !unit) {
                         return false;
                     }
@@ -17811,7 +17863,15 @@ namespace {
                     if (keyword) {
                         style.overflowVisible = source.overflowVisible;
                     } else {
-                        style.overflowVisible = isKeyword(value, SV("visible")) || isKeyword(value, SV("auto"));
+                        // Of two values, one for each axis, the content is
+                        // clipped unless both let it show.
+                        const Token* p = value.begin;
+
+                        style.overflowVisible = true;
+
+                        for (Tokens word = nextWord(p, value.end); !empty(word); word = nextWord(p, value.end)) {
+                            style.overflowVisible = style.overflowVisible && (isKeyword(word, SV("visible")) || isKeyword(word, SV("auto")));
+                        }
                     }
 
                     break;
@@ -18225,7 +18285,7 @@ namespace {
     }
 
     template <class M>
-    auto Render<M>::patternPaint(Lowering& l, Node* pattern, R opacity, Box bbox, const Matrix& ctm, Viewport vp) -> DevicePaint* {
+    auto Render<M>::patternPaint(Lowering& l, Node* pattern, R opacity, Box bbox, const Matrix& ctm, Viewport vp, bool& disabled) -> DevicePaint* {
         const Document& doc = *l.doc;
 
         u32 units = patternAttribute(doc, pattern, AtomPatternUnits, nullptr);
@@ -18253,7 +18313,16 @@ namespace {
 
         Node* content = patternContent(doc, pattern);
 
-        if (w <= R(0.) || h <= R(0.) || !content) {
+        // A width or height of zero disables the rendering of what it
+        // paints, as a pattern of no content paints a clear tile: no paint,
+        // and no fallback; one below zero is an error (D8).
+        if (w == R(0.) || h == R(0.) || (w > R(0.) && h > R(0.) && !content)) {
+            disabled = true;
+
+            return nullptr;
+        }
+
+        if (!(w > R(0.)) || !(h > R(0.))) {
             return nullptr;
         }
 
@@ -18274,7 +18343,10 @@ namespace {
         Box viewBox;
 
         if (viewBoxValue && parseViewBox(doc, viewBoxOwner, viewBox)) {
+            // A viewBox of no width or height disables rendering too.
             if (viewBox.x1 <= viewBox.x0 || viewBox.y1 <= viewBox.y0) {
+                disabled = true;
+
                 return nullptr;
             }
 
@@ -18314,10 +18386,9 @@ namespace {
         // Where its tiles land (D61).
         positioned(space, w + h);
 
-        // Content taken from a template inherits from the template, where
-        // it is in the document, as every renderer and Inkscape's stock
-        // patterns have it (D44).
-        const ComputedStyle& contentStyle = documentStyle(l, content, vp);
+        // Content taken from a template is as if the using pattern's own
+        // children, inheriting from it (svg2/pservers.md, D9).
+        const ComputedStyle& contentStyle = documentStyle(l, pattern, vp);
         Matrix matrix = multiply(scaling((R)tw / w, (R)th / h), inner);
         Matrix screenInverse;
         Matrix host = invert(l.screen, screenInverse) ? multiply(matrix, screenInverse) : identity();
@@ -18365,7 +18436,49 @@ namespace {
             l.out->pushBack(op);
         }
 
-        lowerChildren(l, content, contentStyle, matrix, vp);
+        if (!documentStyle(l, pattern, vp).overflowVisible) {
+            lowerChildren(l, content, contentStyle, matrix, vp);
+        } else {
+            // With overflow visible the content past a tile is drawn, the
+            // tiles left to right in rows and the rows top to bottom
+            // (svg2/pservers.md, PatternNotes): the tile at the origin
+            // takes, in that order, every tile's content that reaches it,
+            // each a whole number of tiles, of its pixels, away (D7). What
+            // the content draws, measured at the origin, says which reach.
+            Vector<Op> own;
+            Vector<Op>* into = l.out;
+
+            l.out = &own;
+            lowerChildren(l, content, contentStyle, matrix, vp);
+            l.out = into;
+
+            Box ink = groupBounds(own, 0);
+            R across = (R)paint->imageWidth;
+            R down = (R)paint->imageHeight;
+            R reach = R(1048576.);
+            R i0 = R(0.);
+            R i1 = R(0.);
+            R j0 = R(0.);
+            R j1 = R(0.);
+
+            // A tile one past each side, whatever the rounding.
+            if (boxValid(ink)) {
+                i0 = maxf(floor(-ink.x1 / across), -reach);
+                i1 = minf(ceil(R(1.) - ink.x0 / across), reach);
+                j0 = maxf(floor(-ink.y1 / down), -reach);
+                j1 = minf(ceil(R(1.) - ink.y0 / down), reach);
+            }
+
+            for (R j = j0; j <= j1 && l.work; j += R(1.)) {
+                for (R i = i0; i <= i1 && l.work; i += R(1.)) {
+                    if (i == R(0.) && j == R(0.)) {
+                        l.out->append(own.data(), own.length());
+                    } else {
+                        lowerChildren(l, content, contentStyle, multiply(translation(i * across, j * down), matrix), vp);
+                    }
+                }
+            }
+        }
 
         if (cutting) {
             endGroup(l, cutIndex);
@@ -18488,6 +18601,9 @@ namespace {
 
         if (stopsNode) {
             R previous = R(0.);
+            // Stops taken from a template are as if the using gradient's
+            // own children, inheriting from it (svg2/pservers.md, D9).
+            ComputedStyle host = documentStyle(l, gradient, vp);
 
             for (Node* child = stopsNode->first; child; child = child->next) {
                 if (child->name != AtomStop) {
@@ -18511,9 +18627,7 @@ namespace {
                 offset = maxf(clampUnit(offset), previous);
                 previous = offset;
 
-                // Stops taken from a template inherit from the template, where
-                // they are in the document, as every renderer has it (D44).
-                const ComputedStyle& style = documentStyle(l, child, vp);
+                ComputedStyle style = stopsNode == gradient ? documentStyle(l, child, vp) : computeStyle(l, child, host, vp);
                 Color color = style.stopColor;
 
                 color.a *= style.stopOpacity * opacity;
@@ -18665,15 +18779,16 @@ namespace {
             double apart = hypot(cx - fx, cy - fy);
 
             // A start circle over the whole end circle draws nothing; a focal
-            // circle touching the end circle from inside paints past it,
-            // touching within 1/4096 of the radius, as Chromium, Firefox and
-            // resvg take a focal point an editor rounded just outside. Both
-            // are of the circles as resolved (D61).
-            if (apart + r <= fr * (1. + 1e-6)) {
+            // circle touching the end circle from inside paints past it. Both
+            // are of the circles as resolved, exactly but for the double's
+            // rounding of their distance (D50, D61).
+            double rounding = 0x1p-50 * (apart + r + fr);
+
+            if (apart + r <= fr + rounding) {
                 return nullptr;
             }
 
-            paint->beyond = r > fr && fabs(apart - (r - fr)) <= r / 4096.;
+            paint->beyond = r > fr && fabs(apart - (r - fr)) <= rounding;
             paint->cdx = narrowed(cx - fx);
             paint->cdy = narrowed(cy - fy);
             paint->dr = narrowed(r - fr);
@@ -19385,15 +19500,22 @@ namespace {
 
                 // A paint server is used whatever its display and its
                 // conditions, or its ancestors' (pservers.md, Introduction).
-                if (gradient || (pattern && !singularTransform(*l.doc, server))) {
-                    bool invalid = false;
-                    DevicePaint* paint = gradient ? gradientPaint(l, server, opacity, bbox, ctm, vp, invalid) : patternPaint(l, server, opacity, bbox, ctm, vp);
+                // A pattern of a singular transform is not displayed, its
+                // tiles of no area: no paint (D8).
+                if (pattern && singularTransform(*l.doc, server)) {
+                    return nullptr;
+                }
 
-                    // A gradient that paints nothing paints nothing; one in
-                    // error, a pattern that cannot draw, or a box needed and
-                    // missing, is no paint server: the fallback goes instead
-                    // (tst/spec/decisions.md, D8).
-                    if (paint || (gradient && !invalid)) {
+                if (gradient || pattern) {
+                    bool invalid = false;
+                    bool disabled = false;
+                    DevicePaint* paint = gradient ? gradientPaint(l, server, opacity, bbox, ctm, vp, invalid) : patternPaint(l, server, opacity, bbox, ctm, vp, disabled);
+
+                    // A gradient that paints nothing, or a pattern whose
+                    // rendering is disabled, paints nothing; one in error,
+                    // or a box needed and missing, is no paint server: the
+                    // fallback goes instead (D8).
+                    if (paint || (gradient && !invalid) || disabled) {
                         return paint;
                     }
                 }
@@ -19927,7 +20049,8 @@ namespace {
 
     // The object bounding box of an element as its clip, mask or filter
     // reads it, in the space they apply in: the outermost svg's content
-    // mapped into its CSS box as its viewBox maps it.
+    // mapped into its CSS box, in the document's px, as its viewBox maps it
+    // onto the raster (D46, D51).
     template <class M>
     bool Render<M>::effectBox(Lowering& l, Node* element, const ComputedStyle& parent, Viewport vp, Box& out) {
         if (!elementBox(l, element, parent, vp, out, 0)) {
@@ -19935,7 +20058,7 @@ namespace {
         }
 
         if (element == l.doc->root) {
-            out = deviceBox(rootContent(l, element), out);
+            out = deviceBox(multiply(rootUnstretch(l), rootContent(l, element)), out);
         }
 
         return true;
@@ -20305,7 +20428,7 @@ namespace {
     template <class M>
     void Render<M>::shapeClip(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp, Op& op) {
         const BasicShape& shape = *style.clipShape;
-        Box box{R(0.), R(0.), vp.width, vp.height};
+        Box box = element == l.doc->root ? rootBox(l) : Box{R(0.), R(0.), vp.width, vp.height};
 
         op.clipProgram = false;
         op.clipFirst = (u32)l.clips.length();
@@ -21045,8 +21168,8 @@ namespace {
         }
 
         // The axes the painting area passes a tile along, by more than the
-        // coverage tolerance: with neither the tile is drawn alone, as
-        // browsers draw it.
+        // coverage tolerance: with neither the tile is all the painting
+        // area holds, drawn alone.
         auto passes = [&](int axis, R inner, R outer) {
             return above((inner - outer) * unit[axis], coverageTolerance, slack * (fabs(inner) + fabs(outer)) * unit[axis]);
         };
@@ -21056,10 +21179,10 @@ namespace {
         if (!across && !down) {
             draw(space);
         } else if (image && image->cached && gap[0] == R(0.) && gap[1] == R(0.)) {
-            // A raster tiled edge to edge is one image sampled round its
-            // sides, which blends each tile's edge with the next one's, as
-            // browsers draw it; along an axis one tile spans, as Chromium
-            // does, not.
+            // A raster tiled edge to edge is one periodic image, sampled
+            // round its sides, each tile's edge between its texels and the
+            // next tile's; along an axis one tile spans, which repeats
+            // nothing, its edge is its own.
             fillBox(l, strip, m, rasterPaint(l, image->cached, multiply(space, scaling(size[0] / image->width, size[1] / image->height)), style.imageRendering, true, (u8)(across | down << 1), Box{R(0.), R(0.), image->width, image->height}));
         } else {
             fillBox(l, strip, m, tilePaint(l, space, size[0] + gap[0], size[1] + gap[1], draw));
@@ -21084,7 +21207,7 @@ namespace {
         bool root = element == l.doc->root;
 
         if (root) {
-            fill = Box{R(0.), R(0.), vp.width, vp.height};
+            fill = rootBox(l);
         } else if (!elementBox(l, element, parent, vp, fill, 0)) {
             addRectClip(l, m, R(0.), R(0.), R(0.), R(0.));
 
@@ -21093,7 +21216,7 @@ namespace {
 
         Box stroke = !root && (layer.origin == GeometryBox::Stroke || layer.clip == (u8)GeometryBox::Stroke) ? strokeBox(l, element, parent, vp) : fill;
         auto boxOf = [&](u8 kind) {
-            return kind == (u8)GeometryBox::View ? Box{R(0.), R(0.), vp.width, vp.height} : (kind == (u8)GeometryBox::Fill ? fill : stroke);
+            return kind == (u8)GeometryBox::View ? (root ? fill : Box{R(0.), R(0.), vp.width, vp.height}) : (kind == (u8)GeometryBox::Fill ? fill : stroke);
         };
         Box painted = layer.clip == 255 ? Box{-R(3e7), -R(3e7), R(3e7), R(3e7)} : boxOf(layer.clip);
 
@@ -21173,7 +21296,7 @@ namespace {
             return;
         }
 
-        Box box = root ? Box{R(0.), R(0.), vp.width, vp.height} : strokeBox(l, element, parent, vp);
+        Box box = root ? rootBox(l) : strokeBox(l, element, parent, vp);
         R outset[4];
 
         for (int k = 0; k < 4; k++) {
@@ -21383,11 +21506,10 @@ namespace {
 
     // The mask layers of an element. none in a list with an image is a
     // transparent black layer, which mask-composite composites, and none
-    // alone no layer (D23); so is a reference to no element, or to an
-    // element not a mask, which Chromium draws unmasked and real files count
-    // on (D20); a mask element in no usable place or that refers back is no
-    // layer; an image that does not load is transparent black, as CSS
-    // Masking has it, alone too.
+    // alone no layer (D23); a reference to no element, or to an element not
+    // a mask, is transparent black, as an image that does not load is, as
+    // CSS Masking has it, alone too (D20); a mask element in no usable place
+    // or that refers back is no layer.
     template <class M>
     void Render<M>::resolveMask(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp, Op& op) {
         const Document& doc = *l.doc;
@@ -21404,7 +21526,7 @@ namespace {
 
             found = found && found->name == AtomMask ? found : nullptr;
             targets.pushBack(found);
-            images |= layer.source == MaskSource::Element ? found != nullptr : layer.source != MaskSource::None;
+            images |= layer.source != MaskSource::None;
         }
 
         // The border's layer goes first, over the others.
@@ -21415,7 +21537,7 @@ namespace {
             MaskLayerOp& out = ops[1 + count];
             StringView url = layer.source == MaskSource::Image ? layer.url : StringView();
             Node* mask = targets[k];
-            bool none = layer.source == MaskSource::None || (layer.source == MaskSource::Element && !mask);
+            bool none = layer.source == MaskSource::None;
             ImageSource image;
 
             if ((none && !images) || (mask && closesCycle(l, element, AtomMask, mask))) {
@@ -21599,7 +21721,6 @@ namespace {
 
         filter->doc = l.doc;
         filter->ctm = m;
-        filter->deviceToLayer = identity();
         filter->boxPrimitives = primitiveUnits && textOf(doc, primitiveUnits) == SV("objectBoundingBox");
         filter->region = IntBox{0, 0, 0, 0};
         filter->count = 0;
@@ -21811,7 +21932,6 @@ namespace {
 
         filter->doc = l.doc;
         filter->ctm = m;
-        filter->deviceToLayer = identity();
         filter->bbox = Box{R(0.), R(0.), R(0.), R(0.)};
         filter->boxPrimitives = false;
         filter->region = primitive->box;
@@ -22245,8 +22365,7 @@ namespace {
 
         // A percentage of refX or refY is of the viewBox, a keyword its 0%,
         // 50% or 100%, as SVG 2 has them; with no viewBox, of the marker's
-        // viewport. Chromium, Firefox and resvg take a percentage of the
-        // viewport outside, librsvg as SVG 2.
+        // viewport.
         R rx;
         R ry;
 
@@ -22780,7 +22899,26 @@ namespace {
             return viewBoxTransform(*l.doc, node, viewBox, cw, ch);
         }
 
-        return l.docWidth > R(0.) && l.docHeight > R(0.) ? scaling((R)cw / l.docWidth, (R)ch / l.docHeight) : identity();
+        return rootStretch(l);
+    }
+
+    // The outermost svg's CSS box is the document's own size, in its px,
+    // stretched onto the raster (README): its background, border-radius,
+    // transform, clip-path, mask and filter are of that box, its px the
+    // document's (D51). A document of no size has the raster's.
+    template <class M>
+    auto Render<M>::rootStretch(const Lowering& l) -> Matrix {
+        return l.docWidth > R(0.) && l.docHeight > R(0.) ? scaling((R)l.width / l.docWidth, (R)l.height / l.docHeight) : identity();
+    }
+
+    template <class M>
+    auto Render<M>::rootUnstretch(const Lowering& l) -> Matrix {
+        return l.docWidth > R(0.) && l.docHeight > R(0.) && l.width > 0 && l.height > 0 ? scaling(l.docWidth / (R)l.width, l.docHeight / (R)l.height) : identity();
+    }
+
+    template <class M>
+    auto Render<M>::rootBox(const Lowering& l) -> Box {
+        return l.docWidth > R(0.) && l.docHeight > R(0.) ? Box{R(0.), R(0.), l.docWidth, l.docHeight} : Box{R(0.), R(0.), (R)l.width, (R)l.height};
     }
 
     template <class M>
@@ -23321,8 +23459,8 @@ namespace {
                 Node* boxed = view && view->name == AtomView && parseViewBox(*nested, view, out.viewBox) ? view : nullptr;
 
                 // The view's viewBox, else the root's, else the size; one
-                // of no width or height draws nothing, as Chromium and
-                // Firefox draw it.
+                // of no width or height disables rendering (svg2/coords.md,
+                // ViewBoxAttribute).
                 if (!boxed && !parseViewBox(*nested, nested->root, out.viewBox)) {
                     out.viewBox = Box{R(0.), R(0.), out.width, out.height};
                 } else if (!(out.viewBox.x1 > out.viewBox.x0) || !(out.viewBox.y1 > out.viewBox.y0)) {
@@ -24477,10 +24615,6 @@ namespace {
 
         Filter* filter = lowerFilters(l, node, parent, style, inner, vp);
 
-        for (Filter* f = filter; f; f = f->next) {
-            f->deviceToLayer = layer;
-        }
-
         Vector<Op> content;
         Vector<Op>* saved = l.out;
 
@@ -24533,7 +24667,7 @@ namespace {
     };
 
     // Draws an element on a layer of its own user space, to be seen through
-    // device, where that space goes. In perspective as Firefox draws it: its
+    // device, where that space goes. In perspective: its
     // extent and as far again around it, at the scale the map has at its
     // middle, then through the map: each device pixel takes the layer
     // between pixels where the plane is in front of the eye. Under an affine
@@ -25109,17 +25243,19 @@ namespace {
         return multiply(host, linear);
     }
 
-    // The root's background, the canvas's, under the root
-    // (css-backgrounds-3.md, special-backgrounds): the root's opacity,
-    // blend and effects do not take it, and its content blends with it,
-    // as Chromium, Firefox and resvg draw it. Its colour fills the raster,
-    // then its layers, the last first, each laid out in the root's box,
-    // the raster (D39), and painted over all of it. An image that does not
+    // The root's background, the canvas's (css-backgrounds-3.md,
+    // root-background), painted into the root element group, which the
+    // root's effects take, its content blending with it (D52). Its colour
+    // fills the raster, then its layers, the last first, each laid out in
+    // the root's box, the document's size stretched onto the raster (D51),
+    // and painted over all of it. An image that does not
     // load, or a fragment, which names an element and no image, draws
     // nothing.
     template <class M>
     void Render<M>::paintCanvas(Lowering& l, const ComputedStyle& style, Viewport vp) {
         Box raster{R(0.), R(0.), vp.width, vp.height};
+        Box box = rootBox(l);
+        Matrix stretch = rootStretch(l);
         Vector<MaskLayer> layers;
 
         if (style.background.a > R(0.)) {
@@ -25133,9 +25269,9 @@ namespace {
             ImageSource image;
 
             if (layer.source == MaskSource::Gradient) {
-                drawLayer(l, style, layer, nullptr, identity(), vp, raster, raster);
+                drawLayer(l, style, layer, nullptr, stretch, vp, box, box);
             } else if (layer.source != MaskSource::None && !startsWith(layer.url, SV("#")) && loadImageFrom(l, layer.url.data(), layer.url, image)) {
-                drawLayer(l, style, layer, &image, identity(), vp, raster, raster);
+                drawLayer(l, style, layer, &image, stretch, vp, box, box);
             }
         }
     }
@@ -25177,10 +25313,6 @@ namespace {
 
         ComputedStyle style = computeStyle(l, node, parent, vp);
 
-        if (node == l.doc->root) {
-            paintCanvas(l, style, vp);
-        }
-
         // A symbol a use instances displays inline, whatever its display
         // (struct.md, SymbolNotes), as does a marker being drawn.
         if ((style.displayNone && node != l.doc->root && !instance) || style.opacity <= R(0.)) {
@@ -25209,8 +25341,20 @@ namespace {
 
         l.flattened = nullptr;
 
+        // The outermost svg's transform is of its CSS box, in the
+        // document's px, the box stretched onto the raster (D51).
+        bool root = node == l.doc->root;
+        Matrix stretch = root ? rootStretch(l) : identity();
+        Matrix unstretch = root ? rootUnstretch(l) : identity();
+        Box rootSize = root ? rootBox(l) : Box{};
+        Viewport boxVp = root ? Viewport{rootSize.x1, rootSize.y1, vp.screenWidth, vp.screenHeight, vp.rootFontSize} : vp;
+
         if (!flattened) {
-            elementMatrix4(l, node, parent, vp, full, solid);
+            elementMatrix4(l, node, parent, boxVp, full, solid);
+
+            if (root && solid) {
+                full = multiply4(multiply4(matrix4Of(stretch), full), matrix4Of(unstretch));
+            }
         }
 
         // Taking part in a 3D rendering context, a 3D transformed element is
@@ -25266,20 +25410,15 @@ namespace {
             return;
         }
 
-        Matrix own = flattened ? identity() : solid ? affineOf4(full) : boxTransform(l, node, parent, vp);
+        Matrix own = flattened ? identity() : solid ? affineOf4(full) : root ? multiply(multiply(stretch, boxTransform(l, node, parent, boxVp)), unstretch) : boxTransform(l, node, parent, vp);
         Matrix m = multiply(ctm, own);
         Op op = groupOp(style.opacity);
 
-        u32 cornerIndex = (u32)l.out->length();
         Op corner = groupOp(R(1.));
 
         corner.clipFirst = (u32)l.clips.length();
         corner.clipCount = 1;
-        corner.clipped = node == l.doc->root && rootCornerClip(l, style, m, vp, R(0.), R(0.), (R)l.width, (R)l.height);
-
-        if (corner.clipped) {
-            l.out->pushBack(corner);
-        }
+        corner.clipped = root && rootCornerClip(l, style, multiply(m, stretch), vp, R(0.), R(0.), rootSize.x1, rootSize.y1);
 
         if (style.vectorEffects && (isShape(node->name) || node->name == AtomImage || node->name == AtomUse)) {
             m = vectorEffectMatrix(l.host, m, own, style.vectorEffects);
@@ -25289,15 +25428,18 @@ namespace {
             m = multiply(m, translation(lengthOr(*l.doc, node, AtomX, Axis::X, vp, style.fontSize, R(0.)), lengthOr(*l.doc, node, AtomY, Axis::Y, vp, style.fontSize, R(0.))));
         }
 
+        // The space of the element's own boxes, the root's its CSS box.
+        Matrix boxSpace = multiply(m, stretch);
+
         if (style.clipPath) {
-            op.clipped = resolveClip(l, node, parent, style, m, vp, op);
+            op.clipped = resolveClip(l, node, parent, style, boxSpace, vp, op);
         } else if (style.clipShape) {
-            shapeClip(l, node, parent, style, m, vp, op);
+            shapeClip(l, node, parent, style, boxSpace, vp, op);
             op.clipped = true;
         }
 
         if (style.maskParts[MaskPartImage] || style.maskBorder[MaskBorderPartSource]) {
-            resolveMask(l, node, parent, style, m, vp, op);
+            resolveMask(l, node, parent, style, boxSpace, vp, op);
         }
 
         // A filter in a space turned or flipped from the device's, by more
@@ -25309,7 +25451,7 @@ namespace {
         const Filter* measured = nullptr;
 
         if (style.filterCount) {
-            Filter* filter = lowerFilters(l, node, parent, style, m, vp);
+            Filter* filter = lowerFilters(l, node, parent, style, boxSpace, vp);
 
             // The filters lowered on the raster size the layer of an element
             // drawn apart, under a transform or with a region past the raster.
@@ -25331,6 +25473,21 @@ namespace {
 
         if (layer) {
             l.out->pushBack(op);
+        }
+
+        // The canvas, the root's background, is painted into the root
+        // element group, under the root's filter, clip-path, mask and
+        // opacity (compositing-1.md, pagebackdrop); the rounded corners of
+        // the root's box clip the image the root draws, and not the canvas
+        // past it (D52).
+        if (node == l.doc->root) {
+            paintCanvas(l, style, vp);
+        }
+
+        u32 cornerIndex = (u32)l.out->length();
+
+        if (corner.clipped) {
+            l.out->pushBack(corner);
         }
 
         l.depth++;
@@ -25383,12 +25540,12 @@ namespace {
 
         l.depth--;
 
-        if (layer) {
-            endGroup(l, index);
-        }
-
         if (corner.clipped) {
             endGroup(l, cornerIndex);
+        }
+
+        if (layer) {
+            endGroup(l, index);
         }
     }
 
@@ -31335,8 +31492,8 @@ namespace {
         };
 
         // Taps a kernel unit apart read between pixels: the four around a
-        // tap, each by the edge mode, mixed by their distance, as Firefox
-        // reads them.
+        // tap, each by the edge mode, mixed by their distance, the bilinear
+        // interpolation filter-effects-1.md recommends for the resampling.
         auto spacedRow = [&](R tx, R ty) {
             int y0 = (int)floor(ty);
             R wy = ty - (R)y0;
@@ -31450,7 +31607,8 @@ namespace {
         return preserve || (pointwise && bias <= R(0.) && unextended);
     }
 
-    // The noise is computed in single precision, as Chromium's Skia does.
+    // The noise is the spec's code in the drawing's precision: in double,
+    // as the code is written, at double and best (D25).
     template <class M>
     struct Render<M>::Turbulence {
         int lattice[0x100 + 0x100 + 2];
@@ -31976,7 +32134,7 @@ namespace {
         Vector3 direction{R(0.), R(0.), R(0.)};
         Vector3 spotDirection{R(0.), R(0.), R(0.)};
         R spotExponent = R(1.);
-        R cosOuter = -R(1.);
+        R outer = pi;
         bool limited = false;
 
         if (light->name == AtomFeDistantLight) {
@@ -31997,13 +32155,13 @@ namespace {
                 spotDirection = normalize3(Vector3{target.x - lightPosition.x, target.y - lightPosition.y, target.z - lightPosition.z});
                 spotExponent = numberOf(doc, light, AtomSpecularExponent, R(1.));
 
-                // A cone given, of any angle, leaves no light past it.
+                // A cone given, of any angle, leaves no light past it; one
+                // of half a turn or more leaves out nothing.
                 if (attribute(light, AtomLimitingConeAngle)) {
                     double angle = fabs(Render<ParseMode>::numberOf(doc, light, AtomLimitingConeAngle, 90.));
-                    R sinOuter;
 
-                    limited = true;
-                    sinCosDegrees(angle, sinOuter, cosOuter);
+                    limited = angle < 180.;
+                    outer = limited ? (R)(angle * (3.14159265358979323846 / 180.)) : pi;
                 }
             }
         }
@@ -32086,6 +32244,100 @@ namespace {
             R delta = between(cx + dx, cy + dy) - between(cx - dx, cy - dy);
 
             return span <= R(1.0) ? delta : delta / span;
+        };
+
+        // The share of a square of the plane, of the side of a pixel or
+        // less, its centre at the origin, below the line n.p = d.
+        auto halfPlaneShare = [](R nx, R ny, R d) {
+            R wide = maxf(fabs(nx), fabs(ny));
+            R narrow = minf(fabs(nx), fabs(ny));
+            R m = fabs(d);
+            R part;
+
+            if (m >= (wide + narrow) * R(0.5)) {
+                part = R(1.);
+            } else if (m <= (wide - narrow) * R(0.5)) {
+                part = R(0.5) + m / wide;
+            } else {
+                R short_ = (wide + narrow) * R(0.5) - m;
+
+                part = R(1.) - short_ * short_ / (R(2.) * wide * narrow);
+            }
+
+            return d >= R(0.) ? part : R(1.) - part;
+        };
+        // The share of the pixel with its corner at (x, y), its surface at
+        // height z, that the cone lights: its edge is smoothed, as the spec
+        // asks, by the area of the pixel inside it (D25). A square of the
+        // pixel is inside, or outside, when the angle off the axis at its
+        // centre is from the cone's by more than the square can turn the
+        // light's direction, the rounding of the angle with it; else it is
+        // split, down to a 64th of a pixel, where the edge is taken straight
+        // across the square from the angle's slope, or near the axis, where
+        // the angle has no slope, the centre decides. How far rounding can
+        // move the edge, in device pixels, goes to shift.
+        R reach = hypot(inverse.a, inverse.b) + hypot(inverse.c, inverse.d);
+        auto coneShare = [&](R x, R y, R z, R wrong, R& shift) {
+            struct Square {
+                R x;
+                R y;
+                R side;
+            };
+            Square stack[32];
+            int count = 0;
+            R share = R(0.);
+            const Vector3& d = spotDirection;
+
+            stack[count++] = Square{x, y, R(1.)};
+
+            while (count > 0) {
+                Square q = stack[--count];
+                R half = q.side * R(0.5);
+                Point at = apply(inverse, Point{q.x + half, q.y + half});
+                Vector3 w{at.x - lightPosition.x, at.y - lightPosition.y, z - lightPosition.z};
+                Vector3 off{w.y * d.z - w.z * d.y, w.z * d.x - w.x * d.z, w.x * d.y - w.y * d.x};
+                R along = dot3(w, d);
+                R across = sqrt(dot3(off, off));
+                R length = sqrt(dot3(w, w));
+                R angle = atan2(across, along);
+                R radius = half * reach;
+                R turn = radius < length ? asin(radius / length) : pi;
+                R area = q.side * q.side;
+
+                if (angle + turn + wrong <= outer) {
+                    share += area;
+                    continue;
+                }
+
+                if (angle - turn - wrong >= outer) {
+                    continue;
+                }
+
+                if (q.side > R(1. / 64.)) {
+                    stack[count++] = Square{q.x, q.y, half};
+                    stack[count++] = Square{q.x + half, q.y, half};
+                    stack[count++] = Square{q.x, q.y + half, half};
+                    stack[count++] = Square{q.x + half, q.y + half, half};
+                    continue;
+                }
+
+                if (across <= radius) {
+                    share += angle <= outer ? area : R(0.);
+                    continue;
+                }
+
+                // The angle's slope over the square, from that of its
+                // sine and its cosine times the length.
+                R square = length * length;
+                R du = (along * (w.x * inverse.a + w.y * inverse.b) - square * (d.x * inverse.a + d.y * inverse.b)) / (across * square) * q.side;
+                R dv = (along * (w.x * inverse.c + w.y * inverse.d) - square * (d.x * inverse.c + d.y * inverse.d)) / (across * square) * q.side;
+                R slope = hypot(du, dv);
+
+                share += area * (slope > R(0.) ? halfPlaneShare(du, dv, outer - angle) : (angle <= outer ? R(1.) : R(0.)));
+                shift = maxf(shift, slope > R(0.) ? wrong * q.side / slope : R(1.));
+            }
+
+            return share;
         };
 
         for (int y = box.y0; y < box.y1; y++) {
@@ -32179,19 +32431,11 @@ namespace {
                 R dx = factorX * (R)nx * unit;
                 R dy = factorY * (R)ny * unit;
                 // The sample distance has already been divided out. Map
-                // the slope to primitive units once, then take a distant
-                // light's normal to its output frame. Point and spot light
-                // positions remain in primitive user space.
+                // the slope to primitive units once: the light's values are
+                // of that frame, a distant light's azimuth as a point or
+                // spot light's position, and turn with it (D56).
                 R gx = f.ctm.a * dx + f.ctm.b * dy;
                 R gy = f.ctm.c * dx + f.ctm.d * dy;
-
-                if (light->name == AtomFeDistantLight) {
-                    const Matrix& layer = f.deviceToLayer;
-                    R outputX = layer.a * gx + layer.b * gy;
-
-                    gy = layer.c * gx + layer.d * gy;
-                    gx = outputX;
-                }
 
                 Vector3 normal = normalize3(Vector3{-surfaceScale * gx, -surfaceScale * gy, R(1.)});
                 Vector3 toLight = direction;
@@ -32212,14 +32456,21 @@ namespace {
 
                 if (light->name == AtomFeSpotLight) {
                     R cosAngle = -dot3(toLight, spotDirection);
-                    R s = R(0.);
-
                     // The focus is any exponent; past a float the light is
                     // as bright as it can be.
-                    // Its cone's edge cuts the light off: a pixel within the
-                    // rounding of the angle of it could fall either side.
-                    if (!limited || !Render::above(cosOuter, cosAngle, slack * (R(4.) + swing))) {
-                        s = cosAngle > R(0.) ? minf(pow(cosAngle, spotExponent), R(3e38)) : R(0.);
+                    R s = cosAngle > R(0.) ? minf(pow(cosAngle, spotExponent), R(3e38)) : R(0.);
+
+                    // The cone's edge takes the share of the pixel inside
+                    // it; where rounding could move the edge past the
+                    // position tolerance, the precision is short.
+                    if (limited && s > R(0.)) {
+                        R shift = R(0.);
+
+                        s *= coneShare((R)x, (R)y, surfaceScale * (R)a11 * unit, slack * (R(4.) + swing), shift);
+
+                        if (!(shift <= positionTolerance)) {
+                            imprecise = true;
+                        }
                     }
 
                     color = Color{color.r * s, color.g * s, color.b * s, R(1.)};

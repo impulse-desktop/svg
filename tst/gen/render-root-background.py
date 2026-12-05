@@ -9,15 +9,17 @@ from unitgen import Unit
 CANVAS = '<rect width="16" height="8" fill="white"/>'
 
 unit = Unit("render-root-background-opacity", 16, 8, """The outermost svg's
-background is the canvas's, under the svg: its opacity of 0.5 fades the
-lime square over the white, not the white.""", root='style="background-color: white" opacity="0.5"', plain_root="", ground=False)
-unit.cell("canvas", (0, 0, 16, 8), '<rect x="8" width="8" height="8" fill="lime"/>', CANVAS + '<rect x="8" width="8" height="8" fill="lime" opacity="0.5"/>')
+background, the canvas's, is painted into the root element group, which
+the svg's opacity of 0.5 fades: the white and the lime square over it
+both (D52).""", root='style="background-color: white" opacity="0.5"', plain_root="", ground=False)
+unit.cell("canvas", (0, 0, 16, 8), '<rect x="8" width="8" height="8" fill="lime"/>', '<g opacity="0.5">' + CANVAS + '<rect x="8" width="8" height="8" fill="lime"/></g>')
 unit.write()
 
 unit = Unit("render-root-background-blend", 16, 8, """The outermost svg's
-content blends with its background, the canvas's: red in difference with
-white is cyan.""", root='style="background-color: white; mix-blend-mode: difference"', plain_root="", ground=False)
-unit.cell("canvas", (0, 0, 16, 8), '<rect x="8" width="8" height="8" fill="red"/>', CANVAS + '<rect x="8" width="8" height="8" fill="cyan"/>')
+blend mode composites the root element group, the canvas painted in it,
+into the root group, which is clear: in difference with nothing the white
+stays white and the red red (D52).""", root='style="background-color: white; mix-blend-mode: difference"', plain_root="", ground=False)
+unit.cell("canvas", (0, 0, 16, 8), '<rect x="8" width="8" height="8" fill="red"/>', CANVAS + '<rect x="8" width="8" height="8" fill="red"/>')
 unit.write()
 
 unit = Unit("render-root-background-backdrop", 16, 8, """The canvas's

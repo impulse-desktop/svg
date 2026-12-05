@@ -114,7 +114,7 @@ cases = [
      rect(0, 0, 4, 4) + rect(8, 0, 4, 4, 'blue')),
     ('marker-fill', markers('marker-fill'), rect(0, 0, 8, 4) + rect(12, 0, 8, 4, 'blue')),
     ('marker-stroke', markers('marker-stroke'), rect(0, 0, 8, 4) + rect(12, 0, 8, 4, 'blue')),
-    ('empty-fallback', '<rect width="4" height="4" fill="url(#empty) lime"/>', rect(0, 0, 4, 4)),
+    ('empty-no-paint', '<rect width="4" height="4" fill="lime"/><rect width="4" height="4" fill="url(#empty) red"/>', rect(0, 0, 4, 4)),
     ('cycle-fallback', '<rect width="4" height="4" fill="url(#cycle)"/>', rect(0, 0, 4, 4)),
     ('minimum-tile', '<svg width="1" height="1" viewBox="0 0 20 20">'
      '<rect width="20" height="20" fill="url(#leaf)"/></svg>',

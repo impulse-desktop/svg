@@ -6,8 +6,8 @@ stroke, with no antialiasing boundary in the probe. The certificate uses
 only cubic geometry, not any renderer: a sign change of (B-P).B' at all
 four corners proves a normal through every point of the square; convexity
 bounds its length and a nonzero derivative excludes stationary points.
-Both path directions exercise start and end returns. The companion
-hairpin-subdivision test preserves the independently recorded D49 opening.
+Both path directions exercise start and end returns, each the sweep of
+its normals (D49).
 """
 import math
 from unitgen import Unit

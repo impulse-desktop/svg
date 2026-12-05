@@ -3,9 +3,8 @@
 The reproducer is reduced from svg-stack/543c61951adff405. Every corner
 of each probe projects strictly inside a literal line and is less than
 half the stroke width from it. Convexity certifies the full rectangle,
-independently of a competitor. Representation, transformation, opacity
+independently of any renderer. Representation, transformation, opacity
 and rasterization controls exercise the union before paint is applied.
-The existing stroke-wider-than-shape controls preserve D49's circles.
 """
 from math import cos, sin, pi
 

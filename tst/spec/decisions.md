@@ -101,12 +101,17 @@ under 1 cutting into the bevel and a turn back running on a limit's half width.
 
 ## D5. A rect with square corners is a closed subpath
 
-`svg2/shapes.md#RectElement`: the equivalent path closes only in step 9, the
-rounded corner's segment-completing close; with rx or ry zero it would be an
-open subpath with caps where it starts. SVG 1.1 closes it with closepath, as
-every renderer strokes it: four joins. The renderer takes that path, so its
-markers' last vertex is the start and its start marker turns halfway between
-the closing and the first segment.
+`svg2/shapes.md#RectElement` "defines a rectangle", and the basic shapes are
+"equivalent to a path element that would construct the same shape". Its
+equivalent path folds the closing into step 9, the last rounded corner's arc
+"with a segment-completing close path", which it takes only when rx and ry
+are above zero: to the letter, a rect of square corners is an open subpath,
+capped where it starts, the outline of no rectangle. The text contradicts
+itself, and its evident intent is the rectangle: SVG 1.1 closes the same
+path with closepath whatever the radii, and SVG 2's list of changes to the
+chapter (`svg2/changes.md#shapes`) names no change to a rect's outline. The
+renderer closes it: four joins; its markers' last vertex is the start, and
+its start marker turns halfway between the closing and the first segment.
 
 ## D6. A dash of no length at a corner is one square, along the segment after
 
@@ -116,38 +121,48 @@ length dash exactly at a corner would be half a square each way. The renderer
 draws the whole square along the segment after the corner, as the dash's start
 cap has it. Elsewhere the two caps agree.
 
-## D7. A pattern's overflow is clipped to its tile, visible or not
+## D7. A pattern's overflow is drawn when visible
 
 `svg2/pservers.md#PatternNotes`: with overflow visible "the rendering
 behavior for the pattern outside the bounds of the pattern is currently
-undefined", rendering it only "encouraged". The text leaves it open, so the
-browsers settle it: they clip to the tile, and the files of the corpus that
-set overflow visible on a pattern, Inkscape's among them, were drawn for
-that.
+undefined", and "SVG implementers are encouraged to render the overflow as
+this is the behavior expected by authors. If overflow is rendered, the
+pattern tiles should be rendered left to right in rows and the rows from
+top to bottom." The renderer draws it so: each tile's content unclipped,
+the tiles in that order, the later over the earlier. The paint stays
+periodic, so the tile at the origin takes, in order, the content of every
+tile that reaches it, a whole number of tiles away, which the extent of
+what the content draws says (`pattern-tiles#overflow-visible`). Overflow
+hidden, the user agent's, clips the content to its tile. Before, the
+renderer clipped to the tile whatever the overflow.
 
-## D8. A paint server that cannot paint, or is in error, takes the fallback
+## D8. A paint server in error takes the fallback; one that is disabled paints nothing
 
 `svg2/painting.md#DataTypePaint` uses the fallback when the reference is to
-"an element that does not exist or which is not a valid paint server"; a
-pattern of zero width or height "disables rendering of the element (i.e., no
-paint is applied)" (`svg2/pservers.md#PatternElementWidthAttribute`), a
-negative radius of a radial gradient is an error
-(`#RadialGradientElementRAttribute`). The renderer takes a pattern that
-cannot draw (no size, no content, an empty viewBox) and a gradient in error
-for no valid paint server: the fallback paints if there is one, else nothing.
-The W3C test pservers-pattern-03-f and the browsers read it so. What the text
-says paints nothing does: a gradient without stops paints as none, a radial
-gradient whose start circle covers its end circle draws nothing.
+"an element that does not exist or which is not a valid paint server". A
+pattern of zero width or height, or of a viewBox of none, "disables
+rendering of the element (i.e., no paint is applied)"
+(`svg2/pservers.md#PatternElementWidthAttribute`, `svg2/coords.md`): no
+paint, its fallback not either. A pattern with no content paints a clear
+tile, nothing, and one whose transform is singular is not displayed
+(`css-transforms-1.md`), its tiles of no area: no paint either. A negative
+radius of a radial gradient or a pattern's negative size is an error
+(`#RadialGradientElementRAttribute`, `svg2/conform.md#ErrorProcessing`), the
+element in error no valid paint server: the fallback paints if there is
+one, else nothing. A box needed and missing ignores the effect
+(`svg2/coords.md`), and the fallback paints too. What the text says paints
+nothing does: a gradient without stops paints as none, a radial gradient
+whose start circle covers its end circle draws nothing
+(`pattern-tiles#zero-size`).
 
 `svg2/pservers.md#StopNotes` resolves the stop count before gradient
 coordinates: zero stops paint as none and one stop paints its solid colour
 and opacity. Neither needs an object-box map or an invertible gradient
-transform. Only a genuine gradient effect, with two or more stops, can
-need a missing box or fail its coordinate map and take the fallback.
-`gradient-single-stop-box` checks these distinctions with plain rectangles,
-including explicit fallback colours. Real Inkscape solid-paint gradients
-use this one-stop form on stroked horizontal and vertical paths; resvg
-retains those strokes, while Chromium and librsvg discard them.
+transform, a one-stop gradient being a field of one colour. Only a genuine
+gradient effect, with two or more stops, can need a missing box or fail its
+coordinate map and take the fallback. `gradient-single-stop-box` checks
+these distinctions with plain rectangles, including explicit fallback
+colours.
 
 ## D9. A template's content is cloned under the server that uses it
 
@@ -155,10 +170,10 @@ retains those strokes, while Chromium and librsvg discard them.
 forms a shadow tree whose host is the paint server using it, "as if they were
 the paint server's own children", and inherits from it: stop-color
 currentColor is the using gradient's color, an unfilled shape in a pattern
-fills as the using pattern says, not as the template does. The browsers keep
-the template's own inheritance; Inkscape's stock patterns set their fill on
-the template and are used through link patterns that set none, so through a
-link they fill black here (three files of the corpus).
+fills as the using pattern says, not as the template does
+(`gradient-templates#cloned-stops`, `pattern-template-style`). Inkscape's
+stock patterns set their fill on the template and are used through link
+patterns that set none, so through a link they fill black (D44).
 
 ## D10. A document's size comes from itself, with no host
 
@@ -186,8 +201,8 @@ display property", which the user agent style sheet
 (`svg2/styling.md#UAStyleSheet`) makes important over any author style,
 `:host(use) > symbol { display: inline !important }`. The renderer draws it.
 The web platform test use-symbol-display-none expects a symbol with
-display="none" to draw nothing, as the browsers do; the text is explicit, and
-the corpus has no other such file. Conditional processing on the symbol still
+display="none" to draw nothing, against the text, which is explicit; the
+corpus has no other such file. Conditional processing on the symbol still
 leaves it out: it sets the used display, not the computed one.
 
 ## D13. The output keeps its transparency
@@ -216,18 +231,28 @@ applying. An xml-stylesheet instruction likewise cannot fetch an external
 resource; its data: URL, already present in the document's bytes, is decoded
 and applied before the document's style elements.
 
-## D16. An invalid presentation attribute is ignored, as a declaration
+## D16. An invalid presentation attribute is its initial value
 
 `svg2/types.md#syntax`: an attribute that fails to parse "is assumed to have
-been specified as the given initial value", and for a presentation attribute
-that initial value overrides the user agent's rules (overflow="invalid" on an
-svg gives visible). The same chapter, `#TermInvalidValue`, says of an invalid
-value "in a style sheet or a presentation attribute" that "a CSS declaration
-with an invalid value is ignored". The text contradicts itself; the browsers
-ignore the attribute, and real files with careless attributes rely on it: an
-invalid presentation attribute is dropped and the property inherits or
-cascades as if it were absent. An attribute that is no property (a
+been specified as the given initial value", and of a presentation attribute
+"this value can override values that come from lower priority style sheet
+rules, such as those from the user agent style sheet". `#TermInvalidValue`
+says that "a CSS declaration with an invalid value is ignored": a
+declaration, of a sheet or a style attribute, which css-syntax-3 drops. The
+renderer takes each where it speaks. An invalid presentation attribute is
+its property's initial value, in the cascade where the attribute is: over
+the user agent's rules and inheritance, under every author rule
+(`attribute-values#invalid-overflow`, `#paint-1`,
+`paint-order-values#invalid-initial`, `stroke-width-values#negative`). An
+invalid declaration is dropped, the one under it applying
+(`css-sheet-recovery#invalid-declaration`). Both check the value against its
+property's grammar, every property's. An attribute that is no property (a
 gradient's x1, a pattern's width) takes its initial value, as written.
+
+Before, an invalid presentation attribute was dropped as a declaration is,
+and 34 properties took any value as valid, so an invalid one won the cascade
+and left the value inherited. The initial value of overflow was hidden; it
+is visible, the user agent's hidden a rule of its own.
 
 ## D17. min-width and max-width do not constrain SVG geometry
 
@@ -264,29 +289,20 @@ a document whose viewBox is not its size. The renderer reads it as media
 fragments mean it, a part of the image: percentages of the root's viewBox,
 else of its size, so percent:0,0,50,50 is always the top left quarter.
 
-## D20. A mask reference to nothing, or to no mask, is none
+## D20. A mask reference to nothing, or to no mask, is transparent black
 
 `css-masking-1.md#the-mask-image`: a mask reference that "is not a reference
 to a mask element, is non-existent, or ... cannot be displayed still counts
-as an image layer of transparent black". `svg2/linking.md#processingURL-validity`
-says, for properties that take an element or an image file such as mask,
-that a target of a wrong element type makes "the entire document file" the
-image, its fragment a view. An image that does not load is a transparent
-layer, as the masking text has it.
-
-A reference to no element at all is another matter (README, the goal, rule
-2): Chromium and resvg draw the element unmasked, as Gecko's test
-mask-basic-05 and SVG 1.1's masking-path-10-b expect, and real files have
-such references, left
-by editors: 3 of 343 masked files of a Wikimedia Commons sample, 5 in the
-corpus. The renderer takes such a layer as none: alone, no mask.
-
-So is a reference to an element that is no mask. Chromium, Firefox and
-librsvg draw the element unmasked; resvg alone hides it. Real files count
-on it: 5 harvested files of the corpus mask by a gradient, a group or a
-clipPath, a badge among them, and Chromium draws each unmasked where the
-masking text would hide it whole. Before, the renderer followed that
-text.
+as an image layer of transparent black", which hides the element.
+`svg2/linking.md#processingURL-validity` says, for properties that take an
+element or an image file such as mask, that a target of a wrong element type
+makes "the entire document file" the image: of the same document, the
+document the element is in, a reference that cannot be displayed, and of
+another, a file the renderer does not fetch (D15); either way transparent
+black. So a reference to no element, or to one that is no mask, is a layer
+of transparent black, alone too (`mask-values#missing`,
+`mask-values#not-a-mask`, `mask-properties#not-a-mask`). Before, the
+renderer took either as none and drew the element unmasked.
 
 ## D21. One stroke bounding box, as CSS Masking computes it
 
@@ -326,28 +342,34 @@ none.
 `css-masking-1.md#ClipPathElement`: a use in a clipPath "must directly
 reference path, text or basic shapes elements. Indirect references are an
 error and the clipPath element must be ignored", and an ignored clipPath
-applies no clipping (`#the-clip-path`). The issue note under it says no
-browser does this: Chromium leaves the use out, clipping all away when it
-is alone, and Firefox does not render the element. The renderer follows the
-text: the element draws unclipped. Inkscape writes such clipPaths, a use
-of a group, and its files now show their content where browsers show none.
+applies no clipping (`#the-clip-path`). The renderer follows the text: the
+element draws unclipped. Inkscape writes such clipPaths, a use of a group,
+and its files show their content.
 
-## D25. Turbulence and spot lights as Filter Effects writes them, past the browsers
+## D25. Turbulence and spot lights as Filter Effects writes them
 
 `filter-effects-1.md#elementdef-feturbulence`: "The C code below shows the
 exact algorithm used for this filter effect." Filter Effects' code draws a
 lattice gradient again while it is zero or longer than one ("Make
-feTurbulence algorithms respect uniformity"); SVG 1.1's, which Chromium,
-Firefox and resvg keep, normalizes whatever it draws. The renderer runs
-Filter Effects' code, in single precision, so every turbulence differs from
-the browsers' while it matches the spec's own code to a level.
+feTurbulence algorithms respect uniformity"); SVG 1.1's code normalizes
+whatever it draws. The renderer runs Filter Effects' code as it is
+written, in double, at double and best precision; float computes the same
+within its error bound, past which it falls back (D61).
 
 `#elementdef-fespotlight`: no light where -L.S is below the cosine of
-limitingConeAngle, and the light's focus is pow(-L.S, specularExponent).
-The renderer cuts the cone sharp, as the formula does, rather than soften it
-over a band as the browsers do; a cone of any given angle limits, zero
-included; and the focus takes any exponent, where the browsers clamp it to
-1 through 128, a light past a float as bright as it can be.
+limitingConeAngle, and the light's focus is pow(-L.S, specularExponent);
+`#assert_userAgentLightingConeSmoothing`: "User agents should apply a
+smoothing technique such as anti-aliasing at the boundary of the cone." The
+renderer anti-aliases it exactly: a pixel's light is that of its centre
+times the share of the pixel, its surface at its height, inside the cone.
+The share is found by splitting the pixel until each part is surely inside
+or outside, the edge taken straight across parts of a 64th of a pixel,
+within a thousandth of the pixel's area (`fe-lighting-formulas#spot-focus`,
+its reference the formulas with the share solved row by row). A cone of any
+given angle limits, zero included, which has no area and lights nothing
+(`#spot-cone`); one of half a turn or more limits nothing. The focus takes
+any exponent, a light past a float as bright as it can be. Before, the cone
+was cut sharp at the pixel's centre.
 
 ## D26. BackgroundImage is the isolation group's backdrop; enable-background is gone
 
@@ -358,8 +380,8 @@ enable-background property. UAs must support the isolation property
 instead." The renderer had kept SVG 1.1's enable-background, a background
 gathered from the nearest group marked new. It now reads the pixels the
 filtered element's isolation group drew before it, transparent at the start
-of an isolated group, and ignores enable-background; the W3C SVG 1.1 and
-resvg tests written for it draw differently.
+of an isolated group, and ignores enable-background; the tests written for
+enable-background, W3C SVG 1.1's among them, draw differently.
 
 ## D27. Colours are mapped into sRGB as they are read
 
@@ -403,8 +425,8 @@ without them an ascent of its units-per-em and a descent of 0
 (`svg11/fonts.md#FontFaceElementAscentAttribute`), so cap and lh are 1em.
 line-height, a text property, is not read. The root forms (rex, rch, ric,
 rcap, rlh) are the same of the root's font size. Before, ex was 0.459em and
-lh 1.149em, a browser's default serif font's; the resvg tests of ex, lh and
-rlh, written for Noto Sans, draw differently.
+lh 1.149em, the metrics of one serif font; tests of ex, lh and rlh written
+for a particular font draw differently.
 
 ## D30. Math functions go where CSS's value syntax does
 
@@ -428,7 +450,7 @@ to whole px, the renderer's device pixel before its output scale.
 
 `css-values-4.md#viewport-relative-lengths`: vw, vh and the rest are of the
 initial containing block. The document's own size (D10) is what it lays out
-in, stretched to the pixels it is drawn into (README), so the viewport
+in, stretched to the pixels it is drawn into (README, D51), so the viewport
 units are of that size. Before, they were of the output pixels, and a
 document drawn at twice its size had twice the vw in its user units.
 
@@ -436,13 +458,10 @@ Width and height media queries likewise see that logical viewport, not
 the number of output pixels or the viewBox's user-coordinate dimensions.
 The C API unit renders a 64 by 16 document with a 16 by 16 viewBox into
 both 16 by 16 and 256 by 32 pixels; the same width/height condition applies
-to both. For comparison with a browser image, its CSS width and height can
-retain that logical viewport while a CSS transform scales the resulting
-drawing. Five real
-responsive diagrams in the review selection distinguish these contexts:
-at a 256 CSS-pixel image viewport their small-screen branch changes
-opacity, stroke width or the selected geometry; at the document's 1400
-logical pixels both renderers choose the large-screen branch.
+to both. Five real responsive diagrams in the review selection distinguish
+these contexts: at a 256 px viewport their small-screen branch changes
+opacity, stroke width or the selected geometry, and at the document's 1400
+px the large-screen branch applies.
 
 ## D32. A value is read from its tokens, its escapes in them
 
@@ -450,24 +469,24 @@ logical pixels both renderers choose the large-screen branch.
 identifier, and the tokenizer keeps an escaped delimiter part of its token.
 The renderer reads every CSS value from its tokens (css-syntax-3 4 and 5):
 fill: \6c ime is lime, an identifier of four letters, and rgb\28 0 255
-0\29 no colour but an identifier, numbers and a dimension, invalid.
-Chromium, Firefox, librsvg and resvg all draw it so. Before the renderer had
-a tokenizer it read values from their text and undid a value's escapes
-first, which made rgb\28 0 255 0\29 green; no renderer does. Presentation
+0\29 no colour but an identifier, numbers and a dimension, invalid. Before
+the renderer had a tokenizer it read values from their text and undid a
+value's escapes first, which made rgb\28 0 255 0\29 green. Presentation
 attributes are read as CSS too (`svg2/types.md#presentation-attribute-css-value`),
 their comments and escapes as the tokenizer reads them; so are other
 attributes written in CSS's value syntax, viewBox, points and number lists.
 
-## D33. Dynamic and link pseudo-classes are valid and never match
+## D33. Dynamic pseudo-classes are valid and never match; a link is unvisited
 
 `selectors-4.md#invalid` leaves open whether a pseudo-class a renderer never
 activates is unsupported, invalidating its selector list, or always false.
 The renderer has no pointer, focus, target or history, and takes :hover,
-:active, :focus, :target and :visited as valid and never matching, so the
-other selectors of their list still apply. It draws documents as images,
-whose links nothing follows, so no element acts as the source anchor of a
-hyperlink (`selectors-4.md#any-link-pseudo`): :any-link and :link match
-nothing either, as in a browser's SVG image.
+:active, :focus and :target as valid and never matching, so the other
+selectors of their list still apply. An a element with an href, in either
+namespace, forms a link (`svg2/linking.md`), and so acts as the source
+anchor of a hyperlink (`selectors-4.md#any-link-pseudo`): :any-link and
+:link match it. Every link is unvisited, as `selectors-4.md#link` allows,
+so :visited never matches (`css-link-state`).
 
 ## D34. Presentation attributes are below every author rule, layered or not
 
@@ -479,8 +498,8 @@ sheets" (`svg2/styling.md#PresentationAttributes`). With cascade layers that
 reads as an unlayered sheet, which beats every layered rule; the same
 module's changes, though, record that "presentational hints use the author
 presentational hint origin instead of layers" (issue 6659), an origin below
-the author's. The spec says both; the browsers draw a layered rule over a
-presentation attribute, and so does the renderer: presentation attributes
+the author's. The spec says both; the change is the later word, made for
+this very question, and the renderer takes it: presentation attributes
 are of the author presentational hint origin, below every author rule,
 layered or not, and above the user agent's. revert rolls them back with the
 author origin; revert-layer reaches them after the earliest layer.
@@ -492,9 +511,10 @@ of the predefined ones is an invalid color, whose used value is opaque
 black, and shows it with a misspelt profoto-rgb. Its grammar, though, takes
 only the predefined names, <predefined-rgb> and <xyz-space>, so such a
 color() does not parse, and a declaration of it is invalid and ignored. The
-spec says both; the browsers drop the declaration, and so does the
-renderer: the property keeps what it had, an inherited or initial value or
-a presentation attribute under it.
+spec says both: the prose speaks of an <ident> naming the space, which the
+grammar, the definition of what parses, no longer takes. The renderer takes
+the grammar: the declaration is dropped, and the property keeps what it
+had, an inherited or initial value or a presentation attribute under it.
 
 ## D36. A percentage dash is a length, which pathLength scales
 
@@ -518,9 +538,10 @@ attributes, "`<use href="#bad" x="10" y="10"/>` would have a bounding box
 with an x and y of 10 and a width and height of 0". Its algorithm, though,
 gives a use the union of its shadow tree's children, starting from
 (0, 0, 0, 0), and a use that references nothing has none: an empty box,
-which adds nothing to an ancestor's. The spec says both; Chromium and
-Firefox give such a use (0, 0, 0, 0) and leave its group's box as it was,
-and so does the renderer. A shape whose paint resolves to nothing keeps the
+which adds nothing to an ancestor's. The spec says both: the sentence
+describes a box the algorithm, the text's way to compute it, does not
+make. The renderer computes it: such a use has no box, and its group's
+box is what the rest of the group makes. A shape whose paint resolves to nothing keeps the
 box of its geometry, which both readings give it.
 
 ## D38. A viewport whose overflow clips flattens a preserve-3d
@@ -537,8 +558,8 @@ hidden: its content is drawn in its plane, cut there, as its overflow says.
 
 CSS gives the root element a box with border, padding, margin, an outline
 and a shadow; SVG 2 says nothing of them for an outermost svg. The renderer
-has no host to lay that box out in (D10): the raster is the svg's viewport,
-the document's own size stretched to it. Border, padding, margin and
+has no host to lay that box out in (D10): the box is the document's own
+size, stretched onto the raster (D51). Border, padding, margin and
 box-shadow draw nothing and take no room from the viewport, and an outline,
 which lies outside the box, falls past the raster.
 
@@ -551,12 +572,12 @@ forms of inheritance, so a full-viewport background cannot hide the error.
 This does not discard the curved content edge of a root image. CSS
 Backgrounds 3's corner-clipping rule clips replaced content to that edge,
 even with visible overflow. `border-radius` and its corner longhands use
-the root's viewport box (D46), its px the raster's pixels as for the canvas
-background (D51); there is no border or padding to subtract. The root's
-background is propagated to the canvas and stays unrounded. `root-border-radius`
-and `root-border-radius-box` check the curve and its intersection with a
-root clip-path independently of the viewBox. Graphic descendants have no
-CSS layout box, so these properties do not round their geometry.
+the root's box (D46), its px the document's, stretched onto the raster
+(D51); there is no border or padding to subtract. The root's background is
+the canvas's and stays unrounded (D52). `root-border-radius` and
+`root-border-radius-box` check the curve and its intersection with a root
+clip-path independently of the viewBox. Graphic descendants have no CSS
+layout box, so these properties do not round their geometry.
 
 ## D40. Languages are matched as written; an instance's is its host's
 
@@ -582,7 +603,7 @@ corner, a symbol or an svg becomes a viewport of the subregion's size, and
 the element inherits from the feImage. With primitiveUnits objectBoundingBox
 the element lies in the bounding box's units, as the spec says. Before,
 an element of percentage lengths was stretched from the viewport to the
-subregion, as Chromium does, and a symbol drew nothing.
+subregion, and a symbol drew nothing.
 
 ## D42. A length of a unit in bounding box units is of the box's user space
 
@@ -598,76 +619,59 @@ it. Before, its unit was dropped and 0.25em read as 0.25.
 
 `svg2/types.md#presentation-attribute-css-value` lets a presentation
 attribute give a length as a plain number and disallows it in the
-property's values, so style="font-size:10" would be invalid. Chromium,
-WebKit and resvg read it as 10px, and real files count on it: 56 of a
-10 178-file sample of Wikimedia Commons, Batik's samples, WebKit's tests.
-Rejecting it would draw those files unlike anything their authors saw, for
-no gain (README, the goal), so a declaration takes a plain number where the
-attribute does. Width and height in a style sheet are the exception:
-Chromium and Firefox drop a plain number there, as CSS does, though
-Chromium takes one in a style attribute, and a real file's sheet that gives
-every rect width: 128 draws each rect at its own width in both.
+property's values, so style="font-size:10" would be invalid. Its meaning
+is plain, a number of px as the attribute reads it (README, the goal,
+rule 3), so a declaration takes a plain number where the attribute does,
+in a style attribute or a style sheet alike: a sheet's width: 128 is 128px
+(`presentation-numbers#sheet`). Before, a sheet's width or height of a plain
+number was dropped.
 
-## D44. A template's content inherits from the template
+## D44. A template's content inherits from the server that uses it (D9)
 
-`svg2/pservers.md#PaintServerTemplates` clones a template's content into a
-shadow tree whose host is the paint server that uses it, so the content
-would inherit from that paint server. Inkscape writes its stock patterns
-the other way: the stock pattern carries the colour in its style, its
-content none, and a pattern of nothing but an href and a patternTransform
-paints with it; Wikimedia Commons maps and Inkscape's own Patterns.svg
-draw so. Inkscape 1.4, Chromium, Firefox, librsvg and resvg all draw a
-template's content, a pattern's or a gradient's stops, inheriting from the
-template where it is in the document, a style on the referencing paint
-server ignored (README, the goal, rule 1: a proven cost), and so does the
-renderer. Before, it followed SVG 2 and drew those patterns black.
+Inkscape writes its stock patterns with the colour in the template's style
+and its content without one, used through a pattern of nothing but an href
+and a patternTransform; `svg2/pservers.md#PaintServerTemplates` makes the
+content that pattern's own children, inheriting from it, so they paint
+black, the initial fill (D9). The renderer had drawn such content
+inheriting from the template, where it is in the document; it follows the
+spec now (`pattern-template-style#stock`).
 
-## D45. Every code point past ASCII is an ident code point
+## D45. A code point past ASCII is an ident code point in the spec's ranges
 
-`css-syntax-3.md#non-ascii-ident-code-point` narrowed the code points past
-ASCII that an identifier takes to the ranges of HTML's custom element
-names: U+00D7, U+00F7, U+00A0, U+2000 to U+206F and others are no longer
-in it, and a class selector of one is a delim in the middle of the
-selector, which drops the rule. Chromium and Firefox take every code point
-past ASCII in an identifier, as CSS 2 did: of eight class selectors with é,
-×, ÷, a no-break space, U+2000, U+2028, the unassigned U+0378 and the
-noncharacter U+FDD0 between two letters, they match all eight. Being
-stricter than they are would drop rules real files write and the browsers
-apply (README, the goal, rule 5), so the tokenizer takes every byte past
-ASCII as part of an ident code point, as it did before it had a
-tokenizer.
+`css-syntax-3.md#non-ascii-ident-code-point` lists the code points past
+ASCII an identifier takes, the ranges of HTML's custom element names:
+U+00D7, U+00F7, U+00A0, U+2000 to U+206F and others are not in it. The
+tokenizer reads UTF-8 by code point and takes those ranges: é is an ident
+code point, and ×, a no-break space or U+2000 between two letters of a
+class selector is a delim, which fails the selector and drops its rule
+(`css-sheet-recovery#non-ascii`). Before, every byte past ASCII was taken
+as part of an ident code point, as CSS 2 did.
 
-## D46. The outermost svg's boxes are its viewport's
+## D46. The outermost svg's boxes are its CSS box
 
 `css-masking-1.md#the-clip-path` and `#the-mask-origin` map the geometry
 boxes of an element with a CSS layout box onto its CSS boxes: fill-box is
 the content box, stroke-box and view-box the border box. The outermost svg
-has one, its viewport, and its clip-path, mask layers and mask border apply
-in that box's space, as a userSpaceOnUse clipPath does: Chromium and
-Firefox draw a root's userSpaceOnUse clip in the box's px, the viewBox
-aside. So a basic shape, a mask layer's origin and clip and a mask border
-on the root are sized against the viewport, as both browsers draw them.
-Before, the renderer took the root's content bounding box in its viewBox's
-units, which clipped github/25__2544b1fee055fdd8, a 24 px icon with a
-circle on its root, wrongly at any size but 24.
+has one, the document's own size stretched onto the raster (D51), and its
+clip-path, mask layers, mask border and filter apply in that box's space,
+the viewBox aside, as a userSpaceOnUse clipPath does: a basic shape, a mask
+layer's origin and clip and a mask border on the root are sized against
+the box, in the document's px. Before, the renderer took the root's content
+bounding box in its viewBox's units, which clipped
+github/25__2544b1fee055fdd8, a 24 px icon with a circle on its root, wrongly
+at any size but 24.
 
 objectBoundingBox units, a clipPath's, a mask's or a filter's, name the
 element's bounding box (`svg2/coords.md#bounding-box`), the box of its
 content in its user space. On the root the renderer maps that box into the
-viewport by the root's viewBox, where its clip, mask and filter apply, as
-it did for filters already. Chromium takes the border box instead; Firefox
-clips away all of a root with an objectBoundingBox clip or mask and draws
-no filter on the root. No file of the corpus has one, and the spec names
-the bounding box.
+root's box by the root's viewBox, where its clip, mask and filter apply.
 
 ## D47. An HTML style element is a style sheet
 
 SVG 2 has HTML's link element bring style sheets into an SVG document
 (`svg2/styling.md#LinkElement`) but says nothing of HTML's style element;
 HTML processes a style element in its namespace wherever it is connected,
-and so do Chromium, Firefox and resvg in an SVG document, in a foreign
-subtree and in a foreignObject too; librsvg alone reads none. Real
-files write one: 6 harvested files of the corpus (spaCy's displaCy among
+in any document, its sheet the document's. Real files write one: 6 harvested files of the corpus (spaCy's displaCy among
 them, whose arrows its sheet colours), which drew their elements
 unstyled. The renderer reads an element of the XHTML namespace named style
 as a style element of its nearest SVG ancestor, its media and type
@@ -685,150 +689,85 @@ it as stored put a pale or transparent band one pixel in from the edge of
 a feConvolveMatrix whose kernel sums to 1 and a blur with edgeMode
 duplicate (W3C filters-conv-05-f). The colour at the edge is the inside's:
 such a pixel is read as what it stores over its inside share, the part
-outside the edge holding the same colour, as the mode says. Chromium,
-librsvg and resvg draw the convolution so where they draw the edge on
-whole pixels; a blur's edge mode they leave out. Wrap and mirror bring
-other pixels across the edge and keep the pixels as stored.
+outside the edge holding the same colour, as the mode says. Wrap and
+mirror bring other pixels across the edge and keep the pixels as stored.
 
-## D49. A small loop or returning tip keeps every renderer's hole
+## D49. A stroke is the sweep of its normals, with no hole
 
-`svg2/painting.md#StrokeShape` defines the ideal stroke as the sweep of the
-subpath's normals, so a circle stroked wider than its diameter would be a
-disk, and leaves implementations leeway, warning that strokes "at
-extremely tight curves" differ across platforms. Chromium, Firefox,
-librsvg, resvg and Inkscape all stroke a closed subpath as its outer and
-inner offsets filled nonzero: where the inner offset turns inside out all
-the way round it leaves a hole of radius h - r, and a stroke wider than
-the image around a small circle vanishes. Real files count on it: of the
-76 354 harvested files the renderer drew apart from resvg, six stroke a
-closed curve so, an Inkscape recording icon among them, its ring a circle
-of radius 1.5 stroked 18.6 wide, and Figma icons whose circles carry
-stroke-width 44 that every renderer hides; the renderer drew solid disks
-over them. Its closed subpaths keep their inner side on its offset where
-the curve is tighter than the half width, no sector filling it. Open paths
-ordinarily keep the swept shape. Real Sketchy-SVG drawings also use tiny,
-almost returning open loops as spots: Chromium, resvg and librsvg leave
-their centers open, and those openings are visible parts of the author's
-drawing. Their endpoints are within half the stroke width, their
-centerline fits within one stroke width in both axes, and they turn through
-more than a half-circle. Those loops keep their inverted inner offset too,
-while their end caps remain open. Two opposed bends can cancel the signed
-turn while still folding the offset inside out: when the end tangents face
-the same way and the sum of absolute turns exceeds a half-circle, the
-tiny path keeps its inverted offset. `stroke-folded-open#opposed-bends`
-uses a real Sketchy-SVG path and a fixed Chromium drawing; resvg and
-librsvg agree on its large opening. The boundary
-`stroke-folded-open#one-way-bend` keeps the ideal sweep where its first
-cubic's normals cover the sampled area; absolute turning alone would cut
-an erroneous hole. A long open path can make the same small
-reversal at either tip. When the tangents entering and leaving the part
-within half a stroke width of the endpoint point against one another, its
-inverted inner offset is kept locally. Chromium, resvg and librsvg leave
-the resulting opening inside the tip, visible in Sketchy-SVG white strokes;
-the old swept fill closed it. A tight bend whose tangent does not return,
-including `stroke-tight-ends#end-tight`, still uses the ideal swept shape.
-`stroke-hairpin-tip` tests both path directions against a fixed Chromium
-drawing; resvg agrees on the opening.
+`svg2/painting.md#StrokeShape` defines the stroke as the union of what each
+segment's normals sweep, a half width to each side, of the joins at its
+corners and of the caps at its ends: a circle stroked wider than its
+diameter is a disk, and a tight loop or a returning tip is covered wherever
+a normal reaches. The text gives leeway for speed (D1), which the renderer
+takes only in flattening curves within its tolerance; it leaves no hole
+where an outline of offset curves would turn its inner side inside out.
+The units compare with the sweep itself, drawn as polygons filled nonzero
+by `tst/gen/sweep.py`, through the fill rasterizer and not the stroker:
+`stroke-folded-open#opposed-bends`, `stroke-hairpin-tip`,
+`stroke-hairpin-subdivision`; circles and windows inside the sweep are
+plain shapes (`stroke-wider-than-shape`, `stroke-shape-union#circle`,
+`stroke-closed-curve-bands#tight-circle`, `#tight-ellipse`), and the
+witnesses certify interior squares by the normal equation
+(`stroke-normal-witnesses`, `stroke-returning-cap-witnesses`,
+`stroke-closed-normal-bands`, `stroke-closed-curve-bands`). Before, the
+renderer kept the inverted inner offset, and its hole, on closed curves
+tighter than the half width, on tiny open loops and at returning tips,
+with exceptions where that cut ink the normals cover.
 
-This local tip exception requires a resolved turn. Its mean adjacent chord
-length divided by the tangent turn estimates the local radius; a radius
-below the existing curve tolerance cannot justify an inverted inner
-offset. Five real Sketchy-SVG paths lost ink there, although Chromium,
-resvg and librsvg all cover it. `stroke-returning-cap-witnesses` reduces
-them to contiguous cubic pieces and independently certifies interior ink
-in both directions. `stroke-hairpin-subdivision` splits the existing
-finite-radius control exactly, including a highly unequal split, and keeps
-its original fixed reference and tolerance. The whole-loop exception above
-and the independent tight-end controls remain in force.
-
-These exceptions do not establish author reliance on every opening an offset
-outline leaves. The returning tail in Sketchy-SVG fb7665865da144f8 has
-normal segments that cover the opening left by Chromium, resvg and librsvg;
-there is no evidence that its author relied on that opening. It keeps the
-ideal sweep. `stroke-normal-witnesses` certifies complete interior squares
-by a sign change of the normal equation and a convex-hull distance bound,
-in both path directions. The independent `stroke-tight-ends` controls stay
-in force; a smaller comparison error alone does not justify extending D49.
-
-A folded offset does not remove the band of a literal straight command in
-a closed subpath. A real svg-stack hexagon lost 114 pixels whose entire
-pixel squares lie strictly inside three straight bands. Those bands are
-united with the retained offset outline before coverage and painting, so
-the outline's winding cannot cancel them. `stroke-closed-normal-bands`
-reduces the cause to one small cubic and straight segments, and certifies
-its full probe rectangles by their projections and normal distances. Both
-directions, exact subdivisions, a changed start, a straight cubic,
-rotations, reflection, non-scaling stroke, crisp edges and coincident
-transparent subpaths keep that coverage. The established closed circles
-and the open-loop and returning-tip controls above keep their D49 output.
-
-The same union protects regular curved portions of a closed subpath. Where
-the inner cuts exist and leave length between them, a retained inverted
-offset elsewhere cannot subtract their bands or the sectors swept between
-their normals. The hexagon also lost a complete interior pixel on a cubic,
-certified by its normal equation rather than a competitor's drawing.
-`stroke-closed-curve-bands` reduces this to a gently curved side and a small
-reversed bend, with independent full-rectangle certificates, subdivision,
-direction, transformation and paint controls. Portions inverted all round
-retain the established D49 outline and its holes: the unit includes both a
-fully inverted circle and ellipse, alongside a compact ellipse with mixed
-regular and inverted curvature.
-Preparing the extra union is limited to the support of retained folds:
-replacing the inner sector can change winding only within its half-width
-of that turn. The existing curve tolerance expands this conservative bound;
-no new geometric threshold changes which folds are retained.
-
-## D50. A focal point within 1/4096 of the radius of the end circle is on it
+## D50. A focal point is on the end circle only when it is
 
 `svg2/pservers.md#RadialGradientNotes` draws a focal circle outside the end
-circle as a cone and gives a focal point on the end circle its own rule;
-it says nothing of how near is on. Illustrator writes focal points on the
-circle that its rounding leaves a hair outside (an OpenSky logo: 0.0004 out
-on a radius of 210): taken as outside, the cone's later circles sweep back
-over the whole end circle and paint it the last stop. Chromium, Firefox
-and resvg take a focal point within 1/4096 of the radius as on the circle
-(Skia's nearly-zero test) and draw the gradient; librsvg draws the last
-stop. The renderer takes the 1/4096 too.
+circle as a cone, areas outside it untouched, and gives a focal point on
+the end circle its own rule. On is exactly on: the circles as resolved,
+within the double's rounding of their distance. A focal point a hair
+outside, as an editor's rounding may leave one, is outside, and draws the
+cone, its later circles sweeping back over the end circle when padded
+(`gradient-radial-focal#focal-rounded`). Before, one within 1/4096 of the
+radius was taken as on.
 
-## D51. The canvas's background images are laid out in the raster
+## D51. The root's box is the document's size, its px stretched with it
 
 `css-backgrounds-3.md#root-background` sizes and positions the root's
-background images in the root's box and paints them over the whole
-canvas. The renderer's root box is the raster (D39), and with no device
-scale in its API a px of the root's box is a pixel of the raster, as the
-root's clip-path and mask take it (D46): a background-size of 15px is 15
-pixels at any size the document is drawn at, while the content stretches
-with the viewBox, as Chromium and Firefox draw an SVG image an img element
-sizes; at a device scale they stretch the px instead. Real files use it
-for the canvas's texture: the railroad diagram generator's grid of two
-gradients (78 harvested files), a mind map's tiled PNG, a gradient behind
-a logo.
+background images in the root's box and paints them over the whole canvas.
+The renderer's root box is the document's own size in px (D10), and the
+document is drawn stretched onto the raster it is given (README): the box
+and its px stretch with it, as the content stretches with the viewBox. A
+background-size of 15px is 15 px of the document, 30 pixels when it is
+drawn at twice its size, and a side stretched more than the other
+stretches its px more. Every length of the root's box takes the same
+stretch: its border-radius (D39), its transform, its clip-path, mask and
+filter (D46), as the viewport units do (D31), one model of the document
+laid out at its own size and drawn at another. `tst/canvas_scale.py` draws
+backgrounds, a clip-path, a radius, a mask and a transform on a root at
+other sizes, uniform and not, against the same document of that size.
+Before, a px of the root's box was a pixel of the raster.
 
-## D52. The canvas is the backdrop of the root's content, outside its effects
+## D52. The canvas is painted into the root element group, under its effects
 
-`compositing-1.md#pagebackdrop` paints the canvas background into the root
-element group, under the root's filter, clip-path, mask and opacity, and
+`compositing-1.md#pagebackdrop`: "The canvas background is painted into the
+root element group, and any filter, clip-path, mask and and opacity for the
+root element is then applied, before compositing into the root group";
 `css-backgrounds-3.md#root-background` has the root element not paint it
-again. Chromium, Firefox and resvg draw the canvas outside the root's
-effects: a root of opacity .5 fades its shapes and not the white of its
-background-color, and the renderer draws so. The root's content blends with
-the canvas, its backdrop in the root element group: a Sketch tile
-multiplies a gradient over its artboard's #A8B7C7, which Sketch shows
-darkened; Chromium and Firefox isolate the root's content from the canvas
-and draw the gradient lighter than the colour under it, which multiply
-cannot.
+again. The renderer draws so: a root of opacity .5 fades its background
+with its shapes (`render-root-background-opacity#canvas`), its clip-path
+clips the canvas (`root-border-radius-box`), its content blends with the
+canvas, its backdrop in the group (`render-root-background-backdrop#child`),
+and its own blend mode composites the group into the root group, which is
+clear, so it changes nothing (`render-root-background-blend#canvas`). The
+rounded corners of the root's box clip the image the root draws, its
+content, and not the canvas, which extends past the box; they clip inside
+the root's effects, as an element's overflow clip does. Before, the canvas
+was drawn under the root group, outside the root's effects.
 
 ## D53. Path data takes a number's trailing point
 
 `svg2/paths.md#PathDataBNF` drops SVG 1.1's numbers with a point and no
 digit after it, "23.", and lets user agents accept them where the parse is
-unambiguous. Inkscape writes them in its own stock patterns, Ermine's
-spots among them ("M 675.437,501. C 637.586,501. ..."), in 30 harvested
-files, and Inkscape, resvg and librsvg read them; Chromium and Firefox
-take each one for an error and drop the rest of the path, cutting the
-ermine's tails. The renderer read the digits and failed on the point after
-them, which drew the command the number ended and nothing after, as no
-renderer does. It takes a point after a number of digits alone as that
+unambiguous; such a number's meaning is plain, the digits before the point
+(README, the goal, rule 3). Inkscape writes them in its own stock patterns,
+Ermine's spots among them ("M 675.437,501. C 637.586,501. ..."), in 30
+harvested files. The renderer read the digits and failed on the point after
+them, which drew the command the number ended and nothing after. It takes a point after a number of digits alone as that
 number's end now, and in a number with a point or an exponent still as
 the next number's start.
 
@@ -856,44 +795,30 @@ remain each paint's own. A partial program, or one that changes reference
 or binding state, is not shared. This keeps the same visit budget while a
 finite graph of repeated patterns can finish instead of expanding as a tree.
 
-## D55. A Bézier that turns back inside itself has a round stroke tip
+## D55. A Bézier that turns back at a cusp ends flat there
 
-`svg2/painting.md#StrokeShape` describes the ideal swept stroke but gives
-implementations leeway at extremely tight curves. At an internal stationary
-point of a cubic or quadratic whose tangent reverses, Chromium, resvg and librsvg sweep
-the outer offset through a semicircle, even with `stroke-linecap: butt`.
-Real Sketchy-SVG drawings use this for rounded ends on strokes that double
-back, including the horizontal strokes of a chair. The renderer previously
-joined the offset edges directly and made those ends flat. It now adds the
-semicircle at a Bézier cusp with nearly opposed tangents. A reversal at an
-explicit line corner remains flat, as all three renderers draw it.
-This also corrects the old `path-direction#cusp-fold` oracle, which drew
-a square tip for a reversing quadratic despite Chromium's rounded one.
+`svg2/paths.md#TermPathDirection`: at a cusp of a Bézier the direction is
+undefined, and one between the incoming and the outgoing directions should
+be used. One direction has one normal line, and the swept stroke of
+`svg2/painting.md#TermStrokeShape` ends flat at the cusp, its points' normals
+near it all along that line: a cubic or quadratic whose speed is none where
+it turns back ends square there, with butt caps or not
+(`stroke-cubic-cusp#cubic`, `path-direction#cusp-fold`). A turn whose speed
+is not none, however tight, is smooth, and its normals sweep round it.
+Before, a cusp with nearly opposed tangents swept a half-circle.
 
-## D56. A distant light's azimuth is fixed in the output frame
+## D56. A distant light's azimuth is of the local frame
 
-`filter-effects-1.md#operating-coordinate-space` says primitives operate in
-device-dependent space, but notes that some light-source values cannot be
-mapped from `primitiveUnits` into it. We interpret a distant light's azimuth
-in that operating frame: turning or reflecting a symmetric filtered source
-does not turn its illumination. The source's Sobel slope is mapped from an
-intermediate filter layer back to the output frame before lighting. Point
-and spot lights retain their positions and targets in `primitiveUnits`.
-The existing user-space slope and surface scale are preserved before the
-map into the output frame. Resvg
-and librsvg agree on this for transformed sources. An Inkscape cog
-uses reflected copies of the same lighting filter and expects their relief
-to come from a common direction; Chromium suppresses most of its relief.
-`fe-distant-light-transform` tests reflection, a quarter-turn, diffuse and
-specular light, the contrasting point-light case, and retained scale.
-
-The Inkscape ducks in `svg-stack/3a__3ad45c2d9ae07ebb.svg` provide another
-real example: Chromium loses the green duck's relief and the reflected red
-arrow's shaft. Moving the same reflections inside their filtered groups
-restores both in Chromium while changing our drawing by at most one
-premultiplied byte level. Resvg also retains both reliefs. The remaining
-small lighting texture difference follows the intermediate blur results
-and the existing Gaussian approximation in D1.
+`filter-effects-1.md#element-attrdef-fedistantlight-azimuth` gives the
+azimuth in degrees from the x axis, and the filter region's axes are those
+of the local coordinate system (`filter-effects-1.md#FilterEffectsRegion`);
+`#operating-coordinate-space` scales relative values to the operating space.
+The azimuth is the local frame's, as a point or spot light's position is
+in primitiveUnits: turning or reflecting the element turns its light with
+it. The source's Sobel slope is mapped to primitive units, where the light
+is. `fe-distant-light-transform` tests reflections, a quarter turn, diffuse
+and specular light, the point-light case and retained scale. Before, the
+azimuth was fixed in the output frame.
 
 ## D57. Retain the authored mesh paint from the SVG 2 2016 draft
 

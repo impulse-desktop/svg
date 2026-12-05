@@ -9,9 +9,8 @@ away from zero. Convexity and the intermediate value theorem therefore
 prove that the entire square belongs to the ideal swept stroke.
 
 The curve is the nonzero 22-segment tail of Sketchy-SVG
-fb7665865da144f8. Chromium and resvg leave an offset-outline opening at
-these positions. SVG 2 StrokeShape puts them inside the stroke; this
-control preserves that requirement without adding another D49 exception.
+fb7665865da144f8. SVG 2 StrokeShape puts these positions inside the
+stroke, the sweep of its normals (D49).
 """
 import math
 from unitgen import Unit

@@ -97,6 +97,12 @@ def covered(name, x, y, test, h=7):
     small(name, x, y, f'<rect x="{x}" y="{y}" width="7" height="{h}" fill="red"/>' + test, f'<rect x="{x}" y="{y}" width="7" height="{h}" fill="lime"/>', h=h)
 
 
+def none(x, y, value, h=7):
+    """A stroke of an invalid value over lime: none, not the red around it
+    (D16)."""
+    return f'<rect x="{x}" y="{y}" width="7" height="{h}" fill="lime"/><g stroke="red"><path d="M{x} {y + h / 2:g}h7" stroke-width="{h}" stroke={value}/></g>'
+
+
 def plain(x, y, h=7):
     return f'<rect x="{x}" y="{y}" width="7" height="{h}" fill="lime"/>'
 
@@ -133,16 +139,16 @@ for k, o in enumerate(["foo", "calc(50%)", "calc(1deg)x", "calc(1px)"]):
           f'<rect x="{x}" y="{y}" width="6" height="2" fill="lime"/>')
 for k, f in enumerate(["url(#g", "url('#g", "url(#g\\", "url('#g' x) red"]):
     x = at(7 + k)
-    small(f"url-close-{k + 1}", x, y, f'<g fill="lime"><rect x="{x}" y="{y}" width="7" height="7" fill="{f}"/></g>', plain(x, y))
+    small(f"url-close-{k + 1}", x, y, none(x, y, f'"{f}"') if k == 3 else f'<g fill="lime"><rect x="{x}" y="{y}" width="7" height="7" fill="{f}"/></g>', plain(x, y))
 covered("translate-time", at(11), y, f'<rect x="{at(11)}" y="{y}" width="7" height="7" fill="lime" style="transform: translate(calc(1s))"/>')
 small("translate-open", at(12), y, f'<rect x="{at(12)}" y="{y}" width="7" height="7" fill="lime" style="transform: translate(calc(1px +))"/>', plain(at(12), y))
-covered("colour-length", at(13), y, f'<g fill="lime"><rect x="{at(13)}" y="{y}" width="7" height="7" fill="rgb(calc(1px) 0 0)"/></g>')
+covered("colour-length", at(13), y, none(at(13), y, '"rgb(calc(1px) 0 0)"'))
 unit.cell("attribute-close", (1, y + 8, 30, 4), f'<rect x="2" y="{y + 9}" height="3" fill="red" width="calc(1px +"/>', "")
 
 y = y0 + 20
 for k, f in enumerate(["url('#\\67')", "url('#g\\", "url(#\\000067)", "url(#\\67", "url(#\\0 ) lime", "url(#\\110000 ) lime", "url(#\\d800 ) lime", "url(#\\e000 ) lime"]):
     covered(f"url-escape-{k + 1}", at(k), y, f'<g fill="lime"><rect x="{at(k)}" y="{y}" width="7" height="4" fill="{f}"/></g>', 4)
-covered("url-quote", at(8), y, f'<g fill="lime"><rect x="{at(8)}" y="{y}" width="7" height="4" fill=\'url(#g"x)\'/></g>', 4)
+covered("url-quote", at(8), y, none(at(8), y, '\'url(#g"x)\'', 4), 4)
 covered("url-newline", at(9), y, f'<style>.nl {{ fill: url("#\\\ng") }}</style><rect class="nl" x="{at(9)}" y="{y}" width="7" height="4"/>', 4)
 small("url-paren", at(10), y, f'<rect x="{at(10)}" y="{y}" width="7" height="4" fill="lime" style="filter: url(\'(\')) invert(1)"/>', plain(at(10), y, 4), h=4)
 

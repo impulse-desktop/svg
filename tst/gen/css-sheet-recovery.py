@@ -20,8 +20,10 @@ rule, which ends at its own {} block or a ;, so a declaration after a {}
 block of template text still applies. Tokens are CSS's: a number with an
 exponent or a dimension whose unit starts with e, a hash of an identifier
 alone an id, CDO and CDC nothing only at the top of a sheet, elsewhere a
-rule's prelude that fails, every code
-point past ASCII an identifier's (D45), a - or -- at the end a delim and
+rule's prelude that fails, a code point
+past ASCII an identifier's only in the spec's ranges, \u00e9 and not \u00d7, a
+no-break space or U+2000, which are delims and fail the selector (D45), a
+- or -- at the end a delim and
 an identifier, a hyphen before an escape an identifier's start, a < ! or @
 without what follows them delims; a control code point or a backslash
 before a newline makes a url bad, and an escaped ) does not end its
@@ -38,8 +40,14 @@ def attribute(attributes):
     return f'<rect class="t" width="6" height="6" {attributes}/>'
 
 
+# Lime under the target: a rule that hides the red one shows it.
+UNDER = '<rect width="6" height="6" fill="lime"/>'
+
+
 def inherited(value):
-    return f'<g fill="lime"><rect class="t" width="6" height="6" fill="{value}"/></g>'
+    """An invalid presentation attribute, a stroke over lime: its initial
+    value, none, not the red around it (D16)."""
+    return f'<rect width="6" height="6" fill="lime"/><g stroke="red"><path d="M0 3h6" stroke-width="6" stroke="{value}"/></g>'
 
 
 squares(unit, [
@@ -57,7 +65,8 @@ squares(unit, [
     ("charset", [('@charset "x"; {c} > .t { fill: lime }', T)]),
     ("bad-declaration", [("{c} > .t { : red; fill lime; fill: lime }", T), ("{c} > .t { fill: lime; foo; stroke: none }", T)]),
     ("invalid-declaration", [("{c} > .t { fill: lime; fill: ; fill: bogus; foo: red }", T), ("", inherited("lime/")), ("", inherited("'a&#10;b'")), ("", inherited("[a]")), ("", inherited("{a}")),
-                             ("", inherited("xurl(#gl")), ("", attribute("fill=\"lime\" style=\"clip-path: path('M0 0 h6 v6 h-6 z (')\""))]),
+                             ("", inherited("xurl(#gl")), ("", attribute("fill=\"lime\" style=\"clip-path: path('M0 0 h6 v6 h-6 z (')\"")),
+                             ("{c} > .t { fill-opacity: 0 } {c} > .t { fill-opacity: bogus }", UNDER + T), ("{c} > .t { visibility: hidden } {c} > .t { visibility: bogus }", UNDER + T)]),
     ("case", [("{c} > .t { FILL: lime }", T), ("{c} > .t { Fill: LIME }", T)]),
     ("important", [("{c} > .t { fill: lime !important } {c} > .t { fill: red }", T), ("{c} > .t { fill: lime ! important } {c} > .t { fill: red }", T),
                    ("{c} > .t { fill: lime !IMPORTANT } {c} > .t { fill: red }", T), ("{c} > .t { fill: lime !\\69mportant } {c} > .t { fill: red }", T)]),
@@ -86,7 +95,8 @@ squares(unit, [
                       ("{c} > .t { fill: lime } @media (aspect-ratio: 1/) { {c} > .t { fill: red } }", T), ("{c} > .t { fill: lime } @media () { {c} > .t { fill: red } }", T),
                       ("{c} > .t { fill: lime } @media 1 { {c} > .t { fill: red } }", T), ("{c} > .t { fill: lime } @media (" + "a" * 70 + ") { {c} > .t { fill: red } }", T),
                       ("{c} > .t { fill: red } @media screen, { {c} > .t { fill: lime } }", T), ("{c} > .t { fill: red } @media , screen { {c} > .t { fill: lime } }", T)]),
-    ("non-ascii", [("{c} > .a×b { fill: lime }", T.replace('class="t"', 'class="t a×b"')), ("{c} > .a b { fill: lime }", T.replace('class="t"', 'class="t a b"')),
-                   ("{c} > .a b { fill: lime }", T.replace('class="t"', 'class="t a b"'))]),
+    ("non-ascii", [("{c} > .a\u00e9b { fill: lime }", T.replace('class="t"', 'class="t a\u00e9b"')), ("{c} > .t { fill: lime } {c} > .a\u00d7b { fill: red }", T.replace('class="t"', 'class="t a\u00d7b"')),
+                   ("{c} > .t { fill: lime } {c} > .a\u00a0b { fill: red }", T.replace('class="t"', 'class="t a\u00a0b"')),
+                   ("{c} > .t { fill: lime } {c} > .a\u2000b { fill: red }", T.replace('class="t"', 'class="t a\u2000b"'))]),
 ])
 unit.write()

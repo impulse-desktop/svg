@@ -2,7 +2,8 @@
 <!-- Lime everywhere, no red. A style sheet with no type or type text/css
 applies, another type does not; one whose media does not match does not;
 a style attribute beats a rule, a rule a presentation attribute; !important
-makes a presentation attribute invalid, so its parent's value holds; the
+makes a presentation attribute invalid, so it is its initial value, a
+stroke of none, not its parent's red (D16); the
 geometry properties take CSS values: width, height, r, d. -->
 <style>#a { fill: lime }</style>
 <style type="text/css">#b { fill: lime }</style>
@@ -18,7 +19,7 @@ geometry properties take CSS values: width, height, r, d. -->
 <rect id="e" x="50" y="2" width="10" height="10" fill="red"/>
 <rect id="f" x="2" y="14" width="10" height="10" style="fill: lime" fill="red"/>
 <rect id="g" x="14" y="14" width="10" height="10" fill="red"/>
-<g fill="lime"><rect x="26" y="14" width="10" height="10" fill="red !important"/></g>
+<rect x="26" y="14" width="10" height="10" fill="lime"/><g stroke="red"><path d="M26 19h10" stroke-width="10" stroke="red !important"/></g>
 <rect x="39" y="15" width="8" height="8" fill="red"/><rect id="w" x="38" y="14" fill="lime"/>
 <circle cx="56" cy="19" r="4" fill="red"/><circle id="r" cx="56" cy="19" r="1" fill="lime"/>
 <rect x="51" y="27" width="8" height="8" fill="red"/><path id="p" d="M 0 0" fill="lime"/>

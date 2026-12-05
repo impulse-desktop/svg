@@ -1,32 +1,20 @@
-"""A tiny open stroke whose two opposing bends cancel their signed turn."""
-import base64
-import zlib
-
-from unitgen import Unit, png
-
-
-# Grayscale Chromium reference at 256x256, compressed. Resvg and librsvg
-# agree on the large opening. This path is translated from a Sketchy-SVG
-# white stroke; the shorter form keeps the original curve coordinates.
-REFERENCE = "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"
-
-gray = zlib.decompress(base64.b64decode(REFERENCE))
-assert len(gray) == 256 * 256
-rows = [[(value / 255, value / 255, value / 255, 1) for value in gray[y * 256:(y + 1) * 256]]
-        for y in range(256)]
+"""A tiny open stroke whose two opposing bends cancel their signed turn,
+its stroke the sweep of its normals (D49)."""
+from sweep import path_data
+from unitgen import Unit
 
 unit = Unit("stroke-folded-open", 320, 256, """A short open path can bend
 one way and then back, so its net signed turn is small although its offset
-folds inside out. The nonzero outline leaves a large opening. A wide stroke
-must keep that opening when the endpoint tangents resume the same heading.
-Another tight path bends around once, with its endpoint tangents across
-one another; the normal sweep covers the cropped region within its very
-first cubic, so no hole belongs there (D49).""")
+folds inside out. Its stroke is what its normals sweep, with its joins and
+caps (svg2/painting.md, StrokeShape; D49), drawn beside it as polygons
+filled nonzero, which leaves no opening. Another tight path bends around
+once, with its endpoint tangents across one another; the normal sweep
+covers the cropped region within its very first cubic.""")
 
 path = "m16.5,16.5c-1.564,-1.52802 -1.88824,-1.19034 -2,-0.29999c-0.08652,0.68918 -0.70532,-0.17233 -1,-0.74167l-0.29468,-0.60934"
 unit.cell("opposed-bends", (0, 0, 256, 256),
           f'<svg width="256" height="256" viewBox="0 0 35 35"><path d="{path}" fill="none" stroke="black" stroke-width="20"/></svg>',
-          f'<image width="256" height="256" href="{png(rows)}"/>', tolerance=80)
+          f'<path d="{path_data(path, 20, (256 / 35, 0, 0, 256 / 35, 0, 0))}"/>', tolerance=24)
 
 # A real path whose large absolute turn contains small oscillations. Its
 # first near-horizontal cubic covers the 2 by 6 crop by the ideal stroke's
