@@ -19939,19 +19939,25 @@ bool Render<M>::straightCubic(Point p0, Point p1, Point p2, Point p3, bool strok
 
     // Straight only exactly; for a stroke, whose ends' tangents its
     // joins take, a control point off the chord by under the rounding
-    // of the points could be on it in another precision (D61).
+    // of the points could be on it in another precision (D61). That
+    // decides only where both could be on the chord between its ends:
+    // one off it past the rounding, or past an end, leaves the cubic
+    // curved in every precision. The products along the chord round as
+    // those off it do.
     R error = slack * real(4.) * (fabs(p0.x) + fabs(p0.y) + fabs(p1.x) + fabs(p1.y) + fabs(p2.x) + fabs(p2.y) + fabs(p3.x) + fabs(p3.y)) * sqrt(length);
+    bool near = fabs(off1) <= error && fabs(off2) <= error;
+    bool between = along1 >= -error && along2 >= along1 - real(2.) * error && along2 <= length + real(2.) * error;
 
-    if (stroked && ((off1 != real(0.) && fabs(off1) <= error) || (off2 != real(0.) && fabs(off2) <= error))) {
+    if (stroked && near && between && (off1 != real(0.) || off2 != real(0.))) {
         imprecise = true;
 
-        // The best mode's control point within its rounding of the
-        // chord is on it, where that rounding, scaled to device pixels,
+        // The best mode's control points within its rounding of the
+        // chord are on it, where that rounding, scaled to device pixels,
         // is within the position tolerance.
         if constexpr (!M::fallible) {
             if (error / sqrt(length) * scale <= positionTolerance) {
-                off1 = fabs(off1) <= error ? real(0.) : off1;
-                off2 = fabs(off2) <= error ? real(0.) : off2;
+                off1 = real(0.);
+                off2 = real(0.);
             }
         }
     }
@@ -24596,9 +24602,54 @@ auto Render<M>::patternProgramKey(const Lowering& l, Node* pattern, Node* conten
     };
 }
 
+namespace {
+    // A key's reals the same: bit for bit, as a cache keeps them; the
+    // precise mode's by their values, which numbers made apart hold in
+    // fractions of their own, and their nearest doubles, the sign of a
+    // zero with them (D62).
+    template <typename T>
+    bool sameValues(const T* a, const T* b, size_t count) {
+        if constexpr (IsExact<T>::value) {
+            for (size_t k = 0; k < count; k++) {
+                double x = (double)a[k];
+                double y = (double)b[k];
+
+                if (memcmp(&x, &y, sizeof(x)) != 0 || !(x != x || a[k] == b[k])) {
+                    return false;
+                }
+            }
+
+            return true;
+        } else {
+            return memcmp(a, b, count * sizeof(T)) == 0;
+        }
+    }
+
+    // The hash of a key's reals: of their bits; of the precise mode's
+    // nearest doubles, which equal numbers share.
+    template <typename T>
+    u64 valuesHash(const T* values, size_t count) {
+        if constexpr (IsExact<T>::value) {
+            u64 hash = 0;
+
+            for (size_t k = 0; k < count; k++) {
+                double x = (double)values[k];
+
+                hash = splitMix64(hash ^ shash64(&x, sizeof(x)));
+            }
+
+            return hash;
+        } else {
+            return shash64(values, count * sizeof(T));
+        }
+    }
+}
+
 template <class M>
 bool Render<M>::samePatternProgramKey(const PatternProgramKey& a, const PatternProgramKey& b) {
-    return memcmp(a.objects, b.objects, sizeof(a.objects)) == 0 && memcmp(a.state, b.state, sizeof(a.state)) == 0 && memcmp(a.values, b.values, sizeof(a.values)) == 0 && memcmp(a.counts, b.counts, sizeof(a.counts)) == 0;
+    constexpr size_t values = sizeof(a.values) / sizeof(a.values[0]);
+
+    return memcmp(a.objects, b.objects, sizeof(a.objects)) == 0 && memcmp(a.state, b.state, sizeof(a.state)) == 0 && sameValues(a.values, b.values, values) && memcmp(a.counts, b.counts, sizeof(a.counts)) == 0;
 }
 
 template <class M>
@@ -24606,7 +24657,7 @@ u64 Render<M>::patternProgramHash(const PatternProgramKey& key, const Vector<Nod
     u64 hash = shash64(key.objects, sizeof(key.objects));
 
     hash = splitMix64(hash ^ shash64(key.state, sizeof(key.state)));
-    hash = splitMix64(hash ^ shash64(key.values, sizeof(key.values)));
+    hash = splitMix64(hash ^ valuesHash(key.values, sizeof(key.values) / sizeof(key.values[0])));
     hash = splitMix64(hash ^ shash64(key.counts, sizeof(key.counts)));
 
     for (Node* node : active) {
@@ -26485,14 +26536,35 @@ bool Render<M>::effectBox(Lowering& l, Node* element, const ComputedStyle& paren
 
 // Two opposed vertical edges describe one axis-aligned filled rectangle.
 // Holes, sloping sides and disconnected shapes do not have this form.
+// The others are level by the coverage tolerance, as the two are
+// vertical by it (D61): an outline's side its points' rounding tilts
+// takes that much coverage, so the precise mode's rounding of the values
+// it takes in double tilts none out of a rectangle.
 template <class M>
 bool Render<M>::rectangleEdges(const Lowering& l, u32 first, u32 count, const Box& box) {
-    if (count != 2) {
+    const Edge* sides[2];
+    u32 found = 0;
+
+    for (u32 k = 0; k < count; k++) {
+        const Edge& e = l.edges[first + k];
+
+        if (coincident(e.y0, e.y1)) {
+            continue;
+        }
+
+        if (found == 2) {
+            return false;
+        }
+
+        sides[found++] = &e;
+    }
+
+    if (found != 2) {
         return false;
     }
 
-    const Edge& a = l.edges[first];
-    const Edge& b = l.edges[first + 1];
+    const Edge& a = *sides[0];
+    const Edge& b = *sides[1];
 
     // An edge is vertical, and two are apart, by the coverage
     // tolerance (D61): taking an edge so moves no more coverage.
