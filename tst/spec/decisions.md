@@ -1094,13 +1094,27 @@ many and on: the drawing that comes out as the one before it is the
 mode's, a stable drawing. One that does not by 4096 bits fails with
 `SVG_RENDER_UNSTABLE`. The mode takes no tolerance of a precision: an
 angle is a quarter turn only exactly, and its guards find nothing to
-note, their error zero. Its numbers live in an arena of each drawing,
-each operation's own in one taken back when it returns, so it parses a
-path for each drawing and its tables of numbers are made where they are
-used.
+note, their error zero. Pi and ln 2 are computed once for a precision, at
+256 bits more, and taken to fewer by their leading bits.
 
-It is slow, and slower the longer a computation carries fractions made
-from the series' values: a stroke's outline, divided by lengths that are
-square roots, and the sums over it take denominators of thousands of
-bits.
+Its numbers are held by a state the drawing's context gives each drawing
+at one precision; a number carries the context, which its constructor
+takes, so the compiler finds every place the renderer makes one, and an
+operation reaches the state through its operands. Only zero is made
+without one, as no operation needs memory for it. The numbers an
+operation keeps are taken back by a collector when nothing points to
+them, the drawing's stack and the memory its context has handed out read
+for what does; an operation's own are taken back when it returns. The
+mode parses a path for each drawing, and its tables of numbers are made
+where they are used.
+
+An operation outside the functions is put off: it holds its operands and
+bounds of its value in doubles, which answer a comparison, a sign or a
+rounding to a whole number that keeps order where they do; where they do
+not, it is carried out as it would have been at once, and the drawing is
+the same, bit for bit, as when every operation is.
+
+It is slow where the answers need the values: a stroke's outline, divided
+by lengths that are square roots, and the sums over it take denominators
+of thousands of bits.
 

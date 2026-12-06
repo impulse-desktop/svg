@@ -38,6 +38,17 @@ namespace {
         using Type = T;
     };
 
+    // A where the condition holds, else B.
+    template <bool Condition, typename A, typename B>
+    struct Choose {
+        using Type = A;
+    };
+
+    template <typename A, typename B>
+    struct Choose<false, A, B> {
+        using Type = B;
+    };
+
     template <typename T>
     using rem_ref = typename RemoveReference<T>::Type;
 
@@ -114,15 +125,6 @@ namespace {
         return l < r ? r : l;
     }
 
-    // Running out of memory throws bad_alloc, as new does.
-    static void* allocateMemory(size_t len) {
-        return ::operator new(len);
-    }
-
-    static void freeMemory(void* ptr) noexcept {
-        ::operator delete(ptr);
-    }
-
     static int memCmp(const void* l, const void* r, size_t len) noexcept {
         if (len == 0) {
             return 0;
@@ -171,10 +173,161 @@ namespace {
         static void* operator new(size_t, void* ptr) noexcept;
     };
 
+    // A block of memory a context has handed out.
+    struct TrackedBlock {
+        void* ptr;
+        size_t len;
+    };
+
+    // What a document's work and a drawing's carry through every layer: the
+    // memory they take, which it hands out and takes back. While a drawing
+    // at the precise mode has it track them, it keeps the blocks it has out
+    // by their address, which the mode's collector reads for the numbers
+    // they hold (D62): open addressing, deleted by shifting back.
+    struct ExactState;
+
+    struct Context {
+        // The state of the precise mode's numbers while a drawing at it runs.
+        ExactState* exact = nullptr;
+        TrackedBlock* blocks = nullptr;
+        size_t capacity = 0;
+        size_t count = 0;
+        bool tracking = false;
+
+        Context() = default;
+        Context(const Context&) = delete;
+        Context& operator=(const Context&) = delete;
+        ~Context();
+
+        // Running out of memory throws bad_alloc, as new does.
+        void* allocate(size_t len);
+        void release(void* ptr) noexcept;
+        // Tracking stopped, and the blocks it kept forgotten.
+        void untrackAll() noexcept;
+
+    private:
+        size_t slot(void* ptr) const noexcept;
+        void track(void* ptr, size_t len);
+        void untrack(void* ptr) noexcept;
+        void grow();
+    };
+
+    Context::~Context() {
+        untrackAll();
+    }
+
+    void* Context::allocate(size_t len) {
+        void* ptr = ::operator new(len);
+
+        if (tracking) {
+            track(ptr, len);
+        }
+
+        return ptr;
+    }
+
+    void Context::release(void* ptr) noexcept {
+        if (tracking) {
+            untrack(ptr);
+        }
+
+        ::operator delete(ptr);
+    }
+
+    void Context::untrackAll() noexcept {
+        if (blocks) {
+            ::operator delete(blocks);
+        }
+
+        blocks = nullptr;
+        capacity = 0;
+        count = 0;
+        tracking = false;
+    }
+
+    size_t Context::slot(void* ptr) const noexcept {
+        u64 h = (u64)(uintptr_t)ptr * 0x9e3779b97f4a7c15ull;
+
+        return (size_t)(h >> 20) & (capacity - 1);
+    }
+
+    void Context::grow() {
+        TrackedBlock* old = blocks;
+        size_t oldCapacity = capacity;
+
+        capacity = capacity ? capacity * 2 : 1024;
+        blocks = (TrackedBlock*)::operator new(sizeof(TrackedBlock) * capacity);
+        count = 0;
+
+        for (size_t i = 0; i < capacity; i++) {
+            blocks[i] = TrackedBlock{nullptr, 0};
+        }
+
+        for (size_t i = 0; i < oldCapacity; i++) {
+            if (old[i].ptr) {
+                track(old[i].ptr, old[i].len);
+            }
+        }
+
+        if (old) {
+            ::operator delete(old);
+        }
+    }
+
+    void Context::track(void* ptr, size_t len) {
+        if ((count + 1) * 2 > capacity) {
+            grow();
+        }
+
+        size_t i = slot(ptr);
+
+        while (blocks[i].ptr) {
+            i = (i + 1) & (capacity - 1);
+        }
+
+        blocks[i] = TrackedBlock{ptr, len};
+        count++;
+    }
+
+    void Context::untrack(void* ptr) noexcept {
+        if (!capacity) {
+            return;
+        }
+
+        size_t i = slot(ptr);
+
+        while (blocks[i].ptr && blocks[i].ptr != ptr) {
+            i = (i + 1) & (capacity - 1);
+        }
+
+        if (!blocks[i].ptr) {
+            return;
+        }
+
+        blocks[i] = TrackedBlock{nullptr, 0};
+        count--;
+
+        // The entries after it in its run moved back where they belong; a
+        // table half full at most has room for each again.
+        for (size_t j = (i + 1) & (capacity - 1); blocks[j].ptr; j = (j + 1) & (capacity - 1)) {
+            TrackedBlock moved = blocks[j];
+            size_t k = slot(moved.ptr);
+
+            blocks[j] = TrackedBlock{nullptr, 0};
+
+            while (blocks[k].ptr) {
+                k = (k + 1) & (capacity - 1);
+            }
+
+            blocks[k] = moved;
+        }
+    }
+
     class StringView;
 
     class Buffer {
         void* data_;
+        Context* ctx_;
 
     public:
         struct Header: public Newable {
@@ -189,12 +342,14 @@ namespace {
     public:
         ~Buffer() noexcept;
 
-        Buffer(size_t len);
-        Buffer(const void* data, size_t len);
+        Buffer(Context& ctx, size_t len);
+        Buffer(Context& ctx, const void* data, size_t len);
 
-        Buffer() noexcept;
+        explicit Buffer(Context& ctx) noexcept;
         Buffer(const Buffer& buf);
         Buffer(Buffer&& buf) noexcept;
+
+        Context& context() const noexcept;
 
         void* data() const noexcept;
         void* mutData() noexcept;
@@ -221,20 +376,20 @@ namespace {
         return (Buffer::Header*)emptyHeader;
     }
 
-    static Buffer::Header* allocHeader(size_t len) {
+    static Buffer::Header* allocHeader(Context& ctx, size_t len) {
         if (len) {
             auto flen = max<size_t>(clp2(len + sizeof(Buffer::Header)), 256);
             auto blen = flen - sizeof(Buffer::Header);
 
-            return new (allocateMemory(flen)) Buffer::Header{{}, 0, blen};
+            return new (ctx.allocate(flen)) Buffer::Header{{}, 0, blen};
         }
 
         return nullHeader();
     }
 
-    static void freeHeader(Buffer::Header* ptr) noexcept {
+    static void freeHeader(Context& ctx, Buffer::Header* ptr) noexcept {
         if (ptr != nullHeader()) {
-            freeMemory(ptr);
+            ctx.release(ptr);
         }
     }
 
@@ -245,9 +400,17 @@ namespace {
     public:
         static_assert(__is_trivially_destructible(T));
 
-        Vector() = default;
+        explicit Vector(Context& ctx) noexcept
+            : buf_(ctx)
+        {
+        }
+
         Vector(Vector&&) = default;
         Vector(const Vector&) = default;
+
+        Context& context() const noexcept {
+            return buf_.context();
+        }
 
         auto data() const noexcept {
             return (const T*)buf_.data();
@@ -382,7 +545,7 @@ namespace {
 
     namespace QSP {
         template <typename I, typename C>
-        struct Context {
+        struct Sorter {
             struct WorkItem {
                 I b;
                 I e;
@@ -392,8 +555,9 @@ namespace {
             Vector<WorkItem> w;
             PCG32 r;
 
-            Context(C& _f, void* seed) noexcept
+            Sorter(::Context& ctx, C& _f, void* seed) noexcept
                 : f(_f)
+                , w(ctx)
                 , r(seed)
             {
             }
@@ -484,8 +648,8 @@ namespace {
 
     // Sorts a range that is not empty.
     template <typename I, typename C>
-    void quickSort(I b, I e, C&& f) {
-        QSP::Context<I, C>(f, (void*)&*b).qSort(b, e);
+    void quickSort(Context& ctx, I b, I e, C&& f) {
+        QSP::Sorter<I, C>(ctx, f, (void*)&*b).qSort(b, e);
     }
 
     // Sorts count items stably by before, merging runs through scratch of
@@ -546,16 +710,23 @@ namespace {
     constexpr size_t initialChunk = 128;
 
     class MemoryPool {
+        // The blocks too large for a chunk, and the context all its memory
+        // comes from.
+        Vector<void*> large;
         u8* currentChunk;
         u8* currentChunkEnd;
         Disposer* ds;
-        Vector<void*> large;
         size_t nextChunk = initialChunk;
 
         void allocateNewChunk(size_t minSize);
 
     public:
-        MemoryPool(void* buf, size_t len) noexcept;
+        MemoryPool(Context& ctx, void* buf, size_t len) noexcept;
+
+        Context& context() noexcept {
+            return large.context();
+        }
+
         ~MemoryPool() noexcept;
 
         void* allocate(size_t len);
@@ -567,11 +738,27 @@ namespace {
     struct alignas(chunkAlignment) ChunkDestructor: public Disposable, public Disposer, public Newable {};
 
     struct alignas(chunkAlignment) Chunk: public Disposable, public Newable {
+        Context* ctx;
+
+        explicit Chunk(Context& c) noexcept
+            : ctx(&c)
+        {
+        }
+
         ~Chunk() noexcept override;
     };
 
     static_assert(sizeof(Chunk) % chunkAlignment == 0);
     static_assert(sizeof(ChunkDestructor) % chunkAlignment == 0);
+
+    template <typename T>
+    struct Embed;
+
+    class ObjPool;
+
+    // A pool made in a context's memory, and its end.
+    ObjPool* newPool(Context& ctx);
+    void deletePool(ObjPool* pool) noexcept;
 
     template <typename T>
     struct Embed {
@@ -586,7 +773,7 @@ namespace {
 
     // Every object made in a pool lives until the pool is deleted; the ones
     // with a destructor are then destroyed in reverse order of creation.
-    class ObjPool {
+    class ObjPool: public Newable {
         alignas(max_align_t) u8 buf_[256 - sizeof(MemoryPool) - sizeof(Disposer)];
         MemoryPool mp_;
         Disposer ds_;
@@ -604,7 +791,9 @@ namespace {
         }
 
     public:
-        ObjPool() noexcept;
+        explicit ObjPool(Context& ctx) noexcept;
+
+        Context& context() noexcept;
 
         void* allocate(size_t len);
         void submit(Disposable* d) noexcept;
@@ -645,34 +834,40 @@ Buffer::Header* Buffer::header() const noexcept {
 }
 
 Buffer::~Buffer() noexcept {
-    freeHeader(header());
+    freeHeader(*ctx_, header());
 }
 
-Buffer::Buffer() noexcept
-    : Buffer(0)
+Buffer::Buffer(Context& ctx) noexcept
+    : data_(nullHeader() + 1)
+    , ctx_(&ctx)
 {
 }
 
-Buffer::Buffer(size_t len)
-    : data_(allocHeader(len) + 1)
+Buffer::Buffer(Context& ctx, size_t len)
+    : data_(allocHeader(ctx, len) + 1)
+    , ctx_(&ctx)
 {
 }
 
 Buffer::Buffer(const Buffer& buf)
-    : Buffer(buf.data(), buf.used())
+    : Buffer(*buf.ctx_, buf.data(), buf.used())
 {
 }
 
-Buffer::Buffer(const void* ptr, size_t len)
-    : Buffer(len)
+Buffer::Buffer(Context& ctx, const void* ptr, size_t len)
+    : Buffer(ctx, len)
 {
     appendUnsafe(ptr, len);
 }
 
 Buffer::Buffer(Buffer&& buf) noexcept
-    : Buffer()
+    : Buffer(*buf.ctx_)
 {
     buf.xchg(*this);
+}
+
+Context& Buffer::context() const noexcept {
+    return *ctx_;
 }
 
 void* Buffer::data() const noexcept {
@@ -707,8 +902,10 @@ bool Buffer::empty() const noexcept {
     return used() == 0;
 }
 
+// The memory goes with the context it came from.
 void Buffer::xchg(Buffer& buf) noexcept {
     ::xchg(data_, buf.data_);
+    ::xchg(ctx_, buf.ctx_);
 }
 
 void Buffer::reset() noexcept {
@@ -731,7 +928,7 @@ size_t Buffer::offsetOf(const void* ptr) noexcept {
 
 void Buffer::grow(size_t size) {
     if (size > capacity()) {
-        Buffer buf(size);
+        Buffer buf(*ctx_, size);
 
         buf.appendUnsafe(data(), used());
         buf.xchg(*this);
@@ -872,11 +1069,12 @@ void Disposer::submit(Disposable* d) noexcept {
 }
 
 Chunk::~Chunk() noexcept {
-    freeMemory(this);
+    ctx->release(this);
 }
 
-MemoryPool::MemoryPool(void* buf, size_t len) noexcept
-    : currentChunk((u8*)buf)
+MemoryPool::MemoryPool(Context& ctx, void* buf, size_t len) noexcept
+    : large(ctx)
+    , currentChunk((u8*)buf)
     , currentChunkEnd(currentChunk + len)
     , ds(new (allocate(sizeof(ChunkDestructor))) ChunkDestructor())
 {
@@ -887,7 +1085,7 @@ MemoryPool::~MemoryPool() noexcept {
     ds->dispose();
 
     for (size_t i = 0; i < large.length(); i++) {
-        freeMemory(large[i]);
+        large.context().release(large[i]);
     }
 }
 
@@ -895,7 +1093,7 @@ void* MemoryPool::allocate(size_t len) {
     // A large block is allocated to its size on its own, outside the
     // chunks, whose sizes double.
     if (len >= largeBlock) {
-        void* block = allocateMemory(len);
+        void* block = large.context().allocate(len);
 
         large.pushBack(block);
 
@@ -918,7 +1116,7 @@ void MemoryPool::allocateNewChunk(size_t minSize) {
     }
 
     size_t size = nextChunk;
-    auto newChunk = new (allocateMemory(size)) Chunk();
+    auto newChunk = new (large.context().allocate(size)) Chunk(large.context());
 
     ds->submit(newChunk);
     nextChunk += nextChunk / 2;
@@ -926,13 +1124,32 @@ void MemoryPool::allocateNewChunk(size_t minSize) {
     currentChunk = (u8*)(newChunk + 1);
 }
 
-ObjPool::ObjPool() noexcept
-    : mp_(buf_, sizeof(buf_))
+ObjPool::ObjPool(Context& ctx) noexcept
+    : mp_(ctx, buf_, sizeof(buf_))
 {
 }
 
 void* ObjPool::allocate(size_t len) {
     return mp_.allocate(len);
+}
+
+Context& ObjPool::context() noexcept {
+    return mp_.context();
+}
+
+namespace {
+    ObjPool* newPool(Context& ctx) {
+        return new (ctx.allocate(sizeof(ObjPool))) ObjPool(ctx);
+    }
+
+    void deletePool(ObjPool* pool) noexcept {
+        if (pool) {
+            Context& ctx = pool->context();
+
+            pool->~ObjPool();
+            ctx.release(pool);
+        }
+    }
 }
 
 void ObjPool::submit(Disposable* d) noexcept {
@@ -947,6 +1164,7 @@ namespace {
 // The document holds the file parsed and cascaded, which a render reads and
 // never writes.
 struct SvgDocument {
+    Context* ctx;
     ObjPool* pool;
     SvgDecode decode;
     SvgDecompress decompress;
@@ -956,21 +1174,23 @@ struct SvgDocument {
     float width;
     float height;
 
-    SvgDocument(ObjPool* pool, SvgDecode decode, SvgDecompress decompress, SvgFail fail, void* context, Document* doc, float width, float height);
+    SvgDocument(Context* ctx, ObjPool* pool, SvgDecode decode, SvgDecompress decompress, SvgFail fail, void* context, Document* doc, float width, float height);
 };
 
 struct SvgLibrary {
+    Context* ctx;
     ObjPool* pool;
     SvgDecode decode;
     SvgDecompress decompress;
     SvgFail fail;
     void* context;
 
-    SvgLibrary(ObjPool* pool, SvgDecode decode, SvgDecompress decompress, SvgFail fail, void* context);
+    SvgLibrary(Context* ctx, ObjPool* pool, SvgDecode decode, SvgDecompress decompress, SvgFail fail, void* context);
 };
 
-SvgDocument::SvgDocument(ObjPool* pool_, SvgDecode decode_, SvgDecompress decompress_, SvgFail fail_, void* context_, Document* doc_, float width_, float height_)
-    : pool(pool_)
+SvgDocument::SvgDocument(Context* ctx_, ObjPool* pool_, SvgDecode decode_, SvgDecompress decompress_, SvgFail fail_, void* context_, Document* doc_, float width_, float height_)
+    : ctx(ctx_)
+    , pool(pool_)
     , decode(decode_)
     , decompress(decompress_)
     , fail(fail_)
@@ -981,8 +1201,9 @@ SvgDocument::SvgDocument(ObjPool* pool_, SvgDecode decode_, SvgDecompress decomp
 {
 }
 
-SvgLibrary::SvgLibrary(ObjPool* pool_, SvgDecode decode_, SvgDecompress decompress_, SvgFail fail_, void* context_)
-    : pool(pool_)
+SvgLibrary::SvgLibrary(Context* ctx_, ObjPool* pool_, SvgDecode decode_, SvgDecompress decompress_, SvgFail fail_, void* context_)
+    : ctx(ctx_)
+    , pool(pool_)
     , decode(decode_)
     , decompress(decompress_)
     , fail(fail_)
@@ -2228,61 +2449,36 @@ namespace {
     }
 
     // Exact numbers of the precise mode (D62): integers of any size and
-    // their fractions. A drawing at that precision holds them in an arena of
-    // its own, freed when it is done; none is made outside of one.
-    thread_local ObjPool* exactArena = nullptr;
+    // their fractions, held by the state the drawing's context gives a
+    // drawing at one precision, which is let go when it is done.
+    // The precise mode's numbers that outlive an operation, each a block of
+    // a page of blocks of one size, or a page of its own past 16384 bytes;
+    // a collector takes back those nothing points to (D62).
+    struct ExactPage {
+        u8* blocks;
+        size_t blockSize;
+        u32 blockCount;
+        u32 sizeClass;
+        // Of each block: 1 allocated, 2 marked.
+        u8* state;
+        void* memory;
+    };
+
+    constexpr u32 exactClasses = 20;
+
+    constexpr size_t exactClassSizes[exactClasses] = {32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384, 0};
+
+    // The bytes the collector reads of a number put off.
+    constexpr size_t exactNodeBytes = 96;
 
     // Where an operation's own numbers go, the parts of its sums, products,
     // series and divisions: chunks taken back when the outermost operation
-    // returns, its result copied into the drawing's arena first. A drawing
-    // keeps its results alone.
+    // returns, its result kept first. A drawing keeps its results alone.
     struct ExactChunk {
         ExactChunk* previous;
         size_t size;
         size_t used;
     };
-
-    thread_local ExactChunk* exactScratch = nullptr;
-    thread_local u32 exactDepth = 0;
-
-    void* exactScratchAllocate(size_t bytes) {
-        bytes = (bytes + 15) & ~(size_t)15;
-
-        if (!exactScratch || exactScratch->used + bytes > exactScratch->size) {
-            size_t size = bytes > ((size_t)1 << 20) ? bytes : ((size_t)1 << 20);
-            ExactChunk* chunk = (ExactChunk*)allocateMemory(sizeof(ExactChunk) + 16 + size);
-
-            chunk->previous = exactScratch;
-            chunk->size = size;
-            chunk->used = 0;
-            exactScratch = chunk;
-        }
-
-        u8* data = (u8*)(((uintptr_t)(exactScratch + 1) + 15) & ~(uintptr_t)15);
-        void* out = data + exactScratch->used;
-
-        exactScratch->used += bytes;
-
-        return out;
-    }
-
-    // Back to a chunk and its use; all of them past a null one.
-    void exactScratchRelease(ExactChunk* chunk, size_t used) {
-        while (exactScratch != chunk) {
-            ExactChunk* previous = exactScratch->previous;
-
-            freeMemory(exactScratch);
-            exactScratch = previous;
-        }
-
-        if (chunk) {
-            chunk->used = used;
-        }
-    }
-
-    void* exactAllocate(size_t bytes) {
-        return exactDepth ? exactScratchAllocate(bytes) : exactArena->allocate(bytes);
-    }
 
     // An integer: its magnitude's limbs, least significant first, none high
     // of zero, and its sign; zero has no limbs and is not negative.
@@ -2292,578 +2488,6 @@ namespace {
         bool negative;
     };
 
-    u64* exactLimbs(u64 count) {
-        return (u64*)exactAllocate(sizeof(u64) * (count ? count : 1));
-    }
-
-    u32 trimmed(const u64* a, u32 n) {
-        while (n && !a[n - 1]) {
-            n--;
-        }
-
-        return n;
-    }
-
-    int magnitudeCompare(const u64* a, u32 an, const u64* b, u32 bn) {
-        if (an != bn) {
-            return an < bn ? -1 : 1;
-        }
-
-        for (u32 i = an; i-- > 0;) {
-            if (a[i] != b[i]) {
-                return a[i] < b[i] ? -1 : 1;
-            }
-        }
-
-        return 0;
-    }
-
-    // r = a + b, r of the longer's count and one more.
-    u32 magnitudeAdd(u64* r, const u64* a, u32 an, const u64* b, u32 bn) {
-        if (an < bn) {
-            const u64* t = a;
-            u32 tn = an;
-
-            a = b;
-            an = bn;
-            b = t;
-            bn = tn;
-        }
-
-        u64 carry = 0;
-
-        for (u32 i = 0; i < an; i++) {
-            unsigned __int128 s = (unsigned __int128)a[i] + (i < bn ? b[i] : 0) + carry;
-
-            r[i] = (u64)s;
-            carry = (u64)(s >> 64);
-        }
-
-        r[an] = carry;
-
-        return an + (carry ? 1 : 0);
-    }
-
-    // r = a - b, a no less than b; r may be a.
-    u32 magnitudeSubtract(u64* r, const u64* a, u32 an, const u64* b, u32 bn) {
-        u64 borrow = 0;
-
-        for (u32 i = 0; i < an; i++) {
-            unsigned __int128 d = (unsigned __int128)a[i] - (i < bn ? b[i] : 0) - borrow;
-
-            r[i] = (u64)d;
-            borrow = (u64)(d >> 64) & 1;
-        }
-
-        return trimmed(r, an);
-    }
-
-    // r = a b, r of an + bn limbs, not a or b.
-    u32 magnitudeMultiply(u64* r, const u64* a, u32 an, const u64* b, u32 bn) {
-        for (u32 i = 0; i < an + bn; i++) {
-            r[i] = 0;
-        }
-
-        for (u32 i = 0; i < an; i++) {
-            u64 carry = 0;
-
-            for (u32 j = 0; j < bn; j++) {
-                unsigned __int128 t = (unsigned __int128)a[i] * b[j] + r[i + j] + carry;
-
-                r[i + j] = (u64)t;
-                carry = (u64)(t >> 64);
-            }
-
-            r[i + bn] = carry;
-        }
-
-        return trimmed(r, an + bn);
-    }
-
-    // r = a 2^bits, r of an + bits / 64 + 1 limbs, not a.
-    u32 magnitudeShiftLeft(u64* r, const u64* a, u32 an, u64 bits) {
-        if (!an) {
-            return 0;
-        }
-
-        u32 whole = (u32)(bits / 64);
-        u32 part = (u32)(bits % 64);
-
-        for (u32 i = 0; i < whole; i++) {
-            r[i] = 0;
-        }
-
-        u64 carry = 0;
-
-        for (u32 i = 0; i < an; i++) {
-            r[whole + i] = part ? (a[i] << part) | carry : a[i];
-            carry = part ? a[i] >> (64 - part) : 0;
-        }
-
-        r[whole + an] = carry;
-
-        return trimmed(r, whole + an + 1);
-    }
-
-    // r = floor(a / 2^bits), r of an limbs; r may be a.
-    u32 magnitudeShiftRight(u64* r, const u64* a, u32 an, u64 bits) {
-        u64 whole = bits / 64;
-        u32 part = (u32)(bits % 64);
-
-        if (whole >= an) {
-            return 0;
-        }
-
-        u32 n = an - (u32)whole;
-
-        for (u32 i = 0; i < n; i++) {
-            u64 low = a[i + whole] >> part;
-            u64 high = part && i + whole + 1 < an ? a[i + whole + 1] << (64 - part) : 0;
-
-            r[i] = low | high;
-        }
-
-        return trimmed(r, n);
-    }
-
-    u64 bitLength(const u64* a, u32 an) {
-        return an ? (u64)an * 64 - (u64)__builtin_clzll(a[an - 1]) : 0;
-    }
-
-    u64 trailingZeros(const u64* a, u32 an) {
-        for (u32 i = 0; i < an; i++) {
-            if (a[i]) {
-                return (u64)i * 64 + (u64)__builtin_ctzll(a[i]);
-            }
-        }
-
-        return 0;
-    }
-
-    // q = a / b and r = a % b, of b not zero, by Knuth's algorithm D: q of
-    // an - bn + 1 limbs, r of bn.
-    void magnitudeDivide(u64* q, u32& qn, u64* r, u32& rn, const u64* a, u32 an, const u64* b, u32 bn) {
-        if (magnitudeCompare(a, an, b, bn) < 0) {
-            for (u32 i = 0; i < an; i++) {
-                r[i] = a[i];
-            }
-
-            qn = 0;
-            rn = an;
-
-            return;
-        }
-
-        if (bn == 1) {
-            unsigned __int128 rest = 0;
-
-            for (u32 i = an; i-- > 0;) {
-                unsigned __int128 at = (rest << 64) | a[i];
-
-                q[i] = (u64)(at / b[0]);
-                rest = at % b[0];
-            }
-
-            qn = trimmed(q, an);
-            r[0] = (u64)rest;
-            rn = rest ? 1 : 0;
-
-            return;
-        }
-
-        // Both shifted for the divisor's top bit to be set, which keeps each
-        // estimated digit within two of the true one.
-        u32 s = (u32)__builtin_clzll(b[bn - 1]);
-        u64* v = exactLimbs(bn);
-        u64* u = exactLimbs((u64)an + 1);
-
-        for (u32 i = bn - 1; i > 0; i--) {
-            v[i] = s ? (b[i] << s) | (b[i - 1] >> (64 - s)) : b[i];
-        }
-
-        v[0] = b[0] << s;
-        u[an] = s ? a[an - 1] >> (64 - s) : 0;
-
-        for (u32 i = an - 1; i > 0; i--) {
-            u[i] = s ? (a[i] << s) | (a[i - 1] >> (64 - s)) : a[i];
-        }
-
-        u[0] = a[0] << s;
-
-        for (u32 j = an - bn + 1; j-- > 0;) {
-            unsigned __int128 top = ((unsigned __int128)u[j + bn] << 64) | u[j + bn - 1];
-            unsigned __int128 digit = top / v[bn - 1];
-            unsigned __int128 rest = top % v[bn - 1];
-
-            while ((digit >> 64) || digit * v[bn - 2] > ((rest << 64) | u[j + bn - 2])) {
-                digit--;
-                rest += v[bn - 1];
-
-                if (rest >> 64) {
-                    break;
-                }
-            }
-
-            __int128 k = 0;
-
-            for (u32 i = 0; i < bn; i++) {
-                unsigned __int128 p = digit * v[i];
-                __int128 t = (__int128)u[i + j] - k - (__int128)(u64)p;
-
-                u[i + j] = (u64)t;
-                k = (__int128)(u64)(p >> 64) - (t >> 64);
-            }
-
-            __int128 t = (__int128)u[j + bn] - k;
-
-            u[j + bn] = (u64)t;
-            q[j] = (u64)digit;
-
-            // One too many: added back.
-            if (t < 0) {
-                u64 carry = 0;
-
-                q[j]--;
-
-                for (u32 i = 0; i < bn; i++) {
-                    unsigned __int128 sum = (unsigned __int128)u[i + j] + v[i] + carry;
-
-                    u[i + j] = (u64)sum;
-                    carry = (u64)(sum >> 64);
-                }
-
-                u[j + bn] += carry;
-            }
-        }
-
-        for (u32 i = 0; i < bn; i++) {
-            r[i] = s ? (u[i] >> s) | (u[i + 1] << (64 - s)) : u[i];
-        }
-
-        qn = trimmed(q, an - bn + 1);
-        rn = trimmed(r, bn);
-    }
-
-    BigInt bigOf(const u64* limbs, u32 count, bool negative) {
-        return BigInt{limbs, count, count ? negative : false};
-    }
-
-    BigInt bigFromU64(u64 v, bool negative) {
-        if (!v) {
-            return BigInt{nullptr, 0, false};
-        }
-
-        u64* limbs = exactLimbs(1);
-
-        limbs[0] = v;
-
-        return BigInt{limbs, 1, negative};
-    }
-
-    BigInt bigNegate(BigInt a) {
-        a.negative = a.count ? !a.negative : false;
-
-        return a;
-    }
-
-    BigInt bigAbs(BigInt a) {
-        a.negative = false;
-
-        return a;
-    }
-
-    int bigSign(const BigInt& a) {
-        return a.count ? (a.negative ? -1 : 1) : 0;
-    }
-
-    int bigCompare(const BigInt& a, const BigInt& b) {
-        if (a.negative != b.negative) {
-            return a.negative ? -1 : 1;
-        }
-
-        int c = magnitudeCompare(a.limbs, a.count, b.limbs, b.count);
-
-        return a.negative ? -c : c;
-    }
-
-    // a + b, or a - b where subtract.
-    BigInt bigAdd(const BigInt& a, const BigInt& b, bool subtract) {
-        bool bNegative = b.count && (subtract ? !b.negative : b.negative);
-
-        if (!b.count) {
-            return a;
-        }
-
-        if (!a.count) {
-            return bigOf(b.limbs, b.count, bNegative);
-        }
-
-        if (a.negative == bNegative) {
-            u64* r = exactLimbs((u64)(a.count > b.count ? a.count : b.count) + 1);
-            u32 n = magnitudeAdd(r, a.limbs, a.count, b.limbs, b.count);
-
-            return bigOf(r, n, a.negative);
-        }
-
-        int c = magnitudeCompare(a.limbs, a.count, b.limbs, b.count);
-
-        if (c == 0) {
-            return BigInt{nullptr, 0, false};
-        }
-
-        u64* r = exactLimbs(c > 0 ? a.count : b.count);
-        u32 n = c > 0 ? magnitudeSubtract(r, a.limbs, a.count, b.limbs, b.count) : magnitudeSubtract(r, b.limbs, b.count, a.limbs, a.count);
-
-        return bigOf(r, n, c > 0 ? a.negative : bNegative);
-    }
-
-    BigInt bigMultiply(const BigInt& a, const BigInt& b) {
-        if (!a.count || !b.count) {
-            return BigInt{nullptr, 0, false};
-        }
-
-        u64* r = exactLimbs((u64)a.count + b.count);
-        u32 n = magnitudeMultiply(r, a.limbs, a.count, b.limbs, b.count);
-
-        return bigOf(r, n, a.negative != b.negative);
-    }
-
-    BigInt bigShiftLeft(const BigInt& a, u64 bits) {
-        if (!a.count || !bits) {
-            return a;
-        }
-
-        u64* r = exactLimbs((u64)a.count + bits / 64 + 1);
-        u32 n = magnitudeShiftLeft(r, a.limbs, a.count, bits);
-
-        return bigOf(r, n, a.negative);
-    }
-
-    // The magnitude shifted down, toward zero, with the sign.
-    BigInt bigShiftRight(const BigInt& a, u64 bits) {
-        if (!a.count || !bits) {
-            return a;
-        }
-
-        u64* r = exactLimbs(a.count);
-        u32 n = magnitudeShiftRight(r, a.limbs, a.count, bits);
-
-        return bigOf(r, n, a.negative);
-    }
-
-    // The quotient toward zero and the remainder of a's sign, of b not zero.
-    void bigDivide(const BigInt& a, const BigInt& b, BigInt& quotient, BigInt& remainder) {
-        u64* q = exactLimbs(a.count >= b.count ? (u64)a.count - b.count + 1 : 1);
-        u64* r = exactLimbs(a.count > b.count ? a.count : b.count);
-        u32 qn = 0;
-        u32 rn = 0;
-
-        magnitudeDivide(q, qn, r, rn, a.limbs, a.count, b.limbs, b.count);
-        quotient = bigOf(q, qn, a.negative != b.negative);
-        remainder = bigOf(r, rn, a.negative);
-    }
-
-    // floor(a / b), of b not zero.
-    BigInt bigFloorDivide(const BigInt& a, const BigInt& b) {
-        BigInt q;
-        BigInt r;
-
-        bigDivide(a, b, q, r);
-
-        if (r.count && (a.negative != b.negative)) {
-            q = bigAdd(q, bigFromU64(1, false), true);
-        }
-
-        return q;
-    }
-
-    u64 bigTrailingZeros(const BigInt& a) {
-        return trailingZeros(a.limbs, a.count);
-    }
-
-    u64 bigBitLength(const BigInt& a) {
-        return bitLength(a.limbs, a.count);
-    }
-
-    bool bigIsOne(const BigInt& a) {
-        return a.count == 1 && a.limbs[0] == 1 && !a.negative;
-    }
-
-    u64 gcdOf(u64 a, u64 b) {
-        if (!a || !b) {
-            return a | b;
-        }
-
-        int shift = __builtin_ctzll(a | b);
-
-        a >>= __builtin_ctzll(a);
-
-        while (b) {
-            b >>= __builtin_ctzll(b);
-
-            if (a > b) {
-                u64 t = a;
-
-                a = b;
-                b = t;
-            }
-
-            b -= a;
-        }
-
-        return a << shift;
-    }
-
-    // The greatest common divisor of the magnitudes: Euclid's remainders
-    // while the numbers are far apart, Stein's algorithm once they are of
-    // one limb or near in size.
-    BigInt bigGcd(const BigInt& a, const BigInt& b) {
-        if (!a.count) {
-            return bigAbs(b);
-        }
-
-        if (!b.count) {
-            return bigAbs(a);
-        }
-
-        if (a.count == 1 && b.count == 1) {
-            return bigFromU64(gcdOf(a.limbs[0], b.limbs[0]), false);
-        }
-
-        // A one-limb number's divisor with the other is within that limb.
-        if (a.count == 1 || b.count == 1) {
-            const BigInt& big = a.count == 1 ? b : a;
-            u64 small = a.count == 1 ? a.limbs[0] : b.limbs[0];
-            unsigned __int128 rest = 0;
-
-            for (u32 i = big.count; i-- > 0;) {
-                rest = ((rest << 64) | big.limbs[i]) % small;
-            }
-
-            return bigFromU64(gcdOf(small, (u64)rest), false);
-        }
-
-        // Remainders while one is many limbs longer than the other.
-        if (a.count > b.count + 1 || b.count > a.count + 1) {
-            BigInt q;
-            BigInt r;
-            const BigInt& big = a.count > b.count ? a : b;
-            const BigInt& small = a.count > b.count ? b : a;
-
-            bigDivide(bigAbs(big), bigAbs(small), q, r);
-
-            return bigGcd(bigAbs(small), r);
-        }
-
-        u64 za = trailingZeros(a.limbs, a.count);
-        u64 zb = trailingZeros(b.limbs, b.count);
-        u64* x = exactLimbs(a.count);
-        u64* y = exactLimbs(b.count);
-        u32 xn = magnitudeShiftRight(x, a.limbs, a.count, za);
-        u32 yn = magnitudeShiftRight(y, b.limbs, b.count, zb);
-
-        for (;;) {
-            int c = magnitudeCompare(x, xn, y, yn);
-
-            if (c == 0) {
-                break;
-            }
-
-            if (c < 0) {
-                u64* t = x;
-                u32 tn = xn;
-
-                x = y;
-                xn = yn;
-                y = t;
-                yn = tn;
-            }
-
-            xn = magnitudeSubtract(x, x, xn, y, yn);
-            xn = magnitudeShiftRight(x, x, xn, trailingZeros(x, xn));
-        }
-
-        return bigShiftLeft(bigOf(x, xn, false), za < zb ? za : zb);
-    }
-
-    BigInt bigPower(BigInt base, u64 exponent) {
-        BigInt result = bigFromU64(1, false);
-
-        while (exponent) {
-            if (exponent & 1) {
-                result = bigMultiply(result, base);
-            }
-
-            exponent >>= 1;
-
-            if (exponent) {
-                base = bigMultiply(base, base);
-            }
-        }
-
-        return result;
-    }
-
-    // floor(a^(1/k)) of a not negative, by Newton's method from above.
-    BigInt bigRoot(const BigInt& a, u64 k) {
-        if (!a.count || k == 1) {
-            return a;
-        }
-
-        BigInt x = bigShiftLeft(bigFromU64(1, false), (bigBitLength(a) + k - 1) / k);
-        BigInt kBig = bigFromU64(k, false);
-        BigInt kLess = bigFromU64(k - 1, false);
-
-        for (;;) {
-            BigInt q;
-            BigInt r;
-
-            bigDivide(a, bigPower(x, k - 1), q, r);
-
-            BigInt next;
-
-            bigDivide(bigAdd(bigMultiply(kLess, x), q, false), kBig, next, r);
-
-            if (bigCompare(next, x) >= 0) {
-                return x;
-            }
-
-            x = next;
-        }
-    }
-
-    // The nearest double, halves to even; past the doubles' range an
-    // infinity.
-    double bigToDouble(const BigInt& a) {
-        u64 bits = bigBitLength(a);
-
-        if (!bits) {
-            return 0.;
-        }
-
-        if (bits <= 64) {
-            double v = (double)a.limbs[0];
-
-            return a.negative ? -v : v;
-        }
-
-        // The top 64 bits, and whether any below them is set.
-        u64* top = exactLimbs(a.count);
-        u32 n = magnitudeShiftRight(top, a.limbs, a.count, bits - 64);
-        u64 head = n ? top[0] : 0;
-        bool sticky = trailingZeros(a.limbs, a.count) < bits - 64;
-        u64 kept = head >> 11;
-        u64 dropped = head & 0x7ff;
-
-        if (dropped > 0x400 || (dropped == 0x400 && (sticky || (kept & 1)))) {
-            kept++;
-        }
-
-        double v = __builtin_ldexp((double)kept, (int)(bits - 53 > 2000 ? 2000 : bits - 53));
-
-        return a.negative ? -v : v;
-    }
-
     // A fraction in lowest terms, its denominator above zero; an integer's
     // denominator is one.
     struct Rational {
@@ -2871,380 +2495,36 @@ namespace {
         BigInt den;
     };
 
-    const Rational* rationalOf(BigInt num, BigInt den) {
-        if (den.negative) {
-            num = bigNegate(num);
-            den = bigNegate(den);
-        }
-
-        if (!num.count) {
-            den = bigFromU64(1, false);
-        } else {
-            // The twos first, which are all a power of two's common factor.
-            u64 twos = bigTrailingZeros(num);
-            u64 denTwos = bigTrailingZeros(den);
-            u64 common = twos < denTwos ? twos : denTwos;
-
-            num = bigShiftRight(num, common);
-            den = bigShiftRight(den, common);
-
-            if (!bigIsOne(den) && bigBitLength(den) - 1 != bigTrailingZeros(den)) {
-                BigInt g = bigGcd(num, den);
-
-                if (!bigIsOne(g)) {
-                    BigInt r;
-
-                    bigDivide(num, g, num, r);
-                    bigDivide(den, g, den, r);
-                }
-            }
-        }
-
-        Rational* out = (Rational*)exactAllocate(sizeof(Rational));
-
-        out->num = num;
-        out->den = den;
-
-        return out;
-    }
-
-    // A finite double's value exactly.
-    const Rational* rationalOfDouble(double v) {
-        if (v == 0.) {
-            return rationalOf(BigInt{nullptr, 0, false}, bigFromU64(1, false));
-        }
-
-        int exponent = 0;
-        double fraction = __builtin_frexp(__builtin_fabs(v), &exponent);
-        u64 mantissa = (u64)__builtin_ldexp(fraction, 53);
-        int shift = exponent - 53;
-        BigInt num = bigFromU64(mantissa, v < 0.);
-
-        if (shift >= 0) {
-            return rationalOf(bigShiftLeft(num, (u64)shift), bigFromU64(1, false));
-        }
-
-        return rationalOf(num, bigShiftLeft(bigFromU64(1, false), (u64)-shift));
-    }
-
-    const Rational* rationalOfInteger(BigInt v) {
-        return rationalOf(v, bigFromU64(1, false));
-    }
-
-    int rationalSign(const Rational& a) {
-        return bigSign(a.num);
-    }
-
-    bool rationalIsZero(const Rational& a) {
-        return !a.num.count;
-    }
-
-    bool rationalIsInteger(const Rational& a) {
-        return bigIsOne(a.den);
-    }
-
-    const Rational* rationalNegate(const Rational& a) {
-        Rational* out = (Rational*)exactAllocate(sizeof(Rational));
-
-        out->num = bigNegate(a.num);
-        out->den = a.den;
-
-        return out;
-    }
-
-    // A fraction already in lowest terms, its denominator above zero.
-    const Rational* rationalReduced(BigInt num, BigInt den) {
-        Rational* out = (Rational*)exactAllocate(sizeof(Rational));
-
-        out->num = num;
-        out->den = num.count ? den : bigFromU64(1, false);
-
-        return out;
-    }
-
-    BigInt bigExactDivide(const BigInt& a, const BigInt& b) {
-        if (bigIsOne(b)) {
-            return a;
-        }
-
-        BigInt q;
-        BigInt r;
-
-        bigDivide(a, b, q, r);
-
-        return q;
-    }
-
-    // a + b, or a - b where subtract, by Henrici's algorithm: of
-    // denominators b and d with g their greatest common divisor, the sum's
-    // denominator divides b d / g, and only g's part of it can be common
-    // with the numerator.
-    const Rational* rationalAdd(const Rational& a, const Rational& b, bool subtract) {
-        if (!b.num.count) {
-            return &a;
-        }
-
-        if (!a.num.count) {
-            return subtract ? rationalNegate(b) : &b;
-        }
-
-        if (bigCompare(a.den, b.den) == 0) {
-            return rationalOf(bigAdd(a.num, b.num, subtract), a.den);
-        }
-
-        BigInt g = bigGcd(a.den, b.den);
-
-        if (bigIsOne(g)) {
-            return rationalReduced(bigAdd(bigMultiply(a.num, b.den), bigMultiply(b.num, a.den), subtract), bigMultiply(a.den, b.den));
-        }
-
-        BigInt bg = bigExactDivide(a.den, g);
-        BigInt dg = bigExactDivide(b.den, g);
-        BigInt t = bigAdd(bigMultiply(a.num, dg), bigMultiply(b.num, bg), subtract);
-
-        if (!t.count) {
-            return rationalReduced(t, bigFromU64(1, false));
-        }
-
-        BigInt g2 = bigGcd(t, g);
-
-        return rationalReduced(bigExactDivide(t, g2), bigMultiply(bg, bigExactDivide(b.den, g2)));
-    }
-
-    // a b with the factors in lowest terms each: only a's numerator and b's
-    // denominator, and b's numerator and a's denominator, can have one.
-    const Rational* rationalMultiply(const Rational& a, const Rational& b) {
-        if (!a.num.count || !b.num.count) {
-            return rationalReduced(BigInt{nullptr, 0, false}, bigFromU64(1, false));
-        }
-
-        BigInt g1 = bigGcd(a.num, b.den);
-        BigInt g2 = bigGcd(b.num, a.den);
-        BigInt num = bigMultiply(bigExactDivide(a.num, g1), bigExactDivide(b.num, g2));
-        BigInt den = bigMultiply(bigExactDivide(a.den, g2), bigExactDivide(b.den, g1));
-
-        return rationalReduced(num, den);
-    }
-
-    // a / b, of b not zero: a times b turned over.
-    const Rational* rationalDivide(const Rational& a, const Rational& b) {
-        Rational inverse = b.num.negative ? Rational{bigNegate(b.den), bigAbs(b.num)} : Rational{b.den, b.num};
-
-        return rationalMultiply(a, inverse);
-    }
-
-    int rationalCompare(const Rational& a, const Rational& b) {
-        int sa = rationalSign(a);
-        int sb = rationalSign(b);
-
-        if (sa != sb) {
-            return sa < sb ? -1 : 1;
-        }
-
-        if (bigCompare(a.den, b.den) == 0) {
-            return bigCompare(a.num, b.num);
-        }
-
-        return bigCompare(bigMultiply(a.num, b.den), bigMultiply(b.num, a.den));
-    }
-
-    // a 2^e.
-    const Rational* rationalScale(const Rational& a, i64 e) {
-        if (e >= 0) {
-            return rationalOf(bigShiftLeft(a.num, (u64)e), a.den);
-        }
-
-        return rationalOf(a.num, bigShiftLeft(a.den, (u64)-e));
-    }
-
-    BigInt rationalFloor(const Rational& a) {
-        return bigFloorDivide(a.num, a.den);
-    }
-
-    BigInt rationalCeil(const Rational& a) {
-        return bigNegate(bigFloorDivide(bigNegate(a.num), a.den));
-    }
-
-    BigInt rationalTrunc(const Rational& a) {
-        BigInt q;
-        BigInt r;
-
-        bigDivide(a.num, a.den, q, r);
-
-        return q;
-    }
-
-    // floor(log2 |a|), of a not zero.
-    i64 rationalExponent(const Rational& a) {
-        i64 e = (i64)bigBitLength(a.num) - (i64)bigBitLength(a.den);
-
-        // |num| / den within [2^(e-1), 2^(e+1)): the one below it or at it.
-        if (magnitudeCompare(a.num.limbs, a.num.count, a.den.limbs, a.den.count) == 0) {
-            return 0;
-        }
-
-        const Rational* scaled = rationalScale(Rational{bigAbs(a.num), a.den}, -e);
-
-        return rationalCompare(*scaled, *rationalOfInteger(bigFromU64(1, false))) >= 0 ? e : e - 1;
-    }
-
-    // The nearest double, halves to even, of a finite fraction; past the
-    // doubles an infinity, below them a zero or a subnormal.
-    double rationalToDouble(const Rational& a) {
-        if (!a.num.count) {
-            return 0.;
-        }
-
-        if (bigIsOne(a.den)) {
-            return bigToDouble(a.num);
-        }
-
-        // 66 bits of the quotient and whether any is left, which round it.
-        i64 shift = 66 - ((i64)bigBitLength(a.num) - (i64)bigBitLength(a.den));
-        BigInt num = shift >= 0 ? bigShiftLeft(bigAbs(a.num), (u64)shift) : bigAbs(a.num);
-        BigInt den = shift >= 0 ? a.den : bigShiftLeft(a.den, (u64)-shift);
-        BigInt q;
-        BigInt r;
-
-        bigDivide(num, den, q, r);
-
-        u64 bits = bigBitLength(q);
-        u64* top = exactLimbs(q.count);
-        u32 n = magnitudeShiftRight(top, q.limbs, q.count, bits - 64);
-        u64 head = n ? top[0] : 0;
-        bool sticky = r.count || bigTrailingZeros(q) < bits - 64;
-        i64 exponent = (i64)bits - 64 - shift;
-        // Below the normal numbers the double has fewer bits to round to.
-        i64 lowest = -1074 - exponent;
-        u32 keep = lowest > 11 ? (lowest >= 64 ? 0u : (u32)(64 - lowest)) : 53u;
-        u32 drop = 64 - keep;
-        u64 kept = keep ? head >> drop : 0;
-        u64 half = drop >= 64 ? 0 : (u64)1 << (drop - 1);
-        u64 dropped = drop >= 64 ? head : head & ((half << 1) - 1);
-
-        if (drop >= 64) {
-            sticky = sticky || head != 0;
-            kept = 0;
-        } else if (dropped > half || (dropped == half && (sticky || (kept & 1)))) {
-            kept++;
-        }
-
-        double v = __builtin_ldexp((double)kept, (int)(exponent + drop > 4000 ? 4000 : (exponent + drop < -4000 ? -4000 : exponent + drop)));
-
-        return a.num.negative ? -v : v;
-    }
-
-    // Whether a fraction is a double, and which.
-    bool rationalAsDouble(const Rational& a, double& out) {
-        if (!a.num.count) {
-            out = 0.;
-
-            return true;
-        }
-
-        u64 denBits = bigBitLength(a.den);
-
-        if (denBits - 1 != bigTrailingZeros(a.den)) {
-            return false;
-        }
-
-        u64 numBits = bigBitLength(a.num);
-        u64 numTwos = bigTrailingZeros(a.num);
-
-        if (numBits - numTwos > 53) {
-            return false;
-        }
-
-        // Its value is an odd number of so many bits times 2^e.
-        i64 e = (i64)numTwos - (i64)(denBits - 1);
-        i64 top = e + (i64)(numBits - numTwos) - 1;
-
-        if (top > 1023 || e < -1074) {
-            return false;
-        }
-
-        out = rationalToDouble(a);
-
-        return true;
-    }
-
-    // A fraction copied into the drawing's arena, out of an operation's.
-    const Rational* rationalPersist(const Rational* q) {
-        u64* num = (u64*)exactArena->allocate(sizeof(u64) * (q->num.count ? q->num.count : 1));
-        u64* den = (u64*)exactArena->allocate(sizeof(u64) * (q->den.count ? q->den.count : 1));
-        Rational* out = (Rational*)exactArena->allocate(sizeof(Rational));
-
-        for (u32 i = 0; i < q->num.count; i++) {
-            num[i] = q->num.limbs[i];
-        }
-
-        for (u32 i = 0; i < q->den.count; i++) {
-            den[i] = q->den.limbs[i];
-        }
-
-        out->num = BigInt{num, q->num.count, q->num.negative};
-        out->den = BigInt{den, q->den.count, q->den.negative};
-
-        return out;
-    }
-
     // The constants that are not fractions, as the precise mode takes them:
     // their mark, which an exact number carries until it is computed with.
     constexpr Rational piMark = {};
+
     constexpr Rational eMark = {};
 
     struct Exact;
 
-    const Rational* exactRational(const Exact& x);
-    Exact exactOfRational(const Rational* q);
-    Exact exactAdd(const Exact& a, const Exact& b, bool subtract);
-    Exact exactMultiply(const Exact& a, const Exact& b);
-    Exact exactDivide(const Exact& a, const Exact& b);
+    // A numerator's count no fraction has: the head of a number put off.
+    constexpr u32 lazyCount = 0xffffffffu;
+
+    struct Exact;
+
+    Exact exactAddOf(const Exact& a, const Exact& b, bool subtract);
+    Exact exactMultiplyOf(const Exact& a, const Exact& b);
+    Exact exactDivideOf(const Exact& a, const Exact& b);
     int exactCompare(const Exact& a, const Exact& b);
-    Exact exactOfInteger(BigInt v);
-
-    // s + e = a + b exactly, and p + e = a b, of finite doubles whose
-    // products stay within the double's range.
-    constexpr void exactTwoSum(double a, double b, double& s, double& e) {
-        s = a + b;
-
-        double bb = s - a;
-
-        e = (a - (s - bb)) + (b - bb);
-    }
-
-    constexpr void exactSplit(double a, double& hi, double& lo) {
-        double t = 134217729. * a;
-
-        hi = t - (t - a);
-        lo = a - hi;
-    }
-
-    constexpr void exactTwoProduct(double a, double b, double& p, double& e) {
-        double ah = 0.;
-        double al = 0.;
-        double bh = 0.;
-        double bl = 0.;
-
-        p = a * b;
-        exactSplit(a, ah, al);
-        exactSplit(b, bh, bl);
-        e = ((ah * bh - p) + ah * bl + al * bh) + al * bl;
-    }
-
-    // Whether a finite double's magnitude keeps Dekker's split and product
-    // exact: none of their parts over- or underflows.
-    constexpr bool exactSafe(double v) {
-        return v == 0. || ((v < 0x1p500 && v > -0x1p500) && (v > 0x1p-500 || v < -0x1p-500));
-    }
+    double exactResolvedValue(const Exact& x);
+    bool exactTruth(const Exact& x);
 
     // A number of the precise mode: a double where it is one exactly, its
-    // zeros, infinities and not-a-number as double's are; else a fraction in
-    // the drawing's arena, with its nearest double; or pi or e, marked,
-    // which take their value where they are computed with (D62).
+    // zeros, infinities and not-a-number as double's are; else a fraction
+    // kept by its context's state, with its nearest double, or an operation
+    // put off; or pi or e, marked, which take their value where they are
+    // computed with. The context is the drawing's, through which operations
+    // reach the state; a number made of constants alone has none (D62).
     struct Exact {
         double value;
         const Rational* exact;
+        Context* ctx = nullptr;
 
         constexpr Exact()
             : value(0.)
@@ -3252,59 +2532,43 @@ namespace {
         {
         }
 
-        constexpr Exact(double v)
+        // A number of a drawing's, made with its context, which goes with
+        // it; only zero, which no operation needs memory for, is made
+        // without one (D62).
+        Exact(Context& context, double v)
             : value(v)
             , exact(nullptr)
+            , ctx(&context)
         {
         }
 
-        constexpr Exact(float v)
-            : value(v)
-            , exact(nullptr)
+        Exact(Context& context, float v)
+            : Exact(context, (double)v)
         {
         }
 
-        constexpr Exact(int v)
-            : value(v)
-            , exact(nullptr)
+        Exact(Context& context, int v)
+            : Exact(context, (double)v)
         {
         }
 
-        constexpr Exact(unsigned v)
-            : value(v)
-            , exact(nullptr)
+        Exact(Context& context, unsigned v)
+            : Exact(context, (double)v)
         {
         }
 
-        constexpr Exact(long v)
-            : value((double)v)
-            , exact(nullptr)
-        {
-            if (value >= 0x1p63 || value < -0x1p63 || (long)value != v) {
-                *this = exactOfInteger(bigFromU64(v < 0 ? 0ull - (u64)v : (u64)v, v < 0));
-            }
-        }
+        Exact(Context& context, long v);
+        Exact(Context& context, unsigned long v);
 
-        constexpr Exact(unsigned long v)
-            : value((double)v)
-            , exact(nullptr)
-        {
-            if (value >= 0x1p64 || (unsigned long)value != v) {
-                *this = exactOfInteger(bigFromU64(v, false));
-            }
-        }
-
-        constexpr Exact(long long v)
-            : Exact((long)v)
+        Exact(Context& context, long long v)
+            : Exact(context, (long)v)
         {
         }
 
-        constexpr Exact(unsigned long long v)
-            : Exact((unsigned long)v)
+        Exact(Context& context, unsigned long long v)
+            : Exact(context, (unsigned long)v)
         {
         }
-
-        Exact(const Decimal& d);
 
         static constexpr Exact raw(double v, const Rational* q) {
             Exact out;
@@ -3316,15 +2580,15 @@ namespace {
         }
 
         explicit constexpr operator double() const {
-            return value;
+            return exact && exact->num.count == lazyCount ? exactResolvedValue(*this) : value;
         }
 
         explicit constexpr operator float() const {
-            return (float)value;
+            return (float)(exact && exact->num.count == lazyCount ? exactResolvedValue(*this) : value);
         }
 
         explicit constexpr operator bool() const {
-            return value != 0. || exact != nullptr;
+            return exact && exact->num.count == lazyCount ? exactTruth(*this) : value != 0. || exact != nullptr;
         }
 
         long long truncated() const;
@@ -3373,82 +2637,182 @@ namespace {
         constexpr Exact& operator/=(const Exact& b);
     };
 
-    // The precision of the precise mode's functions: so many bits past their
-    // value's leading one, and some more (D62).
-    thread_local u64 exactBits = 64;
+    // A number of the precise mode put off (D62): an operation on two
+    // numbers that the mode carries out only where an answer needs its
+    // value, with bounds of that value in doubles, which give the other
+    // answers. Carried out, it is what the operation would have given at
+    // once, which a then holds, and its operands are let go. It begins with
+    // a fraction's head whose count tells it from one.
+    enum class LazyOp : u8 {
+        Add,
+        Subtract,
+        Multiply,
+        Divide,
+    };
+
+    struct ExactNode {
+        Rational head;
+        double lo;
+        double hi;
+        Exact a;
+        Exact b;
+        u32 depth;
+        LazyOp op;
+        bool done;
+    };
+
+    // How many operations deep a number is put off before it is carried
+    // out: its bounds stay near it, and what it holds from before stays
+    // small.
+    constexpr u32 lazyDepth = 32;
+
+    // s + e = a + b exactly, and p + e = a b, of finite doubles whose
+    // products stay within the double's range.
+    constexpr void exactTwoSum(double a, double b, double& s, double& e) {
+        s = a + b;
+
+        double bb = s - a;
+
+        e = (a - (s - bb)) + (b - bb);
+    }
+
+    constexpr void exactSplit(double a, double& hi, double& lo) {
+        double t = 134217729. * a;
+
+        hi = t - (t - a);
+        lo = a - hi;
+    }
+
+    constexpr void exactTwoProduct(double a, double b, double& p, double& e) {
+        double ah = 0.;
+        double al = 0.;
+        double bh = 0.;
+        double bl = 0.;
+
+        p = a * b;
+        exactSplit(a, ah, al);
+        exactSplit(b, bh, bl);
+        e = ((ah * bh - p) + ah * bl + al * bh) + al * bl;
+    }
+
+    // Whether a finite double's magnitude keeps Dekker's split and product
+    // exact: none of their parts over- or underflows.
+    constexpr bool exactSafe(double v) {
+        return v == 0. || ((v < 0x1p500 && v > -0x1p500) && (v > 0x1p-500 || v < -0x1p-500));
+    }
+
+    bool exactIsLazy(const Exact& x) {
+        return x.exact && x.exact->num.count == lazyCount;
+    }
+
+    ExactNode* exactNodeOf(const Exact& x) {
+        return (ExactNode*)x.exact;
+    }
+
+    // The doubles next above and next below one.
+    double exactNextUp(double x) {
+        if (x != x || x == __builtin_inf()) {
+            return x;
+        }
+
+        if (x == 0.) {
+            return 0x1p-1074;
+        }
+
+        u64 bits = 0;
+
+        memcpy(&bits, &x, sizeof(bits));
+        bits = x > 0. ? bits + 1 : bits - 1;
+        memcpy(&x, &bits, sizeof(bits));
+
+        return x;
+    }
+
+    double exactNextDown(double x) {
+        return -exactNextUp(-x);
+    }
+
+    // Bounds of a number's value: a double's own; of a fraction, pi or e the
+    // doubles either side of the nearest it keeps; of one put off its own, or
+    // those of what it came to.
+    void exactBounds(const Exact& x, double& lo, double& hi) {
+        if (!x.exact) {
+            lo = x.value;
+            hi = x.value;
+
+            return;
+        }
+
+        if (exactIsLazy(x)) {
+            const ExactNode* node = exactNodeOf(x);
+
+            if (node->done) {
+                exactBounds(node->a, lo, hi);
+            } else {
+                lo = node->lo;
+                hi = node->hi;
+            }
+
+            return;
+        }
+
+        lo = exactNextDown(x.value);
+        hi = exactNextUp(x.value);
+    }
+
+    u32 exactLazyDepth(const Exact& x) {
+        return exactIsLazy(x) && !exactNodeOf(x)->done ? exactNodeOf(x)->depth : 0;
+    }
 
     bool exactSpecial(const Exact& x) {
         return !x.exact && !__builtin_isfinite(x.value);
     }
 
-    Exact exactOfRational(const Rational* q) {
-        double d = 0.;
-
-        if (rationalAsDouble(*q, d)) {
-            return Exact::raw(d, nullptr);
-        }
-
-        return Exact::raw(rationalToDouble(*q), q);
+    // The functions of the C library on the precise mode's numbers: the
+    // simple ones exact; the others by their series at its bits, their
+    // arguments not finite as the C library takes them.
+    constexpr Exact exactPi() {
+        return Exact::raw(3.141592653589793, &piMark);
     }
 
-    Exact exactOfInteger(BigInt v) {
-        return exactOfRational(rationalOfInteger(v));
+    inline bool isfinite(const Exact& a) {
+        return a.exact || __builtin_isfinite(a.value);
     }
 
-    // An operation on exact numbers: its own numbers taken back when the
-    // outermost returns, its result kept.
-    struct ExactOperation {
-        ExactChunk* chunk;
-        size_t used;
-
-        ExactOperation()
-            : chunk(exactScratch)
-            , used(exactScratch ? exactScratch->used : 0)
-        {
-            exactDepth++;
-        }
-
-        ~ExactOperation() {
-            if (--exactDepth == 0) {
-                exactScratchRelease(chunk, used);
-            }
-        }
-
-        Exact keep(Exact x) const {
-            if (exactDepth == 1 && x.exact && x.exact != &piMark && x.exact != &eMark) {
-                x.exact = rationalPersist(x.exact);
-            }
-
-            return x;
-        }
-    };
-
-    template <typename F>
-    Exact exactKept(F f) {
-        ExactOperation operation;
-
-        return operation.keep(f());
+    inline bool isnan(const Exact& a) {
+        return !a.exact && __builtin_isnan(a.value);
     }
 
-    template <typename F>
-    auto exactScoped(F f) -> decltype(f()) {
-        ExactOperation operation;
-
-        return f();
+    inline bool isinf(const Exact& a) {
+        return !a.exact && __builtin_isinf(a.value);
     }
 
-    // A decimal constant exactly: its digits over its power of ten.
-    Exact::Exact(const Decimal& d)
-        : Exact(exactOfRational(rationalOf(bigFromU64(d.digits, false), bigPower(bigFromU64(10, false), (u64)d.scale))))
-    {
+    // A double a function gives, with its operand's context.
+    constexpr Exact exactDouble(double v, Context* ctx) {
+        Exact r = Exact::raw(v, nullptr);
+
+        r.ctx = ctx;
+
+        return r;
+    }
+
+    // A double the operation gave, with the context an operand carries.
+    constexpr Exact exactCarried(Exact r, const Exact& a, const Exact& b) {
+        r.ctx = a.ctx ? a.ctx : b.ctx;
+
+        return r;
     }
 
     constexpr Exact Exact::operator-() const {
         if (!exact) {
-            return Exact::raw(-value, nullptr);
+            Exact r = Exact::raw(-value, nullptr);
+
+            r.ctx = ctx;
+
+            return r;
         }
 
-        return exactMultiply(*this, Exact(-1.));
+        return exactMultiplyOf(*this, exactDouble(-1., ctx));
     }
 
     constexpr Exact operator+(const Exact& a, const Exact& b) {
@@ -3461,11 +2825,11 @@ namespace {
             // Within the range, a sum that rounds nothing, or past the
             // finite numbers double's own.
             if (!(a.value - a.value == 0.) || !(b.value - b.value == 0.) || (e == 0. && s - s == 0.)) {
-                return Exact::raw(a.value + b.value, nullptr);
+                return exactCarried(Exact::raw(a.value + b.value, nullptr), a, b);
             }
         }
 
-        return exactAdd(a, b, false);
+        return exactAddOf(a, b, false);
     }
 
     constexpr Exact operator-(const Exact& a, const Exact& b) {
@@ -3476,17 +2840,17 @@ namespace {
             exactTwoSum(a.value, -b.value, s, e);
 
             if (!(a.value - a.value == 0.) || !(b.value - b.value == 0.) || (e == 0. && s - s == 0.)) {
-                return Exact::raw(a.value - b.value, nullptr);
+                return exactCarried(Exact::raw(a.value - b.value, nullptr), a, b);
             }
         }
 
-        return exactAdd(a, b, true);
+        return exactAddOf(a, b, true);
     }
 
     constexpr Exact operator*(const Exact& a, const Exact& b) {
         if (!a.exact && !b.exact) {
             if (!(a.value - a.value == 0.) || !(b.value - b.value == 0.) || a.value == 0. || b.value == 0.) {
-                return Exact::raw(a.value * b.value, nullptr);
+                return exactCarried(Exact::raw(a.value * b.value, nullptr), a, b);
             }
 
             if (exactSafe(a.value) && exactSafe(b.value)) {
@@ -3496,18 +2860,18 @@ namespace {
                 exactTwoProduct(a.value, b.value, p, e);
 
                 if (e == 0. && exactSafe(p)) {
-                    return Exact::raw(p, nullptr);
+                    return exactCarried(Exact::raw(p, nullptr), a, b);
                 }
             }
         }
 
-        return exactMultiply(a, b);
+        return exactMultiplyOf(a, b);
     }
 
     constexpr Exact operator/(const Exact& a, const Exact& b) {
         if (!a.exact && !b.exact) {
             if (!(a.value - a.value == 0.) || !(b.value - b.value == 0.) || a.value == 0. || b.value == 0.) {
-                return Exact::raw(a.value / b.value, nullptr);
+                return exactCarried(Exact::raw(a.value / b.value, nullptr), a, b);
             }
 
             double q = a.value / b.value;
@@ -3521,12 +2885,12 @@ namespace {
                 exactTwoProduct(q, b.value, p, e);
 
                 if (p == a.value && e == 0.) {
-                    return Exact::raw(q, nullptr);
+                    return exactCarried(Exact::raw(q, nullptr), a, b);
                 }
             }
         }
 
-        return exactDivide(a, b);
+        return exactDivideOf(a, b);
     }
 
     constexpr Exact& Exact::operator+=(const Exact& b) {
@@ -3587,75 +2951,1755 @@ namespace {
         return b <= a;
     }
 
-    // A finite number's sign, -1, 0 or 1; a zero's is 0 whatever its sign.
-    int exactSign(const Exact& x) {
-        if (!x.exact) {
-            return x.value > 0. ? 1 : (x.value < 0. ? -1 : 0);
+    // The functions of the C library on the precise mode's numbers, made
+    // after the state they reach.
+    Exact fabs(const Exact& a);
+    bool isnormal(const Exact& a);
+    bool signbit(const Exact& a);
+    Exact copysign(const Exact& a, const Exact& b);
+    Exact floor(const Exact& a);
+    Exact ceil(const Exact& a);
+    Exact trunc(const Exact& a);
+    Exact round(const Exact& a);
+    Exact rint(const Exact& a);
+    Exact fmod(const Exact& a, const Exact& b);
+    Exact fma(const Exact& a, const Exact& b, const Exact& c);
+    Exact fmin(const Exact& a, const Exact& b);
+    Exact fmax(const Exact& a, const Exact& b);
+    Exact ldexp(const Exact& a, int e);
+    int ilogb(const Exact& a);
+
+    // The state of the precise mode's numbers for a drawing at one precision
+    // (D62): the memory they are kept in and its collector, the operations'
+    // scratch, the bits the functions compute at and the constants they
+    // take. The drawing's context holds it while the drawing runs, the
+    // stack below stackBase holding the drawing's numbers; an operation
+    // reaches it through its operands' context.
+    struct ExactState {
+        Context* ctx;
+        ExactPage** exactPages = nullptr;
+        size_t exactPageCount = 0;
+        size_t exactPageCapacity = 0;
+        // Each class's free blocks, linked through their first word.
+        void* exactFree[exactClasses] = {};
+        size_t exactSinceCollect = 0;
+        size_t exactCollectAt = 0;
+        void* exactStackBase = nullptr;
+        // The megabytes of addresses that pages lie in, a set by open
+        // addressing, which tells most words that are no page's at once.
+        u64* exactBuckets = nullptr;
+        size_t exactBucketCapacity = 0;
+        // Blocks marked whose words are yet to be read: numbers put off, which
+        // hold others.
+        const u8** exactMarkStack = nullptr;
+        size_t exactMarkCount = 0;
+        size_t exactMarkCapacity = 0;
+        ExactChunk* exactScratch = nullptr;
+        u32 exactDepth = 0;
+        // The precision of the precise mode's functions: so many bits past their
+        // value's leading one, and some more (D62).
+        u64 exactBits = 64;
+        // pi and ln 2 at the drawing's bits and 256 more, computed once a
+        // drawing: at 64 bits fewer or less, their leading bits; past that by
+        // their series.
+        u64* constantLimbs[2] = {nullptr, nullptr};
+        u32 constantCount[2] = {0, 0};
+        u64 constantPlaces[2] = {0, 0};
+        // pi and e as the mode takes them at its bits, kept for the drawing.
+        const Rational* exactPiValue = nullptr;
+        const Rational* exactEValue = nullptr;
+
+        ExactState(Context& context, u64 bits, void* stackBase)
+            : ctx(&context)
+        {
+            exactBits = bits;
+            exactStackBase = stackBase;
+            exactCollectAt = (size_t)64 << 20;
+            context.exact = this;
+            context.tracking = true;
         }
 
-        if (x.exact == &piMark || x.exact == &eMark) {
-            return 1;
+        ExactState(const ExactState&) = delete;
+        ExactState& operator=(const ExactState&) = delete;
+
+        ~ExactState() {
+            ctx->untrackAll();
+            ctx->exact = nullptr;
+            exactCollectorClear();
+            constantsClear();
+            exactScratchFree();
         }
 
-        return rationalSign(*x.exact);
-    }
-
-    Exact exactAdd(const Exact& a, const Exact& b, bool subtract) {
-        return exactKept([&]() -> Exact {
-            if (exactSpecial(a) || exactSpecial(b)) {
-                double av = exactSpecial(a) ? a.value : 0.;
-                double bv = exactSpecial(b) ? b.value : 0.;
-
-                return Exact::raw(subtract ? av - bv : av + bv, nullptr);
-            }
-
-            const Rational* sum = rationalAdd(*exactRational(a), *exactRational(b), subtract);
-
-            // A sum of none is +0, as double's x - x is.
-            return rationalIsZero(*sum) ? Exact::raw(0., nullptr) : exactOfRational(sum);
-        });
-    }
-
-    // A number's stand-in where a product or quotient's other factor is not
-    // finite: its sign and whether it is zero.
-    double exactStandIn(const Exact& x) {
-        if (exactSpecial(x) || !x.exact) {
-            return x.value;
+        // A number marked with the context, which operations on it reach the
+        // state by.
+        // A double in the context.
+        Exact num(double v) const {
+            return Exact(*ctx, v);
         }
 
-        return exactSign(x) < 0 ? -1. : 1.;
-    }
+        Exact own(Exact x) const {
+            x.ctx = ctx;
 
-    Exact exactMultiply(const Exact& a, const Exact& b) {
-        return exactKept([&]() -> Exact {
-            if (exactSpecial(a) || exactSpecial(b) || (!a.exact && a.value == 0.) || (!b.exact && b.value == 0.)) {
-                double av = exactStandIn(a);
-                double bv = exactStandIn(b);
+            return x;
+        }
 
-                return Exact::raw(av * bv, nullptr);
+        // A decimal constant exactly: its digits over its power of ten.
+        Exact exactOfDecimal(const Decimal& d) {
+            return own(exactKept([&]() -> Exact {
+                return exactOfRational(rationalOf(bigFromU64(d.digits, false), bigPower(bigFromU64(10, false), (u64)d.scale)));
+            }));
+        }
+
+        bool exactInBucket(uintptr_t p) {
+            u64 key = (u64)(p >> 20) + 1;
+            size_t mask = exactBucketCapacity - 1;
+
+            for (size_t i = (size_t)((key * 0x9e3779b97f4a7c15ull) >> 40) & mask; exactBuckets[i]; i = (i + 1) & mask) {
+                if (exactBuckets[i] == key) {
+                    return true;
+                }
             }
 
-            return exactOfRational(rationalMultiply(*exactRational(a), *exactRational(b)));
-        });
-    }
+            return false;
+        }
 
-    Exact exactDivide(const Exact& a, const Exact& b) {
-        return exactKept([&]() -> Exact {
-            if (exactSpecial(a) || exactSpecial(b) || (!a.exact && a.value == 0.) || (!b.exact && b.value == 0.)) {
-                double av = exactStandIn(a);
-                double bv = exactStandIn(b);
+        void exactBucketAdd(uintptr_t p) {
+            u64 key = (u64)(p >> 20) + 1;
+            size_t mask = exactBucketCapacity - 1;
+            size_t i = (size_t)((key * 0x9e3779b97f4a7c15ull) >> 40) & mask;
 
-                return Exact::raw(av / bv, nullptr);
+            while (exactBuckets[i] && exactBuckets[i] != key) {
+                i = (i + 1) & mask;
             }
 
-            return exactOfRational(rationalDivide(*exactRational(a), *exactRational(b)));
-        });
-    }
+            exactBuckets[i] = key;
+        }
 
-    // -1, 0 or 1 as a is below, at or above b; 2 where either is not a
-    // number.
-    int exactCompare(const Exact& a, const Exact& b) {
-        return exactScoped([&]() -> int {
+        // The page holding an address, by the pages in order of address.
+        ExactPage* exactPageOf(const void* p) {
+            size_t lo = 0;
+            size_t hi = exactPageCount;
+
+            while (lo < hi) {
+                size_t mid = (lo + hi) / 2;
+                ExactPage* page = exactPages[mid];
+
+                if ((const u8*)p < page->blocks) {
+                    hi = mid;
+                } else if ((const u8*)p >= page->blocks + page->blockSize * page->blockCount) {
+                    lo = mid + 1;
+                } else {
+                    return page;
+                }
+            }
+
+            return nullptr;
+        }
+
+        ExactPage* exactNewPage(u32 sizeClass, size_t blockSize, u32 blockCount) {
+            size_t bytes = sizeof(ExactPage) + blockCount + 16 + blockSize * blockCount;
+            u8* memory = (u8*)::operator new(bytes);
+            ExactPage* page = (ExactPage*)memory;
+
+            page->blockSize = blockSize;
+            page->blockCount = blockCount;
+            page->sizeClass = sizeClass;
+            page->state = memory + sizeof(ExactPage);
+            page->blocks = (u8*)(((uintptr_t)(page->state + blockCount) + 15) & ~(uintptr_t)15);
+            page->memory = memory;
+
+            for (u32 i = 0; i < blockCount; i++) {
+                page->state[i] = 0;
+            }
+
+            if (exactPageCount == exactPageCapacity) {
+                size_t capacity = exactPageCapacity ? exactPageCapacity * 2 : 64;
+                ExactPage** pages = (ExactPage**)::operator new(sizeof(ExactPage*) * capacity);
+
+                for (size_t i = 0; i < exactPageCount; i++) {
+                    pages[i] = exactPages[i];
+                }
+
+                if (exactPages) {
+                    ::operator delete(exactPages);
+                }
+
+                exactPages = pages;
+                exactPageCapacity = capacity;
+            }
+
+            size_t at = exactPageCount;
+
+            while (at > 0 && exactPages[at - 1]->blocks > page->blocks) {
+                exactPages[at] = exactPages[at - 1];
+                at--;
+            }
+
+            exactPages[at] = page;
+            exactPageCount++;
+
+            return page;
+        }
+
+        void exactMarkPush(const u8* block) {
+            if (exactMarkCount == exactMarkCapacity) {
+                size_t capacity = exactMarkCapacity ? exactMarkCapacity * 2 : 1024;
+                const u8** stack = (const u8**)::operator new(sizeof(u8*) * capacity);
+
+                for (size_t i = 0; i < exactMarkCount; i++) {
+                    stack[i] = exactMarkStack[i];
+                }
+
+                if (exactMarkStack) {
+                    ::operator delete(exactMarkStack);
+                }
+
+                exactMarkStack = stack;
+                exactMarkCapacity = capacity;
+            }
+
+            exactMarkStack[exactMarkCount++] = block;
+        }
+
+        // Of a block: 1 allocated, 2 marked, 4 read when marked.
+        void exactMark(const void* p) {
+            ExactPage* page = exactPageOf(p);
+
+            if (page) {
+                size_t i = (size_t)((const u8*)p - page->blocks) / page->blockSize;
+                u8 state = page->state[i];
+
+                if ((state & 3) == 1) {
+                    page->state[i] = (u8)(state | 2);
+
+                    if (state & 4) {
+                        exactMarkPush(page->blocks + page->blockSize * i);
+                    }
+                }
+            }
+        }
+
+        // Every word of a range that could be an address into a page marks its
+        // block.
+        void exactMarkRange(const void* from, const void* to) {
+            if (!exactPageCount) {
+                return;
+            }
+
+            uintptr_t lowest = (uintptr_t)exactPages[0]->blocks;
+            uintptr_t highest = (uintptr_t)(exactPages[exactPageCount - 1]->blocks + exactPages[exactPageCount - 1]->blockSize * exactPages[exactPageCount - 1]->blockCount);
+            const uintptr_t* w = (const uintptr_t*)(((uintptr_t)from + 7) & ~(uintptr_t)7);
+
+            for (; (const void*)(w + 1) <= to; w++) {
+                if (*w >= lowest && *w < highest && exactInBucket(*w)) {
+                    exactMark((const void*)*w);
+                }
+            }
+        }
+
+        // Marks what the stack below the drawing, the registers, the blocks
+        // the drawing has taken and its kept constants point to; frees the
+        // rest of the blocks and the pages left empty.
+        void exactBucketsBuild() {
+            size_t need = 16;
+
+            while (need < 8 * (exactPageCount + 1)) {
+                need *= 2;
+            }
+
+            if (need != exactBucketCapacity) {
+                if (exactBuckets) {
+                    ::operator delete(exactBuckets);
+                }
+
+                exactBuckets = (u64*)::operator new(sizeof(u64) * need);
+                exactBucketCapacity = need;
+            }
+
+            for (size_t i = 0; i < exactBucketCapacity; i++) {
+                exactBuckets[i] = 0;
+            }
+
+            for (size_t k = 0; k < exactPageCount; k++) {
+                uintptr_t from = (uintptr_t)exactPages[k]->blocks;
+                uintptr_t to = from + exactPages[k]->blockSize * exactPages[k]->blockCount;
+
+                for (uintptr_t m = from >> 20; m <= (to - 1) >> 20; m++) {
+                    exactBucketAdd(m << 20);
+                }
+            }
+        }
+
+        [[gnu::noinline]] void exactCollect() {
+            __builtin_unwind_init();
+
+            exactBucketsBuild();
+
+            volatile uintptr_t anchor = 0;
+
+            exactMarkRange((const void*)&anchor, exactStackBase);
+
+            size_t tracked = 0;
+
+            for (size_t i = 0; i < ctx->capacity; i++) {
+                const TrackedBlock& block = ctx->blocks[i];
+
+                if (block.ptr) {
+                    exactMarkRange(block.ptr, (const u8*)block.ptr + block.len);
+                    tracked += block.len;
+                }
+            }
+
+            for (const Rational* root : {exactPiValue, exactEValue}) {
+                if (root) {
+                    exactMark(root);
+                }
+            }
+
+            while (exactMarkCount) {
+                const u8* block = exactMarkStack[--exactMarkCount];
+
+                exactMarkRange(block, block + exactNodeBytes);
+            }
+
+            for (u32 c = 0; c < exactClasses; c++) {
+                exactFree[c] = nullptr;
+            }
+
+            size_t live = 0;
+            size_t kept = 0;
+
+            for (size_t k = 0; k < exactPageCount; k++) {
+                ExactPage* page = exactPages[k];
+                u32 used = 0;
+
+                for (u32 i = 0; i < page->blockCount; i++) {
+                    if (page->state[i] & 2) {
+                        page->state[i] = (u8)(1 | (page->state[i] & 4));
+                        used++;
+                    } else {
+                        page->state[i] = 0;
+                    }
+                }
+
+                if (!used) {
+                    ::operator delete(page->memory);
+                    continue;
+                }
+
+                for (u32 i = page->blockCount; i-- > 0;) {
+                    if (!page->state[i]) {
+                        void** block = (void**)(page->blocks + page->blockSize * i);
+
+                        block[0] = exactFree[page->sizeClass];
+                        block[1] = page;
+                        exactFree[page->sizeClass] = block;
+                    }
+                }
+
+                live += used * page->blockSize;
+                exactPages[kept++] = page;
+            }
+
+            exactPageCount = kept;
+            exactSinceCollect = 0;
+            // Again when the numbers kept since are twice those alive, and no
+            // fewer than the memory read for them.
+            exactCollectAt = live * 2 > ((size_t)64 << 20) ? live * 2 : ((size_t)64 << 20);
+            exactCollectAt = exactCollectAt > tracked ? exactCollectAt : tracked;
+        }
+
+        void* exactKeep(size_t bytes, bool read = false) {
+            if (exactSinceCollect > exactCollectAt) {
+                exactCollect();
+            }
+
+            u32 c = 0;
+
+            while (exactClassSizes[c] && exactClassSizes[c] < bytes) {
+                c++;
+            }
+
+            if (!exactClassSizes[c]) {
+                ExactPage* page = exactNewPage(c, (bytes + 15) & ~(size_t)15, 1);
+
+                page->state[0] = read ? 5 : 1;
+                exactSinceCollect += page->blockSize;
+
+                return page->blocks;
+            }
+
+            if (!exactFree[c]) {
+                size_t blockSize = exactClassSizes[c];
+                u32 count = (u32)(((size_t)1 << 20) / blockSize);
+                ExactPage* page = exactNewPage(c, blockSize, count);
+
+                for (u32 i = count; i-- > 0;) {
+                    void** block = (void**)(page->blocks + blockSize * i);
+
+                    block[0] = exactFree[c];
+                    block[1] = page;
+                    exactFree[c] = block;
+                }
+            }
+
+            void** block = (void**)exactFree[c];
+            ExactPage* page = (ExactPage*)block[1];
+
+            exactFree[c] = block[0];
+            page->state[(size_t)((u8*)block - page->blocks) / page->blockSize] = read ? 5 : 1;
+            exactSinceCollect += exactClassSizes[c];
+
+            return block;
+        }
+
+        // Every page given back: the drawing is done.
+        void exactCollectorClear() {
+            if (exactBuckets) {
+                ::operator delete(exactBuckets);
+            }
+
+            exactBuckets = nullptr;
+            exactBucketCapacity = 0;
+
+            if (exactMarkStack) {
+                ::operator delete(exactMarkStack);
+            }
+
+            exactMarkStack = nullptr;
+            exactMarkCount = 0;
+            exactMarkCapacity = 0;
+
+            for (size_t k = 0; k < exactPageCount; k++) {
+                ::operator delete(exactPages[k]->memory);
+            }
+
+            if (exactPages) {
+                ::operator delete(exactPages);
+            }
+
+            exactPages = nullptr;
+            exactPageCount = 0;
+            exactPageCapacity = 0;
+
+            for (u32 c = 0; c < exactClasses; c++) {
+                exactFree[c] = nullptr;
+            }
+
+            exactSinceCollect = 0;
+            exactCollectAt = (size_t)64 << 20;
+        }
+
+        void* exactScratchAllocate(size_t bytes) {
+            bytes = (bytes + 15) & ~(size_t)15;
+
+            if (!exactScratch || exactScratch->used + bytes > exactScratch->size) {
+                size_t size = bytes > ((size_t)1 << 20) ? bytes : ((size_t)1 << 20);
+                ExactChunk* chunk = (ExactChunk*)::operator new(sizeof(ExactChunk) + 16 + size);
+
+                chunk->previous = exactScratch;
+                chunk->size = size;
+                chunk->used = 0;
+                exactScratch = chunk;
+            }
+
+            u8* data = (u8*)(((uintptr_t)(exactScratch + 1) + 15) & ~(uintptr_t)15);
+            void* out = data + exactScratch->used;
+
+            exactScratch->used += bytes;
+
+            return out;
+        }
+
+        // Back to a chunk and its use, the first chunk kept for the next
+        // operation.
+        void exactScratchRelease(ExactChunk* chunk, size_t used) {
+            while (exactScratch != chunk) {
+                ExactChunk* previous = exactScratch->previous;
+
+                if (!previous) {
+                    exactScratch->used = 0;
+
+                    return;
+                }
+
+                ::operator delete(exactScratch);
+                exactScratch = previous;
+            }
+
+            if (chunk) {
+                chunk->used = used;
+            }
+        }
+
+        void exactScratchFree() {
+            while (exactScratch) {
+                ExactChunk* previous = exactScratch->previous;
+
+                ::operator delete(exactScratch);
+                exactScratch = previous;
+            }
+        }
+
+        void* exactAllocate(size_t bytes) {
+            return exactScratchAllocate(bytes);
+        }
+
+        u64* exactLimbs(u64 count) {
+            return (u64*)exactAllocate(sizeof(u64) * (count ? count : 1));
+        }
+
+        u32 trimmed(const u64* a, u32 n) {
+            while (n && !a[n - 1]) {
+                n--;
+            }
+
+            return n;
+        }
+
+        int magnitudeCompare(const u64* a, u32 an, const u64* b, u32 bn) {
+            if (an != bn) {
+                return an < bn ? -1 : 1;
+            }
+
+            for (u32 i = an; i-- > 0;) {
+                if (a[i] != b[i]) {
+                    return a[i] < b[i] ? -1 : 1;
+                }
+            }
+
+            return 0;
+        }
+
+        // r = a + b, r of the longer's count and one more.
+        u32 magnitudeAdd(u64* r, const u64* a, u32 an, const u64* b, u32 bn) {
+            if (an < bn) {
+                const u64* t = a;
+                u32 tn = an;
+
+                a = b;
+                an = bn;
+                b = t;
+                bn = tn;
+            }
+
+            u64 carry = 0;
+
+            for (u32 i = 0; i < an; i++) {
+                unsigned __int128 s = (unsigned __int128)a[i] + (i < bn ? b[i] : 0) + carry;
+
+                r[i] = (u64)s;
+                carry = (u64)(s >> 64);
+            }
+
+            r[an] = carry;
+
+            return an + (carry ? 1 : 0);
+        }
+
+        // r = a - b, a no less than b; r may be a.
+        u32 magnitudeSubtract(u64* r, const u64* a, u32 an, const u64* b, u32 bn) {
+            u64 borrow = 0;
+
+            for (u32 i = 0; i < an; i++) {
+                unsigned __int128 d = (unsigned __int128)a[i] - (i < bn ? b[i] : 0) - borrow;
+
+                r[i] = (u64)d;
+                borrow = (u64)(d >> 64) & 1;
+            }
+
+            return trimmed(r, an);
+        }
+
+        // r = a b, r of an + bn limbs, not a or b.
+        u32 magnitudeMultiply(u64* r, const u64* a, u32 an, const u64* b, u32 bn) {
+            for (u32 i = 0; i < an + bn; i++) {
+                r[i] = 0;
+            }
+
+            for (u32 i = 0; i < an; i++) {
+                u64 carry = 0;
+
+                for (u32 j = 0; j < bn; j++) {
+                    unsigned __int128 t = (unsigned __int128)a[i] * b[j] + r[i + j] + carry;
+
+                    r[i + j] = (u64)t;
+                    carry = (u64)(t >> 64);
+                }
+
+                r[i + bn] = carry;
+            }
+
+            return trimmed(r, an + bn);
+        }
+
+        // r = a 2^bits, r of an + bits / 64 + 1 limbs, not a.
+        u32 magnitudeShiftLeft(u64* r, const u64* a, u32 an, u64 bits) {
+            if (!an) {
+                return 0;
+            }
+
+            u32 whole = (u32)(bits / 64);
+            u32 part = (u32)(bits % 64);
+
+            for (u32 i = 0; i < whole; i++) {
+                r[i] = 0;
+            }
+
+            u64 carry = 0;
+
+            for (u32 i = 0; i < an; i++) {
+                r[whole + i] = part ? (a[i] << part) | carry : a[i];
+                carry = part ? a[i] >> (64 - part) : 0;
+            }
+
+            r[whole + an] = carry;
+
+            return trimmed(r, whole + an + 1);
+        }
+
+        // r = floor(a / 2^bits), r of an limbs; r may be a.
+        u32 magnitudeShiftRight(u64* r, const u64* a, u32 an, u64 bits) {
+            u64 whole = bits / 64;
+            u32 part = (u32)(bits % 64);
+
+            if (whole >= an) {
+                return 0;
+            }
+
+            u32 n = an - (u32)whole;
+
+            for (u32 i = 0; i < n; i++) {
+                u64 low = a[i + whole] >> part;
+                u64 high = part && i + whole + 1 < an ? a[i + whole + 1] << (64 - part) : 0;
+
+                r[i] = low | high;
+            }
+
+            return trimmed(r, n);
+        }
+
+        u64 bitLength(const u64* a, u32 an) {
+            return an ? (u64)an * 64 - (u64)__builtin_clzll(a[an - 1]) : 0;
+        }
+
+        u64 trailingZeros(const u64* a, u32 an) {
+            for (u32 i = 0; i < an; i++) {
+                if (a[i]) {
+                    return (u64)i * 64 + (u64)__builtin_ctzll(a[i]);
+                }
+            }
+
+            return 0;
+        }
+
+        // Division by a word whose top bit is set, by its reciprocal v =
+        // floor((2^128 - 1) / d) - 2^64: Moller and Granlund, "Improved division
+        // by invariant integers" (2011), algorithm 4.
+        u64 wordReciprocal(u64 d) {
+            return (u64)((((unsigned __int128)~d << 64) | ~(u64)0) / d);
+        }
+
+        // (hi 2^64 + lo) / d, of hi below d, and its remainder.
+        u64 wordDivide(u64 hi, u64 lo, u64 d, u64 v, u64& rest) {
+            unsigned __int128 p = (unsigned __int128)v * hi + (((unsigned __int128)hi << 64) | lo);
+            u64 q = (u64)(p >> 64) + 1;
+            u64 r = lo - q * d;
+
+            if (r > (u64)p) {
+                q--;
+                r += d;
+            }
+
+            if (r >= d) {
+                q++;
+                r -= d;
+            }
+
+            rest = r;
+
+            return q;
+        }
+
+        // q = a / d of d not zero, q of an limbs; the remainder returned. Both
+        // shifted for the divisor's top bit to be set.
+        u64 magnitudeDivideWord(u64* q, const u64* a, u32 an, u64 d) {
+            u32 s = (u32)__builtin_clzll(d);
+            u64 dn = d << s;
+            u64 v = wordReciprocal(dn);
+            u64 r = s && an ? a[an - 1] >> (64 - s) : 0;
+
+            for (u32 i = an; i-- > 0;) {
+                u64 limb = s ? (a[i] << s) | (i ? a[i - 1] >> (64 - s) : 0) : a[i];
+                u64 digit = wordDivide(r, limb, dn, v, r);
+
+                if (q) {
+                    q[i] = digit;
+                }
+            }
+
+            return r >> s;
+        }
+
+        u64 magnitudeRemainderWord(const u64* a, u32 an, u64 d) {
+            return magnitudeDivideWord(nullptr, a, an, d);
+        }
+
+        // The 64 bits of a magnitude from bit shift up.
+        u64 bitsFrom(const u64* a, u32 an, u64 shift) {
+            u64 limb = shift / 64;
+            u32 part = (u32)(shift % 64);
+            u64 low = limb < an ? a[limb] >> part : 0;
+            u64 high = part && limb + 1 < an ? a[limb + 1] << (64 - part) : 0;
+
+            return low | high;
+        }
+
+        // q = a / b and r = a % b, of b not zero, by Knuth's algorithm D: q of
+        // an - bn + 1 limbs, r of bn.
+        void magnitudeDivide(u64* q, u32& qn, u64* r, u32& rn, const u64* a, u32 an, const u64* b, u32 bn) {
+            if (magnitudeCompare(a, an, b, bn) < 0) {
+                for (u32 i = 0; i < an; i++) {
+                    r[i] = a[i];
+                }
+
+                qn = 0;
+                rn = an;
+
+                return;
+            }
+
+            if (bn == 1) {
+                u64 rest = magnitudeDivideWord(q, a, an, b[0]);
+
+                qn = trimmed(q, an);
+                r[0] = rest;
+                rn = rest ? 1 : 0;
+
+                return;
+            }
+
+            // Both shifted for the divisor's top bit to be set, which keeps each
+            // estimated digit within two of the true one.
+            u32 s = (u32)__builtin_clzll(b[bn - 1]);
+            u64* v = exactLimbs(bn);
+            u64* u = exactLimbs((u64)an + 1);
+
+            for (u32 i = bn - 1; i > 0; i--) {
+                v[i] = s ? (b[i] << s) | (b[i - 1] >> (64 - s)) : b[i];
+            }
+
+            v[0] = b[0] << s;
+            u[an] = s ? a[an - 1] >> (64 - s) : 0;
+
+            for (u32 i = an - 1; i > 0; i--) {
+                u[i] = s ? (a[i] << s) | (a[i - 1] >> (64 - s)) : a[i];
+            }
+
+            u[0] = a[0] << s;
+
+            u64 inverse = wordReciprocal(v[bn - 1]);
+
+            for (u32 j = an - bn + 1; j-- > 0;) {
+                // The digit from the top two limbs, past which the remainder
+                // reaches the word's size only where the top limb is the
+                // divisor's: Knuth's step D3.
+                u64 digit = ~(u64)0;
+                u64 rest = 0;
+                bool restLarge = false;
+
+                if (u[j + bn] >= v[bn - 1]) {
+                    unsigned __int128 sum = (unsigned __int128)u[j + bn - 1] + v[bn - 1];
+
+                    rest = (u64)sum;
+                    restLarge = (sum >> 64) != 0;
+                } else {
+                    digit = wordDivide(u[j + bn], u[j + bn - 1], v[bn - 1], inverse, rest);
+                }
+
+                while (!restLarge && (unsigned __int128)digit * v[bn - 2] > (((unsigned __int128)rest << 64) | u[j + bn - 2])) {
+                    unsigned __int128 sum = (unsigned __int128)rest + v[bn - 1];
+
+                    digit--;
+                    rest = (u64)sum;
+                    restLarge = (sum >> 64) != 0;
+                }
+
+                __int128 k = 0;
+
+                for (u32 i = 0; i < bn; i++) {
+                    unsigned __int128 p = (unsigned __int128)digit * v[i];
+                    __int128 t = (__int128)u[i + j] - k - (__int128)(u64)p;
+
+                    u[i + j] = (u64)t;
+                    k = (__int128)(u64)(p >> 64) - (t >> 64);
+                }
+
+                __int128 t = (__int128)u[j + bn] - k;
+
+                u[j + bn] = (u64)t;
+                q[j] = (u64)digit;
+
+                // One too many: added back.
+                if (t < 0) {
+                    u64 carry = 0;
+
+                    q[j]--;
+
+                    for (u32 i = 0; i < bn; i++) {
+                        unsigned __int128 sum = (unsigned __int128)u[i + j] + v[i] + carry;
+
+                        u[i + j] = (u64)sum;
+                        carry = (u64)(sum >> 64);
+                    }
+
+                    u[j + bn] += carry;
+                }
+            }
+
+            for (u32 i = 0; i < bn; i++) {
+                r[i] = s ? (u[i] >> s) | (u[i + 1] << (64 - s)) : u[i];
+            }
+
+            qn = trimmed(q, an - bn + 1);
+            rn = trimmed(r, bn);
+        }
+
+        BigInt bigOf(const u64* limbs, u32 count, bool negative) {
+            return BigInt{limbs, count, count ? negative : false};
+        }
+
+        BigInt bigFromU64(u64 v, bool negative) {
+            if (!v) {
+                return BigInt{nullptr, 0, false};
+            }
+
+            u64* limbs = exactLimbs(1);
+
+            limbs[0] = v;
+
+            return BigInt{limbs, 1, negative};
+        }
+
+        BigInt bigNegate(BigInt a) {
+            a.negative = a.count ? !a.negative : false;
+
+            return a;
+        }
+
+        BigInt bigAbs(BigInt a) {
+            a.negative = false;
+
+            return a;
+        }
+
+        int bigSign(const BigInt& a) {
+            return a.count ? (a.negative ? -1 : 1) : 0;
+        }
+
+        int bigCompare(const BigInt& a, const BigInt& b) {
+            if (a.negative != b.negative) {
+                return a.negative ? -1 : 1;
+            }
+
+            int c = magnitudeCompare(a.limbs, a.count, b.limbs, b.count);
+
+            return a.negative ? -c : c;
+        }
+
+        // a + b, or a - b where subtract.
+        BigInt bigAdd(const BigInt& a, const BigInt& b, bool subtract) {
+            bool bNegative = b.count && (subtract ? !b.negative : b.negative);
+
+            if (!b.count) {
+                return a;
+            }
+
+            if (!a.count) {
+                return bigOf(b.limbs, b.count, bNegative);
+            }
+
+            if (a.negative == bNegative) {
+                u64* r = exactLimbs((u64)(a.count > b.count ? a.count : b.count) + 1);
+                u32 n = magnitudeAdd(r, a.limbs, a.count, b.limbs, b.count);
+
+                return bigOf(r, n, a.negative);
+            }
+
+            int c = magnitudeCompare(a.limbs, a.count, b.limbs, b.count);
+
+            if (c == 0) {
+                return BigInt{nullptr, 0, false};
+            }
+
+            u64* r = exactLimbs(c > 0 ? a.count : b.count);
+            u32 n = c > 0 ? magnitudeSubtract(r, a.limbs, a.count, b.limbs, b.count) : magnitudeSubtract(r, b.limbs, b.count, a.limbs, a.count);
+
+            return bigOf(r, n, c > 0 ? a.negative : bNegative);
+        }
+
+        BigInt bigMultiply(const BigInt& a, const BigInt& b) {
+            if (!a.count || !b.count) {
+                return BigInt{nullptr, 0, false};
+            }
+
+            u64* r = exactLimbs((u64)a.count + b.count);
+            u32 n = magnitudeMultiply(r, a.limbs, a.count, b.limbs, b.count);
+
+            return bigOf(r, n, a.negative != b.negative);
+        }
+
+        BigInt bigShiftLeft(const BigInt& a, u64 bits) {
+            if (!a.count || !bits) {
+                return a;
+            }
+
+            u64* r = exactLimbs((u64)a.count + bits / 64 + 1);
+            u32 n = magnitudeShiftLeft(r, a.limbs, a.count, bits);
+
+            return bigOf(r, n, a.negative);
+        }
+
+        // The magnitude shifted down, toward zero, with the sign.
+        BigInt bigShiftRight(const BigInt& a, u64 bits) {
+            if (!a.count || !bits) {
+                return a;
+            }
+
+            u64* r = exactLimbs(a.count);
+            u32 n = magnitudeShiftRight(r, a.limbs, a.count, bits);
+
+            return bigOf(r, n, a.negative);
+        }
+
+        // The quotient toward zero and the remainder of a's sign, of b not zero.
+        void bigDivide(const BigInt& a, const BigInt& b, BigInt& quotient, BigInt& remainder) {
+            u64* q = exactLimbs(a.count >= b.count ? (u64)a.count - b.count + 1 : 1);
+            u64* r = exactLimbs(a.count > b.count ? a.count : b.count);
+            u32 qn = 0;
+            u32 rn = 0;
+
+            magnitudeDivide(q, qn, r, rn, a.limbs, a.count, b.limbs, b.count);
+            quotient = bigOf(q, qn, a.negative != b.negative);
+            remainder = bigOf(r, rn, a.negative);
+        }
+
+        // floor(a / b), of b not zero.
+        BigInt bigFloorDivide(const BigInt& a, const BigInt& b) {
+            BigInt q;
+            BigInt r;
+
+            bigDivide(a, b, q, r);
+
+            if (r.count && (a.negative != b.negative)) {
+                q = bigAdd(q, bigFromU64(1, false), true);
+            }
+
+            return q;
+        }
+
+        u64 bigTrailingZeros(const BigInt& a) {
+            return trailingZeros(a.limbs, a.count);
+        }
+
+        u64 bigBitLength(const BigInt& a) {
+            return bitLength(a.limbs, a.count);
+        }
+
+        bool bigIsOne(const BigInt& a) {
+            return a.count == 1 && a.limbs[0] == 1 && !a.negative;
+        }
+
+        u64 gcdOf(u64 a, u64 b) {
+            if (!a || !b) {
+                return a | b;
+            }
+
+            int shift = __builtin_ctzll(a | b);
+
+            a >>= __builtin_ctzll(a);
+
+            while (b) {
+                b >>= __builtin_ctzll(b);
+
+                if (a > b) {
+                    u64 t = a;
+
+                    a = b;
+                    b = t;
+                }
+
+                b -= a;
+            }
+
+            return a << shift;
+        }
+
+        // The greatest common divisor of the magnitudes: Euclid's remainders
+        // while the numbers are far apart, Stein's algorithm once they are of
+        // one limb or near in size.
+        // The greatest common divisor of a and b, their twos taken out first:
+        // Lehmer's algorithm (Knuth 4.5.2 L), with the condition of Collins
+        // that CPython's long_gcd uses. Euclid's steps run on the leading 62
+        // bits of the larger and the same bits of the other while the
+        // condition holds that their quotients are those of the whole numbers;
+        // the whole numbers then take those steps at once, by the steps'
+        // cofactors. Where no step holds, one step of division.
+        BigInt bigGcd(const BigInt& a, const BigInt& b) {
+            if (!a.count) {
+                return bigAbs(b);
+            }
+
+            if (!b.count) {
+                return bigAbs(a);
+            }
+
+            u64 za = bigTrailingZeros(a);
+            u64 zb = bigTrailingZeros(b);
+            u64 twos = za < zb ? za : zb;
+
+            // With a power of two the divisor is the twos alone: the
+            // denominators of doubles and of the functions' values are such.
+            if (bigBitLength(a) - 1 == za || bigBitLength(b) - 1 == zb) {
+                return bigShiftLeft(bigFromU64(1, false), twos);
+            }
+
+            u32 n = (a.count > b.count ? a.count : b.count) + 1;
+            u64* x = exactLimbs(n);
+            u64* y = exactLimbs(n);
+            u64* nx = exactLimbs(n);
+            u64* ny = exactLimbs(n);
+            u32 xn = magnitudeShiftRight(x, a.limbs, a.count, za);
+            u32 yn = magnitudeShiftRight(y, b.limbs, b.count, zb);
+
+            if (magnitudeCompare(x, xn, y, yn) < 0) {
+                u64* t = x;
+                u32 tn = xn;
+
+                x = y;
+                xn = yn;
+                y = t;
+                yn = tn;
+            }
+
+            while (yn > 1) {
+                u64 shift = 64 * (u64)xn - (u64)__builtin_clzll(x[xn - 1]) - 62;
+                i64 xh = (i64)bitsFrom(x, xn, shift);
+                i64 yh = (i64)bitsFrom(y, yn, shift);
+                i64 A = 1;
+                i64 B = 0;
+                i64 C = 0;
+                i64 D = 1;
+                u32 k = 0;
+
+                for (;; k++) {
+                    if (yh - C == 0) {
+                        break;
+                    }
+
+                    i64 q = (xh + (A - 1)) / (yh - C);
+                    __int128 s = (__int128)B + (__int128)q * D;
+                    __int128 t = (__int128)xh - (__int128)q * yh;
+                    __int128 d = (__int128)A + (__int128)q * C;
+
+                    if (s > t || d >= ((__int128)1 << 62)) {
+                        break;
+                    }
+
+                    xh = yh;
+                    yh = (i64)t;
+                    A = D;
+                    B = C;
+                    C = (i64)s;
+                    D = (i64)d;
+                }
+
+                if (k == 0) {
+                    u32 qn = 0;
+                    u32 rn = 0;
+
+                    magnitudeDivide(nx, qn, ny, rn, x, xn, y, yn);
+
+                    u64* t = x;
+
+                    x = y;
+                    xn = yn;
+                    y = ny;
+                    yn = rn;
+                    ny = t;
+                    continue;
+                }
+
+                // x, y = A x - B y, D y - C x, the cofactors' signs alternating
+                // with the steps.
+                if (k & 1) {
+                    i64 t = -A;
+
+                    A = -B;
+                    B = t;
+                    t = -C;
+                    C = -D;
+                    D = t;
+                }
+
+                __int128 cx = 0;
+                __int128 cy = 0;
+
+                for (u32 i = 0; i < xn; i++) {
+                    __int128 xi = (__int128)x[i];
+                    __int128 yi = i < yn ? (__int128)y[i] : 0;
+
+                    cx += A * xi - B * yi;
+                    cy += D * yi - C * xi;
+                    nx[i] = (u64)cx;
+                    ny[i] = (u64)cy;
+                    cx >>= 64;
+                    cy >>= 64;
+                }
+
+                u64* t = x;
+
+                x = nx;
+                nx = t;
+                t = y;
+                y = ny;
+                ny = t;
+                yn = trimmed(y, xn);
+                xn = trimmed(x, xn);
+            }
+
+            u64 g = yn ? gcdOf(y[0], magnitudeRemainderWord(x, xn, y[0])) : 0;
+            BigInt odd = yn ? bigFromU64(g, false) : bigOf(x, xn, false);
+
+            return bigShiftLeft(odd, twos);
+        }
+
+        BigInt bigPower(BigInt base, u64 exponent) {
+            BigInt result = bigFromU64(1, false);
+
+            while (exponent) {
+                if (exponent & 1) {
+                    result = bigMultiply(result, base);
+                }
+
+                exponent >>= 1;
+
+                if (exponent) {
+                    base = bigMultiply(base, base);
+                }
+            }
+
+            return result;
+        }
+
+        // floor(a^(1/k)) of a not negative, by Newton's method from above.
+        BigInt bigRoot(const BigInt& a, u64 k) {
+            if (!a.count || k == 1) {
+                return a;
+            }
+
+            BigInt x = bigShiftLeft(bigFromU64(1, false), (bigBitLength(a) + k - 1) / k);
+            BigInt kBig = bigFromU64(k, false);
+            BigInt kLess = bigFromU64(k - 1, false);
+
+            for (;;) {
+                BigInt q;
+                BigInt r;
+
+                bigDivide(a, bigPower(x, k - 1), q, r);
+
+                BigInt next;
+
+                bigDivide(bigAdd(bigMultiply(kLess, x), q, false), kBig, next, r);
+
+                if (bigCompare(next, x) >= 0) {
+                    return x;
+                }
+
+                x = next;
+            }
+        }
+
+        // The nearest double, halves to even; past the doubles' range an
+        // infinity.
+        double bigToDouble(const BigInt& a) {
+            u64 bits = bigBitLength(a);
+
+            if (!bits) {
+                return 0.;
+            }
+
+            if (bits <= 64) {
+                double v = (double)a.limbs[0];
+
+                return a.negative ? -v : v;
+            }
+
+            // The top 64 bits, and whether any below them is set.
+            u64* top = exactLimbs(a.count);
+            u32 n = magnitudeShiftRight(top, a.limbs, a.count, bits - 64);
+            u64 head = n ? top[0] : 0;
+            bool sticky = trailingZeros(a.limbs, a.count) < bits - 64;
+            u64 kept = head >> 11;
+            u64 dropped = head & 0x7ff;
+
+            if (dropped > 0x400 || (dropped == 0x400 && (sticky || (kept & 1)))) {
+                kept++;
+            }
+
+            double v = __builtin_ldexp((double)kept, (int)(bits - 53 > 2000 ? 2000 : bits - 53));
+
+            return a.negative ? -v : v;
+        }
+
+        const Rational* rationalOf(BigInt num, BigInt den) {
+            if (den.negative) {
+                num = bigNegate(num);
+                den = bigNegate(den);
+            }
+
+            if (!num.count) {
+                den = bigFromU64(1, false);
+            } else {
+                // The twos first, which are all a power of two's common factor.
+                u64 twos = bigTrailingZeros(num);
+                u64 denTwos = bigTrailingZeros(den);
+                u64 common = twos < denTwos ? twos : denTwos;
+
+                num = bigShiftRight(num, common);
+                den = bigShiftRight(den, common);
+
+                if (!bigIsOne(den) && bigBitLength(den) - 1 != bigTrailingZeros(den)) {
+                    BigInt g = bigGcd(num, den);
+
+                    if (!bigIsOne(g)) {
+                        BigInt r;
+
+                        bigDivide(num, g, num, r);
+                        bigDivide(den, g, den, r);
+                    }
+                }
+            }
+
+            Rational* out = (Rational*)exactAllocate(sizeof(Rational));
+
+            out->num = num;
+            out->den = den;
+
+            return out;
+        }
+
+        // A finite double's value exactly.
+        const Rational* rationalOfDouble(double v) {
+            if (v == 0.) {
+                return rationalOf(BigInt{nullptr, 0, false}, bigFromU64(1, false));
+            }
+
+            int exponent = 0;
+            double fraction = __builtin_frexp(__builtin_fabs(v), &exponent);
+            u64 mantissa = (u64)__builtin_ldexp(fraction, 53);
+            int shift = exponent - 53;
+            BigInt num = bigFromU64(mantissa, v < 0.);
+
+            if (shift >= 0) {
+                return rationalOf(bigShiftLeft(num, (u64)shift), bigFromU64(1, false));
+            }
+
+            return rationalOf(num, bigShiftLeft(bigFromU64(1, false), (u64)-shift));
+        }
+
+        const Rational* rationalOfInteger(BigInt v) {
+            return rationalOf(v, bigFromU64(1, false));
+        }
+
+        int rationalSign(const Rational& a) {
+            return bigSign(a.num);
+        }
+
+        bool rationalIsZero(const Rational& a) {
+            return !a.num.count;
+        }
+
+        bool rationalIsInteger(const Rational& a) {
+            return bigIsOne(a.den);
+        }
+
+        const Rational* rationalNegate(const Rational& a) {
+            Rational* out = (Rational*)exactAllocate(sizeof(Rational));
+
+            out->num = bigNegate(a.num);
+            out->den = a.den;
+
+            return out;
+        }
+
+        // A fraction already in lowest terms, its denominator above zero.
+        const Rational* rationalReduced(BigInt num, BigInt den) {
+            Rational* out = (Rational*)exactAllocate(sizeof(Rational));
+
+            out->num = num;
+            out->den = num.count ? den : bigFromU64(1, false);
+
+            return out;
+        }
+
+        BigInt bigExactDivide(const BigInt& a, const BigInt& b) {
+            if (bigIsOne(b)) {
+                return a;
+            }
+
+            BigInt q;
+            BigInt r;
+
+            bigDivide(a, b, q, r);
+
+            return q;
+        }
+
+        // a + b, or a - b where subtract, by Henrici's algorithm: of
+        // denominators b and d with g their greatest common divisor, the sum's
+        // denominator divides b d / g, and only g's part of it can be common
+        // with the numerator.
+        const Rational* rationalAdd(const Rational& a, const Rational& b, bool subtract) {
+            if (!b.num.count) {
+                return &a;
+            }
+
+            if (!a.num.count) {
+                return subtract ? rationalNegate(b) : &b;
+            }
+
+            if (bigCompare(a.den, b.den) == 0) {
+                return rationalOf(bigAdd(a.num, b.num, subtract), a.den);
+            }
+
+            BigInt g = bigGcd(a.den, b.den);
+
+            if (bigIsOne(g)) {
+                return rationalReduced(bigAdd(bigMultiply(a.num, b.den), bigMultiply(b.num, a.den), subtract), bigMultiply(a.den, b.den));
+            }
+
+            BigInt bg = bigExactDivide(a.den, g);
+            BigInt dg = bigExactDivide(b.den, g);
+            BigInt t = bigAdd(bigMultiply(a.num, dg), bigMultiply(b.num, bg), subtract);
+
+            if (!t.count) {
+                return rationalReduced(t, bigFromU64(1, false));
+            }
+
+            BigInt g2 = bigGcd(t, g);
+
+            return rationalReduced(bigExactDivide(t, g2), bigMultiply(bg, bigExactDivide(b.den, g2)));
+        }
+
+        // a b with the factors in lowest terms each: only a's numerator and b's
+        // denominator, and b's numerator and a's denominator, can have one.
+        const Rational* rationalMultiply(const Rational& a, const Rational& b) {
+            if (!a.num.count || !b.num.count) {
+                return rationalReduced(BigInt{nullptr, 0, false}, bigFromU64(1, false));
+            }
+
+            BigInt g1 = bigGcd(a.num, b.den);
+            BigInt g2 = bigGcd(b.num, a.den);
+            BigInt num = bigMultiply(bigExactDivide(a.num, g1), bigExactDivide(b.num, g2));
+            BigInt den = bigMultiply(bigExactDivide(a.den, g2), bigExactDivide(b.den, g1));
+
+            return rationalReduced(num, den);
+        }
+
+        // a / b, of b not zero: a times b turned over.
+        const Rational* rationalDivide(const Rational& a, const Rational& b) {
+            Rational inverse = b.num.negative ? Rational{bigNegate(b.den), bigAbs(b.num)} : Rational{b.den, b.num};
+
+            return rationalMultiply(a, inverse);
+        }
+
+        int rationalCompare(const Rational& a, const Rational& b) {
+            int sa = rationalSign(a);
+            int sb = rationalSign(b);
+
+            if (sa != sb) {
+                return sa < sb ? -1 : 1;
+            }
+
+            if (bigCompare(a.den, b.den) == 0) {
+                return bigCompare(a.num, b.num);
+            }
+
+            return bigCompare(bigMultiply(a.num, b.den), bigMultiply(b.num, a.den));
+        }
+
+        // a 2^e.
+        const Rational* rationalScale(const Rational& a, i64 e) {
+            if (e >= 0) {
+                return rationalOf(bigShiftLeft(a.num, (u64)e), a.den);
+            }
+
+            return rationalOf(a.num, bigShiftLeft(a.den, (u64)-e));
+        }
+
+        BigInt rationalFloor(const Rational& a) {
+            return bigFloorDivide(a.num, a.den);
+        }
+
+        BigInt rationalCeil(const Rational& a) {
+            return bigNegate(bigFloorDivide(bigNegate(a.num), a.den));
+        }
+
+        BigInt rationalTrunc(const Rational& a) {
+            BigInt q;
+            BigInt r;
+
+            bigDivide(a.num, a.den, q, r);
+
+            return q;
+        }
+
+        // floor(log2 |a|), of a not zero.
+        i64 rationalExponent(const Rational& a) {
+            i64 e = (i64)bigBitLength(a.num) - (i64)bigBitLength(a.den);
+
+            // |num| / den within [2^(e-1), 2^(e+1)): the one below it or at it.
+            if (magnitudeCompare(a.num.limbs, a.num.count, a.den.limbs, a.den.count) == 0) {
+                return 0;
+            }
+
+            const Rational* scaled = rationalScale(Rational{bigAbs(a.num), a.den}, -e);
+
+            return rationalCompare(*scaled, *rationalOfInteger(bigFromU64(1, false))) >= 0 ? e : e - 1;
+        }
+
+        // The nearest double, halves to even, of a finite fraction; past the
+        // doubles an infinity, below them a zero or a subnormal.
+        double rationalToDouble(const Rational& a) {
+            if (!a.num.count) {
+                return 0.;
+            }
+
+            if (bigIsOne(a.den)) {
+                return bigToDouble(a.num);
+            }
+
+            // 66 bits of the quotient and whether any is left, which round it.
+            i64 shift = 66 - ((i64)bigBitLength(a.num) - (i64)bigBitLength(a.den));
+            BigInt num = shift >= 0 ? bigShiftLeft(bigAbs(a.num), (u64)shift) : bigAbs(a.num);
+            BigInt den = shift >= 0 ? a.den : bigShiftLeft(a.den, (u64)-shift);
+            BigInt q;
+            BigInt r;
+
+            bigDivide(num, den, q, r);
+
+            u64 bits = bigBitLength(q);
+            u64* top = exactLimbs(q.count);
+            u32 n = magnitudeShiftRight(top, q.limbs, q.count, bits - 64);
+            u64 head = n ? top[0] : 0;
+            bool sticky = r.count || bigTrailingZeros(q) < bits - 64;
+            i64 exponent = (i64)bits - 64 - shift;
+            // Below the normal numbers the double has fewer bits to round to.
+            i64 lowest = -1074 - exponent;
+            u32 keep = lowest > 11 ? (lowest >= 64 ? 0u : (u32)(64 - lowest)) : 53u;
+            u32 drop = 64 - keep;
+            u64 kept = keep ? head >> drop : 0;
+            u64 half = drop >= 64 ? 0 : (u64)1 << (drop - 1);
+            u64 dropped = drop >= 64 ? head : head & ((half << 1) - 1);
+
+            if (drop >= 64) {
+                sticky = sticky || head != 0;
+                kept = 0;
+            } else if (dropped > half || (dropped == half && (sticky || (kept & 1)))) {
+                kept++;
+            }
+
+            double v = __builtin_ldexp((double)kept, (int)(exponent + drop > 4000 ? 4000 : (exponent + drop < -4000 ? -4000 : exponent + drop)));
+
+            return a.num.negative ? -v : v;
+        }
+
+        // Whether a fraction is a double, and which.
+        bool rationalAsDouble(const Rational& a, double& out) {
+            if (!a.num.count) {
+                out = 0.;
+
+                return true;
+            }
+
+            u64 denBits = bigBitLength(a.den);
+
+            if (denBits - 1 != bigTrailingZeros(a.den)) {
+                return false;
+            }
+
+            u64 numBits = bigBitLength(a.num);
+            u64 numTwos = bigTrailingZeros(a.num);
+
+            if (numBits - numTwos > 53) {
+                return false;
+            }
+
+            // Its value is an odd number of so many bits times 2^e.
+            i64 e = (i64)numTwos - (i64)(denBits - 1);
+            i64 top = e + (i64)(numBits - numTwos) - 1;
+
+            if (top > 1023 || e < -1074) {
+                return false;
+            }
+
+            out = rationalToDouble(a);
+
+            return true;
+        }
+
+        // A fraction kept for the drawing, out of an operation's scratch.
+        const Rational* rationalPersist(const Rational* q) {
+            Rational* out = (Rational*)exactKeep(sizeof(Rational) + sizeof(u64) * ((size_t)q->num.count + q->den.count));
+            u64* num = (u64*)(out + 1);
+            u64* den = num + q->num.count;
+
+            for (u32 i = 0; i < q->num.count; i++) {
+                num[i] = q->num.limbs[i];
+            }
+
+            for (u32 i = 0; i < q->den.count; i++) {
+                den[i] = q->den.limbs[i];
+            }
+
+            out->num = BigInt{num, q->num.count, q->num.negative};
+            out->den = BigInt{den, q->den.count, q->den.negative};
+
+            return out;
+        }
+
+        // An operation put off, its bounds those its operands' bounds give,
+        // a double further out, which any rounding of them stays within.
+        Exact exactLazy(LazyOp op, const Exact& a, const Exact& b) {
+            double alo = 0.;
+            double ahi = 0.;
+            double blo = 0.;
+            double bhi = 0.;
+            double lo = -__builtin_inf();
+            double hi = __builtin_inf();
+            double value = 0.;
+
+            exactBounds(a, alo, ahi);
+            exactBounds(b, blo, bhi);
+
+            if (op == LazyOp::Add) {
+                lo = alo + blo;
+                hi = ahi + bhi;
+                value = a.value + b.value;
+            } else if (op == LazyOp::Subtract) {
+                lo = alo - bhi;
+                hi = ahi - blo;
+                value = a.value - b.value;
+            } else if (op == LazyOp::Multiply || !(blo <= 0. && bhi >= 0.)) {
+                bool product = op == LazyOp::Multiply;
+                double p[4] = {product ? alo * blo : alo / blo, product ? alo * bhi : alo / bhi, product ? ahi * blo : ahi / blo, product ? ahi * bhi : ahi / bhi};
+                bool unknown = false;
+
+                lo = p[0];
+                hi = p[0];
+
+                for (int k = 0; k < 4; k++) {
+                    unknown = unknown || p[k] != p[k];
+                    lo = p[k] < lo ? p[k] : lo;
+                    hi = p[k] > hi ? p[k] : hi;
+                }
+
+                if (unknown) {
+                    lo = -__builtin_inf();
+                    hi = __builtin_inf();
+                }
+
+                value = product ? a.value * b.value : a.value / b.value;
+            }
+
+            lo = lo == lo ? exactNextDown(lo) : -__builtin_inf();
+            hi = hi == hi ? exactNextUp(hi) : __builtin_inf();
+
+            if (!(value >= lo && value <= hi)) {
+                value = lo > -__builtin_inf() ? lo : (hi < __builtin_inf() ? hi : 0.);
+            }
+
+            ExactNode* node = (ExactNode*)exactKeep(sizeof(ExactNode), true);
+            u32 depth = exactLazyDepth(a) > exactLazyDepth(b) ? exactLazyDepth(a) : exactLazyDepth(b);
+
+            node->head = Rational{BigInt{nullptr, lazyCount, false}, BigInt{nullptr, 0, false}};
+            node->lo = lo;
+            node->hi = hi;
+            node->a = a;
+            node->b = b;
+            node->depth = depth + 1;
+            node->op = op;
+            node->done = false;
+
+            Exact out = Exact::raw(value, &node->head);
+
+            return node->depth >= lazyDepth ? exactResolve(out) : out;
+        }
+
+        Exact exactOfRational(const Rational* q) {
+            double d = 0.;
+
+            if (rationalAsDouble(*q, d)) {
+                return Exact::raw(d, nullptr);
+            }
+
+            return Exact::raw(rationalToDouble(*q), q);
+        }
+
+        Exact exactOfInteger(BigInt v) {
+            return exactOfRational(rationalOfInteger(v));
+        }
+
+        // An operation on exact numbers: its own numbers taken back when the
+        // outermost returns, its result kept.
+        struct ExactOperation {
+            ExactState& s;
+            ExactChunk* chunk;
+            size_t used;
+
+            explicit ExactOperation(ExactState& state)
+                : s(state)
+                , chunk(state.exactScratch)
+                , used(state.exactScratch ? state.exactScratch->used : 0)
+            {
+                s.exactDepth++;
+            }
+
+            ~ExactOperation() {
+                if (--s.exactDepth == 0) {
+                    s.exactScratchRelease(chunk, used);
+                }
+            }
+
+            Exact keep(Exact x) const {
+                if (s.exactDepth == 1 && x.exact && x.exact != &piMark && x.exact != &eMark && !exactIsLazy(x)) {
+                    x.exact = s.rationalPersist(x.exact);
+                }
+
+                return x;
+            }
+        };
+
+        template <typename F>
+        Exact exactKept(F f) {
+            ExactOperation operation(*this);
+
+            return operation.keep(f());
+        }
+
+        template <typename F>
+        auto exactScoped(F f) -> decltype(f()) {
+            ExactOperation operation(*this);
+
+            return f();
+        }
+
+        Exact exactOfIntegerKept(u64 magnitude, bool negative) {
+            return exactKept([&]() -> Exact {
+                return exactOfInteger(bigFromU64(magnitude, negative));
+            });
+        }
+
+        // A finite number's sign, -1, 0 or 1; a zero's is 0 whatever its sign.
+        int exactSign(const Exact& x) {
+            if (!x.exact) {
+                return x.value > 0. ? 1 : (x.value < 0. ? -1 : 0);
+            }
+
+            if (exactIsLazy(x)) {
+                double lo = 0.;
+                double hi = 0.;
+
+                exactBounds(x, lo, hi);
+
+                return lo > 0. ? 1 : (hi < 0. ? -1 : exactSign(exactResolve(x)));
+            }
+
+            if (x.exact == &piMark || x.exact == &eMark) {
+                return 1;
+            }
+
+            return rationalSign(*x.exact);
+        }
+
+        Exact exactAdd(const Exact& a0, const Exact& b0, bool subtract) {
+            const Exact a = own(exactResolve(a0));
+            const Exact b = own(exactResolve(b0));
+
+            return exactKept([&]() -> Exact {
+                if (exactSpecial(a) || exactSpecial(b)) {
+                    double av = exactSpecial(a) ? a.value : 0.;
+                    double bv = exactSpecial(b) ? b.value : 0.;
+
+                    return Exact::raw(subtract ? av - bv : av + bv, nullptr);
+                }
+
+                const Rational* sum = rationalAdd(*exactRational(a), *exactRational(b), subtract);
+
+                // A sum of none is +0, as double's x - x is.
+                return rationalIsZero(*sum) ? Exact::raw(0., nullptr) : exactOfRational(sum);
+            });
+        }
+
+        // A number's stand-in where a product or quotient's other factor is not
+        // finite: its sign and whether it is zero.
+        double exactStandIn(const Exact& x0) {
+            if (exactIsLazy(x0)) {
+                double lo = 0.;
+                double hi = 0.;
+
+                exactBounds(x0, lo, hi);
+
+                if (lo > 0. || hi < 0.) {
+                    return lo > 0. ? 1. : -1.;
+                }
+            }
+
+            const Exact x = own(exactResolve(x0));
+
+            if (exactSpecial(x) || !x.exact) {
+                return x.value;
+            }
+
+            return exactSign(x) < 0 ? -1. : 1.;
+        }
+
+        Exact exactMultiply(const Exact& a0, const Exact& b0) {
+            const Exact a = own(exactResolve(a0));
+            const Exact b = own(exactResolve(b0));
+
+            return exactKept([&]() -> Exact {
+                if (exactSpecial(a) || exactSpecial(b) || (!a.exact && a.value == 0.) || (!b.exact && b.value == 0.)) {
+                    double av = exactStandIn(a);
+                    double bv = exactStandIn(b);
+
+                    return Exact::raw(av * bv, nullptr);
+                }
+
+                return exactOfRational(rationalMultiply(*exactRational(a), *exactRational(b)));
+            });
+        }
+
+        Exact exactDivide(const Exact& a0, const Exact& b0) {
+            const Exact a = own(exactResolve(a0));
+            const Exact b = own(exactResolve(b0));
+
+            return exactKept([&]() -> Exact {
+                if (exactSpecial(a) || exactSpecial(b) || (!a.exact && a.value == 0.) || (!b.exact && b.value == 0.)) {
+                    double av = exactStandIn(a);
+                    double bv = exactStandIn(b);
+
+                    return Exact::raw(av / bv, nullptr);
+                }
+
+                return exactOfRational(rationalDivide(*exactRational(a), *exactRational(b)));
+            });
+        }
+
+        // -1, 0 or 1 as a is below, at or above b; 2 where either is not a
+        // number. Bounds apart order two numbers; else their values do.
+        int exactCompare(const Exact& a, const Exact& b) {
             if ((!a.exact && a.value != a.value) || (!b.exact && b.value != b.value)) {
                 return 2;
             }
@@ -3671,398 +4715,1233 @@ namespace {
                 return a.value < b.value ? -1 : (a.value > b.value ? 1 : 0);
             }
 
-            // The doubles' order where it is clear, else the fractions'.
-            if (a.value < b.value && !(a.exact == &piMark || a.exact == &eMark || b.exact == &piMark || b.exact == &eMark)) {
-                double gap = b.value - a.value;
+            // One fraction, one constant or one operation.
+            if (a.exact == b.exact) {
+                return 0;
+            }
 
-                if (gap > 0x1p-40 * (__builtin_fabs(a.value) + __builtin_fabs(b.value))) {
-                    return -1;
+            double alo = 0.;
+            double ahi = 0.;
+            double blo = 0.;
+            double bhi = 0.;
+
+            exactBounds(a, alo, ahi);
+            exactBounds(b, blo, bhi);
+
+            if (ahi < blo) {
+                return -1;
+            }
+
+            if (alo > bhi) {
+                return 1;
+            }
+
+            return exactScoped([&]() -> int {
+                return rationalCompare(*exactRational(a), *exactRational(b));
+            });
+        }
+
+        // The functions of the precise mode (D62): each by its plain series, or
+        // by an integer's root, in fixed point at exactBits bits past its
+        // value's leading one and 32 more, from the fraction it is given. A
+        // value v in fixed point at p bits is the integer near v 2^p; the value
+        // a function gives is that over 2^p, as near as those bits make it.
+        BigInt bigOne() {
+            return bigFromU64(1, false);
+        }
+
+        // floor(q 2^s), of s of either sign.
+        BigInt fixedOf(const Rational& q, i64 s) {
+            if (s >= 0) {
+                return bigFloorDivide(bigShiftLeft(q.num, (u64)s), q.den);
+            }
+
+            return bigFloorDivide(q.num, bigShiftLeft(q.den, (u64)-s));
+        }
+
+        // a b 2^-p.
+        BigInt fixedMultiply(const BigInt& a, const BigInt& b, u64 p) {
+            return bigShiftRight(bigMultiply(a, b), p);
+        }
+
+        BigInt fixedDivideSmall(const BigInt& a, u64 d) {
+            BigInt q;
+            BigInt r;
+
+            bigDivide(a, bigFromU64(d, false), q, r);
+
+            return q;
+        }
+
+        // v 2^-s, of s of either sign.
+        const Rational* rationalOfFixed(const BigInt& v, i64 s) {
+            return rationalScale(*rationalOfInteger(v), -s);
+        }
+
+        // atan x, or atanh x where hyperbolic, of x in fixed point: their series
+        // to the last term that is not zero.
+        BigInt atanSeries(const BigInt& x, u64 p, bool hyperbolic) {
+            BigInt square = fixedMultiply(x, x, p);
+            BigInt power = x;
+            BigInt sum = BigInt{nullptr, 0, false};
+
+            for (u64 i = 0; power.count; i++) {
+                sum = bigAdd(sum, fixedDivideSmall(power, 2 * i + 1), !hyperbolic && (i & 1));
+                power = fixedMultiply(power, square, p);
+            }
+
+            return sum;
+        }
+
+        // pi by Machin's formula, 16 atanOf(1/5) - 4 atanOf(1/239).
+        BigInt piSeries(u64 p) {
+            BigInt one = bigShiftLeft(bigOne(), p);
+
+            return bigAdd(bigShiftLeft(atanSeries(fixedDivideSmall(one, 5), p, false), 4), bigShiftLeft(atanSeries(fixedDivideSmall(one, 239), p, false), 2), true);
+        }
+
+        // ln 2 as 2 atanh(1/3).
+        BigInt log2Series(u64 p) {
+            return bigShiftLeft(atanSeries(fixedDivideSmall(bigShiftLeft(bigOne(), p), 3), p, true), 1);
+        }
+
+        BigInt constantFixed(u32 which, u64 p) {
+            u64 places = exactBits + 256;
+
+            if (p + 64 > places) {
+                return which ? log2Series(p) : piSeries(p);
+            }
+
+            if (constantPlaces[which] != places) {
+                BigInt v = which ? log2Series(places) : piSeries(places);
+                u64* limbs = (u64*)::operator new(sizeof(u64) * v.count);
+
+                if (constantLimbs[which]) {
+                    ::operator delete(constantLimbs[which]);
+                }
+
+                for (u32 i = 0; i < v.count; i++) {
+                    limbs[i] = v.limbs[i];
+                }
+
+                constantLimbs[which] = limbs;
+                constantCount[which] = v.count;
+                constantPlaces[which] = places;
+            }
+
+            return bigShiftRight(BigInt{constantLimbs[which], constantCount[which], false}, places - p);
+        }
+
+        void constantsClear() {
+            for (u32 i = 0; i < 2; i++) {
+                if (constantLimbs[i]) {
+                    ::operator delete(constantLimbs[i]);
+                }
+
+                constantLimbs[i] = nullptr;
+                constantCount[i] = 0;
+                constantPlaces[i] = 0;
+            }
+        }
+
+        BigInt piFixed(u64 p) {
+            return constantFixed(0, p);
+        }
+
+        BigInt log2Fixed(u64 p) {
+            return constantFixed(1, p);
+        }
+
+        BigInt halfPiFixed(u64 p) {
+            return piFixed(p - 1);
+        }
+
+        BigInt quarterPiFixed(u64 p) {
+            return piFixed(p - 2);
+        }
+
+        // q less n c, of n the whole number nearest q / c, c a constant: the
+        // rest of q after its whole multiples of c.
+        BigInt reducedBy(const Rational& q, BigInt (ExactState::*constant)(u64), u64 p, BigInt& n) {
+            i64 e = rationalSign(q) ? rationalExponent(q) : 0;
+            u64 g = 64 + (e > 0 ? (u64)e : 0);
+            BigInt c = (this->*constant)(g);
+
+            n = bigFloorDivide(bigAdd(bigShiftLeft(fixedOf(q, (i64)g), 1), c, false), bigShiftLeft(c, 1));
+
+            BigInt x = fixedOf(q, (i64)p);
+
+            if (!n.count) {
+                return x;
+            }
+
+            u64 more = bigBitLength(n) + 8;
+
+            return bigAdd(x, bigShiftRight(bigMultiply((this->*constant)(p + more), n), more), true);
+        }
+
+        // sin or cos of q: the quarter turns taken off, the series of the rest.
+        const Rational* sinCosOf(const Rational& q, bool cosine) {
+            i64 e = rationalSign(q) ? rationalExponent(q) : 0;
+            u64 p = exactBits + 32 + (e < 0 ? (u64)-e : 0);
+            BigInt n;
+            BigInt r = reducedBy(q, &ExactState::halfPiFixed, p, n);
+            BigInt four = bigFromU64(4, false);
+            BigInt m = bigAdd(n, bigMultiply(bigFloorDivide(n, four), four), true);
+            u64 quarter = m.count ? m.limbs[0] : 0;
+            BigInt square = fixedMultiply(r, r, p);
+            BigInt v;
+
+            // Of the quarter turns: sine s, c, -s, -c, cosine c, -s, -c, s, of s
+            // and c the series of the rest.
+            if (cosine == ((quarter & 1) != 0)) {
+                BigInt term = r;
+
+                v = r;
+
+                for (u64 i = 1; term.count; i++) {
+                    term = bigNegate(fixedDivideSmall(fixedMultiply(term, square, p), (2 * i) * (2 * i + 1)));
+                    v = bigAdd(v, term, false);
+                }
+            } else {
+                BigInt term = bigShiftLeft(bigOne(), p);
+
+                v = term;
+
+                for (u64 i = 1; term.count; i++) {
+                    term = bigNegate(fixedDivideSmall(fixedMultiply(term, square, p), (2 * i - 1) * (2 * i)));
+                    v = bigAdd(v, term, false);
                 }
             }
 
-            if (a.value > b.value && !(a.exact == &piMark || a.exact == &eMark || b.exact == &piMark || b.exact == &eMark)) {
-                double gap = a.value - b.value;
+            bool negative = cosine ? quarter == 1 || quarter == 2 : quarter >= 2;
 
-                if (gap > 0x1p-40 * (__builtin_fabs(a.value) + __builtin_fabs(b.value))) {
-                    return 1;
+            return rationalOfFixed(negative ? bigNegate(v) : v, (i64)p);
+        }
+
+        // exp q: 2^n exp r, r what is left of q after its whole multiples n of
+        // ln 2, by its series.
+        const Rational* expOf(const Rational& q) {
+            u64 p = exactBits + 32;
+            BigInt n;
+            BigInt r = reducedBy(q, &ExactState::log2Fixed, p, n);
+            BigInt term = bigShiftLeft(bigOne(), p);
+            BigInt sum = term;
+
+            for (u64 i = 1; term.count; i++) {
+                term = fixedDivideSmall(fixedMultiply(term, r, p), i);
+                sum = bigAdd(sum, term, false);
+            }
+
+            i64 shift = n.count && bigBitLength(n) <= 62 ? (i64)n.limbs[0] : (n.count ? ((i64)1 << 62) : 0);
+
+            return rationalOfFixed(sum, (i64)p - (n.negative ? -shift : shift));
+        }
+
+        // log q of q above zero: n ln 2 + 2 atanh z, q = 2^n m, m from 2/3 up to
+        // 4/3, z = (m - 1) / (m + 1).
+        const Rational* logOf(const Rational& q) {
+            i64 n = rationalExponent(q);
+            const Rational* m = rationalScale(q, -n);
+
+            if (rationalCompare(*rationalMultiply(*m, *rationalOfInteger(bigFromU64(3, false))), *rationalOfInteger(bigFromU64(4, false))) == 1) {
+                n++;
+                m = rationalScale(q, -n);
+            }
+
+            const Rational* one = rationalOfInteger(bigOne());
+            const Rational* z = rationalDivide(*rationalAdd(*m, *one, true), *rationalAdd(*m, *one, false));
+            i64 ez = rationalSign(*z) ? rationalExponent(*z) : 0;
+            u64 p = exactBits + 32 + (!n && ez < 0 ? (u64)-ez : 0);
+            BigInt sum = bigShiftLeft(atanSeries(fixedOf(*z, (i64)p), p, true), 1);
+
+            if (n) {
+                BigInt k = bigFromU64(n < 0 ? (u64)-n : (u64)n, n < 0);
+                u64 more = bigBitLength(k) + 8;
+
+                sum = bigAdd(sum, bigShiftRight(bigMultiply(log2Fixed(p + more), k), more), false);
+            }
+
+            return rationalOfFixed(sum, (i64)p);
+        }
+
+        // atan q: of |q| to 1/2 its series, to 2 pi/4 and the series of
+        // (q - 1) / (q + 1), past it pi/2 less the series of 1/q.
+        const Rational* atanOf(const Rational& q) {
+            bool negative = rationalSign(q) < 0;
+            const Rational* x = negative ? rationalNegate(q) : &q;
+            const Rational* one = rationalOfInteger(bigOne());
+            i64 e = rationalSign(*x) ? rationalExponent(*x) : 0;
+            u64 p = exactBits + 32 + (e < 0 ? (u64)-e : 0);
+            BigInt v;
+
+            if (rationalCompare(*rationalScale(*x, 1), *one) <= 0) {
+                v = atanSeries(fixedOf(*x, (i64)p), p, false);
+            } else if (rationalCompare(*x, *rationalOfInteger(bigFromU64(2, false))) <= 0) {
+                const Rational* y = rationalDivide(*rationalAdd(*x, *one, true), *rationalAdd(*x, *one, false));
+
+                v = bigAdd(quarterPiFixed(p), atanSeries(fixedOf(*y, (i64)p), p, false), false);
+            } else {
+                v = bigAdd(halfPiFixed(p), atanSeries(fixedOf(*rationalDivide(*one, *x), (i64)p), p, false), true);
+            }
+
+            return rationalOfFixed(negative ? bigNegate(v) : v, (i64)p);
+        }
+
+        // The nth root of q, q at least zero: the integer root of q 2^(n s) over
+        // 2^s.
+        const Rational* rootOf(const Rational& q, u64 n) {
+            bool negative = rationalSign(q) < 0;
+            Rational m = Rational{bigAbs(q.num), q.den};
+            i64 e = rationalSign(m) ? rationalExponent(m) / (i64)n : 0;
+            i64 s = (i64)exactBits + 32 - e;
+            BigInt r = bigRoot(fixedOf(m, s * (i64)n), n);
+
+            return rationalOfFixed(negative ? bigNegate(r) : r, s);
+        }
+
+        const Rational* exactRational(const Exact& x0) {
+            const Exact x = own(exactResolve(x0));
+
+            if (x.exact == &piMark || x.exact == &eMark) {
+                const Rational*& slot = x.exact == &piMark ? exactPiValue : exactEValue;
+
+                if (!slot) {
+                    ExactOperation operation(*this);
+                    u64 p = exactBits + 32;
+
+                    slot = rationalPersist(x.exact == &piMark ? rationalOfFixed(piFixed(p), (i64)p) : expOf(*rationalOfInteger(bigOne())));
+                }
+
+                return slot;
+            }
+
+            if (x.exact) {
+                return x.exact;
+            }
+
+            return rationalOfDouble(x.value);
+        }
+
+        // The operations outside the functions put off; inside them, and with a
+        // number that is not finite or a zero, carried out at once.
+        // Whether a number is not zero, by what it is or its bounds: fractions,
+        // pi and e never are.
+        bool exactNonzero(const Exact& x) {
+            if (!x.exact) {
+                return x.value != 0.;
+            }
+
+            if (!exactIsLazy(x)) {
+                return true;
+            }
+
+            double lo = 0.;
+            double hi = 0.;
+
+            exactBounds(x, lo, hi);
+
+            return lo > 0. || hi < 0.;
+        }
+
+        Exact exactAddOf(const Exact& a, const Exact& b, bool subtract) {
+            if (exactDepth || exactSpecial(a) || exactSpecial(b)) {
+                return exactAdd(a, b, subtract);
+            }
+
+            // What the operation gives at once where it is plain: a number less
+            // itself is +0, as double's x - x is; adding -0, or +0 to a number
+            // that is not zero, leaves it.
+            if (subtract && a.exact && a.exact == b.exact) {
+                return num(0.);
+            }
+
+            if (!b.exact && b.value == 0. && (__builtin_signbit(b.value) != subtract || exactNonzero(a))) {
+                return a;
+            }
+
+            if (!subtract && !a.exact && a.value == 0. && (__builtin_signbit(a.value) || exactNonzero(b))) {
+                return b;
+            }
+
+            return exactLazy(subtract ? LazyOp::Subtract : LazyOp::Add, a, b);
+        }
+
+        Exact exactMultiplyOf(const Exact& a, const Exact& b) {
+            if (exactDepth || exactSpecial(a) || exactSpecial(b) || (!a.exact && a.value == 0.) || (!b.exact && b.value == 0.)) {
+                return exactMultiply(a, b);
+            }
+
+            // One times a number is that number.
+            if (!a.exact && a.value == 1.) {
+                return b;
+            }
+
+            if (!b.exact && b.value == 1.) {
+                return a;
+            }
+
+            return exactLazy(LazyOp::Multiply, a, b);
+        }
+
+        // A divisor whose bounds hold zero is carried out first: a quotient put
+        // off has a divisor that is not zero.
+        Exact exactDivideOf(const Exact& a, const Exact& b) {
+            if (exactDepth || exactSpecial(a) || exactSpecial(b) || (!a.exact && a.value == 0.) || (!b.exact && b.value == 0.)) {
+                return exactDivide(a, b);
+            }
+
+            if (!b.exact && b.value == 1.) {
+                return a;
+            }
+
+            double lo = 0.;
+            double hi = 0.;
+
+            exactBounds(b, lo, hi);
+
+            if (lo <= 0. && hi >= 0.) {
+                Exact divisor = exactResolve(b);
+
+                return !divisor.exact && divisor.value == 0. ? exactDivide(a, divisor) : exactLazy(LazyOp::Divide, a, divisor);
+            }
+
+            return exactLazy(LazyOp::Divide, a, b);
+        }
+
+        // What a number put off comes to: the operations under it carried out,
+        // deepest first, each as the mode would have at once, and kept.
+        Exact exactResolve(const Exact& x) {
+            if (!exactIsLazy(x)) {
+                return x;
+            }
+
+            ExactNode* root = exactNodeOf(x);
+
+            if (root->done) {
+                return root->a;
+            }
+
+            ExactOperation operation(*this);
+            // An operation waits above at most its two operands, so the stack
+            // holds at most two a level.
+            ExactNode* stack[2 * lazyDepth + 2];
+            u32 count = 0;
+
+            stack[count++] = root;
+
+            while (count) {
+                ExactNode* node = stack[count - 1];
+
+                if (node->done) {
+                    count--;
+                    continue;
+                }
+
+                bool ready = true;
+
+                if (exactIsLazy(node->a) && !exactNodeOf(node->a)->done) {
+                    stack[count++] = exactNodeOf(node->a);
+                    ready = false;
+                }
+
+                if (exactIsLazy(node->b) && !exactNodeOf(node->b)->done) {
+                    stack[count++] = exactNodeOf(node->b);
+                    ready = false;
+                }
+
+                if (!ready) {
+                    continue;
+                }
+
+                Exact a = own(exactIsLazy(node->a) ? exactNodeOf(node->a)->a : node->a);
+                Exact b = own(exactIsLazy(node->b) ? exactNodeOf(node->b)->a : node->b);
+                Exact r = node->op == LazyOp::Add ? a + b : (node->op == LazyOp::Subtract ? a - b : (node->op == LazyOp::Multiply ? a * b : a / b));
+
+                if (r.exact && r.exact != &piMark && r.exact != &eMark) {
+                    r.exact = rationalPersist(r.exact);
+                }
+
+                node->a = r;
+                node->b = Exact();
+                node->done = true;
+                count--;
+            }
+
+            return root->a;
+        }
+
+        double exactResolvedValue(const Exact& x) {
+            return exactResolve(x).value;
+        }
+
+        bool exactTruth(const Exact& x) {
+            Exact r = exactResolve(x);
+
+            return r.value != 0. || r.exact != nullptr;
+        }
+
+        // A function that keeps order, of a number put off: the whole number its
+        // bounds both give, where it is one and not zero, whose sign the value
+        // gives.
+        template <typename F>
+        bool exactWholeOf(const Exact& a, F f, double& out) {
+            if (!exactIsLazy(a)) {
+                return false;
+            }
+
+            double lo = 0.;
+            double hi = 0.;
+
+            exactBounds(a, lo, hi);
+
+            double l = f(lo);
+
+            if (l != f(hi) || l == 0. || !__builtin_isfinite(l)) {
+                return false;
+            }
+
+            out = l;
+
+            return true;
+        }
+
+        Exact fabsOf(const Exact& a0) {
+            if (exactIsLazy(a0)) {
+                double lo = 0.;
+                double hi = 0.;
+
+                exactBounds(a0, lo, hi);
+
+                if (lo > 0.) {
+                    return a0;
+                }
+
+                if (hi < 0.) {
+                    return -a0;
                 }
             }
 
-            return rationalCompare(*exactRational(a), *exactRational(b));
-        });
+            const Exact a = own(exactResolve(a0));
+
+            return exactSign(a) < 0 || (!a.exact && __builtin_signbit(a.value)) ? -a : a;
+        }
+
+        // Every finite number but zero: no exact one leaves the range.
+        bool isnormalOf(const Exact& a0) {
+            if (exactIsLazy(a0)) {
+                double lo = 0.;
+                double hi = 0.;
+
+                exactBounds(a0, lo, hi);
+
+                if (lo > 0. || hi < 0.) {
+                    return true;
+                }
+            }
+
+            const Exact a = own(exactResolve(a0));
+
+            return a.exact || (__builtin_isfinite(a.value) && a.value != 0.);
+        }
+
+        bool signbitOf(const Exact& a0) {
+            if (exactIsLazy(a0)) {
+                double lo = 0.;
+                double hi = 0.;
+
+                exactBounds(a0, lo, hi);
+
+                if (lo > 0. || hi < 0.) {
+                    return hi < 0.;
+                }
+            }
+
+            const Exact a = own(exactResolve(a0));
+
+            return a.exact ? exactSign(a) < 0 : __builtin_signbit(a.value);
+        }
+
+        Exact floorOf(const Exact& a0) {
+            double whole = 0.;
+
+            if (exactWholeOf(a0, [](double v) {
+                return __builtin_floor(v);
+            }, whole)) {
+                return num(whole);
+            }
+
+            const Exact a = own(exactResolve(a0));
+
+            return exactKept([&]() -> Exact {
+                if (!a.exact) {
+                    return num(__builtin_floor(a.value));
+                }
+
+                return exactOfInteger(rationalFloor(*exactRational(a)));
+            });
+        }
+
+        Exact ceilOf(const Exact& a0) {
+            double whole = 0.;
+
+            if (exactWholeOf(a0, [](double v) {
+                return __builtin_ceil(v);
+            }, whole)) {
+                return num(whole);
+            }
+
+            const Exact a = own(exactResolve(a0));
+
+            return exactKept([&]() -> Exact {
+                if (!a.exact) {
+                    return num(__builtin_ceil(a.value));
+                }
+
+                return exactOfInteger(rationalCeil(*exactRational(a)));
+            });
+        }
+
+        Exact truncOf(const Exact& a0) {
+            double whole = 0.;
+
+            if (exactWholeOf(a0, [](double v) {
+                return __builtin_trunc(v);
+            }, whole)) {
+                return num(whole);
+            }
+
+            const Exact a = own(exactResolve(a0));
+
+            return exactKept([&]() -> Exact {
+                if (!a.exact) {
+                    return num(__builtin_trunc(a.value));
+                }
+
+                return exactOfInteger(rationalTrunc(*exactRational(a)));
+            });
+        }
+
+        // Halves away from zero, as round does.
+        Exact roundOf(const Exact& a0) {
+            double whole = 0.;
+
+            if (exactWholeOf(a0, [](double v) {
+                return __builtin_round(v);
+            }, whole)) {
+                return num(whole);
+            }
+
+            const Exact a = own(exactResolve(a0));
+
+            return exactKept([&]() -> Exact {
+                if (!a.exact) {
+                    return num(__builtin_round(a.value));
+                }
+
+                Exact half = num(0.5);
+
+                return exactSign(a) < 0 ? -floor(-a + half) : floor(a + half);
+            });
+        }
+
+        Exact fmodOf(const Exact& a0, const Exact& b0) {
+            const Exact a = own(exactResolve(a0));
+            const Exact b = own(exactResolve(b0));
+            return exactKept([&]() -> Exact {
+                if (!a.exact && !b.exact) {
+                    return num(__builtin_fmod(a.value, b.value));
+                }
+
+                if (exactSpecial(a) || isnan(b) || (!b.exact && b.value == 0.)) {
+                    return num(__builtin_nan(""));
+                }
+
+                if (isinf(b) || (!a.exact && a.value == 0.)) {
+                    return a;
+                }
+
+                Exact r = a - b * trunc(a / b);
+
+                // A remainder of zero keeps the dividend's sign, as C's does.
+                return r == num(0.) ? num(signbit(a) ? -0. : 0.) : r;
+            });
+        }
+
+        // Halves to even.
+        Exact rintOf(const Exact& a0) {
+            double whole = 0.;
+
+            if (exactWholeOf(a0, [](double v) {
+                return __builtin_rint(v);
+            }, whole)) {
+                return num(whole);
+            }
+
+            const Exact a = own(exactResolve(a0));
+
+            return exactKept([&]() -> Exact {
+                if (!a.exact) {
+                    return num(__builtin_rint(a.value));
+                }
+
+                Exact f = floor(a);
+                Exact rest = a - f;
+
+                if (rest == num(0.5)) {
+                    return fmod(f, num(2.)) == num(0.) ? f : f + num(1.);
+                }
+
+                return rest < num(0.5) ? f : f + num(1.);
+            });
+        }
+
+        Exact ldexpOf(const Exact& a0, int e) {
+            const Exact a = own(exactResolve(a0));
+            return exactKept([&]() -> Exact {
+                if (!a.exact) {
+                    double v = __builtin_ldexp(a.value, e);
+
+                    // Exact where it scales back.
+                    if (!__builtin_isfinite(a.value) || a.value == 0. || (__builtin_isfinite(v) && v != 0. && __builtin_ldexp(v, -e) == a.value)) {
+                        return num(v);
+                    }
+                }
+
+                return exactOfRational(rationalScale(*exactRational(a), e));
+            });
+        }
+
+        int ilogbOf(const Exact& a0) {
+            if (exactIsLazy(a0)) {
+                double lo = 0.;
+                double hi = 0.;
+
+                exactBounds(a0, lo, hi);
+
+                if ((lo > 0. || hi < 0.) && __builtin_isfinite(lo) && __builtin_isfinite(hi) && __builtin_ilogb(lo) == __builtin_ilogb(hi)) {
+                    return __builtin_ilogb(lo);
+                }
+            }
+
+            const Exact a = own(exactResolve(a0));
+
+            return exactScoped([&]() -> int {
+                if (!a.exact) {
+                    return __builtin_ilogb(a.value);
+                }
+
+                return (int)rationalExponent(*exactRational(a));
+            });
+        }
+
+        Exact sqrtOf(const Exact& a0) {
+            const Exact a = own(exactResolve(a0));
+            return exactKept([&]() -> Exact {
+                if (!a.exact && (!__builtin_isfinite(a.value) || a.value <= 0.)) {
+                    return num(__builtin_sqrt(a.value));
+                }
+
+                if (exactSign(a) < 0) {
+                    return num(__builtin_nan(""));
+                }
+
+                return exactOfRational(rootOf(*exactRational(a), 2));
+            });
+        }
+
+        Exact cbrtOf(const Exact& a0) {
+            const Exact a = own(exactResolve(a0));
+            return exactKept([&]() -> Exact {
+                if (!a.exact && (!__builtin_isfinite(a.value) || a.value == 0.)) {
+                    return a;
+                }
+
+                return exactOfRational(rootOf(*exactRational(a), 3));
+            });
+        }
+
+        Exact hypotOf(const Exact& a0, const Exact& b0) {
+            const Exact a = own(a0);
+            const Exact b = own(b0);
+
+            if (isinf(a) || isinf(b)) {
+                return num(__builtin_inf());
+            }
+
+            if (isnan(a) || isnan(b)) {
+                return num(__builtin_nan(""));
+            }
+
+            return sqrtOf(a * a + b * b);
+        }
+
+        Exact sinOf(const Exact& a0) {
+            const Exact a = own(exactResolve(a0));
+            return exactKept([&]() -> Exact {
+                if (!a.exact && (!__builtin_isfinite(a.value) || a.value == 0.)) {
+                    return num(__builtin_isfinite(a.value) ? a.value : __builtin_nan(""));
+                }
+
+                return exactOfRational(sinCosOf(*exactRational(a), false));
+            });
+        }
+
+        Exact cosOf(const Exact& a0) {
+            const Exact a = own(exactResolve(a0));
+            return exactKept([&]() -> Exact {
+                if (!a.exact && !__builtin_isfinite(a.value)) {
+                    return num(__builtin_nan(""));
+                }
+
+                return exactOfRational(sinCosOf(*exactRational(a), true));
+            });
+        }
+
+        Exact tanOf(const Exact& a0) {
+            const Exact a = own(exactResolve(a0));
+            return exactKept([&]() -> Exact {
+                if (!a.exact && (!__builtin_isfinite(a.value) || a.value == 0.)) {
+                    return num(__builtin_isfinite(a.value) ? a.value : __builtin_nan(""));
+                }
+
+                const Rational* q = exactRational(a);
+
+                // As the mode divides, past a cosine that is zero at the bits it
+                // has: next to the asymptotes it may be.
+                return exactDivide(exactOfRational(sinCosOf(*q, false)), exactOfRational(sinCosOf(*q, true)));
+            });
+        }
+
+        Exact atanOf(const Exact& a0) {
+            const Exact a = own(exactResolve(a0));
+            return exactKept([&]() -> Exact {
+                if (!a.exact && (!__builtin_isfinite(a.value) || a.value == 0.)) {
+                    if (__builtin_isinf(a.value)) {
+                        return own(exactPi()) * num(a.value > 0. ? 0.5 : -0.5);
+                    }
+
+                    return a;
+                }
+
+                return exactOfRational(atanOf(*exactRational(a)));
+            });
+        }
+
+        // atan of the quotient, a half turn past it where x is below zero;
+        // along the axes and past the finite numbers the turns C's gives.
+        Exact atan2Of(const Exact& y0, const Exact& x0) {
+            const Exact y = own(exactResolve(y0));
+            const Exact x = own(exactResolve(x0));
+            return exactKept([&]() -> Exact {
+                if (isnan(y) || isnan(x)) {
+                    return num(__builtin_nan(""));
+                }
+
+                if (exactSpecial(y) || exactSpecial(x) || (!y.exact && y.value == 0.) || (!x.exact && x.value == 0.)) {
+                    double d = __builtin_atan2(y.exact ? (exactSign(y) < 0 ? -1. : 1.) : y.value, x.exact ? (exactSign(x) < 0 ? -1. : 1.) : x.value);
+
+                    // Zero, or a multiple of a quarter of a half turn: pi's.
+                    return d == 0. ? num(d) : own(exactPi()) * num(d / 3.141592653589793);
+                }
+
+                Exact t = atanOf(y / x);
+
+                if (exactSign(x) > 0) {
+                    return t;
+                }
+
+                return exactSign(y) < 0 ? t - own(exactPi()) : t + own(exactPi());
+            });
+        }
+
+        Exact asinOf(const Exact& a0) {
+            const Exact a = own(exactResolve(a0));
+            return exactKept([&]() -> Exact {
+                if (isnan(a) || exactSpecial(a) || fabs(a) > num(1.)) {
+                    return num(__builtin_nan(""));
+                }
+
+                if (!a.exact && a.value == 0.) {
+                    return a;
+                }
+
+                if (fabs(a) == num(1.)) {
+                    return own(exactPi()) * num(exactSign(a) < 0 ? -0.5 : 0.5);
+                }
+
+                return atanOf(a / sqrtOf((num(1.) - a) * (num(1.) + a)));
+            });
+        }
+
+        Exact acosOf(const Exact& a0) {
+            const Exact a = own(exactResolve(a0));
+            return exactKept([&]() -> Exact {
+                if (isnan(a) || exactSpecial(a) || fabs(a) > num(1.)) {
+                    return num(__builtin_nan(""));
+                }
+
+                return own(exactPi()) * num(0.5) - asinOf(a);
+            });
+        }
+
+        Exact expOf(const Exact& a0) {
+            const Exact a = own(exactResolve(a0));
+            return exactKept([&]() -> Exact {
+                if (!a.exact && !__builtin_isfinite(a.value)) {
+                    return num(__builtin_exp(a.value));
+                }
+
+                return exactOfRational(expOf(*exactRational(a)));
+            });
+        }
+
+        Exact logOf(const Exact& a0) {
+            const Exact a = own(exactResolve(a0));
+            return exactKept([&]() -> Exact {
+                if (!a.exact && (!__builtin_isfinite(a.value) || a.value <= 0.)) {
+                    return num(__builtin_log(a.value));
+                }
+
+                if (exactSign(a) < 0) {
+                    return num(__builtin_nan(""));
+                }
+
+                return exactOfRational(logOf(*exactRational(a)));
+            });
+        }
+
+        Exact log2Of(const Exact& a0) {
+            const Exact a = own(exactResolve(a0));
+            return exactKept([&]() -> Exact {
+                if (!a.exact && (!__builtin_isfinite(a.value) || a.value <= 0.)) {
+                    return num(__builtin_log2(a.value));
+                }
+
+                if (exactSign(a) < 0) {
+                    return num(__builtin_nan(""));
+                }
+
+                u64 p = exactBits + 32;
+
+                return exactOfRational(rationalDivide(*logOf(*exactRational(a)), *rationalOfFixed(log2Fixed(p), (i64)p)));
+            });
+        }
+
+        // pow: a whole exponent of bounded size by its products, else
+        // expOf(y log x).
+        Exact powOf(const Exact& x0, const Exact& y0) {
+            const Exact x = own(exactResolve(x0));
+            const Exact y = own(exactResolve(y0));
+            return exactKept([&]() -> Exact {
+                if (exactSpecial(x) || exactSpecial(y) || (!x.exact && x.value == 0.) || (!y.exact && y.value == 0.)) {
+                    return num(__builtin_pow(x.value, y.value));
+                }
+
+                const Rational* b = exactRational(x);
+                const Rational* e = exactRational(y);
+
+                if (rationalIsInteger(*e) && bigBitLength(e->num) <= 20 && (bigBitLength(b->num) + bigBitLength(b->den)) * e->num.limbs[0] < ((u64)1 << 16)) {
+                    u64 n = e->num.limbs[0];
+                    BigInt num = bigPower(b->num, n);
+                    BigInt den = bigPower(b->den, n);
+
+                    return e->num.negative ? exactOfRational(rationalOf(den, num)) : exactOfRational(rationalOf(num, den));
+                }
+
+                if (rationalSign(*b) < 0) {
+                    if (!rationalIsInteger(*e)) {
+                        return num(__builtin_nan(""));
+                    }
+
+                    Exact magnitude = expOf(y * logOf(-x));
+
+                    return bigTrailingZeros(e->num) ? magnitude : -magnitude;
+                }
+
+                return expOf(y * logOf(x));
+            });
+        }
+
+        // The whole number toward zero of a number, saturated.
+        long long truncatedOf(const Exact& x) {
+            if (exactIsLazy(x)) {
+                double lo = 0.;
+                double hi = 0.;
+
+                exactBounds(x, lo, hi);
+
+                double t = __builtin_trunc(lo);
+
+                if (t == __builtin_trunc(hi) && t > -0x1p63 && t < 0x1p63) {
+                    return (long long)t;
+                }
+
+                return exactResolve(x).truncated();
+            }
+
+            return exactScoped([&]() -> long long {
+                if (!x.exact) {
+                    if (!(x.value - x.value == 0.)) {
+                        return x.value != x.value ? 0 : (x.value > 0. ? 0x7fffffffffffffffll : -0x7fffffffffffffffll - 1);
+                    }
+
+                    double t = __builtin_trunc(x.value);
+
+                    return t >= 0x1p63 ? 0x7fffffffffffffffll : (t <= -0x1p63 ? -0x7fffffffffffffffll - 1 : (long long)t);
+                }
+
+                BigInt q = rationalTrunc(*exactRational(x));
+
+                if (bigBitLength(q) > 63) {
+                    return q.negative ? -0x7fffffffffffffffll - 1 : 0x7fffffffffffffffll;
+                }
+
+                long long v = q.count ? (long long)q.limbs[0] : 0;
+
+                return q.negative ? -v : v;
+            });
+        }
+    };
+
+    // An operation that needs the precise mode's state where no operand
+    // carries a context to reach it by: the drawing gave one of its numbers
+    // none (D62).
+    struct ExactWithoutContext {};
+
+    ExactState& exactStateOf(const Exact& a) {
+        if (!a.ctx || !a.ctx->exact) {
+            throw ExactWithoutContext();
+        }
+
+        return *a.ctx->exact;
+    }
+
+    ExactState& exactStateOf(const Exact& a, const Exact& b) {
+        return exactStateOf(a.ctx ? a : b);
+    }
+
+    ExactState& exactStateOf(Context& ctx) {
+        if (!ctx.exact) {
+            throw ExactWithoutContext();
+        }
+
+        return *ctx.exact;
+    }
+
+    Exact exactAddOf(const Exact& a, const Exact& b, bool subtract) {
+        ExactState& s = exactStateOf(a, b);
+
+        return s.own(s.exactAddOf(a, b, subtract));
+    }
+
+    Exact exactMultiplyOf(const Exact& a, const Exact& b) {
+        ExactState& s = exactStateOf(a, b);
+
+        return s.own(s.exactMultiplyOf(a, b));
+    }
+
+    Exact exactDivideOf(const Exact& a, const Exact& b) {
+        ExactState& s = exactStateOf(a, b);
+
+        return s.own(s.exactDivideOf(a, b));
+    }
+
+    // Bounds apart and one number need no state; else the values do.
+    int exactCompare(const Exact& a, const Exact& b) {
+        if ((!a.exact && a.value != a.value) || (!b.exact && b.value != b.value)) {
+            return 2;
+        }
+
+        if (exactSpecial(a) || exactSpecial(b)) {
+            double av = exactSpecial(a) ? a.value : 0.;
+            double bv = exactSpecial(b) ? b.value : 0.;
+
+            return av < bv ? -1 : (av > bv ? 1 : 0);
+        }
+
+        if (!a.exact && !b.exact) {
+            return a.value < b.value ? -1 : (a.value > b.value ? 1 : 0);
+        }
+
+        if (a.exact == b.exact) {
+            return 0;
+        }
+
+        double alo = 0.;
+        double ahi = 0.;
+        double blo = 0.;
+        double bhi = 0.;
+
+        exactBounds(a, alo, ahi);
+        exactBounds(b, blo, bhi);
+
+        if (ahi < blo) {
+            return -1;
+        }
+
+        if (alo > bhi) {
+            return 1;
+        }
+
+        return exactStateOf(a, b).exactCompare(a, b);
+    }
+
+    double exactResolvedValue(const Exact& x) {
+        return exactStateOf(x).exactResolvedValue(x);
+    }
+
+    bool exactTruth(const Exact& x) {
+        return exactStateOf(x).exactTruth(x);
+    }
+
+    // An integer no double holds: a fraction kept by the context's state.
+    Exact::Exact(Context& context, long v)
+        : Exact(context, (double)v)
+    {
+        if (value >= 0x1p63 || value < -0x1p63 || (long)value != v) {
+            ExactState& s = exactStateOf(context);
+
+            *this = s.own(s.exactOfIntegerKept(v < 0 ? 0ull - (u64)v : (u64)v, v < 0));
+        }
+    }
+
+    Exact::Exact(Context& context, unsigned long v)
+        : Exact(context, (double)v)
+    {
+        if (value >= 0x1p64 || (unsigned long)value != v) {
+            ExactState& s = exactStateOf(context);
+
+            *this = s.own(s.exactOfIntegerKept(v, false));
+        }
     }
 
     long long Exact::truncated() const {
-        return exactScoped([&]() -> long long {
-            if (!exact) {
-                if (!(value - value == 0.)) {
-                    return value != value ? 0 : (value > 0. ? 0x7fffffffffffffffll : -0x7fffffffffffffffll - 1);
-                }
-
-                double t = __builtin_trunc(value);
-
-                return t >= 0x1p63 ? 0x7fffffffffffffffll : (t <= -0x1p63 ? -0x7fffffffffffffffll - 1 : (long long)t);
+        if (!exact) {
+            if (!(value - value == 0.)) {
+                return value != value ? 0 : (value > 0. ? 0x7fffffffffffffffll : -0x7fffffffffffffffll - 1);
             }
 
-            BigInt q = rationalTrunc(*exactRational(*this));
+            double t = __builtin_trunc(value);
 
-            if (bigBitLength(q) > 63) {
-                return q.negative ? -0x7fffffffffffffffll - 1 : 0x7fffffffffffffffll;
-            }
-
-            long long v = q.count ? (long long)q.limbs[0] : 0;
-
-            return q.negative ? -v : v;
-        });
-    }
-
-    // The functions of the precise mode (D62): each by its plain series, or
-    // by an integer's root, in fixed point at exactBits bits past its
-    // value's leading one and 32 more, from the fraction it is given. A
-    // value v in fixed point at p bits is the integer near v 2^p; the value
-    // a function gives is that over 2^p, as near as those bits make it.
-    BigInt bigOne() {
-        return bigFromU64(1, false);
-    }
-
-    // floor(q 2^s), of s of either sign.
-    BigInt fixedOf(const Rational& q, i64 s) {
-        if (s >= 0) {
-            return bigFloorDivide(bigShiftLeft(q.num, (u64)s), q.den);
+            return t >= 0x1p63 ? 0x7fffffffffffffffll : (t <= -0x1p63 ? -0x7fffffffffffffffll - 1 : (long long)t);
         }
 
-        return bigFloorDivide(q.num, bigShiftLeft(q.den, (u64)-s));
+        return exactStateOf(*this).truncatedOf(*this);
     }
 
-    // a b 2^-p.
-    BigInt fixedMultiply(const BigInt& a, const BigInt& b, u64 p) {
-        return bigShiftRight(bigMultiply(a, b), p);
-    }
-
-    BigInt fixedDivideSmall(const BigInt& a, u64 d) {
-        BigInt q;
-        BigInt r;
-
-        bigDivide(a, bigFromU64(d, false), q, r);
-
-        return q;
-    }
-
-    // v 2^-s, of s of either sign.
-    const Rational* rationalOfFixed(const BigInt& v, i64 s) {
-        return rationalScale(*rationalOfInteger(v), -s);
-    }
-
-    // atan x, or atanh x where hyperbolic, of x in fixed point: their series
-    // to the last term that is not zero.
-    BigInt atanSeries(const BigInt& x, u64 p, bool hyperbolic) {
-        BigInt square = fixedMultiply(x, x, p);
-        BigInt power = x;
-        BigInt sum = BigInt{nullptr, 0, false};
-
-        for (u64 i = 0; power.count; i++) {
-            sum = bigAdd(sum, fixedDivideSmall(power, 2 * i + 1), !hyperbolic && (i & 1));
-            power = fixedMultiply(power, square, p);
-        }
-
-        return sum;
-    }
-
-    // pi by Machin's formula, 16 atan(1/5) - 4 atan(1/239).
-    BigInt piFixed(u64 p) {
-        BigInt one = bigShiftLeft(bigOne(), p);
-
-        return bigAdd(bigShiftLeft(atanSeries(fixedDivideSmall(one, 5), p, false), 4), bigShiftLeft(atanSeries(fixedDivideSmall(one, 239), p, false), 2), true);
-    }
-
-    // ln 2 as 2 atanh(1/3).
-    BigInt log2Fixed(u64 p) {
-        return bigShiftLeft(atanSeries(fixedDivideSmall(bigShiftLeft(bigOne(), p), 3), p, true), 1);
-    }
-
-    BigInt halfPiFixed(u64 p) {
-        return piFixed(p - 1);
-    }
-
-    BigInt quarterPiFixed(u64 p) {
-        return piFixed(p - 2);
-    }
-
-    // q less n c, of n the whole number nearest q / c, c a constant: the
-    // rest of q after its whole multiples of c.
-    BigInt reducedBy(const Rational& q, BigInt (*constant)(u64), u64 p, BigInt& n) {
-        i64 e = rationalSign(q) ? rationalExponent(q) : 0;
-        u64 g = 64 + (e > 0 ? (u64)e : 0);
-        BigInt c = constant(g);
-
-        n = bigFloorDivide(bigAdd(bigShiftLeft(fixedOf(q, (i64)g), 1), c, false), bigShiftLeft(c, 1));
-
-        BigInt x = fixedOf(q, (i64)p);
-
-        if (!n.count) {
-            return x;
-        }
-
-        u64 more = bigBitLength(n) + 8;
-
-        return bigAdd(x, bigShiftRight(bigMultiply(constant(p + more), n), more), true);
-    }
-
-    // sin or cos of q: the quarter turns taken off, the series of the rest.
-    const Rational* sinCosOf(const Rational& q, bool cosine) {
-        i64 e = rationalSign(q) ? rationalExponent(q) : 0;
-        u64 p = exactBits + 32 + (e < 0 ? (u64)-e : 0);
-        BigInt n;
-        BigInt r = reducedBy(q, halfPiFixed, p, n);
-        BigInt square = fixedMultiply(r, r, p);
-        BigInt term = r;
-        BigInt s = r;
-
-        for (u64 i = 1; term.count; i++) {
-            term = bigNegate(fixedDivideSmall(fixedMultiply(term, square, p), (2 * i) * (2 * i + 1)));
-            s = bigAdd(s, term, false);
-        }
-
-        term = bigShiftLeft(bigOne(), p);
-
-        BigInt c = term;
-
-        for (u64 i = 1; term.count; i++) {
-            term = bigNegate(fixedDivideSmall(fixedMultiply(term, square, p), (2 * i - 1) * (2 * i)));
-            c = bigAdd(c, term, false);
-        }
-
-        BigInt four = bigFromU64(4, false);
-        BigInt m = bigAdd(n, bigMultiply(bigFloorDivide(n, four), four), true);
-        u64 quarter = m.count ? m.limbs[0] : 0;
-        BigInt sine = quarter == 0 ? s : (quarter == 1 ? c : (quarter == 2 ? bigNegate(s) : bigNegate(c)));
-        BigInt co = quarter == 0 ? c : (quarter == 1 ? bigNegate(s) : (quarter == 2 ? bigNegate(c) : s));
-
-        return rationalOfFixed(cosine ? co : sine, (i64)p);
-    }
-
-    // exp q: 2^n exp r, r what is left of q after its whole multiples n of
-    // ln 2, by its series.
-    const Rational* expOf(const Rational& q) {
-        u64 p = exactBits + 32;
-        BigInt n;
-        BigInt r = reducedBy(q, log2Fixed, p, n);
-        BigInt term = bigShiftLeft(bigOne(), p);
-        BigInt sum = term;
-
-        for (u64 i = 1; term.count; i++) {
-            term = fixedDivideSmall(fixedMultiply(term, r, p), i);
-            sum = bigAdd(sum, term, false);
-        }
-
-        i64 shift = n.count && bigBitLength(n) <= 62 ? (i64)n.limbs[0] : (n.count ? ((i64)1 << 62) : 0);
-
-        return rationalOfFixed(sum, (i64)p - (n.negative ? -shift : shift));
-    }
-
-    // log q of q above zero: n ln 2 + 2 atanh z, q = 2^n m, m from 2/3 up to
-    // 4/3, z = (m - 1) / (m + 1).
-    const Rational* logOf(const Rational& q) {
-        i64 n = rationalExponent(q);
-        const Rational* m = rationalScale(q, -n);
-
-        if (rationalCompare(*rationalMultiply(*m, *rationalOfInteger(bigFromU64(3, false))), *rationalOfInteger(bigFromU64(4, false))) == 1) {
-            n++;
-            m = rationalScale(q, -n);
-        }
-
-        const Rational* one = rationalOfInteger(bigOne());
-        const Rational* z = rationalDivide(*rationalAdd(*m, *one, true), *rationalAdd(*m, *one, false));
-        i64 ez = rationalSign(*z) ? rationalExponent(*z) : 0;
-        u64 p = exactBits + 32 + (!n && ez < 0 ? (u64)-ez : 0);
-        BigInt sum = bigShiftLeft(atanSeries(fixedOf(*z, (i64)p), p, true), 1);
-
-        if (n) {
-            BigInt k = bigFromU64(n < 0 ? (u64)-n : (u64)n, n < 0);
-            u64 more = bigBitLength(k) + 8;
-
-            sum = bigAdd(sum, bigShiftRight(bigMultiply(log2Fixed(p + more), k), more), false);
-        }
-
-        return rationalOfFixed(sum, (i64)p);
-    }
-
-    // atan q: of |q| to 1/2 its series, to 2 pi/4 and the series of
-    // (q - 1) / (q + 1), past it pi/2 less the series of 1/q.
-    const Rational* atanOf(const Rational& q) {
-        bool negative = rationalSign(q) < 0;
-        const Rational* x = negative ? rationalNegate(q) : &q;
-        const Rational* one = rationalOfInteger(bigOne());
-        i64 e = rationalSign(*x) ? rationalExponent(*x) : 0;
-        u64 p = exactBits + 32 + (e < 0 ? (u64)-e : 0);
-        BigInt v;
-
-        if (rationalCompare(*rationalScale(*x, 1), *one) <= 0) {
-            v = atanSeries(fixedOf(*x, (i64)p), p, false);
-        } else if (rationalCompare(*x, *rationalOfInteger(bigFromU64(2, false))) <= 0) {
-            const Rational* y = rationalDivide(*rationalAdd(*x, *one, true), *rationalAdd(*x, *one, false));
-
-            v = bigAdd(quarterPiFixed(p), atanSeries(fixedOf(*y, (i64)p), p, false), false);
-        } else {
-            v = bigAdd(halfPiFixed(p), atanSeries(fixedOf(*rationalDivide(*one, *x), (i64)p), p, false), true);
-        }
-
-        return rationalOfFixed(negative ? bigNegate(v) : v, (i64)p);
-    }
-
-    // The nth root of q, q at least zero: the integer root of q 2^(n s) over
-    // 2^s.
-    const Rational* rootOf(const Rational& q, u64 n) {
-        bool negative = rationalSign(q) < 0;
-        Rational m = Rational{bigAbs(q.num), q.den};
-        i64 e = rationalSign(m) ? rationalExponent(m) / (i64)n : 0;
-        i64 s = (i64)exactBits + 32 - e;
-        BigInt r = bigRoot(fixedOf(m, s * (i64)n), n);
-
-        return rationalOfFixed(negative ? bigNegate(r) : r, s);
-    }
-
-    // pi and e as the mode takes them at its bits, kept for the drawing.
-    thread_local const Rational* exactPiValue = nullptr;
-    thread_local const Rational* exactEValue = nullptr;
-
-    const Rational* exactRational(const Exact& x) {
-        if (x.exact == &piMark || x.exact == &eMark) {
-            const Rational*& slot = x.exact == &piMark ? exactPiValue : exactEValue;
-
-            if (!slot) {
-                ExactOperation operation;
-                u64 p = exactBits + 32;
-
-                slot = rationalPersist(x.exact == &piMark ? rationalOfFixed(piFixed(p), (i64)p) : expOf(*rationalOfInteger(bigOne())));
-            }
-
-            return slot;
-        }
-
-        if (x.exact) {
-            return x.exact;
-        }
-
-        return rationalOfDouble(x.value);
-    }
-
-    // The functions of the C library on the precise mode's numbers: the
-    // simple ones exact; the others by their series at its bits, their
-    // arguments not finite as the C library takes them.
-    constexpr Exact exactPi() {
-        return Exact::raw(3.141592653589793, &piMark);
-    }
-
+    // The functions of the C library on the precise mode's numbers: on a
+    // double what they need no state for, else what the state gives (D62).
     inline Exact fabs(const Exact& a) {
-        return exactSign(a) < 0 || (!a.exact && __builtin_signbit(a.value)) ? -a : a;
+        if (!a.exact) {
+            return exactDouble(__builtin_fabs(a.value), a.ctx);
+        }
+
+        ExactState& s = exactStateOf(a);
+
+        return s.own(s.fabsOf(a));
     }
 
-    inline bool isfinite(const Exact& a) {
-        return a.exact || __builtin_isfinite(a.value);
-    }
-
-    inline bool isnan(const Exact& a) {
-        return !a.exact && __builtin_isnan(a.value);
-    }
-
-    inline bool isinf(const Exact& a) {
-        return !a.exact && __builtin_isinf(a.value);
-    }
-
-    // Every finite number but zero: no exact one leaves the range.
     inline bool isnormal(const Exact& a) {
-        return a.exact || (__builtin_isfinite(a.value) && a.value != 0.);
+        if (!a.exact) {
+            return __builtin_isfinite(a.value) && a.value != 0.;
+        }
+
+        return exactStateOf(a).isnormalOf(a);
     }
 
     [[maybe_unused]] inline bool signbit(const Exact& a) {
-        return a.exact ? exactSign(a) < 0 : __builtin_signbit(a.value);
+        if (!a.exact) {
+            return __builtin_signbit(a.value);
+        }
+
+        return exactStateOf(a).signbitOf(a);
+    }
+
+    inline Exact floor(const Exact& a) {
+        if (!a.exact) {
+            return exactDouble(__builtin_floor(a.value), a.ctx);
+        }
+
+        ExactState& s = exactStateOf(a);
+
+        return s.own(s.floorOf(a));
+    }
+
+    inline Exact ceil(const Exact& a) {
+        if (!a.exact) {
+            return exactDouble(__builtin_ceil(a.value), a.ctx);
+        }
+
+        ExactState& s = exactStateOf(a);
+
+        return s.own(s.ceilOf(a));
+    }
+
+    inline Exact trunc(const Exact& a) {
+        if (!a.exact) {
+            return exactDouble(__builtin_trunc(a.value), a.ctx);
+        }
+
+        ExactState& s = exactStateOf(a);
+
+        return s.own(s.truncOf(a));
+    }
+
+    inline Exact round(const Exact& a) {
+        if (!a.exact) {
+            return exactDouble(__builtin_round(a.value), a.ctx);
+        }
+
+        ExactState& s = exactStateOf(a);
+
+        return s.own(s.roundOf(a));
+    }
+
+    inline Exact rint(const Exact& a) {
+        if (!a.exact) {
+            return exactDouble(__builtin_rint(a.value), a.ctx);
+        }
+
+        ExactState& s = exactStateOf(a);
+
+        return s.own(s.rintOf(a));
+    }
+
+    inline Exact fmod(const Exact& a, const Exact& b) {
+        if (!a.exact && !b.exact) {
+            return exactDouble(__builtin_fmod(a.value, b.value), a.ctx ? a.ctx : b.ctx);
+        }
+
+        ExactState& s = exactStateOf(a, b);
+
+        return s.own(s.fmodOf(a, b));
+    }
+
+    inline Exact ldexp(const Exact& a, int e) {
+        if (!a.exact) {
+            double v = __builtin_ldexp(a.value, e);
+
+            if (!__builtin_isfinite(a.value) || a.value == 0. || (__builtin_isfinite(v) && v != 0. && __builtin_ldexp(v, -e) == a.value)) {
+                return exactDouble(v, a.ctx);
+            }
+        }
+
+        ExactState& s = exactStateOf(a);
+
+        return s.own(s.ldexpOf(a, e));
+    }
+
+    inline int ilogb(const Exact& a) {
+        if (!a.exact) {
+            return __builtin_ilogb(a.value);
+        }
+
+        return exactStateOf(a).ilogbOf(a);
     }
 
     inline Exact copysign(const Exact& a, const Exact& b) {
         return signbit(a) == signbit(b) ? a : -a;
-    }
-
-    inline Exact floor(const Exact& a) {
-        return exactKept([&]() -> Exact {
-            if (!a.exact) {
-                return Exact(__builtin_floor(a.value));
-            }
-
-            return exactOfInteger(rationalFloor(*exactRational(a)));
-        });
-    }
-
-    inline Exact ceil(const Exact& a) {
-        return exactKept([&]() -> Exact {
-            if (!a.exact) {
-                return Exact(__builtin_ceil(a.value));
-            }
-
-            return exactOfInteger(rationalCeil(*exactRational(a)));
-        });
-    }
-
-    inline Exact trunc(const Exact& a) {
-        return exactKept([&]() -> Exact {
-            if (!a.exact) {
-                return Exact(__builtin_trunc(a.value));
-            }
-
-            return exactOfInteger(rationalTrunc(*exactRational(a)));
-        });
-    }
-
-    // Halves away from zero, as round does.
-    inline Exact round(const Exact& a) {
-        return exactKept([&]() -> Exact {
-            if (!a.exact) {
-                return Exact(__builtin_round(a.value));
-            }
-
-            Exact half = Exact(0.5);
-
-            return exactSign(a) < 0 ? -floor(-a + half) : floor(a + half);
-        });
-    }
-
-    inline Exact fmod(const Exact& a, const Exact& b) {
-        return exactKept([&]() -> Exact {
-            if (!a.exact && !b.exact) {
-                return Exact(__builtin_fmod(a.value, b.value));
-            }
-
-            if (exactSpecial(a) || isnan(b) || (!b.exact && b.value == 0.)) {
-                return Exact(__builtin_nan(""));
-            }
-
-            if (isinf(b) || (!a.exact && a.value == 0.)) {
-                return a;
-            }
-
-            Exact r = a - b * trunc(a / b);
-
-            // A remainder of zero keeps the dividend's sign, as C's does.
-            return r == Exact(0.) ? Exact(signbit(a) ? -0. : 0.) : r;
-        });
-    }
-
-    // Halves to even.
-    inline Exact rint(const Exact& a) {
-        return exactKept([&]() -> Exact {
-            if (!a.exact) {
-                return Exact(__builtin_rint(a.value));
-            }
-
-            Exact f = floor(a);
-            Exact rest = a - f;
-
-            if (rest == Exact(0.5)) {
-                return fmod(f, Exact(2.)) == Exact(0.) ? f : f + Exact(1.);
-            }
-
-            return rest < Exact(0.5) ? f : f + Exact(1.);
-        });
     }
 
     inline Exact fma(const Exact& a, const Exact& b, const Exact& c) {
@@ -4077,237 +5956,94 @@ namespace {
         return isnan(a) ? b : (isnan(b) ? a : (a < b ? b : a));
     }
 
-    inline Exact ldexp(const Exact& a, int e) {
-        return exactKept([&]() -> Exact {
-            if (!a.exact) {
-                double v = __builtin_ldexp(a.value, e);
+    inline Exact sqrt(Context& ctx, const Exact& a) {
+        ExactState& s = exactStateOf(ctx);
 
-                // Exact where it scales back.
-                if (!__builtin_isfinite(a.value) || a.value == 0. || (__builtin_isfinite(v) && v != 0. && __builtin_ldexp(v, -e) == a.value)) {
-                    return Exact(v);
-                }
-            }
-
-            return exactOfRational(rationalScale(*exactRational(a), e));
-        });
+        return s.own(s.sqrtOf(a));
     }
 
-    inline int ilogb(const Exact& a) {
-        return exactScoped([&]() -> int {
-            if (!a.exact) {
-                return __builtin_ilogb(a.value);
-            }
+    inline Exact cbrt(Context& ctx, const Exact& a) {
+        ExactState& s = exactStateOf(ctx);
 
-            return (int)rationalExponent(*exactRational(a));
-        });
+        return s.own(s.cbrtOf(a));
     }
 
-    inline Exact sqrt(const Exact& a) {
-        return exactKept([&]() -> Exact {
-            if (!a.exact && (!__builtin_isfinite(a.value) || a.value <= 0.)) {
-                return Exact(__builtin_sqrt(a.value));
-            }
+    // At the precision of the context the drawing gives, or of one an
+    // operand carries.
+    inline Exact hypot(Context& ctx, const Exact& a, const Exact& b) {
+        ExactState& s = exactStateOf(ctx);
 
-            if (exactSign(a) < 0) {
-                return Exact(__builtin_nan(""));
-            }
-
-            return exactOfRational(rootOf(*exactRational(a), 2));
-        });
+        return s.own(s.hypotOf(a, b));
     }
 
-    inline Exact cbrt(const Exact& a) {
-        return exactKept([&]() -> Exact {
-            if (!a.exact && (!__builtin_isfinite(a.value) || a.value == 0.)) {
-                return a;
-            }
+    inline Exact sin(Context& ctx, const Exact& a) {
+        ExactState& s = exactStateOf(ctx);
 
-            return exactOfRational(rootOf(*exactRational(a), 3));
-        });
+        return s.own(s.sinOf(a));
     }
 
-    inline Exact hypot(const Exact& a, const Exact& b) {
-        if (isinf(a) || isinf(b)) {
-            return Exact(__builtin_inf());
-        }
+    inline Exact cos(Context& ctx, const Exact& a) {
+        ExactState& s = exactStateOf(ctx);
 
-        if (isnan(a) || isnan(b)) {
-            return Exact(__builtin_nan(""));
-        }
-
-        return sqrt(a * a + b * b);
+        return s.own(s.cosOf(a));
     }
 
-    inline Exact sin(const Exact& a) {
-        return exactKept([&]() -> Exact {
-            if (!a.exact && (!__builtin_isfinite(a.value) || a.value == 0.)) {
-                return Exact(__builtin_isfinite(a.value) ? a.value : __builtin_nan(""));
-            }
+    inline Exact tan(Context& ctx, const Exact& a) {
+        ExactState& s = exactStateOf(ctx);
 
-            return exactOfRational(sinCosOf(*exactRational(a), false));
-        });
+        return s.own(s.tanOf(a));
     }
 
-    inline Exact cos(const Exact& a) {
-        return exactKept([&]() -> Exact {
-            if (!a.exact && !__builtin_isfinite(a.value)) {
-                return Exact(__builtin_nan(""));
-            }
+    inline Exact atan(Context& ctx, const Exact& a) {
+        ExactState& s = exactStateOf(ctx);
 
-            return exactOfRational(sinCosOf(*exactRational(a), true));
-        });
+        return s.own(s.atanOf(a));
     }
 
-    inline Exact tan(const Exact& a) {
-        return exactKept([&]() -> Exact {
-            if (!a.exact && (!__builtin_isfinite(a.value) || a.value == 0.)) {
-                return Exact(__builtin_isfinite(a.value) ? a.value : __builtin_nan(""));
-            }
+    // At the precision of the context the drawing gives, or of one an
+    // operand carries.
+    inline Exact atan2(Context& ctx, const Exact& a, const Exact& b) {
+        ExactState& s = exactStateOf(ctx);
 
-            const Rational* q = exactRational(a);
-
-            return exactOfRational(rationalDivide(*sinCosOf(*q, false), *sinCosOf(*q, true)));
-        });
+        return s.own(s.atan2Of(a, b));
     }
 
-    inline Exact atan(const Exact& a) {
-        return exactKept([&]() -> Exact {
-            if (!a.exact && (!__builtin_isfinite(a.value) || a.value == 0.)) {
-                if (__builtin_isinf(a.value)) {
-                    return exactPi() * Exact(a.value > 0. ? 0.5 : -0.5);
-                }
+    inline Exact asin(Context& ctx, const Exact& a) {
+        ExactState& s = exactStateOf(ctx);
 
-                return a;
-            }
-
-            return exactOfRational(atanOf(*exactRational(a)));
-        });
+        return s.own(s.asinOf(a));
     }
 
-    // atan of the quotient, a half turn past it where x is below zero;
-    // along the axes and past the finite numbers the turns C's gives.
-    inline Exact atan2(const Exact& y, const Exact& x) {
-        return exactKept([&]() -> Exact {
-            if (isnan(y) || isnan(x)) {
-                return Exact(__builtin_nan(""));
-            }
+    inline Exact acos(Context& ctx, const Exact& a) {
+        ExactState& s = exactStateOf(ctx);
 
-            if (exactSpecial(y) || exactSpecial(x) || (!y.exact && y.value == 0.) || (!x.exact && x.value == 0.)) {
-                double d = __builtin_atan2(y.exact ? (exactSign(y) < 0 ? -1. : 1.) : y.value, x.exact ? (exactSign(x) < 0 ? -1. : 1.) : x.value);
-
-                // Zero, or a multiple of a quarter of a half turn: pi's.
-                return d == 0. ? Exact(d) : exactPi() * Exact(d / 3.141592653589793);
-            }
-
-            Exact t = atan(y / x);
-
-            if (exactSign(x) > 0) {
-                return t;
-            }
-
-            return exactSign(y) < 0 ? t - exactPi() : t + exactPi();
-        });
+        return s.own(s.acosOf(a));
     }
 
-    inline Exact asin(const Exact& a) {
-        return exactKept([&]() -> Exact {
-            if (isnan(a) || exactSpecial(a) || fabs(a) > Exact(1.)) {
-                return Exact(__builtin_nan(""));
-            }
+    inline Exact exp(Context& ctx, const Exact& a) {
+        ExactState& s = exactStateOf(ctx);
 
-            if (!a.exact && a.value == 0.) {
-                return a;
-            }
-
-            if (fabs(a) == Exact(1.)) {
-                return exactPi() * Exact(exactSign(a) < 0 ? -0.5 : 0.5);
-            }
-
-            return atan(a / sqrt((Exact(1.) - a) * (Exact(1.) + a)));
-        });
+        return s.own(s.expOf(a));
     }
 
-    inline Exact acos(const Exact& a) {
-        return exactKept([&]() -> Exact {
-            if (isnan(a) || exactSpecial(a) || fabs(a) > Exact(1.)) {
-                return Exact(__builtin_nan(""));
-            }
+    inline Exact log(Context& ctx, const Exact& a) {
+        ExactState& s = exactStateOf(ctx);
 
-            return exactPi() * Exact(0.5) - asin(a);
-        });
+        return s.own(s.logOf(a));
     }
 
-    inline Exact exp(const Exact& a) {
-        return exactKept([&]() -> Exact {
-            if (!a.exact && !__builtin_isfinite(a.value)) {
-                return Exact(__builtin_exp(a.value));
-            }
+    inline Exact log2(Context& ctx, const Exact& a) {
+        ExactState& s = exactStateOf(ctx);
 
-            return exactOfRational(expOf(*exactRational(a)));
-        });
+        return s.own(s.log2Of(a));
     }
 
-    inline Exact log(const Exact& a) {
-        return exactKept([&]() -> Exact {
-            if (!a.exact && (!__builtin_isfinite(a.value) || a.value <= 0.)) {
-                return Exact(__builtin_log(a.value));
-            }
+    // At the precision of the context the drawing gives, or of one an
+    // operand carries.
+    inline Exact pow(Context& ctx, const Exact& a, const Exact& b) {
+        ExactState& s = exactStateOf(ctx);
 
-            if (exactSign(a) < 0) {
-                return Exact(__builtin_nan(""));
-            }
-
-            return exactOfRational(logOf(*exactRational(a)));
-        });
-    }
-
-    inline Exact log2(const Exact& a) {
-        return exactKept([&]() -> Exact {
-            if (!a.exact && (!__builtin_isfinite(a.value) || a.value <= 0.)) {
-                return Exact(__builtin_log2(a.value));
-            }
-
-            if (exactSign(a) < 0) {
-                return Exact(__builtin_nan(""));
-            }
-
-            u64 p = exactBits + 32;
-
-            return exactOfRational(rationalDivide(*logOf(*exactRational(a)), *rationalOfFixed(log2Fixed(p), (i64)p)));
-        });
-    }
-
-    // pow: a whole exponent of bounded size by its products, else
-    // exp(y log x).
-    inline Exact pow(const Exact& x, const Exact& y) {
-        return exactKept([&]() -> Exact {
-            if (exactSpecial(x) || exactSpecial(y) || (!x.exact && x.value == 0.) || (!y.exact && y.value == 0.)) {
-                return Exact(__builtin_pow(x.value, y.value));
-            }
-
-            const Rational* b = exactRational(x);
-            const Rational* e = exactRational(y);
-
-            if (rationalIsInteger(*e) && bigBitLength(e->num) <= 20 && (bigBitLength(b->num) + bigBitLength(b->den)) * e->num.limbs[0] < ((u64)1 << 16)) {
-                u64 n = e->num.limbs[0];
-                BigInt num = bigPower(b->num, n);
-                BigInt den = bigPower(b->den, n);
-
-                return e->num.negative ? exactOfRational(rationalOf(den, num)) : exactOfRational(rationalOf(num, den));
-            }
-
-            if (rationalSign(*b) < 0) {
-                if (!rationalIsInteger(*e)) {
-                    return Exact(__builtin_nan(""));
-                }
-
-                Exact magnitude = exp(y * log(-x));
-
-                return bigTrailingZeros(e->num) ? magnitude : -magnitude;
-            }
-
-            return exp(y * log(x));
-        });
+        return s.own(s.powOf(a, b));
     }
 
     template <>
@@ -4315,14 +6051,34 @@ namespace {
         using Type = unsigned __int128;
     };
 
-    template <>
-    constexpr Exact piOf<Exact>() {
-        return exactPi();
+    // pi and e in a number type, for a drawing with its context: the
+    // precise mode's marks carry it.
+    template <typename T>
+    T piIn(Context&) {
+        return piOf<T>();
+    }
+
+    template <typename T>
+    T eIn(Context&) {
+        return eOf<T>();
     }
 
     template <>
-    constexpr Exact eOf<Exact>() {
-        return Exact::raw(2.718281828459045, &eMark);
+    Exact piIn<Exact>(Context& ctx) {
+        Exact x = exactPi();
+
+        x.ctx = &ctx;
+
+        return x;
+    }
+
+    template <>
+    Exact eIn<Exact>(Context& ctx) {
+        Exact x = Exact::raw(2.718281828459045, &eMark);
+
+        x.ctx = &ctx;
+
+        return x;
     }
 
     // The modes a drawing computes in, each in one real type throughout:
@@ -4369,9 +6125,9 @@ namespace {
         using Real = Exact;
         static constexpr u32 index = 3;
         static constexpr bool fallible = false;
-        static constexpr Real roundoff = 0.;
-        static constexpr Real margin = 0.;
-        static constexpr Real smallest = 0x1p-1074;
+        static constexpr double roundoff = 0.;
+        static constexpr double margin = 0.;
+        static constexpr double smallest = 0x1p-1074;
     };
 
     // The mode the parser computes the values it validates in.
@@ -4460,6 +6216,290 @@ namespace {
     enum class ColorToken : u8;
     enum class EdgeMode : u8;
 
+    // Whether a type is the precise mode's numbers.
+    template <typename T>
+    struct IsExact {
+        static constexpr bool value = false;
+    };
+
+    template <>
+    struct IsExact<Exact> {
+        static constexpr bool value = true;
+    };
+
+    // What a value derived from the document's computes in, by the mode's
+    // reals (D61).
+    template <typename T>
+    struct WideOf {
+        using Type = decltype(T() + 0.);
+    };
+
+    template <>
+    struct WideOf<Exact> {
+        using Type = Exact;
+    };
+
+    // A number of a drawing's not yet in a type: in the type it is taken
+    // as, as another type's number converts to it, in the precise mode with
+    // the drawing's context (D62).
+    template <typename T>
+    struct DrawingNumber {
+        Context* ctx;
+        T v;
+
+        template <typename U>
+        operator U() const;
+    };
+
+    // A number in the precise mode's numbers with the context.
+    template <typename T>
+    Exact exactIn(Context& ctx, const T& v) {
+        if constexpr (IsExact<T>::value) {
+            return v;
+        } else {
+            return Exact(ctx, v);
+        }
+    }
+
+    template <typename T>
+    template <typename U>
+    DrawingNumber<T>::operator U() const {
+        if constexpr (IsExact<U>::value) {
+            return exactIn(*ctx, v);
+        } else {
+            return U(v);
+        }
+    }
+
+    // Another type's number times or over an exact one: as the double it
+    // is, with the exact one's context. A zero of no context gives a zero or
+    // a value not finite, which no memory holds; any other number carries
+    // one (D62). Sums are not so: zero and a constant would give a number
+    // of no context, and the constant must be made in one.
+    template <typename T>
+    Exact exactFactor(const Exact& a, const T& v) {
+        Exact r = Exact::raw((double)v, nullptr);
+
+        r.ctx = a.ctx;
+
+        return r;
+    }
+
+    template <typename T>
+    Exact operator*(const Exact& a, const T& b) {
+        return a * exactFactor(a, b);
+    }
+
+    template <typename T>
+    Exact operator*(const T& a, const Exact& b) {
+        return exactFactor(b, a) * b;
+    }
+
+    template <typename T>
+    Exact operator/(const Exact& a, const T& b) {
+        return a / exactFactor(a, b);
+    }
+
+    template <typename T>
+    Exact operator/(const T& a, const Exact& b) {
+        return exactFactor(b, a) / b;
+    }
+
+    // Another type's number compared with an exact one: as the double it
+    // is, which nothing keeps.
+    template <typename T>
+    Exact exactCompared(const T& v) {
+        return Exact::raw((double)v, nullptr);
+    }
+
+    template <typename T>
+    bool operator<(const Exact& a, const T& b) {
+        return a < exactCompared(b);
+    }
+
+    template <typename T>
+    bool operator<(const T& a, const Exact& b) {
+        return exactCompared(a) < b;
+    }
+
+    template <typename T>
+    bool operator>(const Exact& a, const T& b) {
+        return a > exactCompared(b);
+    }
+
+    template <typename T>
+    bool operator>(const T& a, const Exact& b) {
+        return exactCompared(a) > b;
+    }
+
+    template <typename T>
+    bool operator<=(const Exact& a, const T& b) {
+        return a <= exactCompared(b);
+    }
+
+    template <typename T>
+    bool operator<=(const T& a, const Exact& b) {
+        return exactCompared(a) <= b;
+    }
+
+    template <typename T>
+    bool operator>=(const Exact& a, const T& b) {
+        return a >= exactCompared(b);
+    }
+
+    template <typename T>
+    bool operator>=(const T& a, const Exact& b) {
+        return exactCompared(a) >= b;
+    }
+
+    template <typename T>
+    bool operator==(const Exact& a, const T& b) {
+        return a == exactCompared(b);
+    }
+
+    template <typename T>
+    bool operator==(const T& a, const Exact& b) {
+        return exactCompared(a) == b;
+    }
+
+    template <typename T>
+    bool operator!=(const Exact& a, const T& b) {
+        return a != exactCompared(b);
+    }
+
+    template <typename T>
+    bool operator!=(const T& a, const Exact& b) {
+        return exactCompared(a) != b;
+    }
+
+    // The functions of the C library at a drawing's precision: the precise
+    // mode's at its context's, the others' as they are (D62).
+    template <typename A>
+    auto contextSqrt(Context& ctx, const A& a) {
+        if constexpr (IsExact<A>::value) {
+            return sqrt(ctx, a);
+        } else {
+            return sqrt(a);
+        }
+    }
+
+    template <typename A>
+    auto contextCbrt(Context& ctx, const A& a) {
+        if constexpr (IsExact<A>::value) {
+            return cbrt(ctx, a);
+        } else {
+            return cbrt(a);
+        }
+    }
+
+    template <typename A>
+    auto contextSin(Context& ctx, const A& a) {
+        if constexpr (IsExact<A>::value) {
+            return sin(ctx, a);
+        } else {
+            return sin(a);
+        }
+    }
+
+    template <typename A>
+    auto contextCos(Context& ctx, const A& a) {
+        if constexpr (IsExact<A>::value) {
+            return cos(ctx, a);
+        } else {
+            return cos(a);
+        }
+    }
+
+    template <typename A>
+    auto contextTan(Context& ctx, const A& a) {
+        if constexpr (IsExact<A>::value) {
+            return tan(ctx, a);
+        } else {
+            return tan(a);
+        }
+    }
+
+    template <typename A>
+    auto contextAtan(Context& ctx, const A& a) {
+        if constexpr (IsExact<A>::value) {
+            return atan(ctx, a);
+        } else {
+            return atan(a);
+        }
+    }
+
+    template <typename A>
+    auto contextAsin(Context& ctx, const A& a) {
+        if constexpr (IsExact<A>::value) {
+            return asin(ctx, a);
+        } else {
+            return asin(a);
+        }
+    }
+
+    template <typename A>
+    auto contextAcos(Context& ctx, const A& a) {
+        if constexpr (IsExact<A>::value) {
+            return acos(ctx, a);
+        } else {
+            return acos(a);
+        }
+    }
+
+    template <typename A>
+    auto contextExp(Context& ctx, const A& a) {
+        if constexpr (IsExact<A>::value) {
+            return exp(ctx, a);
+        } else {
+            return exp(a);
+        }
+    }
+
+    template <typename A>
+    auto contextLog(Context& ctx, const A& a) {
+        if constexpr (IsExact<A>::value) {
+            return log(ctx, a);
+        } else {
+            return log(a);
+        }
+    }
+
+    template <typename A>
+    auto contextLog2(Context& ctx, const A& a) {
+        if constexpr (IsExact<A>::value) {
+            return log2(ctx, a);
+        } else {
+            return log2(a);
+        }
+    }
+
+    template <typename A, typename B>
+    auto contextHypot(Context& ctx, const A& a, const B& b) {
+        if constexpr (IsExact<A>::value || IsExact<B>::value) {
+            return hypot(ctx, exactIn(ctx, a), exactIn(ctx, b));
+        } else {
+            return hypot(a, b);
+        }
+    }
+
+    template <typename A, typename B>
+    auto contextAtan2(Context& ctx, const A& a, const B& b) {
+        if constexpr (IsExact<A>::value || IsExact<B>::value) {
+            return atan2(ctx, exactIn(ctx, a), exactIn(ctx, b));
+        } else {
+            return atan2(a, b);
+        }
+    }
+
+    template <typename A, typename B>
+    auto contextPow(Context& ctx, const A& a, const B& b) {
+        if constexpr (IsExact<A>::value || IsExact<B>::value) {
+            return pow(ctx, exactIn(ctx, a), exactIn(ctx, b));
+        } else {
+            return pow(a, b);
+        }
+    }
+
     // Everything that computes with real numbers, in the numbers of M.
     template <class M>
     struct Render {
@@ -4468,43 +6508,181 @@ namespace {
         // What a value derived from the document's computes in: double, as
         // the document's values are read in every mode, or this mode's own
         // numbers where they are wider (D61).
-        using Wide = decltype(R() + 0.);
+        using Wide = typename WideOf<R>::Type;
+
+        // The context the drawing carries.
+        Context& ctx;
 
         // The constants the renderer computes with, in its numbers.
-        static constexpr R pi = piOf<R>();
-        static constexpr R tolerance = R(0.025);
-        static constexpr R maxDashes = R(1 << 20);
-        static constexpr R maxOutline = R(1 << 23);
+        const R pi;
+        const R tolerance;
+        const R maxDashes;
+        const R maxOutline;
 
         // A value computed in R from terms of a total magnitude is within
         // slack times that magnitude of what the next mode computes: a few
         // roundings of the margin each (D61). The best mode has no next one:
         // its slack is a few of its own roundings, within which a value at a
         // bound is taken for the bound, an exact tie, decided as the tie is.
-        static constexpr R slack = R(8) * (M::fallible ? M::margin : M::roundoff);
+        const R slack;
         // An exact case of computed geometry is recognized within a distance
         // in device pixels, set by what taking it wrongly would draw (D61):
         // where a false match moves coverage by no more than the distance, a
         // thousandth of a pixel; where it changes how an image is sampled, a
         // millionth, as a phase of 0.0001 is a real one.
-        static constexpr R coverageTolerance = R(0x1p-10);
-        static constexpr R samplingTolerance = R(0x1p-20);
+        const R coverageTolerance;
+        const R samplingTolerance;
         // Device pixels a position may be off by, past which the mode lacks
         // precision (D61): under a level of coverage.
-        static constexpr R positionTolerance = R(0x1p-8);
+        const R positionTolerance;
         // Set when a decision fell within its value's error bound, so that
         // the drawing's precision could not make it; a fallible mode fails
-        // the drawing for it. One per thread, reset as a drawing starts.
-        static thread_local bool imprecise;
+        // the drawing for it.
+        bool imprecise = false;
 
-        static bool above(R value, R bound, R error);
-        static bool within(R distance, R tolerance, R error);
-        static bool coincident(R a, R b);
-        static bool atMost(R a, R b);
-        static bool whole(R value, R tolerance);
-        static R nearest(R value);
-        static R wholeCeil(R value, R tolerance);
-        static R wholeFloor(R value, R tolerance);
+        // What a drawing in the mode the document's values are read in holds
+        // to read them: nothing, as it reads them itself.
+        struct SelfReader {
+            explicit SelfReader(Context&) {
+            }
+        };
+
+        // The drawing that reads the document's values in their mode, with
+        // this one's context, where this one is in another (D61).
+        typename Choose<M::index == ParseMode::index, SelfReader, Render<ParseMode>>::Type readerOwn;
+
+        explicit Render(Context& context)
+            : ctx(context)
+            , pi(piIn<R>(context))
+            , tolerance(real(0.025))
+            , maxDashes(real(1 << 20))
+            , maxOutline(real(1 << 23))
+            , slack(real(8) * real(M::fallible ? M::margin : M::roundoff))
+            , coverageTolerance(real(0x1p-10))
+            , samplingTolerance(real(0x1p-20))
+            , positionTolerance(real(0x1p-8))
+            , readerOwn(context)
+        {
+        }
+
+        Render<ParseMode>& reader();
+
+        // The functions of the C library at this drawing's precision.
+        template <typename A>
+        auto sqrt(const A& a) {
+            return contextSqrt(ctx, a);
+        }
+
+        template <typename A>
+        auto cbrt(const A& a) {
+            return contextCbrt(ctx, a);
+        }
+
+        template <typename A>
+        auto sin(const A& a) {
+            return contextSin(ctx, a);
+        }
+
+        template <typename A>
+        auto cos(const A& a) {
+            return contextCos(ctx, a);
+        }
+
+        template <typename A>
+        auto tan(const A& a) {
+            return contextTan(ctx, a);
+        }
+
+        template <typename A>
+        auto atan(const A& a) {
+            return contextAtan(ctx, a);
+        }
+
+        template <typename A>
+        auto asin(const A& a) {
+            return contextAsin(ctx, a);
+        }
+
+        template <typename A>
+        auto acos(const A& a) {
+            return contextAcos(ctx, a);
+        }
+
+        template <typename A>
+        auto exp(const A& a) {
+            return contextExp(ctx, a);
+        }
+
+        template <typename A>
+        auto log(const A& a) {
+            return contextLog(ctx, a);
+        }
+
+        template <typename A>
+        auto log2(const A& a) {
+            return contextLog2(ctx, a);
+        }
+
+        template <typename A, typename B>
+        auto hypot(const A& a, const B& b) {
+            return contextHypot(ctx, a, b);
+        }
+
+        template <typename A, typename B>
+        auto atan2(const A& a, const B& b) {
+            return contextAtan2(ctx, a, b);
+        }
+
+        template <typename A, typename B>
+        auto pow(const A& a, const B& b) {
+            return contextPow(ctx, a, b);
+        }
+
+        // A number of this drawing's from another type's: in the precise
+        // mode with its context, which every number of it carries (D62).
+        template <typename T>
+        R real(const T& v) const {
+            if constexpr (IsExact<R>::value) {
+                return exactIn(ctx, v);
+            } else {
+                return R(v);
+            }
+        }
+
+        // A number for whichever type it goes into.
+        template <typename T>
+        DrawingNumber<T> num(const T& v) const {
+            return DrawingNumber<T>{&ctx, v};
+        }
+
+        template <typename T>
+        Wide widen(const T& v) const {
+            if constexpr (IsExact<Wide>::value) {
+                return exactIn(ctx, v);
+            } else {
+                return Wide(v);
+            }
+        }
+
+        // A decimal constant in T: in the precise mode exactly, in this
+        // drawing's context.
+        template <typename T>
+        T decimal(const Decimal& d) const {
+            if constexpr (IsExact<T>::value) {
+                return exactStateOf(ctx).exactOfDecimal(d);
+            } else {
+                return T(d);
+            }
+        }
+
+        bool above(R value, R bound, R error);
+        bool within(R distance, R tolerance, R error);
+        bool coincident(R a, R b);
+        bool atMost(R a, R b);
+        bool whole(R value, R tolerance);
+        R nearest(R value);
+        R wholeCeil(R value, R tolerance);
+        R wholeFloor(R value, R tolerance);
 
         struct Point;
         struct DPoint;
@@ -4572,543 +6750,554 @@ namespace {
         struct Turbulence;
         struct Vector3;
 
-        static bool wholePlacement(const Matrix& m, R width, R height, R tolerance);
-        static void sinCosDegrees(Wide degrees, R& sn, R& cs);
-        static R radians(Wide degrees);
-        static R narrowed(Wide v);
+        bool wholePlacement(const Matrix& m, R width, R height, R tolerance);
+        void sinCosDegrees(Wide degrees, R& sn, R& cs);
+        R radians(Wide degrees);
+        R narrowed(Wide v);
         template <typename Number>
-        static Number numberFrom(Wide v);
+        Number numberFrom(Wide v);
         template <class From>
-        static Matrix matrixFrom(const From& m);
+        Matrix matrixFrom(const From& m);
         template <class From>
-        static void settle(Projective& out, const From& p);
+        void settle(Projective& out, const From& p);
         template <class From>
-        static Matrix4 matrix4From(const From& m);
-        static Wide paintBudget(const Raster& r);
-        static R clampUnit(R value);
-        static void loadSpan(const u16* s, R* d, size_t count);
-        static void storeSpan(u16* d, const R* s, size_t count);
-        static void loadPixel(const u16* p, R* c);
-        static u32 toUnit16(R v);
-        static void unpremultiplyStored(const u16* s, u32* c);
-        static void storeColor(u16* out, Color c);
-        static void storePixel(u16* p, const R* c);
-        static Matrix identity();
-        static Matrix translation(R x, R y);
-        static Matrix scaling(R x, R y);
-        static Matrix multiply(const Matrix& m, const Matrix& n);
-        static R linearReach(const Matrix& m);
-        static R shiftReach(const Matrix& m);
-        static bool positioned(const Matrix& m, R extent);
-        static void turned(R half, R scale, R amplify, R wobble);
-        static void resolved(R at, R extent);
-        static Point apply(const Matrix& m, Point p);
-        static bool invert(const Matrix& m, Matrix& out);
-        static Projective projectiveOf(const Matrix& m);
-        static Matrix4 identity4();
-        static Matrix4 matrix4Of(const Matrix& m);
-        static Matrix4 translation4(R x, R y, R z);
-        static Matrix4 multiply4(const Matrix4& a, const Matrix4& b);
-        static bool turnedBack(const Matrix4& t);
-        static Projective projectiveOf4(const Matrix4& t);
-        static bool affine4(const Matrix4& t);
-        static Matrix affineOf4(const Matrix4& t);
-        static Projective compose(const Projective& p, const Projective& q);
-        static bool invertProjective(const Projective& p, Projective& out);
-        static bool projectPoint(const Projective& p, Point in, Point& out);
-        static Box projectBox(const Projective& p, const Box& box, const Box& fallback);
-        static R matrixScale(const Matrix& m);
-        static R minimumScale(const Matrix& m);
-        static Box emptyBox();
-        static void extend(Box& box, Point p);
-        static Box meetBoxes(const Box& a, const Box& b);
-        static Box joinBoxes(const Box& a, const Box& b);
-        static Box allBox();
-        static bool boxValid(const Box& box);
-        static bool cssAngle(Tokens word, Wide& out);
-        static bool gradientLine(Tokens item, CssGradient& out);
-        static bool gradientCone(Tokens item, CssGradient& out);
-        static bool gradientShape(Tokens item, CssGradient& out);
-        static bool parseCssGradient(const Token* function, Color current, CssGradient& out);
-        static bool maskImageOf(Tokens value, MaskLayer& out);
-        static bool maskPositionOf(Tokens value, MaskLayer& out, bool background);
-        static bool maskSizeOf(Tokens value, MaskLayer& out);
-        static bool maskPartOf(u32 part, Tokens value, MaskLayer& out, bool background);
-        static bool maskListValid(u32 part, Tokens value, bool background);
-        static bool expandMask(const Document& doc, Tokens value, u32 (&out)[MaskParts], u32* color);
-        static bool borderSides(Tokens value, u32 kind, Length (&out)[4], u8& autos);
-        static bool maskBorderPartOf(u32 part, Tokens value, MaskBorder& out);
-        static bool expandMaskBorder(const Document& doc, Tokens value, u32 (&out)[MaskBorderParts]);
+        Matrix4 matrix4From(const From& m);
+        Wide paintBudget(const Raster& r);
+        R clampUnit(R value);
+        void loadSpan(const u16* s, R* d, size_t count);
+        void storeSpan(u16* d, const R* s, size_t count);
+        void loadPixel(const u16* p, R* c);
+        u32 toUnit16(R v);
+        void unpremultiplyStored(const u16* s, u32* c);
+        void storeColor(u16* out, Color c);
+        void storePixel(u16* p, const R* c);
+        Matrix identity();
+        Matrix translation(R x, R y);
+        Matrix scaling(R x, R y);
+        Matrix multiply(const Matrix& m, const Matrix& n);
+        R linearReach(const Matrix& m);
+        R shiftReach(const Matrix& m);
+        bool positioned(const Matrix& m, R extent);
+        void turned(R half, R scale, R amplify, R wobble);
+        void resolved(R at, R extent);
+        Point apply(const Matrix& m, Point p);
+        bool invert(const Matrix& m, Matrix& out);
+        Projective projectiveOf(const Matrix& m);
+        Matrix4 identity4();
+        Matrix4 matrix4Of(const Matrix& m);
+        Matrix4 translation4(R x, R y, R z);
+        Matrix4 multiply4(const Matrix4& a, const Matrix4& b);
+        bool turnedBack(const Matrix4& t);
+        Projective projectiveOf4(const Matrix4& t);
+        bool affine4(const Matrix4& t);
+        Matrix affineOf4(const Matrix4& t);
+        Projective compose(const Projective& p, const Projective& q);
+        bool invertProjective(const Projective& p, Projective& out);
+        bool projectPoint(const Projective& p, Point in, Point& out);
+        Box projectBox(const Projective& p, const Box& box, const Box& fallback);
+        R matrixScale(const Matrix& m);
+        R minimumScale(const Matrix& m);
+        Box emptyBox();
+        void extend(Box& box, Point p);
+        Box meetBoxes(const Box& a, const Box& b);
+        Box joinBoxes(const Box& a, const Box& b);
+        Box allBox();
+        bool boxValid(const Box& box);
+        bool cssAngle(Tokens word, Wide& out);
+        bool gradientLine(Tokens item, CssGradient& out);
+        bool gradientCone(Tokens item, CssGradient& out);
+        bool gradientShape(Tokens item, CssGradient& out);
+        bool parseCssGradient(const Token* function, Color current, CssGradient& out);
+        bool maskImageOf(Tokens value, MaskLayer& out);
+        bool maskPositionOf(Tokens value, MaskLayer& out, bool background);
+        bool maskSizeOf(Tokens value, MaskLayer& out);
+        bool maskPartOf(u32 part, Tokens value, MaskLayer& out, bool background);
+        bool maskListValid(u32 part, Tokens value, bool background);
+        bool expandMask(const Document& doc, Tokens value, u32 (&out)[MaskParts], u32* color);
+        bool borderSides(Tokens value, u32 kind, Length (&out)[4], u8& autos);
+        bool maskBorderPartOf(u32 part, Tokens value, MaskBorder& out);
+        bool expandMaskBorder(const Document& doc, Tokens value, u32 (&out)[MaskBorderParts]);
         template <typename Number>
-        static bool listNumber(Lexer& x, Number& out);
-        static bool radiusLength(Tokens value, Length& length);
-        static bool cornerRadius(Tokens value, Length (&pair)[2]);
-        static bool expandBorderRadius(const Document& doc, Tokens value, u32 (&out)[4]);
-        static void declare(Document& doc, const CssDeclaration& declaration, Vector<Declaration>& out);
-        static StringView mediaKeyword(Viewport view, StringView name);
-        static bool mediaNumber(Viewport view, StringView name, R& out);
-        static bool mediaCompare(R have, StringView op, R want);
-        static bool mediaValue(Viewport view, StringView name, Tokens value, R& out);
-        static Tristate mediaFeature(Viewport view, Tokens feature);
-        static Tristate mediaInParens(Viewport view, const Token*& p, const Token* end, u32 depth);
-        static Tristate mediaCondition(Viewport view, const Token*& p, const Token* end, u32 depth);
-        static bool mediaQuery(Viewport view, Tokens query);
-        static bool mediaMatches(Viewport view, Tokens list);
-        static Viewport mediaViewport(const Document& doc);
-        static void consumeDeclarations(Document& doc, Tokens block, bool list, Vector<Declaration>& out);
-        static void addStyleRule(Document& doc, Vector<Rule>& rules, Tokens prelude, Tokens block, u32 layer);
-        static void parseRules(Document& doc, Vector<Rule>& rules, Tokens sheet, Viewport view, u32 depth, u32 layer);
-        static void parseSheet(Document& doc, Vector<Rule>& rules, StringView source, Viewport view);
-        static DeclarationBlock styleDeclarations(Document& doc, u32 atom);
-        static u32 resolvedValue(Document& doc, Vector<Applied>& applied, u32 index, u32 set);
-        static bool validDashes(Tokens value);
-        static bool validDeclaration(const Document& doc, u32 property, Tokens value);
-        static bool validDisplay(Tokens value);
-        static bool validOutline(Tokens value);
-        static u32* cascadeNode(Document& doc, Node* node, const Node* boundary, u32 inherited);
-        static void cascade(Document& doc);
-        static Wide mathMin(Wide a, Wide b);
-        static Wide mathMax(Wide a, Wide b);
-        static Wide snapLineWidth(Wide v);
-        static Wide mathRound(int strategy, Wide a, Wide b);
-        static Wide mathModulo(bool mod, Wide a, Wide b);
-        static Wide mathPow(Wide a, Wide b);
-        static Wide mathLog(Wide a, Wide b);
-        static bool mathTerm(const Token*& p, const Token* end, MathContext& c, u32 depth, MathValue& out);
-        static bool mathProduct(const Token*& p, const Token* end, MathContext& c, u32 depth, MathValue& out);
-        static bool mathSum(const Token*& p, const Token* end, MathContext& c, u32 depth, MathValue& out);
-        static bool mathCall(StringView name, Tokens args, MathContext& c, u32 depth, MathValue& out);
-        static bool readMath(const Token*& p, const Token* end, MathContext& c, MathValue& out);
+        bool listNumber(Lexer& x, Number& out);
+        bool radiusLength(Tokens value, Length& length);
+        bool cornerRadius(Tokens value, Length (&pair)[2]);
+        bool expandBorderRadius(const Document& doc, Tokens value, u32 (&out)[4]);
+        void declare(Document& doc, const CssDeclaration& declaration, Vector<Declaration>& out);
+        StringView mediaKeyword(Viewport view, StringView name);
+        bool mediaNumber(Viewport view, StringView name, R& out);
+        bool mediaCompare(R have, StringView op, R want);
+        bool mediaValue(Viewport view, StringView name, Tokens value, R& out);
+        Tristate mediaFeature(Viewport view, Tokens feature);
+        Tristate mediaInParens(Viewport view, const Token*& p, const Token* end, u32 depth);
+        Tristate mediaCondition(Viewport view, const Token*& p, const Token* end, u32 depth);
+        bool mediaQuery(Viewport view, Tokens query);
+        bool mediaMatches(Viewport view, Tokens list);
+        Viewport mediaViewport(const Document& doc);
+        void consumeDeclarations(Document& doc, Tokens block, bool list, Vector<Declaration>& out);
+        void addStyleRule(Document& doc, Vector<Rule>& rules, Tokens prelude, Tokens block, u32 layer);
+        void parseRules(Document& doc, Vector<Rule>& rules, Tokens sheet, Viewport view, u32 depth, u32 layer);
+        void parseSheet(Document& doc, Vector<Rule>& rules, StringView source, Viewport view);
+        DeclarationBlock styleDeclarations(Document& doc, u32 atom);
+        u32 resolvedValue(Document& doc, Vector<Applied>& applied, u32 index, u32 set);
+        bool validDashes(Tokens value);
+        bool validDeclaration(const Document& doc, u32 property, Tokens value);
+        bool validDisplay(Tokens value);
+        bool validOutline(Tokens value);
+        u32* cascadeNode(Document& doc, Node* node, const Node* boundary, u32 inherited);
+        void cascade(Document& doc);
+        Wide mathMin(Wide a, Wide b);
+        Wide mathMax(Wide a, Wide b);
+        Wide snapLineWidth(Wide v);
+        Wide mathRound(int strategy, Wide a, Wide b);
+        Wide mathModulo(bool mod, Wide a, Wide b);
+        Wide mathPow(Wide a, Wide b);
+        Wide mathLog(Wide a, Wide b);
+        bool mathTerm(const Token*& p, const Token* end, MathContext& c, u32 depth, MathValue& out);
+        bool mathProduct(const Token*& p, const Token* end, MathContext& c, u32 depth, MathValue& out);
+        bool mathSum(const Token*& p, const Token* end, MathContext& c, u32 depth, MathValue& out);
+        bool mathCall(StringView name, Tokens args, MathContext& c, u32 depth, MathValue& out);
+        bool readMath(const Token*& p, const Token* end, MathContext& c, MathValue& out);
         template <typename Number>
-        static bool readMathQuantity(const Token*& p, const Token* end, Number& out, u8& base);
+        bool readMathQuantity(const Token*& p, const Token* end, Number& out, u8& base);
         template <typename Number>
-        static bool readMathNumber(const Token*& p, const Token* end, Number& out);
-        static bool readNumber(const Token*& p, const Token* end, R& out);
-        static bool parseNumber(Tokens value, R& out);
-        static bool readFraction(const Token*& p, const Token* end, R& out, bool& math);
-        static bool readMathLength(const Token*& p, const Token* end, Length& out);
-        static bool readLength(const Token*& p, const Token* end, Length& out);
-        static bool parseLength(Tokens value, Length& out);
-        static bool nonNegative(Length& length);
-        static Wide mathLength(Length length, Wide basis, Viewport vp, Wide fontSize);
-        static Wide resolveLength(Length length, Axis axis, Viewport vp, Wide fontSize);
-        static Wide unitLength(Wide value, Unit unit, Viewport vp, Wide fontSize);
-        static Wide resolveAgainst(Length length, Wide reference, Viewport vp, Wide fontSize);
-        static Wide boxFraction(Length length, Viewport vp, Wide fontSize);
-        static bool attributeLength(const Document& doc, u32 atom, Length& out);
+        bool readMathNumber(const Token*& p, const Token* end, Number& out);
+        bool readNumber(const Token*& p, const Token* end, R& out);
+        bool parseNumber(Tokens value, R& out);
+        bool readFraction(const Token*& p, const Token* end, R& out, bool& math);
+        bool readMathLength(const Token*& p, const Token* end, Length& out);
+        bool readLength(const Token*& p, const Token* end, Length& out);
+        bool parseLength(Tokens value, Length& out);
+        bool nonNegative(Length& length);
+        Wide mathLength(Length length, Wide basis, Viewport vp, Wide fontSize);
+        Wide resolveLength(Length length, Axis axis, Viewport vp, Wide fontSize);
+        Wide unitLength(Wide value, Unit unit, Viewport vp, Wide fontSize);
+        Wide resolveAgainst(Length length, Wide reference, Viewport vp, Wide fontSize);
+        Wide boxFraction(Length length, Viewport vp, Wide fontSize);
+        bool attributeLength(const Document& doc, u32 atom, Length& out);
         template <typename Number>
-        static bool lengthAttribute(const Document& doc, const Node* node, u32 name, Axis axis, Viewport vp, R fontSize, Number& out);
-        static R lengthOr(const Document& doc, const Node* node, u32 name, Axis axis, Viewport vp, R fontSize, R fallback);
-        static R computedFontSize(const Document& doc, u32 value, R parent, Viewport vp);
-        static bool referenceOf(const Document& doc, const Node* node, u32 name, Axis axis, Viewport vp, R fontSize, R size, R& out);
+        bool lengthAttribute(const Document& doc, const Node* node, u32 name, Axis axis, Viewport vp, R fontSize, Number& out);
+        R lengthOr(const Document& doc, const Node* node, u32 name, Axis axis, Viewport vp, R fontSize, R fallback);
+        R computedFontSize(const Document& doc, u32 value, R parent, Viewport vp);
+        bool referenceOf(const Document& doc, const Node* node, u32 name, Axis axis, Viewport vp, R fontSize, R size, R& out);
 
         struct ColorMatrix {
             Wide m[9];
         };
 
-        static ColorMatrix xyzToLinearSrgb();
-        static ColorMatrix linearSrgbToXyz();
-        static ColorMatrix d50ToD65();
-        static void colorMatrix(const Wide (&m)[9], Wide (&v)[3]);
-        static Wide signedSrgbToLinear(Wide c);
-        static Wide signedLinearToSrgb(Wide c);
-        static void xyzToOklab(Wide (&v)[3]);
-        static void oklabToXyz(Wide (&v)[3]);
-        static void labToXyz(Wide (&v)[3]);
-        static void xyzToSrgb(Wide (&v)[3]);
-        static void srgbToOklab(Wide (&v)[3]);
-        static void gamutMap(Wide (&rgb)[3]);
-        static Wide hueDegrees(Wide h);
-        static bool parseFunctionColor(const Token* function, Color& out);
-        static bool parseColor(Tokens value, Color& out);
-        static bool parsePaint(const Document& doc, Tokens value, PaintValue& out);
-        static bool cssTransformArguments(StringView name, const u8* units, const R* args, u32 count);
-        static void composeTransform(TransformBuilder& b, const R (&n)[4][4]);
-        static bool transformFunction(TransformBuilder& b, StringView name, const Tokens* arguments, u32 count, TransformGrammar grammar, const TransformBasis* basis);
-        static bool transformFunctions(TransformBuilder& b, Tokens list, TransformGrammar grammar, const TransformBasis* basis);
-        static Matrix finishTransform(const TransformBuilder& b, Projective* perspective, Matrix4* full);
-        static bool parseTransform(Tokens value, Matrix& out, TransformGrammar grammar, Projective* perspective = nullptr, const TransformBasis* basis = nullptr, Matrix4* full = nullptr);
-        static bool readOrigin(const Token*& p, const Token* end, R extentX, R extentY, R& x, R& y, int& axis);
-        static Point transformOrigin(Tokens value, R extentX, R extentY, R* z = nullptr);
-        static bool individualTransform(TransformBuilder& b, u32 property, Tokens value, TransformGrammar grammar, const TransformBasis* basis);
-        static bool validGeometry(u32 property, Tokens value);
-        static Matrix flatTransform(Tokens value, const TransformBasis* basis = nullptr);
-        static bool parseViewBoxText(ObjPool& pool, StringView text, Box& out);
-        static bool parseViewBox(const Document& doc, const Node* node, Box& out);
-        static Matrix viewBoxTransform(const Document& doc, const Node* node, const Box& viewBox, R width, R height);
-        static void moveTo(Path& path, Point p);
-        static void lineTo(Path& path, Point p);
-        static void cubicTo(Path& path, Point c1, Point c2, Point p);
-        static void closePath(Path& path);
-        static void arcTo(Path& path, Point p0, R rxIn, R ryIn, Wide angle, bool large, bool sweep, Point p1);
-        static bool parsePathData(StringView text, Path& path);
-        static void parsePoints(ObjPool& pool, StringView text, Vector<Point>& out);
-        static void ellipseQuarter(Path& path, DPoint center, DPoint u, DPoint v);
-        static void ellipseQuarter(Path& path, DPoint center, DPoint u, DPoint v, Point end);
-        static void ellipsePath(Path& path, R cx, R cy, R rx, R ry);
-        static const Node* geometryParent(const Pass& l, const Node* node);
-        static R geometryFontSize(const Pass& l, const Node* node, Viewport vp, u32 depth = 0);
-        static bool shapeLengthOf(const Pass& l, const Node* node, u32 property, Axis axis, Viewport vp, R fontSize, R& out, bool nonNegativeRange = false);
-        static R shapeLengthOr(const Pass& l, const Node* node, u32 property, Axis axis, Viewport vp, R fontSize, R fallback);
-        static bool buildShape(const Pass& l, const Node* node, const ComputedStyle& style, Viewport vp, Path& path);
-        static Point cubicAt(Point p0, Point p1, Point p2, Point p3, R t);
-        static bool straightCubic(Point p0, Point p1, Point p2, Point p3, bool stroked, R scale = R(1.));
-        static void flattenCubic(Point p0, Point p1, Point p2, Point p3, R tol, Vector<Point>& points);
-        static Powers powers(Point p0, Point p1, Point p2, Point p3);
-        static DPoint powerAt(const Powers& q, R t);
-        static DPoint powerVelocity(const Powers& q, R t);
-        static DPoint powerAcceleration(const Powers& q, R t);
-        static DPoint powerChord(const Powers& q, R t, R h);
-        static Point unitOf(DPoint d);
-        static R lengthOf(R dx, R dy);
-        static R armAt(const Flat& flat, size_t k);
-        static R deviation(DPoint a, DPoint b);
-        static DPoint leaving(const Powers& q, R t, R side, bool cusp);
-        static int refinements(const Powers& q, R t, R step, R side, bool cusp, R turn, R tol);
-        static void bendParameters(const Powers& q, R t0, R t1, R bend, const PieceEnds& ends, int depth, Vector<R>& out);
-        static void signChanges(R a, R b, R c, R* roots);
-        static int turnPoints(const Powers& q, R* out, u8& kind, bool& line);
-        static void addCurvePoint(Flat& out, Point p0, Point p3, const Powers& q, R from, R t);
-        static R openness(const Powers& q, R t, R half);
-        static void strokePiece(Flat& out, Point p0, Point p3, const Powers& q, R ta, R tb, bool cuspA, bool cuspB, R rate, R half, R tol, bool tangentA, bool tangentB, bool capA, bool capB);
-        static R curveRate(const Point* p, R tol);
-        static void strokeRange(Flat& out, const Point* p, R ta, R tb, R tol, R half, bool capA, bool capB, bool conic);
-        static void strokeCurve(Flat& out, Point p0, Point p1, Point p2, Point p3, R tol, R half, bool capA, bool capB, bool conic);
-        static void flatten(const Path& path, const Matrix& m, R tol, R half, Flat& out);
-        static void flatten(const Path& path, const Matrix& m, R tol, Flat& out);
-        static void cubicExtremes(R p0, R p1, R p2, R p3, R& lo, R& hi);
-        static Box pathBox(const Path& path, const Matrix& m);
-        static void addPolygon(Flat& out, const Point* points, size_t count);
-        static int arcSegments(R angle, R radius, R tol);
-        static void addFan(Flat& out, Point center, R radius, R from, R sweep, R tol);
-        static void addArcPoints(Vector<Point>& out, Point c, R radius, R from, R sweep, R tol);
-        static R normalSweep(Point n0, Point d0, Point d1, R& from);
-        static void addJoin(Vector<Point>& out, const StrokeParams& s, Point p, Point d0, Point d1, R wobble, R bendIn = R(0.), R bendOut = R(0.));
-        static void addArcsJoin(Vector<Point>& out, const StrokeParams& s, Point p, Point d0, Point d1, R wobble, R bendIn, R bendOut);
-        static void setBend(Path& path, size_t index, R value);
-        static R cubicBend(Point a, Point b, Point c);
-        static R wobbleAt(Point p, R in, R out);
-        static void addJoinShape(Flat& out, const StrokeParams& s, Point p, Point d0, Point d1, R wobble, R bendIn = R(0.), R bendOut = R(0.));
-        static void addCapPoints(Vector<Point>& out, const StrokeParams& s, Point p, Point d);
-        static void addOutline(Flat& out, const Vector<Point>& points);
-        static bool nonZero(Point d);
-        static Point direction(Point from, Point to);
-        static void strokePolyline(Flat& out, const StrokeParams& s, const Point* points, const u8* kinds, const Point* into, size_t count, bool closed, const R* arms = nullptr, const R* bendIn = nullptr, const R* bendOut = nullptr);
-        static bool strokeOutside(const StrokeParams& s, const Point* points, size_t count, const Box* cull);
-        static R arcLength(const Powers& q, R t0, R t1);
-        static R lengthParameter(const Powers& q, R t0, R t1, R length, R whole);
-        static void dashPolyline(Flat& out, const StrokeParams& s, const Point* points, const u8* kinds, const Point* into, const u32* curveOf, const R* paramOf, const FlatCurve* curves, size_t count, bool closed, const R* dashes, u32 dashCount, R offset, const Box* cull, const R* bendIn, const R* bendOut);
-        static Path transformedPath(const Path& path, const Matrix& m);
-        static void strokePath(const Path& path, const ComputedStyle& style, R scale, const Box* cull, Flat& out);
-        static bool parseOpacity(Tokens value, R& out);
-        static ComputedStyle initialStyle();
-        static bool readFilterAmount(Tokens args, R& out);
-        static bool readAngle(const Token*& p, const Token* end, Wide& out, bool& unit);
-        static bool readFilterAngle(Tokens args, Wide& out);
-        static bool readFilterLength(Tokens value, bool unitless, const ComputedStyle& style, Viewport vp, R& out);
-        static void amountMatrix(StringView name, R a, R* m);
-        static void hueMatrix(Wide degrees, R* m);
-        static bool parseDropShadow(Tokens args, const ComputedStyle& style, Viewport vp, FilterItem& item);
-        static bool parseFilterList(const Document& doc, Tokens value, const ComputedStyle& style, Viewport vp, Vector<FilterItem>& out);
-        static bool parsePosition(Tokens value, Length& x, Length& y);
-        static bool parseBasicShape(ObjPool& pool, Tokens value, BasicShape& out);
-        static bool parseRadii(const Token*& p, const Token* end, BasicShape& out);
-        static bool parseSides(const Token*& p, const Token* end, BasicShape& out, bool autos);
-        static bool parseClipRect(Tokens value, BasicShape& out);
-        static bool commandPair(const Token*& p, const Token* end, ShapePoint& out);
-        static bool commandPosition(const Token*& p, const Token* end, ShapePoint& out);
-        static bool commandEnd(const Token*& p, const Token* end, ShapePoint& out, bool& to);
-        static bool commandControl(const Token*& p, const Token* end, ShapePoint& out, bool to);
-        static bool parseShapeCommand(Tokens command, ShapeCommand& out);
-        static bool parseShapeCommands(ObjPool& pool, Tokens args, BasicShape& out);
-        static bool parseShapeFunction(ObjPool& pool, StringView name, Tokens args, BasicShape& out);
-        static R shapeLength(const Length& length, R reference, Viewport vp, R fontSize);
-        static const HeldLength* holdLength(Pass& l, const Length& length, R fontSize);
-        static R resolveHeld(const HeldLength& held, Viewport vp);
-        static void resolveDashes(Pass& l, ComputedStyle& style, Viewport vp);
-        static ComputedStyle computeStyle(Pass& l, const Node* node, const ComputedStyle& parent, Viewport vp);
-        static const ComputedStyle& documentStyle(Pass& l, Node* node, Viewport vp);
-        static bool geometryWork(Lowering& l, size_t count);
-        static void emitEdges(Lowering& l, const Flat& flat, Box& bounds, bool simplify = false);
-        static void emitFill(Lowering& l, const Flat& flat, u8 rule, DevicePaint* paint, bool aliased, bool linear = false, bool stroked = false);
-        static DevicePaint* solidPaint(Lowering& l, Color color, R opacity);
-        static R patternLength(Lowering& l, Node* pattern, u32 name, bool boxUnits, Axis axis, Viewport vp, R fallback);
-        static bool linkBroken(const Lowering& l, const Node* node, u32 property);
-        static bool closesCycle(Lowering& l, const Node* node, u32 property, const Node* resource);
-        static bool clipCut(const ComputedStyle& style, R w, R h, Viewport vp, Box& out);
-        static Matrix referencedTransform(Pass& l, Node* node, u32 transform, Box box, Viewport vp);
-        static PatternProgramKey patternProgramKey(const Lowering& l, Node* pattern, Node* content, const Matrix& matrix, const Matrix& host, Viewport vp, R w, R h, u32 tw, u32 th);
-        static bool samePatternProgramKey(const PatternProgramKey& a, const PatternProgramKey& b);
-        static u64 patternProgramHash(const PatternProgramKey& key, const Vector<Node*>& active);
-        static const PatternProgram* findPatternProgram(const Lowering& l, const PatternProgramKey& key, u64 hash);
-        static void rememberPatternProgram(Lowering& l, const PatternProgramKey& key, u64 hash, u32 first, u32 count);
-        static DevicePaint* patternPaint(Lowering& l, Node* pattern, R opacity, Box bbox, const Matrix& ctm, Viewport vp, bool& disabled);
-        static Wide gradientLength(Lowering& l, Node* gradient, u32 name, bool boxUnits, Axis axis, Viewport vp, Wide fallback);
-        static bool singularTransform(const Document& doc, Node* server);
-        static DevicePaint* gradientPaint(Lowering& l, Node* gradient, R opacity, Box bbox, const Matrix& ctm, Viewport vp, bool& invalid);
-        static bool meshEdge(StringView text, const Wide* start, Wide* out);
-        static Point bezierAt(const Point* c, R t);
-        static R meshSlope(R before, R value, R after, R left, R right);
-        static void meshSlopes(const Vector<Point>& points, const Vector<Color>& colors, u32 lines, u32 count, u32 stride, u32 step, Vector<Color>& slopes);
-        static void meshBasis(R t, R* basis);
-        static Color meshColor(const Color* colors, const Point* points, const Color* horizontal, const Color* vertical, R u, R v);
-        static R edgeSide(Point u, Point v, R px, R py);
-        static bool edgeOwns(Point u, Point v, R turn);
-        static void meshTriangle(u16* buffer, int width, int height, const MeshVertex& a, const MeshVertex& b, const MeshVertex& c, u8 outer, R error);
-        static DevicePaint* meshPaint(Lowering& l, Node* mesh, R opacity, Box bbox, const Matrix& ctm, Viewport vp);
-        static DevicePaint* devicePaint(Lowering& l, Node* node, u32 property, const PaintValue& value, R opacity, const ComputedStyle& style, Box bbox, const Matrix& ctm, Viewport vp);
-        static void extendBy(Box& box, const Matrix& m, const Box& inner);
-        static void childExtent(Pass& p, Node* child, const Matrix& m, const ComputedStyle& inherited, Viewport vp, Extent how, u32 depth, Box& box);
-        static void viewportExtent(Pass& p, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp, R x, R y, R w, R h, bool openWidth, bool openHeight, Extent how, u32 depth, Box& box);
-        static R strokeGrowth(const Node* node, const ComputedStyle& style);
-        static void elementExtent(Pass& p, Node* node, const ComputedStyle& parent, const Matrix& m, Viewport vp, Extent how, u32 depth, Box& box);
-        static bool elementBox(Pass& p, Node* node, const ComputedStyle& parent, Viewport vp, Box& out, u32 depth);
-        static Box strokeBox(Pass& p, Node* node, const ComputedStyle& parent, Viewport vp);
-        static Op groupOp(R opacity);
-        static Box groupBounds(const Vector<Op>& ops, u32 from);
-        static void endGroup(Lowering& l, u32 begin);
-        static void addClipShape(Lowering& l, const Path& path, const Matrix& m, u8 rule);
-        static void addRectClip(Lowering& l, const Matrix& m, R x, R y, R w, R h);
-        static bool clipChild(Lowering& l, Node* child, const Matrix& space, Viewport vp, ClipChild& out);
-        static bool clipNeedsProgram(Lowering& l, Node* clip, Viewport vp);
-        static bool effectBox(Lowering& l, Node* element, const ComputedStyle& parent, Viewport vp, Box& out);
-        static bool rectangleEdges(const Lowering& l, u32 first, u32 count, const Box& box);
-        static bool rectangleClip(const Lowering& l, const Op& op, Box& box);
-        static bool rectangularClipProgram(Lowering& l, const Vector<Op>& program, Op& op);
-        static bool resolveClip(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp, Op& op);
-        static void roundedRectPath(Path& path, R x0, R y0, R x1, R y1, const Length* radii, R w, R h, Viewport vp, R fs);
-        static void roundedRectPath(Path& path, R x0, R y0, R x1, R y1, R* rx, R* ry);
-        static bool rootCornerClip(Lowering& l, const ComputedStyle& style, const Matrix& m, Viewport vp, R x, R y, R w, R h);
-        static void shapeCommandsPath(const BasicShape& shape, R w, R h, Viewport vp, R fs, Path& path);
-        static void shapeClip(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp, Op& op);
-        static R unitFraction(const Document& doc, const Node* node, u32 name, Viewport vp, R fontSize, R fallback);
-        static bool maskElementLayer(Lowering& l, Node* element, const ComputedStyle& parent, Node* mask, u8 mode, const Matrix& m, Viewport vp, MaskLayerOp& out);
-        static void cssStops(const CssGradient& g, R length, Viewport vp, R fs, Vector<GradientStop>& out);
-        static DevicePaint* flatGradient(Lowering& l, const CssGradient& g, R length, Viewport vp, R fs);
-        static DevicePaint* cssGradientPaint(Lowering& l, const CssGradient& g, R w, R h, const Matrix& space, Viewport vp, R fs);
-        static void fillBox(Lowering& l, Box box, const Matrix& m, DevicePaint* paint);
+        ColorMatrix xyzToLinearSrgb();
+        ColorMatrix linearSrgbToXyz();
+        ColorMatrix d50ToD65();
+        void colorMatrix(const Wide (&m)[9], Wide (&v)[3]);
+        Wide signedSrgbToLinear(Wide c);
+        Wide signedLinearToSrgb(Wide c);
+        void xyzToOklab(Wide (&v)[3]);
+        void oklabToXyz(Wide (&v)[3]);
+        void labToXyz(Wide (&v)[3]);
+        void xyzToSrgb(Wide (&v)[3]);
+        void srgbToOklab(Wide (&v)[3]);
+        void gamutMap(Wide (&rgb)[3]);
+        Wide hueDegrees(Wide h);
+        bool parseFunctionColor(const Token* function, Color& out);
+        bool parseColor(Tokens value, Color& out);
+        bool parsePaint(const Document& doc, Tokens value, PaintValue& out);
+        bool cssTransformArguments(StringView name, const u8* units, const R* args, u32 count);
+        void composeTransform(TransformBuilder& b, const R (&n)[4][4]);
+        bool transformFunction(TransformBuilder& b, StringView name, const Tokens* arguments, u32 count, TransformGrammar grammar, const TransformBasis* basis);
+        bool transformFunctions(TransformBuilder& b, Tokens list, TransformGrammar grammar, const TransformBasis* basis);
+        Matrix finishTransform(const TransformBuilder& b, Projective* perspective, Matrix4* full);
+        bool parseTransform(Tokens value, Matrix& out, TransformGrammar grammar, Projective* perspective = nullptr, const TransformBasis* basis = nullptr, Matrix4* full = nullptr);
+        bool readOrigin(const Token*& p, const Token* end, R extentX, R extentY, R& x, R& y, int& axis);
+        Point transformOrigin(Tokens value, R extentX, R extentY, R* z = nullptr);
+        bool individualTransform(TransformBuilder& b, u32 property, Tokens value, TransformGrammar grammar, const TransformBasis* basis);
+        bool validGeometry(u32 property, Tokens value);
+        Matrix flatTransform(Tokens value, const TransformBasis* basis = nullptr);
+        bool parseViewBoxText(ObjPool& pool, StringView text, Box& out);
+        bool parseViewBox(const Document& doc, const Node* node, Box& out);
+        Matrix viewBoxTransform(const Document& doc, const Node* node, const Box& viewBox, R width, R height);
+        void moveTo(Path& path, Point p);
+        void lineTo(Path& path, Point p);
+        void cubicTo(Path& path, Point c1, Point c2, Point p);
+        void closePath(Path& path);
+        void arcTo(Path& path, Point p0, R rxIn, R ryIn, Wide angle, bool large, bool sweep, Point p1);
+        bool parsePathData(StringView text, Path& path);
+        void parsePoints(ObjPool& pool, StringView text, Vector<Point>& out);
+        void ellipseQuarter(Path& path, DPoint center, DPoint u, DPoint v);
+        void ellipseQuarter(Path& path, DPoint center, DPoint u, DPoint v, Point end);
+        void ellipsePath(Path& path, R cx, R cy, R rx, R ry);
+        const Node* geometryParent(const Pass& l, const Node* node);
+        R geometryFontSize(const Pass& l, const Node* node, Viewport vp, u32 depth = 0);
+        bool shapeLengthOf(const Pass& l, const Node* node, u32 property, Axis axis, Viewport vp, R fontSize, R& out, bool nonNegativeRange = false);
+        R shapeLengthOr(const Pass& l, const Node* node, u32 property, Axis axis, Viewport vp, R fontSize, R fallback);
+        bool buildShape(const Pass& l, const Node* node, const ComputedStyle& style, Viewport vp, Path& path);
+        Point cubicAt(Point p0, Point p1, Point p2, Point p3, R t);
+        bool straightCubic(Point p0, Point p1, Point p2, Point p3, bool stroked, R scale);
+        void flattenCubic(Point p0, Point p1, Point p2, Point p3, R tol, Vector<Point>& points);
+        Powers powers(Point p0, Point p1, Point p2, Point p3);
+        DPoint powerAt(const Powers& q, R t);
+        DPoint powerVelocity(const Powers& q, R t);
+        DPoint powerAcceleration(const Powers& q, R t);
+        DPoint powerChord(const Powers& q, R t, R h);
+        Point unitOf(DPoint d);
+        R lengthOf(R dx, R dy);
+        R armAt(const Flat& flat, size_t k);
+        R deviation(DPoint a, DPoint b);
+        DPoint leaving(const Powers& q, R t, R side, bool cusp);
+        int refinements(const Powers& q, R t, R step, R side, bool cusp, R turn, R tol);
+        void bendParameters(const Powers& q, R t0, R t1, R bend, const PieceEnds& ends, int depth, Vector<R>& out);
+        void signChanges(R a, R b, R c, R* roots);
+        int turnPoints(const Powers& q, R* out, u8& kind, bool& line);
+        void addCurvePoint(Flat& out, Point p0, Point p3, const Powers& q, R from, R t);
+        R openness(const Powers& q, R t, R half);
+        void strokePiece(Flat& out, Point p0, Point p3, const Powers& q, R ta, R tb, bool cuspA, bool cuspB, R rate, R half, R tol, bool tangentA, bool tangentB, bool capA, bool capB);
+        R curveRate(const Point* p, R tol);
+        void strokeRange(Flat& out, const Point* p, R ta, R tb, R tol, R half, bool capA, bool capB, bool conic);
+        void strokeCurve(Flat& out, Point p0, Point p1, Point p2, Point p3, R tol, R half, bool capA, bool capB, bool conic);
+        void flatten(const Path& path, const Matrix& m, R tol, R half, Flat& out);
+        void flatten(const Path& path, const Matrix& m, R tol, Flat& out);
+        void cubicExtremes(R p0, R p1, R p2, R p3, R& lo, R& hi);
+        Box pathBox(const Path& path, const Matrix& m);
+        void addPolygon(Flat& out, const Point* points, size_t count);
+        int arcSegments(R angle, R radius, R tol);
+        void addFan(Flat& out, Point center, R radius, R from, R sweep, R tol);
+        void addArcPoints(Vector<Point>& out, Point c, R radius, R from, R sweep, R tol);
+        R normalSweep(Point n0, Point d0, Point d1, R& from);
+        void addJoin(Vector<Point>& out, const StrokeParams& s, Point p, Point d0, Point d1, R wobble, R bendIn = R(), R bendOut = R());
+        void addArcsJoin(Vector<Point>& out, const StrokeParams& s, Point p, Point d0, Point d1, R wobble, R bendIn, R bendOut);
+        void setBend(Path& path, size_t index, R value);
+        R cubicBend(Point a, Point b, Point c);
+        R wobbleAt(Point p, R in, R out);
+        void addJoinShape(Flat& out, const StrokeParams& s, Point p, Point d0, Point d1, R wobble, R bendIn = R(), R bendOut = R());
+        void addCapPoints(Vector<Point>& out, const StrokeParams& s, Point p, Point d);
+        void addOutline(Flat& out, const Vector<Point>& points);
+        bool nonZero(Point d);
+        Point direction(Point from, Point to);
+        void strokePolyline(Flat& out, const StrokeParams& s, const Point* points, const u8* kinds, const Point* into, size_t count, bool closed, const R* arms = nullptr, const R* bendIn = nullptr, const R* bendOut = nullptr);
+        bool strokeOutside(const StrokeParams& s, const Point* points, size_t count, const Box* cull);
+        R arcLength(const Powers& q, R t0, R t1);
+        R lengthParameter(const Powers& q, R t0, R t1, R length, R whole);
+        void dashPolyline(Flat& out, const StrokeParams& s, const Point* points, const u8* kinds, const Point* into, const u32* curveOf, const R* paramOf, const FlatCurve* curves, size_t count, bool closed, const R* dashes, u32 dashCount, R offset, const Box* cull, const R* bendIn, const R* bendOut);
+        Path transformedPath(const Path& path, const Matrix& m);
+        void strokePath(const Path& path, const ComputedStyle& style, R scale, const Box* cull, Flat& out);
+        bool parseOpacity(Tokens value, R& out);
+        ComputedStyle initialStyle();
+        bool readFilterAmount(Tokens args, R& out);
+        bool readAngle(const Token*& p, const Token* end, Wide& out, bool& unit);
+        bool readFilterAngle(Tokens args, Wide& out);
+        bool readFilterLength(Tokens value, bool unitless, const ComputedStyle& style, Viewport vp, R& out);
+        void amountMatrix(StringView name, R a, R* m);
+        void hueMatrix(Wide degrees, R* m);
+        bool parseDropShadow(Tokens args, const ComputedStyle& style, Viewport vp, FilterItem& item);
+        bool parseFilterList(const Document& doc, Tokens value, const ComputedStyle& style, Viewport vp, Vector<FilterItem>& out);
+        bool parsePosition(Tokens value, Length& x, Length& y);
+        bool parseBasicShape(ObjPool& pool, Tokens value, BasicShape& out);
+        bool parseRadii(const Token*& p, const Token* end, BasicShape& out);
+        bool parseSides(const Token*& p, const Token* end, BasicShape& out, bool autos);
+        bool parseClipRect(Tokens value, BasicShape& out);
+        bool commandPair(const Token*& p, const Token* end, ShapePoint& out);
+        bool commandPosition(const Token*& p, const Token* end, ShapePoint& out);
+        bool commandEnd(const Token*& p, const Token* end, ShapePoint& out, bool& to);
+        bool commandControl(const Token*& p, const Token* end, ShapePoint& out, bool to);
+        bool parseShapeCommand(Tokens command, ShapeCommand& out);
+        bool parseShapeCommands(ObjPool& pool, Tokens args, BasicShape& out);
+        bool parseShapeFunction(ObjPool& pool, StringView name, Tokens args, BasicShape& out);
+        R shapeLength(const Length& length, R reference, Viewport vp, R fontSize);
+        const HeldLength* holdLength(Pass& l, const Length& length, R fontSize);
+        R resolveHeld(const HeldLength& held, Viewport vp);
+        void resolveDashes(Pass& l, ComputedStyle& style, Viewport vp);
+        ComputedStyle computeStyle(Pass& l, const Node* node, const ComputedStyle& parent, Viewport vp);
+        const ComputedStyle& documentStyle(Pass& l, Node* node, Viewport vp);
+        bool geometryWork(Lowering& l, size_t count);
+        void emitEdges(Lowering& l, const Flat& flat, Box& bounds, bool simplify = false);
+        void emitFill(Lowering& l, const Flat& flat, u8 rule, DevicePaint* paint, bool aliased, bool linear = false, bool stroked = false);
+        DevicePaint* solidPaint(Lowering& l, Color color, R opacity);
+        R patternLength(Lowering& l, Node* pattern, u32 name, bool boxUnits, Axis axis, Viewport vp, R fallback);
+        bool linkBroken(const Lowering& l, const Node* node, u32 property);
+        bool closesCycle(Lowering& l, const Node* node, u32 property, const Node* resource);
+        bool clipCut(const ComputedStyle& style, R w, R h, Viewport vp, Box& out);
+        Matrix referencedTransform(Pass& l, Node* node, u32 transform, Box box, Viewport vp);
+        PatternProgramKey patternProgramKey(const Lowering& l, Node* pattern, Node* content, const Matrix& matrix, const Matrix& host, Viewport vp, R w, R h, u32 tw, u32 th);
+        bool samePatternProgramKey(const PatternProgramKey& a, const PatternProgramKey& b);
+        u64 patternProgramHash(const PatternProgramKey& key, const Vector<Node*>& active);
+        const PatternProgram* findPatternProgram(const Lowering& l, const PatternProgramKey& key, u64 hash);
+        void rememberPatternProgram(Lowering& l, const PatternProgramKey& key, u64 hash, u32 first, u32 count);
+        DevicePaint* patternPaint(Lowering& l, Node* pattern, R opacity, Box bbox, const Matrix& ctm, Viewport vp, bool& disabled);
+        Wide gradientLength(Lowering& l, Node* gradient, u32 name, bool boxUnits, Axis axis, Viewport vp, Wide fallback);
+        bool singularTransform(const Document& doc, Node* server);
+        DevicePaint* gradientPaint(Lowering& l, Node* gradient, R opacity, Box bbox, const Matrix& ctm, Viewport vp, bool& invalid);
+        bool meshEdge(StringView text, const Wide* start, Wide* out);
+        Point bezierAt(const Point* c, R t);
+        R meshSlope(R before, R value, R after, R left, R right);
+        void meshSlopes(const Vector<Point>& points, const Vector<Color>& colors, u32 lines, u32 count, u32 stride, u32 step, Vector<Color>& slopes);
+        void meshBasis(R t, R* basis);
+        Color meshColor(const Color* colors, const Point* points, const Color* horizontal, const Color* vertical, R u, R v);
+        R edgeSide(Point u, Point v, R px, R py);
+        bool edgeOwns(Point u, Point v, R turn);
+        void meshTriangle(u16* buffer, int width, int height, const MeshVertex& a, const MeshVertex& b, const MeshVertex& c, u8 outer, R error);
+        DevicePaint* meshPaint(Lowering& l, Node* mesh, R opacity, Box bbox, const Matrix& ctm, Viewport vp);
+        DevicePaint* devicePaint(Lowering& l, Node* node, u32 property, const PaintValue& value, R opacity, const ComputedStyle& style, Box bbox, const Matrix& ctm, Viewport vp);
+        void extendBy(Box& box, const Matrix& m, const Box& inner);
+        void childExtent(Pass& p, Node* child, const Matrix& m, const ComputedStyle& inherited, Viewport vp, Extent how, u32 depth, Box& box);
+        void viewportExtent(Pass& p, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp, R x, R y, R w, R h, bool openWidth, bool openHeight, Extent how, u32 depth, Box& box);
+        R strokeGrowth(const Node* node, const ComputedStyle& style);
+        void elementExtent(Pass& p, Node* node, const ComputedStyle& parent, const Matrix& m, Viewport vp, Extent how, u32 depth, Box& box);
+        bool elementBox(Pass& p, Node* node, const ComputedStyle& parent, Viewport vp, Box& out, u32 depth);
+        Box strokeBox(Pass& p, Node* node, const ComputedStyle& parent, Viewport vp);
+        Op groupOp(R opacity);
+        Box groupBounds(const Vector<Op>& ops, u32 from);
+        void endGroup(Lowering& l, u32 begin);
+        void addClipShape(Lowering& l, const Path& path, const Matrix& m, u8 rule);
+        void addRectClip(Lowering& l, const Matrix& m, R x, R y, R w, R h);
+        bool clipChild(Lowering& l, Node* child, const Matrix& space, Viewport vp, ClipChild& out);
+        bool clipNeedsProgram(Lowering& l, Node* clip, Viewport vp);
+        bool effectBox(Lowering& l, Node* element, const ComputedStyle& parent, Viewport vp, Box& out);
+        bool rectangleEdges(const Lowering& l, u32 first, u32 count, const Box& box);
+        bool rectangleClip(const Lowering& l, const Op& op, Box& box);
+        bool rectangularClipProgram(Lowering& l, const Vector<Op>& program, Op& op);
+        bool resolveClip(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp, Op& op);
+        void roundedRectPath(Path& path, R x0, R y0, R x1, R y1, const Length* radii, R w, R h, Viewport vp, R fs);
+        void roundedRectPath(Path& path, R x0, R y0, R x1, R y1, R* rx, R* ry);
+        bool rootCornerClip(Lowering& l, const ComputedStyle& style, const Matrix& m, Viewport vp, R x, R y, R w, R h);
+        void shapeCommandsPath(const BasicShape& shape, R w, R h, Viewport vp, R fs, Path& path);
+        void shapeClip(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp, Op& op);
+        R unitFraction(const Document& doc, const Node* node, u32 name, Viewport vp, R fontSize, R fallback);
+        bool maskElementLayer(Lowering& l, Node* element, const ComputedStyle& parent, Node* mask, u8 mode, const Matrix& m, Viewport vp, MaskLayerOp& out);
+        void cssStops(const CssGradient& g, R length, Viewport vp, R fs, Vector<GradientStop>& out);
+        DevicePaint* flatGradient(Lowering& l, const CssGradient& g, R length, Viewport vp, R fs);
+        DevicePaint* cssGradientPaint(Lowering& l, const CssGradient& g, R w, R h, const Matrix& space, Viewport vp, R fs);
+        void fillBox(Lowering& l, Box box, const Matrix& m, DevicePaint* paint);
         template <typename Draw>
-        static DevicePaint* tilePaint(Lowering& l, const Matrix& space, R pw, R ph, Draw draw);
-        static void imageNatural(const ImageSource& image, R (&natural)[2], R& ratio);
-        static bool drawLayer(Lowering& l, const ComputedStyle& style, const MaskLayer& layer, const ImageSource* image, const Matrix& m, Viewport vp, Box area, Box painted);
-        static void imageMaskLayer(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const MaskLayer& layer, const ImageSource* image, const Matrix& m, Viewport vp, MaskLayerOp& out);
-        static void borderMaskLayer(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const MaskBorder& border, const ImageSource* image, const Matrix& m, Viewport vp, MaskLayerOp& out);
-        static void maskLayersOf(const Document& doc, const u32 (&parts)[MaskParts], bool background, Vector<MaskLayer>& out);
-        static void resolveMask(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp, Op& op);
-        static R filterLength(const Document& doc, u32 value, bool boxUnits, Axis axis, Viewport vp, R fontSize, R fallback);
-        static Box deviceBox(const Matrix& m, const Box& box);
-        static IntBox pixelBox(const Box& box, const IntBox& limit);
-        static int filterInput(const Document& doc, const Node* node, u32 name, const Vector<FilterPrimitive>& done, int fallback);
-        static Filter* lowerFilter(Lowering& l, Node* element, const ComputedStyle& parent, const Matrix& m, Viewport vp, Node* filterNode);
-        static Filter* functionFilter(Lowering& l, const FilterItem& item, const Matrix& m, bool linear);
-        static Box contextBoxOf(Lowering& l);
-        static Filter* lowerFilters(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp);
-        static void lowerChildren(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& ctm, Viewport vp);
-        static u32** instanceStyles(Pass& l, Node* target, Node* host);
-        static PaintValue contextPaint(const PaintValue& paint, const ComputedStyle& style);
-        static void markerVertices(const Path& path, bool completing, Vector<MarkerVertex>& out);
-        static R angleOf(Point d);
-        static R vertexAngle(const MarkerVertex& v);
-        static bool markerPlacement(Pass& p, Node* marker, const ComputedStyle& shapeStyle, const Matrix& userMatrix, const Matrix& hostMatrix, Viewport vp, const MarkerVertex& userVertex, const MarkerVertex& deviceVertex, bool start, Matrix& origin, Matrix& content, Viewport& inside, R& w, R& h);
-        static void lowerMarker(Lowering& l, Node* node, u32 property, Node* marker, const ComputedStyle& shapeStyle, const Matrix& userMatrix, Viewport vp, const MarkerVertex& userVertex, const MarkerVertex& deviceVertex, bool start);
-        static bool shapeMarkers(const Pass& p, const ComputedStyle& style, Node** markers);
-        static void lowerMarkers(Lowering& l, Node* node, const Path& path, const ComputedStyle& style, const Matrix& m, Viewport vp);
-        static void markerContentExtent(Pass& p, Node* marker, const ComputedStyle& shapeStyle, const Matrix& m, Viewport vp, const MarkerVertex& userVertex, const MarkerVertex& deviceVertex, bool start, Extent how, u32 depth, Box& box);
-        static void markerExtent(Pass& p, Node* node, const Path& path, const ComputedStyle& style, const Matrix& m, Viewport vp, Extent how, u32 depth, Box& box);
-        static R pathLength(const Path& path);
-        static ComputedStyle authorDashes(Lowering& l, const Node* node, const Path& path, const ComputedStyle& style, Viewport vp);
-        static void lowerShape(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp);
-        static void lowerViewport(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp, Node* content, R x, R y, R w, R h, bool clip);
-        static void givenSize(const Document& doc, const Node* root, R& width, R& height);
-        static bool explicitSide(const Document& doc, const Node* root, u32 name);
-        static bool givenSide(const Document& doc, const Node* node, u32 name);
-        static Matrix rootContent(Lowering& l, Node* node);
-        static Matrix rootStretch(const Lowering& l);
-        static Matrix rootUnstretch(const Lowering& l);
-        static Box rootBox(const Lowering& l);
-        static void lowerSvg(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp);
-        static void lowerUse(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp);
-        static bool fragmentView(ObjPool& pool, StringView view, Box& viewBox, Matrix& transform);
-        static bool loadImageFrom(Pass& l, const void* key, StringView reference, ImageSource& out);
-        static bool loadImage(Pass& l, Node* node, ImageSource& out);
-        static void releaseImage(ImageSource& source);
-        static bool imageGridAxis(R along, R across, R origin, R first, u64 count, R otherFirst, u64 other);
-        static bool imageNativeGrid(const Matrix& inverse, const Matrix& place, const Box& part);
-        static DevicePaint* rasterPaint(Lowering& l, CachedImage* cached, const Matrix& place, u8 rendering, bool tent, u8 wraps, const Box& part, const Wide* exact = nullptr);
-        static void drawImage(Lowering& l, Node* node, const ImageSource& source, const Matrix& m, Viewport vp, R x, R y, R w, R h, u8 rendering, const Box* concrete = nullptr, bool clip = true);
-        static bool imageRect(Pass& p, Node* node, const ComputedStyle& style, Viewport vp, ImageSource& source, R& x, R& y, R& w, R& h);
-        static void lowerImage(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp);
-        static bool transformAnchor(Pass& l, Node* node, const ComputedStyle& parent, Viewport vp, Point& o, TransformBasis& basis, R* z = nullptr);
-        static Point perspectiveOriginOf(Pass& l, Node* node, const ComputedStyle& parent, Viewport vp, const ComputedStyle& style);
-        static void elementTransform(const Document& doc, const Node* node, const TransformBasis* basis, TransformBuilder& b);
-        static Matrix evaluateTransform(const Document& doc, const Node* node, const TransformBasis& basis, Projective* perspective, Matrix4* full);
-        static Matrix boxTransform(Pass& p, Node* node, const ComputedStyle& parent, Viewport vp);
-        static void lowerImageContent(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp, R x, R y, R w, R h, R unitX, R unitY);
-        static void lowerContent(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp);
-        static bool primitiveReach(const Filter& f, const FilterPrimitive& p, R scaleX, R scaleY, R& reach);
-        static R filterReach(const Filter* filter);
-        static bool filterOverflow(const Lowering& l, const Filter* filter, Box& out);
-        static bool lowerFilteredLayer(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp, const Box* fixed, const Filter* measured);
-        static bool lowerOnLayer(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Projective& device, Viewport vp, const Matrix4* plane, LayerPlan& out);
-        static Op layerOp(const Lowering& l, const LayerPlan& layer);
-        static void lowerProjectiveLayer(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& ctm, const Projective& perspective, Viewport vp);
-        static bool elementMatrix4(Pass& l, Node* node, const ComputedStyle& parent, Viewport vp, Matrix4& out, bool& solid);
-        static Matrix4 perspectiveMatrix(const ComputedStyle& style);
-        static bool preservesThreeD(const Lowering& l, const ComputedStyle& style);
-        static void lowerPlane(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Matrix4& acc, Viewport vp);
-        static void polygonPlane(const Piece3D& piece, R* n);
-        static void sortPieces(Lowering& l, const Piece3D* pieces, u32 count, R eps, Vector<Piece3D>& out);
-        static void emitContext(Lowering& l, const Context3D& context);
-        static void lowerContext(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& ctm, const Matrix4& own, Viewport vp);
-        static Matrix vectorEffectMatrix(const Matrix& host, const Matrix& m, const Matrix& own, u8 effects);
-        static void paintCanvas(Lowering& l, const ComputedStyle& style, Viewport vp);
-        static void lowerElement(Lowering& l, Node* node, const ComputedStyle& parent, const Matrix& ctm, Viewport vp);
-        static void lowerElementIn(Lowering& l, Node* node, const ComputedStyle& parent, const Matrix& ctm, Viewport vp, bool participates);
-        static void writeSpan(const Plane& plane, int x0, int x1, int y, const R* src);
-        static IntBox layerBox(const Box& bounds, const IntBox& canvas);
-        static i64 fixedCover(R v);
-        static void addLine(u64* acc, u32* reach, u32 stride, u32 width, R x0, R y0, R x1, R y1);
-        static void addEdge(u64* acc, u32* reach, u32 stride, u32 width, Edge e);
-        static R spreadT(R t, u8 spread);
-        static void gradientColor(const DevicePaint& paint, R t, u16* out);
-        static void gradientMean(const DevicePaint& paint, u16* out);
-        static void prepareGradient(const Lowering& l, DevicePaint& paint);
-        static u32 tableStep(const DevicePaint& paint, R t, u32& f);
-        static void gradientAt(const DevicePaint& paint, R t, u16* out);
-        static R linearT(R x1, R y1, R ux, R uy, R x, R y);
-        static Radial radialOf(const DevicePaint& paint);
-        static bool radialT(const Radial& g, R pdx, R pdy, R& t, bool& unsure);
-        static R conicTurn(const DevicePaint& paint, R dx, R dy);
-        static bool gradientT(const DevicePaint& paint, Point p, R& t);
-        static void bilinear(const u16* c00, const u16* c10, const u16* c01, const u16* c11, R tx, R ty, u16* out);
-        static R texelCoordinate(R v, int lo, int hi, bool wrap);
-        static bool paintAt(const DevicePaint& paint, R x, R y, u16* out);
-        static R edgeX(R x0, R y0, R x1, R y1, R y);
-        static void addAliasedEdge(u64* acc, u32 stride, u32 width, u32 height, Edge e, R error);
-        static R bandX(const BandEdge& e, R y);
-        static void countCrossings(Vector<Crossing>& crossings, R width, Vector<Crossing>& scratch);
-        static void sortCrossings(Vector<Crossing>& crossings, R width, Vector<Crossing>& scratch);
-        static void scanCrossings(const BandEdge* edges, const Vector<u32>& order, R y, R width, Vector<Crossing>& crossings, Vector<Crossing>& scratch, Vector<u32>& rest);
-        static bool spansRows(const Edge& e);
-        static R bandCoordinate(R v);
-        static BandEdge bandEdge(Edge e, R ox, R oy);
-        static void bandEdges(Edge e, R ox, R oy, i64 weight, Vector<BandEdge>& out);
-        static void addSpan(u64* acc, u32 w, R x0, R x1, i64 weight);
-        static void sampleRow(u64* line, u32 w, const BandEdge* edges, Vector<u32>& order, R top, u8 rule, Vector<Crossing>& crossings, Vector<Crossing>& scratch, Vector<u32>& rest, R& low, R& high);
-        static void sortEvents(Vector<SweepEvent>& events, Vector<SweepEvent>& scratch);
-        static u32 sweepAt(const RowSweep& s, u32 b, u32 i);
-        static void sweepPut(RowSweep& s, u32 b, u32 i, u32 e);
-        static u32 sweepNext(const RowSweep& s, u32 e);
-        static u32 sweepPrevious(const RowSweep& s, u32 e);
-        static size_t sweepChain(RowSweep& s, size_t r, u32& b);
-        static size_t sweepInsert(RowSweep& s, u32 b, u32 i, u32 e);
-        static size_t sweepRemove(RowSweep& s, u32 e);
-        static R sweepX(const RowSweep& s, const BandEdge* edges, u32 e, R y);
-        static bool sweepTie(const RowSweep& s, u32 a, u32 b);
-        static bool sweepBefore(const RowSweep& s, const BandEdge* edges, u32 a, u32 b, R y);
-        static void sweepFind(const RowSweep& s, const BandEdge* edges, u32 e, R y, u32& b, u32& i);
-        static void sweepClose(u64* acc, u32* reach, u32 stride, u32 w, const BandEdge* edges, const RowSweep& s, u32 e, R y);
-        static void sweepStop(u64* acc, u32* reach, u32 stride, u32 w, const BandEdge* edges, RowSweep& s, R y);
-        static bool sweepRow(u64* acc, u32* reach, u32 stride, u32 w, const BandEdge* edges, R top, R bottom, u8 rule, RowSweep& s);
-        static void rowReach(u32* reach, R low, R high, u32 w);
-        static void rasterizeUnion(u64* acc, u32* reach, u32 stride, u32 w, u32 h, const Lowering& l, u32 first, u32 count, R ox, R oy, u8 rule, u32 bands, bool aliased);
-        static bool rasterize(Raster& r, const Lowering& l, u32 first, u32 count, Box bounds, bool aliased, const IntBox& clip, u32& ix0, u32& iy0, u32& w, u32& h, u8 rule, u32 bands = 0);
-        static void prepareTile(const Lowering& l, DevicePaint& paint);
-        static void overLayer(Raster& r, int x0, int y, const u16* source, int count, bool linear = false);
-        static void colorLayer(Raster& r, int x0, int y, const u16* color, int count);
-        static void solidLayer(Raster& r, int x0, int y, const u16* color, const u16* factor, int count);
-        static void paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16* cover, u16* out, PaintRows& rows);
-        static void prepareImage(const Lowering& l, DevicePaint& paint);
-        static void preparePaint(const Lowering& l, DevicePaint& paint);
-        static void finishPaint(DevicePaint& paint);
-        static Box fillOp(Raster& r, const Lowering& l, const Op& op);
-        static void accumulateShape(Raster& r, const Lowering& l, const ClipShape& shape, u16* target, const IntBox& box);
-        static bool clipContainsBox(const Lowering& l, const Op& op, const Box& box);
-        static u16* clipBuffer(Raster& r, const Lowering& l, const Op& op, ObjPool& pool, const IntBox& box, Box& bounds);
-        static Curve curveOf(Raster& r, bool toLinear);
-        static u32 curveValue(const Curve& curve, u32 v);
-        static u16* maskBuffer(Raster& r, const Lowering& l, const Op& op, ObjPool& pool, const IntBox& box, Box& bounds);
-        static R srgbToLinear(R c);
-        static R linearToSrgb(R c);
-        static Color toSpace(Color c, bool linear);
-        static void convertSpan(const Curve& curve, const u16* s, u16* d, size_t n);
-        static void convertRows(Raster& r, const Plane& src, const Plane& out, const IntBox& box, bool toLinear);
-        static void convertInPlace(Raster& r, const Plane& plane, bool toLinear);
-        static Plane convertBuffer(Raster& r, const Plane& src, bool toLinear);
-        static Plane backgroundBuffer(Raster& r, const IntBox& box);
-        static bool readsInSrgb(const Filter& filter, int index);
-        static bool consumesInput(const FilterRun& run, int index, const Plane& in);
-        static Plane filterInputBuffer(FilterRun& run, int index, bool linear);
-        static Box supportOf(const FilterRun& run, int index);
-        static Box edgesOf(const FilterRun& run, int index);
-        static Box movedBox(const Box& box, Point d);
-        static Box spreadBox(const Box& box, Point radius);
-        static Box movedSamples(const Box& box, Point d);
-        static Box keptBox(u8 keeps, const Box& a, const Box& b);
-        static void coverEdges(const Plane& plane, const Box& box);
-        static Box interiorCut(const Box& clip, const Box& hard);
-        static void keepSupport(const Plane& plane, const Box& support);
-        static IntBox inputBox(const FilterRun& run, int index);
-        static R numberOf(const Document& doc, const Node* node, u32 name, R fallback);
-        static int integerOf(const Document& doc, const Node* node, u32 name, int fallback);
-        static bool numberList(const Document& doc, const Node* node, u32 name, Vector<R>& out);
-        static bool numberPair(const Document& doc, const Node* node, u32 name, R& a, R& b);
-        static R userX(const Filter& f, R value);
-        static R userY(const Filter& f, R value);
-        static void filterFlood(const FilterPrimitive& p, const Plane& out);
-        static R shiftLimited(R d);
-        static Shift shiftBy(R dx, R dy);
-        static void shiftSpan(u16* __restrict d, const u16* __restrict upper, const u16* __restrict lower, R tx, R ty, size_t count);
-        static void shiftBuffer(const Plane& in, const Plane& out, const IntBox& b, R dx, R dy);
-        static Point filterOffset(FilterRun& run, const FilterPrimitive& p, const Plane& out);
-        static int blurReach(R sigma);
-        static int gaussianWeights(R sigma, u32* weights);
-        static bool blurKeepsAxis(R sigma);
-        static void blurLine(const u16* src, LineLayout from, u16* dst, LineLayout to, int count, int groups, R sigma, BlurScratch& scratch);
-        static void readHeld(const Plane& in, int x, int y, const Box& support, u16* out, u8 axes = 3);
-        static void blurBuffer(FilterRun& run, const Plane& in, const Plane& out, const IntBox& box, R sigmaX, R sigmaY, bool consume, EdgeMode edge, const IntBox& src, const Box& support);
-        static u8 filterBlur(FilterRun& run, const FilterPrimitive& p, const Plane& out);
-        static bool filterDropShadow(FilterRun& run, const FilterPrimitive& p, const Plane& out);
-        static void storePremultiplied(R* d, const R* c);
-        static void premultiplySpan(R* __restrict d, const R* __restrict c, size_t count);
-        static R fixedCoefficient(R v);
-        static FixedSum fixSum(const R* coefficients, size_t count, R constant, i32* factors);
-        static bool filterColorMatrix(FilterRun& run, const FilterPrimitive& p, const Plane& out);
-        static u32 transfer(TransferFunction& f, u32 c);
-        static bool filterComponentTransfer(FilterRun& run, const FilterPrimitive& p, const Plane& out);
-        static bool arithmeticOf(const Document& doc, const FilterPrimitive& p);
-        static bool keepsInvalidColor(const Filter& f, const FilterPrimitive& p);
-        static u8 filterComposite(FilterRun& run, const FilterPrimitive& p, const Plane& out);
-        static void blendLinear(Raster& r, int mode, u16* d, const u16* s, size_t count);
-        static void filterBlend(FilterRun& run, const FilterPrimitive& p, const Plane& out);
-        static void filterMerge(FilterRun& run, const FilterPrimitive& p, const Plane& out);
-        static Point filterMorphology(FilterRun& run, const FilterPrimitive& p, const Plane& out);
-        static void filterTile(FilterRun& run, const FilterPrimitive& p, const Plane& out);
-        static bool filterConvolve(FilterRun& run, const FilterPrimitive& p, const Plane& out);
-        static i64 latticeCells(R cells);
-        static void turbulenceInit(Turbulence& t, long seed);
-        static R sCurve(R t);
-        static R lerp(R t, R a, R b);
-        static void noise2(const Turbulence& tb, R vx, R vy, const Stitch* stitch, R* out);
-        static void stitchTiles(R& fx, R& fy, R tileX, R tileY, R tileW, R tileH, Stitch& stitch);
-        static void turbulenceAt(const Turbulence& tb, R px, R py, R fx, R fy, int octaves, bool fractal, const Stitch* stitching, R* out);
-        static void filterTurbulence(FilterRun& run, const FilterPrimitive& p, const Plane& out);
-        static void filterDisplacement(FilterRun& run, const FilterPrimitive& p, const Plane& out, Box& reach, Box& hard);
-        static Vector3 normalize3(Vector3 v);
-        static R dot3(Vector3 a, Vector3 b);
-        static void filterLighting(FilterRun& run, const FilterPrimitive& p, const Plane& out);
-        static void filterImage(FilterRun& run, const FilterPrimitive& p, const Plane& out);
-        static bool readsResult(const FilterPrimitive& p, int index);
-        static Box applyFilter(Raster& r, const Lowering& l, const Filter& lowered, const Plane& layer, ObjPool& pool, const IntBox& visible, const Box& sourceEdges);
-        static Box compositeLayer(Raster& r, const Lowering& l, const Op& op);
-        static Box runProgram(Raster& r, const Lowering& l, const Op* ops, u32 count, const Plane& base);
-        static void beginPass(Pass& p, Document& doc, ObjPool& pool, SvgDecode decode, SvgDecompress decompress, SvgFail fail, void* context);
-        static void measureRoot(Pass& p, R& width, R& height);
-        static void draw(SvgDocument& document, ObjPool& scratch, u16* base, u32 width, u32 height);
+        DevicePaint* tilePaint(Lowering& l, const Matrix& space, R pw, R ph, Draw draw);
+        void imageNatural(const ImageSource& image, R (&natural)[2], R& ratio);
+        bool drawLayer(Lowering& l, const ComputedStyle& style, const MaskLayer& layer, const ImageSource* image, const Matrix& m, Viewport vp, Box area, Box painted);
+        void imageMaskLayer(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const MaskLayer& layer, const ImageSource* image, const Matrix& m, Viewport vp, MaskLayerOp& out);
+        void borderMaskLayer(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const MaskBorder& border, const ImageSource* image, const Matrix& m, Viewport vp, MaskLayerOp& out);
+        void maskLayersOf(const Document& doc, const u32 (&parts)[MaskParts], bool background, Vector<MaskLayer>& out);
+        void resolveMask(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp, Op& op);
+        R filterLength(const Document& doc, u32 value, bool boxUnits, Axis axis, Viewport vp, R fontSize, R fallback);
+        Box deviceBox(const Matrix& m, const Box& box);
+        IntBox pixelBox(const Box& box, const IntBox& limit);
+        int filterInput(const Document& doc, const Node* node, u32 name, const Vector<FilterPrimitive>& done, int fallback);
+        Filter* lowerFilter(Lowering& l, Node* element, const ComputedStyle& parent, const Matrix& m, Viewport vp, Node* filterNode);
+        Filter* functionFilter(Lowering& l, const FilterItem& item, const Matrix& m, bool linear);
+        Box contextBoxOf(Lowering& l);
+        Filter* lowerFilters(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp);
+        void lowerChildren(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& ctm, Viewport vp);
+        u32** instanceStyles(Pass& l, Node* target, Node* host);
+        PaintValue contextPaint(const PaintValue& paint, const ComputedStyle& style);
+        void markerVertices(const Path& path, bool completing, Vector<MarkerVertex>& out);
+        R angleOf(Point d);
+        R vertexAngle(const MarkerVertex& v);
+        bool markerPlacement(Pass& p, Node* marker, const ComputedStyle& shapeStyle, const Matrix& userMatrix, const Matrix& hostMatrix, Viewport vp, const MarkerVertex& userVertex, const MarkerVertex& deviceVertex, bool start, Matrix& origin, Matrix& content, Viewport& inside, R& w, R& h);
+        void lowerMarker(Lowering& l, Node* node, u32 property, Node* marker, const ComputedStyle& shapeStyle, const Matrix& userMatrix, Viewport vp, const MarkerVertex& userVertex, const MarkerVertex& deviceVertex, bool start);
+        bool shapeMarkers(const Pass& p, const ComputedStyle& style, Node** markers);
+        void lowerMarkers(Lowering& l, Node* node, const Path& path, const ComputedStyle& style, const Matrix& m, Viewport vp);
+        void markerContentExtent(Pass& p, Node* marker, const ComputedStyle& shapeStyle, const Matrix& m, Viewport vp, const MarkerVertex& userVertex, const MarkerVertex& deviceVertex, bool start, Extent how, u32 depth, Box& box);
+        void markerExtent(Pass& p, Node* node, const Path& path, const ComputedStyle& style, const Matrix& m, Viewport vp, Extent how, u32 depth, Box& box);
+        R pathLength(const Path& path);
+        ComputedStyle authorDashes(Lowering& l, const Node* node, const Path& path, const ComputedStyle& style, Viewport vp);
+        void lowerShape(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp);
+        void lowerViewport(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp, Node* content, R x, R y, R w, R h, bool clip);
+        void givenSize(const Document& doc, const Node* root, R& width, R& height);
+        bool explicitSide(const Document& doc, const Node* root, u32 name);
+        bool givenSide(const Document& doc, const Node* node, u32 name);
+        Matrix rootContent(Lowering& l, Node* node);
+        Matrix rootStretch(const Lowering& l);
+        Matrix rootUnstretch(const Lowering& l);
+        Box rootBox(const Lowering& l);
+        void lowerSvg(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp);
+        void lowerUse(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp);
+        bool fragmentView(ObjPool& pool, StringView view, Box& viewBox, Matrix& transform);
+        bool loadImageFrom(Pass& l, const void* key, StringView reference, ImageSource& out);
+        bool loadImage(Pass& l, Node* node, ImageSource& out);
+        void releaseImage(ImageSource& source);
+        bool imageGridAxis(R along, R across, R origin, R first, u64 count, R otherFirst, u64 other);
+        bool imageNativeGrid(const Matrix& inverse, const Matrix& place, const Box& part);
+        DevicePaint* rasterPaint(Lowering& l, CachedImage* cached, const Matrix& place, u8 rendering, bool tent, u8 wraps, const Box& part, const Wide* exact = nullptr);
+        void drawImage(Lowering& l, Node* node, const ImageSource& source, const Matrix& m, Viewport vp, R x, R y, R w, R h, u8 rendering, const Box* concrete = nullptr, bool clip = true);
+        bool imageRect(Pass& p, Node* node, const ComputedStyle& style, Viewport vp, ImageSource& source, R& x, R& y, R& w, R& h);
+        void lowerImage(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp);
+        bool transformAnchor(Pass& l, Node* node, const ComputedStyle& parent, Viewport vp, Point& o, TransformBasis& basis, R* z = nullptr);
+        Point perspectiveOriginOf(Pass& l, Node* node, const ComputedStyle& parent, Viewport vp, const ComputedStyle& style);
+        void elementTransform(const Document& doc, const Node* node, const TransformBasis* basis, TransformBuilder& b);
+        Matrix evaluateTransform(const Document& doc, const Node* node, const TransformBasis& basis, Projective* perspective, Matrix4* full);
+        Matrix boxTransform(Pass& p, Node* node, const ComputedStyle& parent, Viewport vp);
+        void lowerImageContent(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp, R x, R y, R w, R h, R unitX, R unitY);
+        void lowerContent(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp);
+        bool primitiveReach(const Filter& f, const FilterPrimitive& p, R scaleX, R scaleY, R& reach);
+        R filterReach(const Filter* filter);
+        bool filterOverflow(const Lowering& l, const Filter* filter, Box& out);
+        bool lowerFilteredLayer(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp, const Box* fixed, const Filter* measured);
+        bool lowerOnLayer(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Projective& device, Viewport vp, const Matrix4* plane, LayerPlan& out);
+        Op layerOp(const Lowering& l, const LayerPlan& layer);
+        void lowerProjectiveLayer(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& ctm, const Projective& perspective, Viewport vp);
+        bool elementMatrix4(Pass& l, Node* node, const ComputedStyle& parent, Viewport vp, Matrix4& out, bool& solid);
+        Matrix4 perspectiveMatrix(const ComputedStyle& style);
+        bool preservesThreeD(const Lowering& l, const ComputedStyle& style);
+        void lowerPlane(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Matrix4& acc, Viewport vp);
+        void polygonPlane(const Piece3D& piece, R* n);
+        void sortPieces(Lowering& l, const Piece3D* pieces, u32 count, R eps, Vector<Piece3D>& out);
+        void emitContext(Lowering& l, const Context3D& context);
+        void lowerContext(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& ctm, const Matrix4& own, Viewport vp);
+        Matrix vectorEffectMatrix(const Matrix& host, const Matrix& m, const Matrix& own, u8 effects);
+        void paintCanvas(Lowering& l, const ComputedStyle& style, Viewport vp);
+        void lowerElement(Lowering& l, Node* node, const ComputedStyle& parent, const Matrix& ctm, Viewport vp);
+        void lowerElementIn(Lowering& l, Node* node, const ComputedStyle& parent, const Matrix& ctm, Viewport vp, bool participates);
+        void writeSpan(const Plane& plane, int x0, int x1, int y, const R* src);
+        IntBox layerBox(const Box& bounds, const IntBox& canvas);
+        i64 fixedCover(R v);
+        void addLine(u64* acc, u32* reach, u32 stride, u32 width, R x0, R y0, R x1, R y1);
+        void addEdge(u64* acc, u32* reach, u32 stride, u32 width, Edge e);
+        R spreadT(R t, u8 spread);
+        void gradientColor(const DevicePaint& paint, R t, u16* out);
+        void gradientMean(const DevicePaint& paint, u16* out);
+        void prepareGradient(const Lowering& l, DevicePaint& paint);
+        u32 tableStep(const DevicePaint& paint, R t, u32& f);
+        void gradientAt(const DevicePaint& paint, R t, u16* out);
+        R linearT(R x1, R y1, R ux, R uy, R x, R y);
+        Radial radialOf(const DevicePaint& paint);
+        bool radialT(const Radial& g, R pdx, R pdy, R& t, bool& unsure);
+        R conicTurn(const DevicePaint& paint, R dx, R dy);
+        bool gradientT(const DevicePaint& paint, Point p, R& t);
+        void bilinear(const u16* c00, const u16* c10, const u16* c01, const u16* c11, R tx, R ty, u16* out);
+        R texelCoordinate(R v, int lo, int hi, bool wrap);
+        bool paintAt(const DevicePaint& paint, R x, R y, u16* out);
+        R edgeX(R x0, R y0, R x1, R y1, R y);
+        void addAliasedEdge(u64* acc, u32 stride, u32 width, u32 height, Edge e, R error);
+        R bandX(const BandEdge& e, R y);
+        void countCrossings(Vector<Crossing>& crossings, R width, Vector<Crossing>& scratch);
+        void sortCrossings(Vector<Crossing>& crossings, R width, Vector<Crossing>& scratch);
+        void scanCrossings(const BandEdge* edges, const Vector<u32>& order, R y, R width, Vector<Crossing>& crossings, Vector<Crossing>& scratch, Vector<u32>& rest);
+        bool spansRows(const Edge& e);
+        R bandCoordinate(R v);
+        BandEdge bandEdge(Edge e, R ox, R oy);
+        void bandEdges(Edge e, R ox, R oy, i64 weight, Vector<BandEdge>& out);
+        void addSpan(u64* acc, u32 w, R x0, R x1, i64 weight);
+        void sampleRow(u64* line, u32 w, const BandEdge* edges, Vector<u32>& order, R top, u8 rule, Vector<Crossing>& crossings, Vector<Crossing>& scratch, Vector<u32>& rest, R& low, R& high);
+        void sortEvents(Vector<SweepEvent>& events, Vector<SweepEvent>& scratch);
+        u32 sweepAt(const RowSweep& s, u32 b, u32 i);
+        void sweepPut(RowSweep& s, u32 b, u32 i, u32 e);
+        u32 sweepNext(const RowSweep& s, u32 e);
+        u32 sweepPrevious(const RowSweep& s, u32 e);
+        size_t sweepChain(RowSweep& s, size_t r, u32& b);
+        size_t sweepInsert(RowSweep& s, u32 b, u32 i, u32 e);
+        size_t sweepRemove(RowSweep& s, u32 e);
+        R sweepX(const RowSweep& s, const BandEdge* edges, u32 e, R y);
+        bool sweepTie(const RowSweep& s, u32 a, u32 b);
+        bool sweepBefore(const RowSweep& s, const BandEdge* edges, u32 a, u32 b, R y);
+        void sweepFind(const RowSweep& s, const BandEdge* edges, u32 e, R y, u32& b, u32& i);
+        void sweepClose(u64* acc, u32* reach, u32 stride, u32 w, const BandEdge* edges, const RowSweep& s, u32 e, R y);
+        void sweepStop(u64* acc, u32* reach, u32 stride, u32 w, const BandEdge* edges, RowSweep& s, R y);
+        bool sweepRow(u64* acc, u32* reach, u32 stride, u32 w, const BandEdge* edges, R top, R bottom, u8 rule, RowSweep& s);
+        void rowReach(u32* reach, R low, R high, u32 w);
+        void rasterizeUnion(u64* acc, u32* reach, u32 stride, u32 w, u32 h, const Lowering& l, u32 first, u32 count, R ox, R oy, u8 rule, u32 bands, bool aliased);
+        bool rasterize(Raster& r, const Lowering& l, u32 first, u32 count, Box bounds, bool aliased, const IntBox& clip, u32& ix0, u32& iy0, u32& w, u32& h, u8 rule, u32 bands = 0);
+        void prepareTile(const Lowering& l, DevicePaint& paint);
+        void overLayer(Raster& r, int x0, int y, const u16* source, int count, bool linear = false);
+        void colorLayer(Raster& r, int x0, int y, const u16* color, int count);
+        void solidLayer(Raster& r, int x0, int y, const u16* color, const u16* factor, int count);
+        void paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16* cover, u16* out, PaintRows& rows);
+        void prepareImage(const Lowering& l, DevicePaint& paint);
+        void preparePaint(const Lowering& l, DevicePaint& paint);
+        void finishPaint(DevicePaint& paint);
+        Box fillOp(Raster& r, const Lowering& l, const Op& op);
+        void accumulateShape(Raster& r, const Lowering& l, const ClipShape& shape, u16* target, const IntBox& box);
+        bool clipContainsBox(const Lowering& l, const Op& op, const Box& box);
+        u16* clipBuffer(Raster& r, const Lowering& l, const Op& op, ObjPool& pool, const IntBox& box, Box& bounds);
+        Curve curveOf(Raster& r, bool toLinear);
+        u32 curveValue(const Curve& curve, u32 v);
+        u16* maskBuffer(Raster& r, const Lowering& l, const Op& op, ObjPool& pool, const IntBox& box, Box& bounds);
+        R srgbToLinear(R c);
+        R linearToSrgb(R c);
+        Color toSpace(Color c, bool linear);
+        void convertSpan(const Curve& curve, const u16* s, u16* d, size_t n);
+        void convertRows(Raster& r, const Plane& src, const Plane& out, const IntBox& box, bool toLinear);
+        void convertInPlace(Raster& r, const Plane& plane, bool toLinear);
+        Plane convertBuffer(Raster& r, const Plane& src, bool toLinear);
+        Plane backgroundBuffer(Raster& r, const IntBox& box);
+        bool readsInSrgb(const Filter& filter, int index);
+        bool consumesInput(const FilterRun& run, int index, const Plane& in);
+        Plane filterInputBuffer(FilterRun& run, int index, bool linear);
+        Box supportOf(const FilterRun& run, int index);
+        Box edgesOf(const FilterRun& run, int index);
+        Box movedBox(const Box& box, Point d);
+        Box spreadBox(const Box& box, Point radius);
+        Box movedSamples(const Box& box, Point d);
+        Box keptBox(u8 keeps, const Box& a, const Box& b);
+        void coverEdges(const Plane& plane, const Box& box);
+        Box interiorCut(const Box& clip, const Box& hard);
+        void keepSupport(const Plane& plane, const Box& support);
+        IntBox inputBox(const FilterRun& run, int index);
+        R numberOf(const Document& doc, const Node* node, u32 name, R fallback);
+        int integerOf(const Document& doc, const Node* node, u32 name, int fallback);
+        bool numberList(const Document& doc, const Node* node, u32 name, Vector<R>& out);
+        bool numberPair(const Document& doc, const Node* node, u32 name, R& a, R& b);
+        R userX(const Filter& f, R value);
+        R userY(const Filter& f, R value);
+        void filterFlood(const FilterPrimitive& p, const Plane& out);
+        R shiftLimited(R d);
+        Shift shiftBy(R dx, R dy);
+        void shiftSpan(u16* __restrict d, const u16* __restrict upper, const u16* __restrict lower, R tx, R ty, size_t count);
+        void shiftBuffer(const Plane& in, const Plane& out, const IntBox& b, R dx, R dy);
+        Point filterOffset(FilterRun& run, const FilterPrimitive& p, const Plane& out);
+        int blurReach(R sigma);
+        int gaussianWeights(R sigma, u32* weights);
+        bool blurKeepsAxis(R sigma);
+        void blurLine(const u16* src, LineLayout from, u16* dst, LineLayout to, int count, int groups, R sigma, BlurScratch& scratch);
+        void readHeld(const Plane& in, int x, int y, const Box& support, u16* out, u8 axes = 3);
+        void blurBuffer(FilterRun& run, const Plane& in, const Plane& out, const IntBox& box, R sigmaX, R sigmaY, bool consume, EdgeMode edge, const IntBox& src, const Box& support);
+        u8 filterBlur(FilterRun& run, const FilterPrimitive& p, const Plane& out);
+        bool filterDropShadow(FilterRun& run, const FilterPrimitive& p, const Plane& out);
+        void storePremultiplied(R* d, const R* c);
+        void premultiplySpan(R* __restrict d, const R* __restrict c, size_t count);
+        R fixedCoefficient(R v);
+        FixedSum fixSum(const R* coefficients, size_t count, R constant, i32* factors);
+        bool filterColorMatrix(FilterRun& run, const FilterPrimitive& p, const Plane& out);
+        u32 transfer(TransferFunction& f, u32 c);
+        bool filterComponentTransfer(FilterRun& run, const FilterPrimitive& p, const Plane& out);
+        bool arithmeticOf(const Document& doc, const FilterPrimitive& p);
+        bool keepsInvalidColor(const Filter& f, const FilterPrimitive& p);
+        u8 filterComposite(FilterRun& run, const FilterPrimitive& p, const Plane& out);
+        void blendLinear(Raster& r, int mode, u16* d, const u16* s, size_t count);
+        void filterBlend(FilterRun& run, const FilterPrimitive& p, const Plane& out);
+        void filterMerge(FilterRun& run, const FilterPrimitive& p, const Plane& out);
+        Point filterMorphology(FilterRun& run, const FilterPrimitive& p, const Plane& out);
+        void filterTile(FilterRun& run, const FilterPrimitive& p, const Plane& out);
+        bool filterConvolve(FilterRun& run, const FilterPrimitive& p, const Plane& out);
+        i64 latticeCells(R cells);
+        void turbulenceInit(Turbulence& t, long seed);
+        R sCurve(R t);
+        R lerp(R t, R a, R b);
+        void noise2(const Turbulence& tb, R vx, R vy, const Stitch* stitch, R* out);
+        void stitchTiles(R& fx, R& fy, R tileX, R tileY, R tileW, R tileH, Stitch& stitch);
+        void turbulenceAt(const Turbulence& tb, R px, R py, R fx, R fy, int octaves, bool fractal, const Stitch* stitching, R* out);
+        void filterTurbulence(FilterRun& run, const FilterPrimitive& p, const Plane& out);
+        void filterDisplacement(FilterRun& run, const FilterPrimitive& p, const Plane& out, Box& reach, Box& hard);
+        Vector3 normalize3(Vector3 v);
+        R dot3(Vector3 a, Vector3 b);
+        void filterLighting(FilterRun& run, const FilterPrimitive& p, const Plane& out);
+        void filterImage(FilterRun& run, const FilterPrimitive& p, const Plane& out);
+        bool readsResult(const FilterPrimitive& p, int index);
+        Box applyFilter(Raster& r, const Lowering& l, const Filter& lowered, const Plane& layer, ObjPool& pool, const IntBox& visible, const Box& sourceEdges);
+        Box compositeLayer(Raster& r, const Lowering& l, const Op& op);
+        Box runProgram(Raster& r, const Lowering& l, const Op* ops, u32 count, const Plane& base);
+        void beginPass(Pass& p, Document& doc, ObjPool& pool, SvgDecode decode, SvgDecompress decompress, SvgFail fail, void* context);
+        void measureRoot(Pass& p, R& width, R& height);
+        void draw(SvgDocument& document, ObjPool& scratch, u16* base, u32 width, u32 height);
     };
 
     // Keep world geometry until its full transform has cancelled large
     // origins. Raster edges convert the resulting device coordinates.
+    // This drawing where it reads in the document's mode, else the one it
+    // holds for it.
+    template <class M>
+    auto Render<M>::reader() -> Render<ParseMode>& {
+        if constexpr (M::index == ParseMode::index) {
+            return *this;
+        } else {
+            return readerOwn;
+        }
+    }
+
     template <class M>
     struct Render<M>::Point {
         R x;
@@ -5132,8 +7321,8 @@ namespace {
         // The magnitudes of the terms its linear part and its shift were
         // made of, where they are larger than its entries': a
         // cancellation's error goes as those (D61).
-        R reach = R(0.);
-        R shift = R(0.);
+        R reach = R();
+        R shift = R();
     };
 
     // A 3D transform seen on the plane z = 0 in perspective: a point goes to
@@ -5290,6 +7479,12 @@ namespace {
     struct Interner {
         Vector<StringView> texts;
         Vector<u32> slots;
+
+        explicit Interner(Context& ctx)
+            : texts(ctx)
+            , slots(ctx)
+        {
+        }
     };
 
     // A custom property's value (css-variables-1 2), 0 for the
@@ -5364,6 +7559,8 @@ namespace {
     };
 
     struct Document {
+        // The context the document's work carries.
+        Context* ctx;
         ObjPool* pool;
         Interner atoms;
         Node* root;
@@ -5410,6 +7607,24 @@ namespace {
         // a document that instances its paths many times parses each once.
         // Each mode parses its own, in its own numbers, by the mode's index.
         mutable Vector<void*> paths[4];
+
+        explicit Document(Context& context)
+            : ctx(&context)
+            , atoms(context)
+            , byId(context)
+            , linkedSheets(context)
+            , layers(context)
+            , geometry(context)
+            , values(context)
+            , atomValues(context)
+            , atomStyles(context)
+            , styles(context)
+            , constantTexts(context)
+            , constantValues(context)
+            , customSets(context)
+            , customValues(context)
+            , paths{Vector<void*>(context), Vector<void*>(context), Vector<void*>(context), Vector<void*>(context)} {
+        }
     };
 
     struct Entity {
@@ -5441,6 +7656,13 @@ namespace {
         Vector<RawAttribute> raw;
         size_t expanded;
         u32 entityDepth;
+
+        explicit Xml(Context& ctx)
+            : entities(ctx)
+            , scopes(ctx)
+            , raw(ctx)
+        {
+        }
     };
 
     enum class Combinator : u8 {
@@ -5646,6 +7868,14 @@ namespace {
         Vector<u8> bent;
         // Its data needs more precision than this one (D61).
         bool imprecise = false;
+
+        explicit Path(Context& ctx)
+            : verbs(ctx)
+            , points(ctx)
+            , bends(ctx)
+            , bent(ctx)
+        {
+        }
     };
 
     // What a stroke does at a point between two segments of its polyline:
@@ -5694,6 +7924,22 @@ namespace {
         Vector<u32> curveOf;
         Vector<R> paramOf;
         Vector<FlatCurve> curves;
+
+        explicit Flat(Context& ctx)
+            : points(ctx)
+            , bands(ctx)
+            , ends(ctx)
+            , closed(ctx)
+            , kinds(ctx)
+            , dirs(ctx)
+            , bendIn(ctx)
+            , bendOut(ctx)
+            , arms(ctx)
+            , curveOf(ctx)
+            , paramOf(ctx)
+            , curves(ctx)
+        {
+        }
     };
 
     enum Cap : u8 {
@@ -6035,6 +8281,11 @@ namespace {
     struct Render<M>::HeldPaints {
         Vector<DevicePaint*> paints;
 
+        explicit HeldPaints(Context& ctx)
+            : paints(ctx)
+        {
+        }
+
         ~HeldPaints();
     };
 
@@ -6221,6 +8472,18 @@ namespace {
         Node* marker;
         // What is left of the document's work budget.
         size_t work;
+
+        explicit Pass(Context& ctx)
+            : active(ctx)
+            , hosts(ctx)
+            , documentStyles(ctx)
+            , instanceTargets(ctx)
+            , instanceHosts(ctx)
+            , instanceSets(ctx)
+            , instanceMaps(ctx)
+            , images(ctx)
+        {
+        }
     };
 
     // The pass that lowers the document to draw commands over width by
@@ -6298,6 +8561,19 @@ namespace {
         Vector<PatternProgram> patternPrograms;
         Vector<u32> patternBuckets;
         mutable HeldPaints held;
+
+        explicit Lowering(Context& ctx)
+            : Pass(ctx)
+            , ops(ctx)
+            , programs(ctx)
+            , edges(ctx)
+            , clips(ctx)
+            , broken(ctx)
+            , patternPrograms(ctx)
+            , patternBuckets(ctx)
+            , held(ctx)
+        {
+        }
     };
 
     // A buffer of float RGBA pixels over a box of the raster, zero at first:
@@ -6329,7 +8605,7 @@ namespace {
         Vector<u32> reach;
         // The area its fills may still paint, in pixels: 2^11 times its
         // own, over six times the most any file of the corpus paints (D59).
-        Wide paintLeft = 0.0;
+        Wide paintLeft = Wide();
         bool fullCoverage = false;
         // The backdrop a layer drawn apart inherits, which its own filters
         // read as their background.
@@ -6338,11 +8614,23 @@ namespace {
         // light, and which values of it a render has met.
         Vector<u16> curves[2];
         Vector<u8> curvesKnown[2];
+
+        explicit Raster(Context& ctx)
+            : layers(ctx)
+            , dirty(ctx)
+            , painted(ctx)
+            , pools(ctx)
+            , begins(ctx)
+            , accumulation(ctx)
+            , reach(ctx)
+            , curves{Vector<u16>(ctx), Vector<u16>(ctx)}
+            , curvesKnown{Vector<u8>(ctx), Vector<u8>(ctx)} {
+        }
     };
 
     template <class M>
     auto Render<M>::paintBudget(const Raster& r) -> Wide {
-        return (Wide)((size_t)1 << 11) * r.width * r.height;
+        return widen(((size_t)1 << 11)) * widen(r.width) * r.height;
     }
 
     struct NamedColor {
@@ -6548,7 +8836,7 @@ namespace {
 
     template <class M>
     auto Render<M>::clampUnit(R value) -> R {
-        return value < R(0.) ? R(0.) : (value > R(1.) ? R(1.) : value);
+        return value < real(0.) ? real(0.) : (value > real(1.) ? real(1.) : value);
     }
 
     template <typename A, typename B>
@@ -6586,10 +8874,11 @@ namespace {
     // Pixels read into floats: 65535 is 1 exactly.
     template <class M>
     void Render<M>::loadSpan(const u16* s, R* d, size_t count) {
-        const R unit = R(1.) / R(65535.);
+        const R unit = real(1.) / real(65535.);
 
-        for (size_t i = 0; i < count * 4; i++) {
-            d[i] = (R)s[i] * unit;
+        for (size_t i = 0; i < count * 4; i++)
+        {
+            d[i] = real(s[i]) * unit;
         }
     }
 
@@ -6598,7 +8887,7 @@ namespace {
     template <class M>
     void Render<M>::storeSpan(u16* d, const R* s, size_t count) {
         for (size_t i = 0; i < count * 4; i++) {
-            d[i] = (u16)(int)(minf(maxf(s[i], R(0.)), R(1.)) * R(65535.) + R(0.5));
+            d[i] = (u16)(int)(minf(maxf(s[i], real(0.)), real(1.)) * real(65535.) + real(0.5));
         }
     }
 
@@ -6610,7 +8899,7 @@ namespace {
     // A unit value stored: clamped to 0 to 1, a value that is not a number as 0.
     template <class M>
     u32 Render<M>::toUnit16(R v) {
-        return (u32)(minf(maxf(v, R(0.)), R(1.)) * R(65535.) + R(0.5));
+        return (u32)(minf(maxf(v, real(0.)), real(1.)) * real(65535.) + real(0.5));
     }
 
     // A colour stored, each channel as a unit value.
@@ -6796,17 +9085,17 @@ namespace {
 
     template <class M>
     auto Render<M>::identity() -> Matrix {
-        return Matrix{R(1.), R(0.), R(0.), R(1.), R(0.), R(0.)};
+        return Matrix{real(1.), real(0.), real(0.), real(1.), real(0.), real(0.)};
     }
 
     template <class M>
     auto Render<M>::translation(R x, R y) -> Matrix {
-        return Matrix{R(1.), R(0.), R(0.), R(1.), x, y};
+        return Matrix{real(1.), real(0.), real(0.), real(1.), x, y};
     }
 
     template <class M>
     auto Render<M>::scaling(R x, R y) -> Matrix {
-        return Matrix{x, R(0.), R(0.), y, R(0.), R(0.)};
+        return Matrix{x, real(0.), real(0.), y, real(0.), real(0.)};
     }
 
     // The product, and the magnitudes of its terms: those of the factors',
@@ -6816,12 +9105,12 @@ namespace {
         R reach = linearReach(m);
 
         return Matrix{
-            ((R)m.a * n.a + (R)m.c * n.b),
-            ((R)m.b * n.a + (R)m.d * n.b),
-            ((R)m.a * n.c + (R)m.c * n.d),
-            ((R)m.b * n.c + (R)m.d * n.d),
-            ((R)m.a * n.e + (R)m.c * n.f + m.e),
-            ((R)m.b * n.e + (R)m.d * n.f + m.f),
+            (real(m.a) * n.a + real(m.c) * n.b),
+            (real(m.b) * n.a + real(m.d) * n.b),
+            (real(m.a) * n.c + real(m.c) * n.d),
+            (real(m.b) * n.c + real(m.d) * n.d),
+            (real(m.a) * n.e + real(m.c) * n.f + m.e),
+            (real(m.b) * n.e + real(m.d) * n.f + m.f),
             reach * linearReach(n),
             reach * shiftReach(n) + shiftReach(m),
         };
@@ -6862,14 +9151,14 @@ namespace {
     // of no length gives its direction from another.
     template <class M>
     auto Render<M>::wobbleAt(Point p, R in, R out) -> R {
-        R magnitude = R(2.) * (fabs(p.x) + fabs(p.y));
-        R wobble = R(0.);
+        R magnitude = real(2.) * (fabs(p.x) + fabs(p.y));
+        R wobble = real(0.);
 
-        if (in > R(0.)) {
+        if (in > real(0.)) {
             wobble += slack * (magnitude + in) / in;
         }
 
-        if (out > R(0.)) {
+        if (out > real(0.)) {
             wobble += slack * (magnitude + out) / out;
         }
 
@@ -6880,7 +9169,7 @@ namespace {
     // away, leaves a shape another precision draws (D61).
     template <class M>
     void Render<M>::resolved(R at, R extent) {
-        if (extent > R(0.) && at + extent == at) {
+        if (extent > real(0.) && at + extent == at) {
             imprecise = true;
         }
     }
@@ -6890,11 +9179,11 @@ namespace {
     // moves by as many half widths, amplify times.
     template <class M>
     void Render<M>::turned(R half, R scale, R amplify, R wobble) {
-        if (amplify == R(0.)) {
+        if (amplify == real(0.)) {
             return;
         }
 
-        if (!(half * scale * amplify * minf(wobble, R(2.)) <= positionTolerance)) {
+        if (!(half * scale * amplify * minf(wobble, real(2.)) <= positionTolerance)) {
             imprecise = true;
         }
     }
@@ -6904,8 +9193,8 @@ namespace {
         // Large products can cancel to a small visible coordinate. Keep
         // their low bits until the complete coordinate is ready to store.
         return Point{
-            ((R)m.a * p.x + (R)m.c * p.y + m.e),
-            ((R)m.b * p.x + (R)m.d * p.y + m.f),
+            (real(m.a) * p.x + real(m.c) * p.y + m.e),
+            (real(m.b) * p.x + real(m.d) * p.y + m.f),
         };
     }
 
@@ -6926,7 +9215,7 @@ namespace {
             return false;
         }
 
-        if (top == R(0.) || bottom == R(0.)) {
+        if (top == real(0.) || bottom == real(0.)) {
             return false;
         }
 
@@ -6939,7 +9228,7 @@ namespace {
         R bc = b * c;
         R det = fma(a, d, -bc) + fma(-b, c, bc);
 
-        if (det == R(0.)) {
+        if (det == real(0.)) {
             return false;
         }
 
@@ -6958,8 +9247,8 @@ namespace {
         out.d = ldexp(a / det, -k1);
         out.e = -(out.a * m.e + out.c * m.f);
         out.f = -(out.b * m.e + out.d * m.f);
-        out.reach = R(0.);
-        out.shift = R(0.);
+        out.reach = real(0.);
+        out.shift = real(0.);
 
         // An inverse past the range has its infinities, as a sample past
         // the range paints nothing.
@@ -6972,22 +9261,22 @@ namespace {
 
     template <class M>
     auto Render<M>::projectiveOf(const Matrix& m) -> Projective {
-        return Projective{{m.a, m.c, m.e, m.b, m.d, m.f, R(0.), R(0.), R(1.)}, true, false, false};
+        return Projective{{m.a, m.c, m.e, m.b, m.d, m.f, real(0.), real(0.), real(1.)}, true, false, false};
     }
 
     template <class M>
     auto Render<M>::identity4() -> Matrix4 {
-        return Matrix4{{{R(1.), R(0.), R(0.), R(0.)}, {R(0.), R(1.), R(0.), R(0.)}, {R(0.), R(0.), R(1.), R(0.)}, {R(0.), R(0.), R(0.), R(1.)}}};
+        return Matrix4{{{real(1.), real(0.), real(0.), real(0.)}, {real(0.), real(1.), real(0.), real(0.)}, {real(0.), real(0.), real(1.), real(0.)}, {real(0.), real(0.), real(0.), real(1.)}}};
     }
 
     template <class M>
     auto Render<M>::matrix4Of(const Matrix& m) -> Matrix4 {
-        return Matrix4{{{m.a, m.c, R(0.), m.e}, {m.b, m.d, R(0.), m.f}, {R(0.), R(0.), R(1.), R(0.)}, {R(0.), R(0.), R(0.), R(1.)}}};
+        return Matrix4{{{m.a, m.c, real(0.), m.e}, {m.b, m.d, real(0.), m.f}, {real(0.), real(0.), real(1.), real(0.)}, {real(0.), real(0.), real(0.), real(1.)}}};
     }
 
     template <class M>
     auto Render<M>::translation4(R x, R y, R z) -> Matrix4 {
-        return Matrix4{{{R(1.), R(0.), R(0.), x}, {R(0.), R(1.), R(0.), y}, {R(0.), R(0.), R(1.), z}, {R(0.), R(0.), R(0.), R(1.)}}};
+        return Matrix4{{{real(1.), real(0.), real(0.), x}, {real(0.), real(1.), real(0.), y}, {real(0.), real(0.), real(1.), z}, {real(0.), real(0.), real(0.), real(1.)}}};
     }
 
     template <class M>
@@ -6996,7 +9285,7 @@ namespace {
 
         for (int r = 0; r < 4; r++) {
             for (int c = 0; c < 4; c++) {
-                out.m[r][c] = ((R)a.m[r][0] * b.m[0][c] + (R)a.m[r][1] * b.m[1][c] + (R)a.m[r][2] * b.m[2][c] + (R)a.m[r][3] * b.m[3][c]);
+                out.m[r][c] = (real(a.m[r][0]) * b.m[0][c] + real(a.m[r][1]) * b.m[1][c] + real(a.m[r][2]) * b.m[2][c] + real(a.m[r][3]) * b.m[3][c]);
             }
         }
 
@@ -7012,7 +9301,7 @@ namespace {
     bool Render<M>::turnedBack(const Matrix4& t) {
         R column = fabs(t.m[0][2]) + fabs(t.m[1][2]) + fabs(t.m[2][2]);
 
-        return above(-t.m[2][2], R(0x1p-44) * column, slack * R(4.) * column);
+        return above(-t.m[2][2], real(0x1p-44) * column, slack * real(4.) * column);
     }
 
     // The plane z = 0 seen through a 3D transform: the first, second and
@@ -7029,7 +9318,7 @@ namespace {
     // everywhere, of a sign.
     template <class M>
     bool Render<M>::affine4(const Matrix4& t) {
-        return t.m[3][0] == R(0.) && t.m[3][1] == R(0.) && t.m[3][3] > R(0.);
+        return t.m[3][0] == real(0.) && t.m[3][1] == real(0.) && t.m[3][3] > real(0.);
     }
 
     // The affine map z = 0 goes by under a transform affine4 holds.
@@ -7046,7 +9335,7 @@ namespace {
 
         for (int r = 0; r < 3; r++) {
             for (int c = 0; c < 3; c++) {
-                out.m[r * 3 + c] = ((R)p.m[r * 3] * q.m[c] + (R)p.m[r * 3 + 1] * q.m[3 + c] + (R)p.m[r * 3 + 2] * q.m[6 + c]);
+                out.m[r * 3 + c] = (real(p.m[r * 3]) * q.m[c] + real(p.m[r * 3 + 1]) * q.m[3 + c] + real(p.m[r * 3 + 2]) * q.m[6 + c]);
             }
         }
 
@@ -7074,7 +9363,7 @@ namespace {
                 return false;
             }
 
-            if (row == R(0.)) {
+            if (row == real(0.)) {
                 return false;
             }
 
@@ -7089,7 +9378,7 @@ namespace {
         R determinant = m[0] * adjugate[0] + m[1] * adjugate[3] + m[2] * adjugate[6];
         R terms = fabs(m[0]) * (fabs(m[4] * m[8]) + fabs(m[5] * m[7])) + fabs(m[1]) * (fabs(m[3] * m[8]) + fabs(m[5] * m[6])) + fabs(m[2]) * (fabs(m[3] * m[7]) + fabs(m[4] * m[6]));
 
-        if (determinant == R(0.)) {
+        if (determinant == real(0.)) {
             return false;
         }
 
@@ -7122,7 +9411,7 @@ namespace {
         const R* m = p.m;
         R w = m[6] * in.x + m[7] * in.y + m[8];
 
-        if (!(w > R(0.))) {
+        if (!(w > real(0.))) {
             return false;
         }
 
@@ -7136,7 +9425,7 @@ namespace {
     template <class M>
     auto Render<M>::projectBox(const Projective& p, const Box& box, const Box& fallback) -> Box {
         Point corners[4] = {{box.x0, box.y0}, {box.x1, box.y0}, {box.x0, box.y1}, {box.x1, box.y1}};
-        Box out{R(3e38), R(3e38), -R(3e38), -R(3e38)};
+        Box out{real(3e38), real(3e38), -real(3e38), -real(3e38)};
 
         for (Point corner : corners) {
             Point q;
@@ -7164,18 +9453,18 @@ namespace {
     // of the singular values is the absolute determinant.
     template <class M>
     auto Render<M>::minimumScale(const Matrix& m) -> R {
-        R x = (R)m.a * m.a + (R)m.b * m.b;
-        R y = (R)m.c * m.c + (R)m.d * m.d;
-        R cross = (R)m.a * m.c + (R)m.b * m.d;
-        R largest = (x + y + hypot(x - y, R(2.0) * cross)) / R(2.0);
-        R determinant = (R)m.a * m.d - (R)m.b * m.c;
+        R x = real(m.a) * m.a + real(m.b) * m.b;
+        R y = real(m.c) * m.c + real(m.d) * m.d;
+        R cross = real(m.a) * m.c + real(m.b) * m.d;
+        R largest = (x + y + hypot(x - y, real(2.0) * cross)) / real(2.0);
+        R determinant = real(m.a) * m.d - real(m.b) * m.c;
 
-        return largest > R(0.0) ? (R)(fabs(determinant) / sqrt(largest)) : R(0.);
+        return largest > real(0.0) ? real((fabs(determinant) / sqrt(largest))) : real(0.);
     }
 
     template <class M>
     auto Render<M>::emptyBox() -> Box {
-        return Box{INFINITY, INFINITY, -INFINITY, -INFINITY};
+        return Box{num(INFINITY), num(INFINITY), num(-INFINITY), num(-INFINITY)};
     }
 
     template <class M>
@@ -7198,7 +9487,7 @@ namespace {
 
     template <class M>
     auto Render<M>::allBox() -> Box {
-        return Box{-INFINITY, -INFINITY, INFINITY, INFINITY};
+        return Box{num(-INFINITY), num(-INFINITY), num(INFINITY), num(INFINITY)};
     }
 
     // A box grows by its points, so it is empty in both axes or in neither.
@@ -7275,7 +9564,7 @@ namespace {
 
     static void rehash(Interner& interner) {
         size_t size = interner.slots.length() ? interner.slots.length() * 2 : 1024;
-        Vector<u32> slots;
+        Vector<u32> slots(interner.slots.context());
 
         slots.zero(size);
 
@@ -7372,7 +9661,7 @@ namespace {
             return atom;
         }
 
-        Buffer decoded;
+        Buffer decoded(*doc.ctx);
         const u8* p = fragment.begin();
 
         while (p < fragment.end()) {
@@ -7697,7 +9986,7 @@ namespace {
             return intern(xml.doc->atoms, raw);
         }
 
-        Buffer out;
+        Buffer out(*xml.doc->ctx);
 
         decodeAttribute(xml, raw, out);
 
@@ -7718,7 +10007,7 @@ namespace {
             return literal;
         }
 
-        Buffer out;
+        Buffer out(*xml.doc->ctx);
         const u8* p = literal.begin();
 
         while (p < literal.end()) {
@@ -8138,7 +10427,7 @@ namespace {
                 xml.doc->root = node;
             }
 
-            Vector<Attribute> attributes;
+            Vector<Attribute> attributes(*xml.doc->ctx);
             bool plainHref = false;
 
             for (size_t i = rawBase; i < xml.raw.length(); i++) {
@@ -8208,13 +10497,13 @@ namespace {
                 Render<ParseMode>::Matrix parsed;
                 Render<ParseMode>::R number;
 
-                Vector<Token> scratch;
+                Vector<Token> scratch(*xml.doc->ctx);
 
-                if ((atom == AtomTransform || atom == AtomGradientTransform || atom == AtomPatternTransform) && !Render<ParseMode>::parseTransform(readTokens(*xml.doc, value, scratch), parsed, TransformGrammar::Attribute)) {
+                if ((atom == AtomTransform || atom == AtomGradientTransform || atom == AtomPatternTransform) && !Render<ParseMode>(*xml.doc->ctx).parseTransform(readTokens(*xml.doc, value, scratch), parsed, TransformGrammar::Attribute)) {
                     continue;
                 }
 
-                if (atom == AtomPathLength && !Render<ParseMode>::parseNumber(readTokens(*xml.doc, value, scratch), number)) {
+                if (atom == AtomPathLength && !Render<ParseMode>(*xml.doc->ctx).parseNumber(readTokens(*xml.doc, value, scratch), number)) {
                     continue;
                 }
 
@@ -8234,7 +10523,7 @@ namespace {
         }
 
         if (!empty) {
-            Buffer own;
+            Buffer own(*xml.doc->ctx);
             bool collect = node && node->name == AtomStyle;
 
             Fallback failed{text};
@@ -8363,7 +10652,7 @@ namespace {
         }
 
         c.p += 14;
-        Vector<StringView> names;
+        Vector<StringView> names(*doc.ctx);
         u32 href = 0;
         u32 media = 0;
         u32 title = 0;
@@ -8404,7 +10693,7 @@ namespace {
             }
 
             skipSpaces(c);
-            Buffer value;
+            Buffer value(*doc.ctx);
 
             if (!sheetValue(c, value)) {
                 return;
@@ -8424,7 +10713,7 @@ namespace {
         }
 
         StringView mime;
-        Buffer bytes;
+        Buffer bytes(*doc.ctx);
 
         // The fetched media type is authoritative; the PI's type is only
         // a hint. As for images and XInclude, only data: URLs are available.
@@ -8529,7 +10818,7 @@ namespace {
         }
 
         StringView mime;
-        Buffer bytes;
+        Buffer bytes(*xml.doc->ctx);
 
         if (!linked) {
             return true;
@@ -8550,7 +10839,7 @@ namespace {
         }
 
         // The included document has its own entities and namespaces.
-        Xml inner;
+        Xml inner(*xml.doc->ctx);
         Cursor c{data.begin(), data.end()};
 
         inner.doc = xml.doc;
@@ -8563,7 +10852,7 @@ namespace {
     }
 
     static void parseXml(Document& doc, StringView text, SvgFail callback) {
-        Xml xml;
+        Xml xml(*doc.ctx);
 
         xml.doc = &doc;
         xml.fail = callback;
@@ -8701,7 +10990,7 @@ namespace {
     static StringView unescaped(ObjPool& pool, StringView text, bool string) {
         const u8* p = text.begin();
         const u8* end = text.end();
-        Buffer out;
+        Buffer out(pool.context());
 
         if (!memchr(text.data(), '\\', text.length())) {
             return text;
@@ -9068,7 +11357,7 @@ namespace {
     // left open, with closing tokens added.
     static void tokenizeInto(ObjPool& pool, StringView text, Vector<Token>& tokens) {
         Lexer x{&pool, text.begin(), text.end()};
-        Vector<u32> open;
+        Vector<u32> open(pool.context());
 
         for (consumeComments(x); x.p < x.end; consumeComments(x)) {
             Token t = consumeToken(x);
@@ -9097,7 +11386,7 @@ namespace {
     }
 
     static Tokens tokenize(ObjPool& pool, StringView text) {
-        Vector<Token> tokens;
+        Vector<Token> tokens(pool.context());
 
         tokenizeInto(pool, text, tokens);
 
@@ -9438,7 +11727,7 @@ namespace {
             // Ranges, each an ident or a string (selectors-4.md,
             // the-lang-pseudo); one with a comma is no language range and
             // stands as "!", which matches nothing.
-            Buffer ranges;
+            Buffer ranges(*doc.ctx);
 
             condition.test = Test::Lang;
             doc.languages = true;
@@ -9532,7 +11821,7 @@ namespace {
     // matches nothing. It adds its specificity, and sets structural for a
     // test that reads more than the element.
     static bool parseCompound(Document& doc, const Token*& p, const Token* end, u32 flags, Compound& compound, u32& specificity, bool& structural) {
-        Vector<Condition> conditions;
+        Vector<Condition> conditions(*doc.ctx);
         bool any = false;
 
         compound.type = 0;
@@ -9627,7 +11916,7 @@ namespace {
     // with a combinator from :has()'s anchor, or none for a descendant, and
     // keeps the anchor as a compound of a Scope test.
     static bool parseComplex(Document& doc, Tokens tokens, u32 flags, Selector& selector) {
-        Vector<Compound> compounds;
+        Vector<Compound> compounds(*doc.ctx);
         u32 specificity = 0;
         bool structural = false;
         const Token* p = tokens.begin;
@@ -9712,8 +12001,8 @@ namespace {
     // its most specific selector. A forgiving list drops a selector it
     // cannot read and may be empty; another fails on one.
     static bool parseSelectorList(Document& doc, Tokens list, u32 flags, Condition& condition, u32& specificity) {
-        Vector<Tokens> items;
-        Vector<Selector> selectors;
+        Vector<Tokens> items(*doc.ctx);
+        Vector<Selector> selectors(*doc.ctx);
 
         commaItems(list, items);
 
@@ -9917,6 +12206,11 @@ namespace {
         Length radius[2];
         Length center[2];
         Vector<CssStop> stops;
+
+        explicit CssGradient(Context& ctx)
+            : stops(ctx)
+        {
+        }
     };
 
     // An angle of CSS, a word: its unit, but zero; in degrees.
@@ -10035,14 +12329,14 @@ namespace {
     template <class M>
     bool Render<M>::parseCssGradient(const Token* function, Color current, CssGradient& out) {
         StringView name = function->text;
-        Vector<Tokens> items;
+        Vector<Tokens> items(ctx);
         u32 colors = 0;
         bool first = true;
 
         out.repeating = startsWithIgnoreCase(name, SV("repeating-"));
         out.radial = equalsIgnoreCase(name, out.repeating ? SV("repeating-radial-gradient") : SV("radial-gradient"));
         out.conic = equalsIgnoreCase(name, out.repeating ? SV("repeating-conic-gradient") : SV("conic-gradient"));
-        out.angle = out.conic ? 0. : 180.;
+        out.angle = num(out.conic ? 0. : 180.);
         out.corner = 0;
         out.circle = false;
         out.extent = 3;
@@ -10156,7 +12450,7 @@ namespace {
     template <class M>
     bool Render<M>::maskImageOf(Tokens value, MaskLayer& out) {
         const Token* t = single(value);
-        CssGradient parsed;
+        CssGradient parsed(ctx);
 
         out.source = MaskSource::None;
 
@@ -10181,7 +12475,7 @@ namespace {
         out.source = MaskSource::Gradient;
         out.image = t;
 
-        return parseCssGradient(t, Color{R(0.), R(0.), R(0.), R(1.)}, parsed);
+        return parseCssGradient(t, Color{real(0.), real(0.), real(0.), real(1.)}, parsed);
     }
 
     // mask-repeat: repeat-x or repeat-y, repeat-inline or repeat-block,
@@ -10339,7 +12633,7 @@ namespace {
     // A mask or background longhand's values apart by commas, each valid.
     template <class M>
     bool Render<M>::maskListValid(u32 part, Tokens value, bool background) {
-        Vector<Tokens> items;
+        Vector<Tokens> items(ctx);
         MaskLayer layer;
 
         commaItems(value, items);
@@ -10359,7 +12653,7 @@ namespace {
     // A value of the tokens of parts, a comma between each two, copied
     // into the pool.
     static u32 joinedValue(const Document& doc, const Tokens* parts, u32 count) {
-        Vector<Token> tokens;
+        Vector<Token> tokens(*doc.ctx);
 
         for (u32 k = 0; k < count; k++) {
             if (k) {
@@ -10391,8 +12685,8 @@ namespace {
         static const char* const attachments[] = {"scroll", "fixed", "local"};
         bool background = color != nullptr;
         const char* const* initial = background ? backgroundInitials : maskInitials;
-        Vector<Tokens> layers;
-        Vector<Tokens> lists[MaskParts];
+        Vector<Tokens> layers(ctx);
+        Vector<Tokens> lists[MaskParts] = {Vector<Tokens>(ctx), Vector<Tokens>(ctx), Vector<Tokens>(ctx), Vector<Tokens>(ctx), Vector<Tokens>(ctx), Vector<Tokens>(ctx), Vector<Tokens>(ctx), Vector<Tokens>(ctx)};
         Tokens colour{nullptr, nullptr};
 
         commaItems(value, layers);
@@ -10871,7 +13165,7 @@ namespace {
         Token t = consumeToken(x);
 
         if (t.type == TokenType::Number) {
-            out = numberFrom<Number>(t.number);
+            out = numberFrom<Number>(widen(t.number));
 
             return true;
         }
@@ -10880,8 +13174,8 @@ namespace {
             return false;
         }
 
-        Vector<TokenType> open;
-        Vector<Token> tokens;
+        Vector<TokenType> open(ctx);
+        Vector<Token> tokens(ctx);
 
         open.pushBack(TokenType::CloseParen);
 
@@ -10982,7 +13276,7 @@ namespace {
 
     template <class M>
     bool Render<M>::radiusLength(Tokens value, Length& length) {
-        return parseLength(value, length) && !(length.unit == Unit::Number && (length.value != R(0.) || length.calc)) && nonNegative(length);
+        return parseLength(value, length) && !(length.unit == Unit::Number && (length.value != real(0.) || length.calc)) && nonNegative(length);
     }
 
     template <class M>
@@ -11034,7 +13328,7 @@ namespace {
         }
 
         for (u32 k = 0; k < 4; k++) {
-            Vector<Token> pair;
+            Vector<Token> pair(ctx);
 
             for (u32 axis = 0; axis < 2; axis++) {
                 u32 n = counts[axis];
@@ -11292,13 +13586,13 @@ namespace {
         } else if (name == SV("height") || name == SV("device-height")) {
             out = view.height;
         } else if (name == SV("aspect-ratio") || name == SV("device-aspect-ratio")) {
-            out = view.height > R(0.) ? view.width / view.height : R(0.);
+            out = view.height > real(0.) ? view.width / view.height : real(0.);
         } else if (name == SV("resolution")) {
-            out = R(1.);
+            out = real(1.);
         } else if (name == SV("color")) {
-            out = R(8.);
+            out = real(8.);
         } else if (name == SV("color-index") || name == SV("monochrome") || name == SV("grid")) {
-            out = R(0.);
+            out = real(0.);
         } else {
             return false;
         }
@@ -11338,13 +13632,13 @@ namespace {
         skipWhitespace(p, end);
 
         if (name == SV("aspect-ratio") || name == SV("device-aspect-ratio")) {
-            R below = R(1.);
+            R below = real(1.);
 
             if (p >= end || p->type != TokenType::Number) {
                 return false;
             }
 
-            out = (R)p->number;
+            out = real(p->number);
             p++;
             skipWhitespace(p, end);
 
@@ -11352,11 +13646,11 @@ namespace {
                 p++;
                 skipWhitespace(p, end);
 
-                if (p >= end || p->type != TokenType::Number || p->number <= R(0.0)) {
+                if (p >= end || p->type != TokenType::Number || p->number <= real(0.0)) {
                     return false;
                 }
 
-                below = (R)p->number;
+                below = real(p->number);
                 p++;
                 skipWhitespace(p, end);
             }
@@ -11378,12 +13672,12 @@ namespace {
                 return false;
             }
 
-            out = (R)p->number;
+            out = real(p->number);
 
             if (equalsIgnoreCase(p->text, SV("dpi"))) {
-                out /= R(96.);
+                out /= real(96.);
             } else if (equalsIgnoreCase(p->text, SV("dpcm"))) {
-                out *= R(2.54_d) / R(96.);
+                out *= decimal<R>(2.54_d) / real(96.);
             } else if (!equalsIgnoreCase(p->text, SV("dppx")) && !equalsIgnoreCase(p->text, SV("x"))) {
                 return false;
             }
@@ -11392,11 +13686,11 @@ namespace {
         }
 
         if (name == SV("width") || name == SV("height") || name == SV("device-width") || name == SV("device-height")) {
-            if (!parseLength(value, length) || percentLength(length) || (length.unit == Unit::Number && (length.value != R(0.) || length.calc))) {
+            if (!parseLength(value, length) || percentLength(length) || (length.unit == Unit::Number && (length.value != real(0.) || length.calc))) {
                 return false;
             }
 
-            out = resolveLength(length, Axis::X, view, R(16.));
+            out = resolveLength(length, Axis::X, view, real(16.));
 
             return true;
         }
@@ -11476,7 +13770,7 @@ namespace {
                 return tristate(keyword != SV("none") && keyword != SV("no-preference"));
             }
 
-            return mediaNumber(view, name, have) ? tristate(have != R(0.)) : Tristate::Unknown;
+            return mediaNumber(view, name, have) ? tristate(have != real(0.)) : Tristate::Unknown;
         }
 
         if (count > 2) {
@@ -11645,7 +13939,7 @@ namespace {
     // A media query list: any of its queries; an empty list is all.
     template <class M>
     bool Render<M>::mediaMatches(Viewport view, Tokens list) {
-        Vector<Tokens> queries;
+        Vector<Tokens> queries(ctx);
 
         if (trimmed(list).begin == trimmed(list).end) {
             return true;
@@ -11666,22 +13960,22 @@ namespace {
     // its viewBox's size.
     template <class M>
     auto Render<M>::mediaViewport(const Document& doc) -> Viewport {
-        Viewport view{R(0.), R(0.), R(0.), R(0.), R(16.)};
+        Viewport view{real(0.), real(0.), real(0.), real(0.), real(16.)};
         Box viewBox;
         bool boxed = parseViewBox(doc, doc.root, viewBox);
-        R sides[2] = {boxed ? viewBox.x1 - viewBox.x0 : R(0.), boxed ? viewBox.y1 - viewBox.y0 : R(0.)};
+        R sides[2] = {boxed ? viewBox.x1 - viewBox.x0 : real(0.), boxed ? viewBox.y1 - viewBox.y0 : real(0.)};
         u32 names[2] = {AtomWidth, AtomHeight};
 
         for (int k = 0; k < 2; k++) {
             u32 value = attribute(doc.root, names[k]);
             Length length;
 
-            if (value && attributeLength(doc, value, length) && !percentLength(length) && length.value > R(0.)) {
-                sides[k] = resolveLength(length, Axis::X, view, R(16.));
+            if (value && attributeLength(doc, value, length) && !percentLength(length) && length.value > real(0.)) {
+                sides[k] = resolveLength(length, Axis::X, view, real(16.));
             }
         }
 
-        return Viewport{sides[0], sides[1], sides[0], sides[1], R(16.)};
+        return Viewport{sides[0], sides[1], sides[0], sides[1], real(16.)};
     }
 
     // The declaration at p: an ident, a colon, and its value to a ';' or
@@ -11812,7 +14106,7 @@ namespace {
     static bool namedLayer(Document& doc, u32 parent, Tokens name, u32& out, bool make = true) {
         const Token* p = name.begin;
         const Token* end = name.end;
-        Vector<u32> names;
+        Vector<u32> names(*doc.ctx);
 
         for (;;) {
             if (p >= end || p->type != TokenType::Ident || cssWideKeyword(p->text)) {
@@ -11879,9 +14173,9 @@ namespace {
     // each read whole, all valid, and its block's declarations.
     template <class M>
     void Render<M>::addStyleRule(Document& doc, Vector<Rule>& rules, Tokens prelude, Tokens block, u32 layer) {
-        Vector<Tokens> items;
-        Vector<Selector> parsed;
-        Vector<Declaration> declarations;
+        Vector<Tokens> items(ctx);
+        Vector<Selector> parsed(ctx);
+        Vector<Declaration> declarations(ctx);
 
         commaItems(prelude, items);
 
@@ -11952,7 +14246,7 @@ namespace {
                 // anonymous one each time. The names are read first, and
                 // made when all are good.
                 if (equalsIgnoreCase(name, SV("layer")) && statement) {
-                    Vector<Tokens> names;
+                    Vector<Tokens> names(ctx);
                     bool valid = true;
 
                     commaItems(prelude, names);
@@ -12032,7 +14326,7 @@ namespace {
         coverAtoms(doc, doc.atomStyles);
 
         if (!doc.atomStyles[atom]) {
-            Vector<Declaration> declarations;
+            Vector<Declaration> declarations(ctx);
             DeclarationBlock block{nullptr, 0};
 
             consumeDeclarations(doc, tokenize(*doc.pool, textOf(doc, atom)), true, declarations);
@@ -12064,7 +14358,7 @@ namespace {
         }
 
         StringView text = textOf(doc, value);
-        Vector<u32> classes;
+        Vector<u32> classes(*doc.ctx);
         const u8* p = text.begin();
 
         while (p < text.end()) {
@@ -12567,7 +14861,7 @@ namespace {
         v.stack.pushBack(k);
 
         if (v.doc->values[value].substitutes) {
-            Vector<Token> out;
+            Vector<Token> out(*v.doc->ctx);
 
             value = v.stack.length() <= 32 && substituteTokens(v, v.doc->values[value].tokens, out, 0) && out.length() <= substitutionLimit ? keptValue(*v.doc, out) : 0;
         }
@@ -12656,7 +14950,7 @@ namespace {
                 comma += comma->span + 1;
             }
 
-            Vector<Token> name;
+            Vector<Token> name(*v.doc->ctx);
             u32 value = 0;
 
             if (var && substituteTokens(v, Tokens{args.begin, comma}, name, depth + 1)) {
@@ -12692,8 +14986,8 @@ namespace {
     // none of its own (css-variables-1 2.2, css-cascade-5 7.3), its var()
     // functions substituted, those in a cycle guaranteed-invalid.
     static u32 declareCustom(Document& doc, const Vector<Applied>& applied, const Vector<u32>& customs, u32 inherited) {
-        Vector<CustomValue> own;
-        Vector<CustomState> states;
+        Vector<CustomValue> own(*doc.ctx);
+        Vector<CustomState> states(*doc.ctx);
 
         for (u32 index : customs) {
             u32 at = revertedIndex(doc, applied, index);
@@ -12710,7 +15004,7 @@ namespace {
             return inherited;
         }
 
-        Variables v{&doc, inherited, own.mutData(), states.mutData(), (u32)own.length(), Vector<u32>()};
+        Variables v{&doc, inherited, own.mutData(), states.mutData(), (u32)own.length(), Vector<u32>(*doc.ctx)};
 
         for (u32 k = 0; k < own.length(); k++) {
             if (states[k] == CustomState::Pending) {
@@ -12752,8 +15046,8 @@ namespace {
             doc.variables = true;
 
             if (!value) {
-                Vector<Token> out;
-                Variables v{&doc, set, nullptr, nullptr, 0, Vector<u32>()};
+                Vector<Token> out(ctx);
+                Variables v{&doc, set, nullptr, nullptr, 0, Vector<u32>(*doc.ctx)};
                 bool substituted = substituteTokens(v, doc.values[declared].tokens, out, 0) && out.length() <= substitutionLimit;
 
                 value = substituted ? keptValue(doc, out) : keywordValue(doc, SV("unset"));
@@ -12777,7 +15071,7 @@ namespace {
             // A shorthand's value is read as its declaration again for the
             // longhand's part; a longhand's is checked.
             Tokens tokens = doc.values[value].tokens;
-            Vector<Declaration> parts;
+            Vector<Declaration> parts(ctx);
 
             if (!from.shorthand) {
                 return (geometryProperty(from.property) ? validGeometry(from.property, tokens) : validDeclaration(doc, from.property, tokens)) ? value : keywordValue(doc, SV("unset"));
@@ -12860,9 +15154,9 @@ namespace {
                 return isKeyword(value, SV("flat")) || isKeyword(value, SV("preserve-3d"));
             case AtomPerspective:
                 // A length of no less than zero, a number only as 0.
-                return isKeyword(value, SV("none")) || (parseLength(value, length) && !percentLength(length) && !(length.unit == Unit::Number && (length.value != R(0.) || length.calc)) && nonNegative(length));
+                return isKeyword(value, SV("none")) || (parseLength(value, length) && !percentLength(length) && !(length.unit == Unit::Number && (length.value != real(0.) || length.calc)) && nonNegative(length));
             case AtomOutlineOffset:
-                return parseLength(value, length) && !percentLength(length) && !(length.unit == Unit::Number && (length.value != R(0.) || length.calc));
+                return parseLength(value, length) && !percentLength(length) && !(length.unit == Unit::Number && (length.value != real(0.) || length.calc));
             case AtomBorderTopLeftRadius:
             case AtomBorderTopRightRadius:
             case AtomBorderBottomRightRadius:
@@ -12920,7 +15214,7 @@ namespace {
             case AtomStrokeMiterlimit: {
                 R limit;
 
-                return parseNumber(value, limit) && limit >= R(0.);
+                return parseNumber(value, limit) && limit >= real(0.);
             }
             case AtomStrokeDashoffset:
                 return parseLength(value, length);
@@ -12951,9 +15245,9 @@ namespace {
             case AtomColorInterpolationFilters:
                 return isKeyword(value, SV("auto")) || isKeyword(value, SV("srgb")) || isKeyword(value, SV("linearrgb"));
             case AtomFilter: {
-                Vector<FilterItem> items;
+                Vector<FilterItem> items(ctx);
 
-                return isKeyword(value, SV("none")) || parseFilterList(doc, value, initialStyle(), Viewport{R(0.), R(0.), R(0.), R(0.), R(16.)}, items);
+                return isKeyword(value, SV("none")) || parseFilterList(doc, value, initialStyle(), Viewport{real(0.), real(0.), real(0.), real(0.), real(16.)}, items);
             }
             case AtomOverflow: {
                 // One or two of the keywords, for both axes or each.
@@ -13041,7 +15335,7 @@ namespace {
                 return keywordIndex(value, kinds, 7) >= 0;
             }
             case AtomZoom:
-                return isKeyword(value, SV("normal")) || isKeyword(value, SV("reset")) || (parseLength(value, length) && length.value > R(0.) && (length.unit == Unit::Number || length.unit == Unit::Percent));
+                return isKeyword(value, SV("normal")) || isKeyword(value, SV("reset")) || (parseLength(value, length) && length.value > real(0.) && (length.unit == Unit::Number || length.unit == Unit::Percent));
             case AtomOutline:
                 return validOutline(value);
             default:
@@ -13242,9 +15536,9 @@ namespace {
     u32* Render<M>::cascadeNode(Document& doc, Node* node, const Node* boundary, u32 inherited) {
         static const u32 geometryProperties[] = {AtomX, AtomY, AtomWidth, AtomHeight, AtomCx, AtomCy, AtomR, AtomRx, AtomRy, AtomD, AtomTransform, AtomPathLengthProperty};
         Candidate best[propertyCount];
-        Vector<Applied> applied;
-        Vector<u32> geometry;
-        Vector<u32> customs;
+        Vector<Applied> applied(ctx);
+        Vector<u32> geometry(ctx);
+        Vector<u32> customs(ctx);
         u32 unlayered = doc.layers[0].rank;
 
         memset(best, 0, sizeof(best));
@@ -13412,7 +15706,7 @@ namespace {
 
     template <class M>
     void Render<M>::cascade(Document& doc) {
-        Vector<Rule> rules;
+        Vector<Rule> rules(ctx);
         Viewport view = mediaViewport(doc);
         u32 rank = 0;
         // The first title names the preferred set of sheets: a sheet of
@@ -13818,7 +16112,7 @@ namespace {
             return v;
         }
 
-        return fabs(v) < 1.0 ? (v > 0.0 ? 1.0 : -1.0) : trunc(v);
+        return fabs(v) < 1.0 ? (v > 0.0 ? widen(1.0) : widen(-1.0)) : trunc(v);
     }
 
     // round() of a to a multiple of b by a strategy: 0 nearest, 1 up, 2
@@ -13826,7 +16120,7 @@ namespace {
     template <class M>
     auto Render<M>::mathRound(int strategy, Wide a, Wide b) -> Wide {
         if (a != a || b != b || b == 0.0 || (isinf(a) && isinf(b))) {
-            return NAN;
+            return num(NAN);
         }
 
         if (isinf(a)) {
@@ -13835,14 +16129,14 @@ namespace {
 
         if (isinf(b)) {
             if ((strategy == 1 || strategy == 4) && a > 0.0) {
-                return INFINITY;
+                return num(INFINITY);
             }
 
             if ((strategy == 2 || strategy == 4) && a < 0.0) {
-                return -INFINITY;
+                return num(-INFINITY);
             }
 
-            return strategy == 1 ? (a == 0.0 && !signbit(a) ? 0.0 : -0.0) : (strategy == 2 ? (a == 0.0 && signbit(a) ? -0.0 : 0.0) : (signbit(a) ? -0.0 : 0.0));
+            return num(strategy == 1 ? (a == 0.0 && !signbit(a) ? 0.0 : -0.0) : (strategy == 2 ? (a == 0.0 && signbit(a) ? -0.0 : 0.0) : (signbit(a) ? -0.0 : 0.0)));
         }
 
         // The multiples below and above; a zero below is 0⁺ and one above
@@ -13874,11 +16168,11 @@ namespace {
     template <class M>
     auto Render<M>::mathModulo(bool mod, Wide a, Wide b) -> Wide {
         if (a != a || b != b || b == 0.0 || isinf(a)) {
-            return NAN;
+            return num(NAN);
         }
 
         if (isinf(b)) {
-            return mod && signbit(a) != signbit(b) ? NAN : a;
+            return mod && signbit(a) != signbit(b) ? widen(NAN) : a;
         }
 
         Wide r = fmod(a, b);
@@ -13894,21 +16188,21 @@ namespace {
     // infinite power.
     template <class M>
     auto Render<M>::mathPow(Wide a, Wide b) -> Wide {
-        return a != a || b != b || (isinf(b) && fabs(a) == 1.0) ? NAN : pow(a, b);
+        return a != a || b != b || (isinf(b) && fabs(a) == 1.0) ? widen(NAN) : pow(a, b);
     }
 
     // log() of a in base b, with its argument ranges.
     template <class M>
     auto Render<M>::mathLog(Wide a, Wide b) -> Wide {
         if (a != a || b != b || a < 0.0 || b <= 0.0 || b == 1.0) {
-            return NAN;
+            return num(NAN);
         }
 
         if (a == 0.0) {
-            return -INFINITY;
+            return num(-INFINITY);
         }
 
-        return a == 1.0 ? 0.0 : (isinf(a) ? a : log(a) / log(b));
+        return a == 1.0 ? widen(0.0) : (isinf(a) ? a : log(a) / log(b));
     }
 
     // A number, a dimension or a percentage, a constant, a sum in
@@ -13922,29 +16216,29 @@ namespace {
             u8 base;
             Wide scale;
         } units[] = {
-            {"deg", MathAngle, 1.0},
-            {"grad", MathAngle, Wide(0.9_d)},
-            {"rad", MathAngle, 180.0 / piOf<Wide>()},
-            {"turn", MathAngle, 360.0},
-            {"s", MathTime, 1.0},
-            {"ms", MathTime, Wide(0.001_d)},
-            {"hz", MathFrequency, 1.0},
-            {"khz", MathFrequency, 1000.0},
-            {"dpi", MathResolution, Wide(1.0) / 96.0},
-            {"dpcm", MathResolution, Wide(2.54_d) / 96.0},
-            {"dppx", MathResolution, 1.0},
-            {"x", MathResolution, 1.0},
+            {"deg", MathAngle, widen(1.0)},
+            {"grad", MathAngle, decimal<Wide>(0.9_d)},
+            {"rad", MathAngle, 180.0 / piIn<Wide>(ctx)},
+            {"turn", MathAngle, widen(360.0)},
+            {"s", MathTime, widen(1.0)},
+            {"ms", MathTime, decimal<Wide>(0.001_d)},
+            {"hz", MathFrequency, widen(1.0)},
+            {"khz", MathFrequency, widen(1000.0)},
+            {"dpi", MathResolution, widen(1.0) / 96.0},
+            {"dpcm", MathResolution, decimal<Wide>(2.54_d) / 96.0},
+            {"dppx", MathResolution, widen(1.0)},
+            {"x", MathResolution, widen(1.0)},
         };
 
         const struct {
             const char* name;
             Wide value;
         } constants[] = {
-            {"e", eOf<Wide>()},
-            {"pi", piOf<Wide>()},
-            {"infinity", INFINITY},
-            {"-infinity", -INFINITY},
-            {"nan", NAN},
+            {"e", eIn<Wide>(ctx)},
+            {"pi", piIn<Wide>(ctx)},
+            {"infinity", num(INFINITY)},
+            {"-infinity", num(-INFINITY)},
+            {"nan", num(NAN)},
         };
 
         out.type = MathType{{0, 0, 0, 0, 0, 0}, MathBases};
@@ -13974,7 +16268,7 @@ namespace {
 
         if (t->type == TokenType::Number || t->type == TokenType::Percentage || t->type == TokenType::Dimension) {
             // -0 is a zero like 0 (css-values-4 10.9.2).
-            out.value = t->number + 0.0;
+            out.value = widen(t->number + 0.0);
 
             if (t->type == TokenType::Percentage) {
                 if (c.percent) {
@@ -14127,7 +16421,7 @@ namespace {
 
         static const char* const names[] = {"calc", "min", "max", "clamp", "round", "mod", "rem", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "pow", "sqrt", "hypot", "log", "exp", "abs", "sign"};
         static const char* const strategies[] = {"nearest", "up", "down", "to-zero", "line-width"};
-        const Wide degree = piOf<Wide>() / 180.0;
+        const Wide degree = piIn<Wide>(ctx) / 180.0;
         int f = 0;
         int strategy = 0;
 
@@ -14139,7 +16433,7 @@ namespace {
             return false;
         }
 
-        Vector<Tokens> items;
+        Vector<Tokens> items(ctx);
         u32 first = 0;
 
         commaItems(args, items);
@@ -14165,7 +16459,7 @@ namespace {
         u32 count = 0;
 
         for (u32 k = first; k < items.length(); k++) {
-            MathValue v{0.0, MathType{{0, 0, 0, 0, 0, 0}, MathBases}};
+            MathValue v{num(0.0), MathType{{0, 0, 0, 0, 0, 0}, MathBases}};
             Tokens item = trimmed(items[k]);
             const Token* q = item.begin;
 
@@ -14205,7 +16499,7 @@ namespace {
             case Min:
             case Max:
             case Hypot:
-                out = MathValue{f == Hypot ? (nan ? NAN : (single ? fabs(a.value) : a.value)) : a.value, a.type};
+                out = MathValue{f == Hypot ? (nan ? widen(NAN) : (single ? fabs(a.value) : a.value)) : a.value, a.type};
 
                 return true;
             case Clamp: {
@@ -14231,7 +16525,7 @@ namespace {
                     return false;
                 }
 
-                out = MathValue{single && strategy == 4 ? snapLineWidth(a.value) : mathRound(strategy, a.value, single ? 1.0 : b.value), type};
+                out = MathValue{single && strategy == 4 ? snapLineWidth(a.value) : mathRound(strategy, a.value, single ? widen(1.0) : b.value), type};
 
                 return true;
             }
@@ -14251,20 +16545,20 @@ namespace {
                     return false;
                 }
 
-                out = MathValue{f == Pow ? mathPow(a.value, b.value) : mathLog(a.value, single ? eOf<Wide>() : b.value), a.type};
+                out = MathValue{f == Pow ? mathPow(a.value, b.value) : mathLog(a.value, single ? eIn<Wide>(ctx) : b.value), a.type};
 
                 return true;
             case Sin:
             case Cos:
             case Tan: {
                 bool angle = mathOf(a.type, MathAngle);
-                Wide turn = fmod(a.value, 360.0);
+                Wide turn = fmod(a.value, widen(360.0));
                 Wide radians = angle ? a.value * degree : a.value;
                 Wide value = f == Sin ? sin(radians) : (f == Cos ? cos(radians) : tan(radians));
 
                 // tan() at its asymptotes, which degrees hold exactly.
                 if (f == Tan && angle && (turn == 90.0 || turn == -270.0 || turn == -90.0 || turn == 270.0)) {
-                    value = turn == 90.0 || turn == -270.0 ? INFINITY : -INFINITY;
+                    value = num(turn == 90.0 || turn == -270.0 ? INFINITY : -INFINITY);
                 }
 
                 out = MathValue{value, MathType{{0, 0, 0, 0, 0, 0}, a.type.hint}};
@@ -14275,7 +16569,7 @@ namespace {
                 // asin(), acos(), atan(), sqrt() and exp() of a number, sign()
                 // of anything.
                 bool arc = f == Asin || f == Acos || f == Atan;
-                Wide value = f == Asin ? asin(a.value) : (f == Acos ? acos(a.value) : (f == Atan ? atan(a.value) : (f == Sqrt ? sqrt(a.value) : (f == Exp ? exp(a.value) : (a.value > 0.0 ? 1.0 : (a.value < 0.0 ? -1.0 : a.value))))));
+                Wide value = f == Asin ? asin(a.value) : (f == Acos ? acos(a.value) : (f == Atan ? atan(a.value) : (f == Sqrt ? sqrt(a.value) : (f == Exp ? exp(a.value) : (a.value > 0.0 ? widen(1.0) : (a.value < 0.0 ? widen(-1.0) : a.value))))));
 
                 out = MathValue{arc ? value / degree : value, MathType{{0, arc ? 1 : 0, 0, 0, 0, 0}, a.type.hint}};
 
@@ -14295,7 +16589,7 @@ namespace {
             return false;
         }
 
-        out.value = out.value != out.value ? 0.0 : (out.value < -3.0e38 ? -3.0e38 : (out.value > 3.0e38 ? 3.0e38 : out.value + 0.0));
+        out.value = out.value != out.value ? widen(0.0) : (out.value < -3.0e38 ? widen(-3.0e38) : (out.value > 3.0e38 ? widen(3.0e38) : out.value + widen(0.0)));
         p += p->span + 1;
 
         return true;
@@ -14307,7 +16601,7 @@ namespace {
     template <class M>
     template <typename Number>
     bool Render<M>::readMathQuantity(const Token*& p, const Token* end, Number& out, u8& base) {
-        MathContext c{Viewport{R(0.), R(0.), R(0.), R(0.), R(16.)}, 16., 0., false, false};
+        MathContext c{Viewport{real(0.), real(0.), real(0.), real(0.), real(16.)}, num(16.), num(0.), false, false};
         MathValue math;
         const Token* s = p;
 
@@ -14346,7 +16640,7 @@ namespace {
     template <class M>
     bool Render<M>::readNumber(const Token*& p, const Token* end, R& out) {
         if (p < end && p->type == TokenType::Number) {
-            out = narrowed(p->number);
+            out = narrowed(num(p->number));
             p++;
 
             return true;
@@ -14384,13 +16678,13 @@ namespace {
         math = readMathQuantity(p, end, out, base);
 
         if (math) {
-            out = base == MathPercent ? out / R(100.) : out;
+            out = base == MathPercent ? out / real(100.) : out;
 
             return base != MathAngle;
         }
 
         if (p < end && p->type == TokenType::Percentage) {
-            out = (R)p->number / R(100.);
+            out = real(p->number) / real(100.);
             p++;
 
             return true;
@@ -14404,7 +16698,7 @@ namespace {
     // use else.
     template <class M>
     bool Render<M>::readMathLength(const Token*& p, const Token* end, Length& out) {
-        MathContext c{Viewport{R(0.), R(0.), R(0.), R(0.), R(16.)}, 16., 0., true, false};
+        MathContext c{Viewport{real(0.), real(0.), real(0.), real(0.), real(16.)}, num(16.), num(0.), true, false};
         MathValue math;
         const Token* s = p;
 
@@ -14420,7 +16714,7 @@ namespace {
 
         Unit relative = math.type.hint == MathLength ? Unit::CalcPercent : Unit::Calc;
 
-        out = Length{c.relative ? 0. : (double)(R)math.value, c.relative ? relative : (number ? Unit::Number : Unit::Px), false, p};
+        out = Length{c.relative ? 0. : (double)real(math.value), c.relative ? relative : (number ? Unit::Number : Unit::Px), false, p};
         p = s;
 
         return true;
@@ -14471,7 +16765,7 @@ namespace {
     template <class M>
     bool Render<M>::nonNegative(Length& length) {
         if (!length.calc) {
-            return length.value >= R(0.);
+            return length.value >= real(0.);
         }
 
         length.value = maxf(length.value, 0.);
@@ -14485,12 +16779,12 @@ namespace {
     template <class M>
     auto Render<M>::mathLength(Length length, Wide basis, Viewport vp, Wide fontSize) -> Wide {
         MathContext c{vp, fontSize, basis, true, false};
-        MathValue math{0.0, MathType{{0, 0, 0, 0, 0, 0}, MathBases}};
+        MathValue math{num(0.0), MathType{{0, 0, 0, 0, 0, 0}, MathBases}};
         const Token* p = length.calc;
 
         readMath(p, p + p->span + 1, c, math);
 
-        return length.floor ? maxf(math.value, 0.0) : math.value;
+        return length.floor ? maxf(math.value, widen(0.0)) : math.value;
     }
 
     template <class M>
@@ -14500,14 +16794,14 @@ namespace {
             // evaluated again in a mode wider (D61).
             if constexpr (sizeof(Wide) > sizeof(double)) {
                 if (length.calc) {
-                    return mathLength(length, 0.0, vp, fontSize);
+                    return mathLength(length, num(0.0), vp, fontSize);
                 }
             }
 
-            return unitLength(length.value, length.unit, vp, fontSize);
+            return unitLength(num(length.value), length.unit, vp, fontSize);
         }
 
-        Wide basis = (Wide)(axis == Axis::X ? vp.width : (axis == Axis::Y ? vp.height : sqrt((vp.width * vp.width + vp.height * vp.height) / 2.0)));
+        Wide basis = widen((axis == Axis::X ? vp.width : (axis == Axis::Y ? vp.height : sqrt((vp.width * vp.width + vp.height * vp.height) / 2.0))));
 
         return length.unit == Unit::Percent ? length.value * basis / 100.0 : mathLength(length, basis, vp, fontSize);
     }
@@ -14521,29 +16815,29 @@ namespace {
             case Unit::Ex:
                 return value * fontSize * 0.5;
             case Unit::In:
-                return value * 96.0;
+                return value * widen(96.0);
             case Unit::Cm:
-                return value * 96.0 / Wide(2.54_d);
+                return value * widen(96.0) / decimal<Wide>(2.54_d);
             case Unit::Mm:
-                return value * 96.0 / Wide(25.4_d);
+                return value * widen(96.0) / decimal<Wide>(25.4_d);
             case Unit::Pt:
-                return value * 4.0 / 3.0;
+                return value * widen(4.0) / 3.0;
             case Unit::Pc:
-                return value * 16.0;
+                return value * widen(16.0);
             case Unit::Q:
-                return value * 96.0 / Wide(101.6_d);
+                return value * widen(96.0) / decimal<Wide>(101.6_d);
             case Unit::Rem:
-                return value * (vp.rootFontSize > 0.0 ? (Wide)vp.rootFontSize : 16.0);
+                return value * (vp.rootFontSize > 0.0 ? widen(vp.rootFontSize) : widen(16.0));
             case Unit::Rex:
-                return value * (vp.rootFontSize > 0.0 ? (Wide)vp.rootFontSize : 16.0) * 0.5;
+                return value * (vp.rootFontSize > 0.0 ? widen(vp.rootFontSize) : widen(16.0)) * 0.5;
             case Unit::Vw:
-                return value * (Wide)vp.screenWidth / 100.0;
+                return value * widen(vp.screenWidth) / 100.0;
             case Unit::Vh:
-                return value * (Wide)vp.screenHeight / 100.0;
+                return value * widen(vp.screenHeight) / 100.0;
             case Unit::Vmin:
-                return value * (Wide)minf(vp.screenWidth, vp.screenHeight) / 100.0;
+                return value * widen(minf(vp.screenWidth, vp.screenHeight)) / 100.0;
             case Unit::Vmax:
-                return value * (Wide)maxf(vp.screenWidth, vp.screenHeight) / 100.0;
+                return value * widen(maxf(vp.screenWidth, vp.screenHeight)) / 100.0;
             default:
                 // Unit::Number and Unit::Px.
                 return value;
@@ -14557,7 +16851,7 @@ namespace {
         Wide value;
 
         if (length.unit == Unit::Percent) {
-            value = length.value * reference / 100.0;
+            value = widen(length.value) * reference / 100.0;
         } else {
             value = length.unit == Unit::CalcPercent ? mathLength(length, reference, vp, fontSize) : resolveLength(length, Axis::Other, vp, fontSize);
         }
@@ -14579,10 +16873,10 @@ namespace {
     template <class M>
     auto Render<M>::boxFraction(Length length, Viewport vp, Wide fontSize) -> Wide {
         if (length.unit == Unit::Calc || length.unit == Unit::CalcPercent) {
-            return mathLength(length, 1.0, vp, fontSize);
+            return mathLength(length, num(1.0), vp, fontSize);
         }
 
-        return length.unit == Unit::Percent ? (Wide)length.value / 100.0 : resolveLength(length, Axis::Other, vp, fontSize);
+        return length.unit == Unit::Percent ? widen(length.value) / widen(100.0) : resolveLength(length, Axis::Other, vp, fontSize);
     }
 
     // An attribute's value read as one length (svg2/types.md): of its text,
@@ -14604,7 +16898,7 @@ namespace {
             return false;
         }
 
-        out = (Number)resolveLength(length, axis, vp, (Wide)fontSize);
+        out = (Number)resolveLength(length, axis, vp, widen(fontSize));
 
         return true;
     }
@@ -14625,7 +16919,7 @@ namespace {
         CssKeyword keyword = valueKeyword(doc, value);
 
         if (keyword == CssInitial) {
-            return R(16.);
+            return real(16.);
         }
 
         if (keyword == CssInherit || keyword == CssUnset) {
@@ -14635,7 +16929,7 @@ namespace {
         Token one;
         Length length;
 
-        return parseLength(valueTokens(doc, value, one), length) && nonNegative(length) ? R(resolveAgainst(length, (Wide)parent, vp, (Wide)parent)) : parent;
+        return parseLength(valueTokens(doc, value, one), length) && nonNegative(length) ? real(resolveAgainst(length, widen(parent), vp, widen(parent))) : parent;
     }
 
     // A refX or refY: a length, or a keyword for 0%, 50% or 100% of the
@@ -14650,7 +16944,7 @@ namespace {
         StringView high = axis == Axis::X ? SV("right") : SV("bottom");
 
         if (isKeyword(tokens, low) || isKeyword(tokens, SV("center")) || isKeyword(tokens, high)) {
-            out = isKeyword(tokens, low) ? R(0.) : isKeyword(tokens, high) ? size : size / R(2.);
+            out = isKeyword(tokens, low) ? real(0.) : isKeyword(tokens, high) ? size : size / real(2.);
             return true;
         }
 
@@ -14705,37 +16999,37 @@ namespace {
     auto Render<M>::signedSrgbToLinear(Wide c) -> Wide {
         Wide a = fabs(c);
 
-        return a <= Wide(0.04045_d) ? c / Wide(12.92_d) : copysign(pow((a + Wide(0.055_d)) / Wide(1.055_d), Wide(2.4_d)), c);
+        return a <= decimal<Wide>(0.04045_d) ? c / decimal<Wide>(12.92_d) : copysign(pow((a + decimal<Wide>(0.055_d)) / decimal<Wide>(1.055_d), decimal<Wide>(2.4_d)), c);
     }
 
     template <class M>
     auto Render<M>::signedLinearToSrgb(Wide c) -> Wide {
         Wide a = fabs(c);
 
-        return a > Wide(0.0031308_d) ? copysign(Wide(1.055_d) * pow(a, Wide(1.0) / Wide(2.4_d)) - Wide(0.055_d), c) : Wide(12.92_d) * c;
+        return a > decimal<Wide>(0.0031308_d) ? copysign(decimal<Wide>(1.055_d) * pow(a, widen(1.0) / decimal<Wide>(2.4_d)) - decimal<Wide>(0.055_d), c) : decimal<Wide>(12.92_d) * c;
     }
 
     // XYZ (D65) and linear sRGB, and Oklab, by the matrices CSS Color 4's
     // sample code gives.
     template <class M>
     auto Render<M>::xyzToLinearSrgb() -> ColorMatrix {
-        return ColorMatrix{{Wide(12831.0) / 3959.0, -Wide(329.0) / 214.0, -Wide(1974.0) / 3959.0, -Wide(851781.0) / 878810.0, Wide(1648619.0) / 878810.0, Wide(36519.0) / 878810.0, Wide(705.0) / 12673.0, -Wide(2585.0) / 12673.0, Wide(705.0) / 667.0}};
+        return ColorMatrix{{widen(12831.0) / widen(3959.0), -widen(329.0) / 214.0, -widen(1974.0) / 3959.0, -widen(851781.0) / 878810.0, widen(1648619.0) / 878810.0, widen(36519.0) / 878810.0, widen(705.0) / 12673.0, -widen(2585.0) / 12673.0, widen(705.0) / 667.0}};
     }
 
     template <class M>
     auto Render<M>::linearSrgbToXyz() -> ColorMatrix {
-        return ColorMatrix{{Wide(506752.0) / 1228815.0, Wide(87881.0) / 245763.0, Wide(12673.0) / 70218.0, Wide(87098.0) / 409605.0, Wide(175762.0) / 245763.0, Wide(12673.0) / 175545.0, Wide(7918.0) / 409605.0, Wide(87881.0) / 737289.0, Wide(1001167.0) / 1053270.0}};
+        return ColorMatrix{{widen(506752.0) / widen(1228815.0), widen(87881.0) / widen(245763.0), widen(12673.0) / widen(70218.0), widen(87098.0) / 409605.0, widen(175762.0) / 245763.0, widen(12673.0) / 175545.0, widen(7918.0) / 409605.0, widen(87881.0) / 737289.0, widen(1001167.0) / 1053270.0}};
     }
 
     template <class M>
     auto Render<M>::d50ToD65() -> ColorMatrix {
-        return ColorMatrix{{Wide(0.955473421488075_d), -Wide(0.02309845494876471_d), Wide(0.06325924320057072_d), -Wide(0.0283697093338637_d), Wide(1.0099953980813041_d), Wide(0.021041441191917323_d), Wide(0.012314014864481998_d), -Wide(0.020507649298898964_d), Wide(1.330365926242124_d)}};
+        return ColorMatrix{{decimal<Wide>(0.955473421488075_d), -decimal<Wide>(0.02309845494876471_d), decimal<Wide>(0.06325924320057072_d), -decimal<Wide>(0.0283697093338637_d), decimal<Wide>(1.0099953980813041_d), decimal<Wide>(0.021041441191917323_d), decimal<Wide>(0.012314014864481998_d), -decimal<Wide>(0.020507649298898964_d), decimal<Wide>(1.330365926242124_d)}};
     }
 
     template <class M>
     void Render<M>::xyzToOklab(Wide (&v)[3]) {
-        const Wide toLms[9] = {Wide(0.8190224379967030_d), Wide(0.3619062600528904_d), -Wide(0.1288737815209879_d), Wide(0.0329836539323885_d), Wide(0.9292868615863434_d), Wide(0.0361446663506424_d), Wide(0.0481771893596242_d), Wide(0.2642395317527308_d), Wide(0.6335478284694309_d)};
-        const Wide toLab[9] = {Wide(0.2104542683093140_d), Wide(0.7936177747023054_d), -Wide(0.0040720430116193_d), Wide(1.9779985324311684_d), -Wide(2.4285922420485799_d), Wide(0.4505937096174110_d), Wide(0.0259040424655478_d), Wide(0.7827717124575296_d), -Wide(0.8086757549230774_d)};
+        const Wide toLms[9] = {decimal<Wide>(0.8190224379967030_d), decimal<Wide>(0.3619062600528904_d), -decimal<Wide>(0.1288737815209879_d), decimal<Wide>(0.0329836539323885_d), decimal<Wide>(0.9292868615863434_d), decimal<Wide>(0.0361446663506424_d), decimal<Wide>(0.0481771893596242_d), decimal<Wide>(0.2642395317527308_d), decimal<Wide>(0.6335478284694309_d)};
+        const Wide toLab[9] = {decimal<Wide>(0.2104542683093140_d), decimal<Wide>(0.7936177747023054_d), -decimal<Wide>(0.0040720430116193_d), decimal<Wide>(1.9779985324311684_d), -decimal<Wide>(2.4285922420485799_d), decimal<Wide>(0.4505937096174110_d), decimal<Wide>(0.0259040424655478_d), decimal<Wide>(0.7827717124575296_d), -decimal<Wide>(0.8086757549230774_d)};
 
         colorMatrix(toLms, v);
 
@@ -14748,8 +17042,8 @@ namespace {
 
     template <class M>
     void Render<M>::oklabToXyz(Wide (&v)[3]) {
-        const Wide toLms[9] = {1.0, Wide(0.3963377773761749_d), Wide(0.2158037573099136_d), 1.0, -Wide(0.1055613458156586_d), -Wide(0.0638541728258133_d), 1.0, -Wide(0.0894841775298119_d), -Wide(1.2914855480194092_d)};
-        const Wide toXyz[9] = {Wide(1.2268798758459243_d), -Wide(0.5578149944602171_d), Wide(0.2813910456659647_d), -Wide(0.0405757452148008_d), Wide(1.1122868032803170_d), -Wide(0.0717110580655164_d), -Wide(0.0763729366746601_d), -Wide(0.4214933324022432_d), Wide(1.5869240198367816_d)};
+        const Wide toLms[9] = {num(1.0), decimal<Wide>(0.3963377773761749_d), decimal<Wide>(0.2158037573099136_d), num(1.0), -decimal<Wide>(0.1055613458156586_d), -decimal<Wide>(0.0638541728258133_d), num(1.0), -decimal<Wide>(0.0894841775298119_d), -decimal<Wide>(1.2914855480194092_d)};
+        const Wide toXyz[9] = {decimal<Wide>(1.2268798758459243_d), -decimal<Wide>(0.5578149944602171_d), decimal<Wide>(0.2813910456659647_d), -decimal<Wide>(0.0405757452148008_d), decimal<Wide>(1.1122868032803170_d), -decimal<Wide>(0.0717110580655164_d), -decimal<Wide>(0.0763729366746601_d), -decimal<Wide>(0.4214933324022432_d), decimal<Wide>(1.5869240198367816_d)};
 
         colorMatrix(toLms, v);
 
@@ -14763,13 +17057,13 @@ namespace {
     // CIE Lab to XYZ, both D50.
     template <class M>
     void Render<M>::labToXyz(Wide (&v)[3]) {
-        const Wide kappa = Wide(24389.0) / 27.0;
-        const Wide epsilon = Wide(216.0) / 24389.0;
-        const Wide white[3] = {Wide(0.3457_d) / Wide(0.3585_d), 1.0, (Wide(1.0) - Wide(0.3457_d) - Wide(0.3585_d)) / Wide(0.3585_d)};
-        Wide f1 = (v[0] + 16.0) / 116.0;
+        const Wide kappa = widen(24389.0) / 27.0;
+        const Wide epsilon = widen(216.0) / 24389.0;
+        const Wide white[3] = {decimal<Wide>(0.3457_d) / decimal<Wide>(0.3585_d), widen(1.0), (widen(1.0) - decimal<Wide>(0.3457_d) - decimal<Wide>(0.3585_d)) / decimal<Wide>(0.3585_d)};
+        Wide f1 = (v[0] + widen(16.0)) / 116.0;
         Wide f0 = v[1] / 500.0 + f1;
         Wide f2 = f1 - v[2] / 200.0;
-        Wide xyz[3] = {f0 * f0 * f0 > epsilon ? f0 * f0 * f0 : (116.0 * f0 - 16.0) / kappa, v[0] > kappa * epsilon ? f1 * f1 * f1 : v[0] / kappa, f2 * f2 * f2 > epsilon ? f2 * f2 * f2 : (116.0 * f2 - 16.0) / kappa};
+        Wide xyz[3] = {f0 * f0 * f0 > epsilon ? f0 * f0 * f0 : (116.0 * f0 - widen(16.0)) / kappa, v[0] > kappa * epsilon ? f1 * f1 * f1 : v[0] / kappa, f2 * f2 * f2 > epsilon ? f2 * f2 * f2 : (116.0 * f2 - widen(16.0)) / kappa};
 
         for (int k = 0; k < 3; k++) {
             v[k] = xyz[k] * white[k];
@@ -14803,14 +17097,14 @@ namespace {
     // 0.0001 (css-color-4.md, GMA-Binary-local-MINDE).
     template <class M>
     void Render<M>::gamutMap(Wide (&rgb)[3]) {
-        auto inside = [](const Wide(&c)[3]) {
-            const Wide slack = 1e-9;
+        auto inside = [&](const Wide(&c)[3]) {
+            const Wide slack = num(1e-9);
 
-            return c[0] >= -slack && c[0] <= 1.0 + slack && c[1] >= -slack && c[1] <= 1.0 + slack && c[2] >= -slack && c[2] <= 1.0 + slack;
+            return c[0] >= -slack && c[0] <= widen(1.0) + slack && c[1] >= -slack && c[1] <= widen(1.0) + slack && c[2] >= -slack && c[2] <= widen(1.0) + slack;
         };
-        auto clip = [](Wide(&c)[3]) {
+        auto clip = [&](Wide(&c)[3]) {
             for (Wide& v : c) {
-                v = v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
+                v = v < 0.0 ? widen(0.0) : (v > 1.0 ? widen(1.0) : v);
             }
         };
 
@@ -14825,7 +17119,7 @@ namespace {
         srgbToOklab(lab);
 
         if (lab[0] >= 1.0 || lab[0] <= 0.0) {
-            Wide grey = lab[0] >= 1.0 ? 1.0 : 0.0;
+            Wide grey = num(lab[0] >= 1.0 ? 1.0 : 0.0);
 
             rgb[0] = rgb[1] = rgb[2] = grey;
 
@@ -14855,9 +17149,9 @@ namespace {
 
             return sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
         };
-        const Wide jnd = Wide(0.02_d);
-        const Wide epsilon = Wide(0.0001_d);
-        Wide low = 0.0;
+        const Wide jnd = decimal<Wide>(0.02_d);
+        const Wide epsilon = decimal<Wide>(0.0001_d);
+        Wide low = num(0.0);
         Wide high = chroma;
         bool lowInside = true;
 
@@ -14892,12 +17186,12 @@ namespace {
     template <class M>
     auto Render<M>::hueDegrees(Wide h) -> Wide {
         if (!(fabs(h) < 3.0e38)) {
-            return 0.0;
+            return widen(0.0);
         }
 
-        h = fmod(h, 360.0);
+        h = fmod(h, widen(360.0));
 
-        return h < 0.0 ? h + 360.0 : h;
+        return h < 0.0 ? h + widen(360.0) : h;
     }
 
     // A colour function of CSS Color 4: rgb() and hsl() in their legacy and
@@ -14962,7 +17256,7 @@ namespace {
 
             if (isIdent(p, SV("none"))) {
                 arg.kind = ColorToken::None;
-                arg.value = 0.0;
+                arg.value = num(0.0);
                 p++;
                 continue;
             }
@@ -14975,7 +17269,7 @@ namespace {
                 continue;
             }
 
-            arg.value = p->number;
+            arg.value = num(p->number);
 
             if (p->type == TokenType::Number) {
                 arg.kind = ColorToken::Number;
@@ -14985,7 +17279,7 @@ namespace {
                 arg.kind = ColorToken::Angle;
             } else if (p->type == TokenType::Dimension && (equalsIgnoreCase(p->text, SV("rad")) || equalsIgnoreCase(p->text, SV("grad")) || equalsIgnoreCase(p->text, SV("turn")))) {
                 arg.kind = ColorToken::Angle;
-                arg.value *= equalsIgnoreCase(p->text, SV("rad")) ? 180.0 / piOf<Wide>() : (equalsIgnoreCase(p->text, SV("grad")) ? Wide(0.9_d) : Wide(360.0));
+                arg.value *= equalsIgnoreCase(p->text, SV("rad")) ? 180.0 / piIn<Wide>(ctx) : (equalsIgnoreCase(p->text, SV("grad")) ? decimal<Wide>(0.9_d) : widen(360.0));
             } else {
                 return false;
             }
@@ -15051,60 +17345,60 @@ namespace {
         // A component: a percentage of its reference range, a number as it
         // is; none is zero.
         auto component = [&](u32 k, Wide range) {
-            return (Wide)(values[k].kind == ColorToken::Percent ? values[k].value / 100.0 * range : values[k].value);
+            return widen((values[k].kind == ColorToken::Percent ? values[k].value / real(100.0) * range : values[k].value));
         };
-        Wide alpha = n == 4 ? component(3, 1.0) : 1.0;
+        Wide alpha = n == 4 ? component(3, widen(1.0)) : widen(1.0);
         Wide c[3];
 
-        alpha = alpha < 0.0 ? 0.0 : (alpha > 1.0 ? 1.0 : alpha);
+        alpha = alpha < 0.0 ? widen(0.0) : (alpha > 1.0 ? widen(1.0) : alpha);
 
         if (rgb) {
             for (int k = 0; k < 3; k++) {
-                Wide v = component((u32)k, 255.0) / 255.0;
+                Wide v = component((u32)k, widen(255.0)) / 255.0;
 
-                c[k] = v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
+                c[k] = v < 0.0 ? widen(0.0) : (v > 1.0 ? widen(1.0) : v);
             }
         } else if (hsl || kind == 4) {
-            Wide h = hueDegrees(component(0, 1.0));
-            Wide second = component(1, 100.0) / 100.0;
-            Wide third = component(2, 100.0) / 100.0;
+            Wide h = hueDegrees(component(0, widen(1.0)));
+            Wide second = component(1, widen(100.0)) / 100.0;
+            Wide third = component(2, widen(100.0)) / 100.0;
 
             // hwb's whiteness and blackness over a pure hue; hsl's.
-            Wide saturation = hsl ? (second < 0.0 ? 0.0 : second) : 1.0;
-            Wide lightness = hsl ? third : 0.5;
-            Wide a = saturation * (lightness < 1.0 - lightness ? lightness : 1.0 - lightness);
+            Wide saturation = hsl ? (second < 0.0 ? widen(0.0) : second) : widen(1.0);
+            Wide lightness = hsl ? third : widen(0.5);
+            Wide a = saturation * (lightness < widen(1.0) - lightness ? lightness : widen(1.0) - lightness);
 
             for (int k = 0; k < 3; k++) {
-                Wide t = fmod((Wide)(k == 0 ? 0 : (k == 1 ? 8 : 4)) + h / 30.0, 12.0);
-                Wide step = t - 3.0 < 9.0 - t ? t - 3.0 : 9.0 - t;
+                Wide t = fmod(widen((k == 0 ? 0 : (k == 1 ? 8 : 4))) + h / 30.0, widen(12.0));
+                Wide step = t - widen(3.0) < widen(9.0) - t ? t - widen(3.0) : widen(9.0) - t;
 
-                c[k] = lightness - a * (step < -1.0 ? -1.0 : (step > 1.0 ? 1.0 : step));
+                c[k] = lightness - a * (step < -1.0 ? widen(-1.0) : (step > 1.0 ? widen(1.0) : step));
             }
 
             if (!hsl) {
                 Wide sum = second + third;
 
                 for (Wide& v : c) {
-                    v = sum >= 1.0 ? second / sum : v * (1.0 - second - third) + second;
+                    v = sum >= 1.0 ? second / sum : v * (widen(1.0) - second - third) + second;
                 }
             }
         } else if (kind <= 8) {
             // Lab and LCH in D50, Oklab and OkLCh in D65; L clamped, a
             // chroma no less than zero.
             bool ok = kind >= 7;
-            Wide l = component(0, ok ? 1.0 : 100.0);
-            Wide top = ok ? 1.0 : 100.0;
+            Wide l = component(0, widen(ok ? 1.0 : 100.0));
+            Wide top = widen(ok ? 1.0 : 100.0);
 
-            c[0] = l < 0.0 ? 0.0 : (l > top ? top : l);
+            c[0] = l < 0.0 ? widen(0.0) : (l > top ? top : l);
 
             if (kind == 5 || kind == 7) {
-                c[1] = component(1, ok ? Wide(0.4_d) : Wide(125.0));
-                c[2] = component(2, ok ? Wide(0.4_d) : Wide(125.0));
+                c[1] = component(1, ok ? decimal<Wide>(0.4_d) : widen(125.0));
+                c[2] = component(2, ok ? decimal<Wide>(0.4_d) : widen(125.0));
             } else {
-                Wide chroma = component(1, ok ? Wide(0.4_d) : Wide(150.0));
-                Wide h = hueDegrees(component(2, 1.0)) * (Wide)pi / 180.0;
+                Wide chroma = component(1, ok ? decimal<Wide>(0.4_d) : widen(150.0));
+                Wide h = hueDegrees(component(2, widen(1.0))) * widen(pi) / 180.0;
 
-                chroma = chroma < 0.0 ? 0.0 : chroma;
+                chroma = chroma < 0.0 ? widen(0.0) : chroma;
                 c[1] = chroma * cos(h);
                 c[2] = chroma * sin(h);
             }
@@ -15126,16 +17420,16 @@ namespace {
                 bool d50;
                 Wide toXyz[9];
             } spaces[] = {
-                {"srgb", 1, false, {Wide(506752.0) / 1228815.0, Wide(87881.0) / 245763.0, Wide(12673.0) / 70218.0, Wide(87098.0) / 409605.0, Wide(175762.0) / 245763.0, Wide(12673.0) / 175545.0, Wide(7918.0) / 409605.0, Wide(87881.0) / 737289.0, Wide(1001167.0) / 1053270.0}},
-                {"srgb-linear", 0, false, {Wide(506752.0) / 1228815.0, Wide(87881.0) / 245763.0, Wide(12673.0) / 70218.0, Wide(87098.0) / 409605.0, Wide(175762.0) / 245763.0, Wide(12673.0) / 175545.0, Wide(7918.0) / 409605.0, Wide(87881.0) / 737289.0, Wide(1001167.0) / 1053270.0}},
-                {"display-p3", 1, false, {Wide(608311.0) / 1250200.0, Wide(189793.0) / 714400.0, Wide(198249.0) / 1000160.0, Wide(35783.0) / 156275.0, Wide(247089.0) / 357200.0, Wide(198249.0) / 2500400.0, 0.0, Wide(32229.0) / 714400.0, Wide(5220557.0) / 5000800.0}},
-                {"display-p3-linear", 0, false, {Wide(608311.0) / 1250200.0, Wide(189793.0) / 714400.0, Wide(198249.0) / 1000160.0, Wide(35783.0) / 156275.0, Wide(247089.0) / 357200.0, Wide(198249.0) / 2500400.0, 0.0, Wide(32229.0) / 714400.0, Wide(5220557.0) / 5000800.0}},
-                {"a98-rgb", 2, false, {Wide(573536.0) / 994567.0, Wide(263643.0) / 1420810.0, Wide(187206.0) / 994567.0, Wide(591459.0) / 1989134.0, Wide(6239551.0) / 9945670.0, Wide(374412.0) / 4972835.0, Wide(53769.0) / 1989134.0, Wide(351524.0) / 4972835.0, Wide(4929758.0) / 4972835.0}},
-                {"prophoto-rgb", 3, true, {Wide(0.79776664490064230_d), Wide(0.13518129740053308_d), Wide(0.03134773412839220_d), Wide(0.28807482881940130_d), Wide(0.71183523424187300_d), Wide(0.00008993693872564_d), 0.0, 0.0, Wide(0.82510460251046020_d)}},
-                {"rec2020", 4, false, {Wide(63426534.0) / 99577255.0, Wide(20160776.0) / 139408157.0, Wide(47086771.0) / 278816314.0, Wide(26158966.0) / 99577255.0, Wide(472592308.0) / 697040785.0, Wide(8267143.0) / 139408157.0, 0.0, Wide(19567812.0) / 697040785.0, Wide(295819943.0) / 278816314.0}},
-                {"xyz", 0, false, {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0}},
-                {"xyz-d65", 0, false, {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0}},
-                {"xyz-d50", 0, true, {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0}},
+                {"srgb", 1, false, {widen(506752.0) / 1228815.0, widen(87881.0) / 245763.0, widen(12673.0) / 70218.0, widen(87098.0) / 409605.0, widen(175762.0) / 245763.0, widen(12673.0) / 175545.0, widen(7918.0) / 409605.0, widen(87881.0) / 737289.0, widen(1001167.0) / 1053270.0}},
+                {"srgb-linear", 0, false, {widen(506752.0) / 1228815.0, widen(87881.0) / 245763.0, widen(12673.0) / 70218.0, widen(87098.0) / 409605.0, widen(175762.0) / 245763.0, widen(12673.0) / 175545.0, widen(7918.0) / 409605.0, widen(87881.0) / 737289.0, widen(1001167.0) / 1053270.0}},
+                {"display-p3", 1, false, {widen(608311.0) / 1250200.0, widen(189793.0) / 714400.0, widen(198249.0) / 1000160.0, widen(35783.0) / 156275.0, widen(247089.0) / 357200.0, widen(198249.0) / 2500400.0, widen(0.0), widen(32229.0) / 714400.0, widen(5220557.0) / 5000800.0}},
+                {"display-p3-linear", 0, false, {widen(608311.0) / 1250200.0, widen(189793.0) / 714400.0, widen(198249.0) / 1000160.0, widen(35783.0) / 156275.0, widen(247089.0) / 357200.0, widen(198249.0) / 2500400.0, widen(0.0), widen(32229.0) / 714400.0, widen(5220557.0) / 5000800.0}},
+                {"a98-rgb", 2, false, {widen(573536.0) / 994567.0, widen(263643.0) / 1420810.0, widen(187206.0) / 994567.0, widen(591459.0) / 1989134.0, widen(6239551.0) / 9945670.0, widen(374412.0) / 4972835.0, widen(53769.0) / 1989134.0, widen(351524.0) / 4972835.0, widen(4929758.0) / 4972835.0}},
+                {"prophoto-rgb", 3, true, {decimal<Wide>(0.79776664490064230_d), decimal<Wide>(0.13518129740053308_d), decimal<Wide>(0.03134773412839220_d), decimal<Wide>(0.28807482881940130_d), decimal<Wide>(0.71183523424187300_d), decimal<Wide>(0.00008993693872564_d), widen(0.0), widen(0.0), decimal<Wide>(0.82510460251046020_d)}},
+                {"rec2020", 4, false, {widen(63426534.0) / 99577255.0, widen(20160776.0) / 139408157.0, widen(47086771.0) / 278816314.0, widen(26158966.0) / 99577255.0, widen(472592308.0) / 697040785.0, widen(8267143.0) / 139408157.0, widen(0.0), widen(19567812.0) / 697040785.0, widen(295819943.0) / 278816314.0}},
+                {"xyz", 0, false, {widen(1.0), widen(0.0), widen(0.0), widen(0.0), widen(1.0), widen(0.0), widen(0.0), widen(0.0), widen(1.0)}},
+                {"xyz-d65", 0, false, {widen(1.0), widen(0.0), widen(0.0), widen(0.0), widen(1.0), widen(0.0), widen(0.0), widen(0.0), widen(1.0)}},
+                {"xyz-d50", 0, true, {widen(1.0), widen(0.0), widen(0.0), widen(0.0), widen(1.0), widen(0.0), widen(0.0), widen(0.0), widen(1.0)}},
             };
 
             int found = -1;
@@ -15151,13 +17445,13 @@ namespace {
             }
 
             for (int k = 0; k < 3; k++) {
-                Wide v = component((u32)k, 1.0);
+                Wide v = component((u32)k, widen(1.0));
                 Wide a = fabs(v);
                 int curve = spaces[found].curve;
 
                 // The curves: sRGB's, a98's 563/256, ProPhoto's 1.8 with its
                 // linear foot, rec2020's 2.4.
-                c[k] = curve == 1 ? signedSrgbToLinear(v) : (curve == 2 ? copysign(pow(a, 563.0 / 256.0), v) : (curve == 3 ? (a <= 16.0 / 512.0 ? v / 16.0 : copysign(pow(a, Wide(1.8_d)), v)) : (curve == 4 ? copysign(pow(a, 2.4), v) : v)));
+                c[k] = curve == 1 ? signedSrgbToLinear(v) : (curve == 2 ? copysign(pow(a, 563.0 / 256.0), v) : (curve == 3 ? (a <= 16.0 / 512.0 ? v / 16.0 : copysign(pow(a, decimal<Wide>(1.8_d)), v)) : (curve == 4 ? copysign(pow(a, 2.4), v) : v)));
             }
 
             colorMatrix(spaces[found].toXyz, c);
@@ -15170,7 +17464,7 @@ namespace {
         }
 
         gamutMap(c);
-        out = Color{(R)c[0], (R)c[1], (R)c[2], (R)alpha};
+        out = Color{real(c[0]), real(c[1]), real(c[2]), real(alpha)};
 
         return true;
     }
@@ -15204,9 +17498,9 @@ namespace {
             }
 
             if (length <= 4) {
-                out = Color{digits[0] * 17 / R(255.), digits[1] * 17 / R(255.), digits[2] * 17 / R(255.), length == 4 ? digits[3] * 17 / R(255.) : R(1.)};
+                out = Color{real(digits[0]) * real(17) / real(255.), digits[1] * real(17) / real(255.), digits[2] * 17 / real(255.), length == 4 ? digits[3] * 17 / real(255.) : real(1.)};
             } else {
-                out = Color{(digits[0] * 16 + digits[1]) / R(255.), (digits[2] * 16 + digits[3]) / R(255.), (digits[4] * 16 + digits[5]) / R(255.), length == 8 ? (digits[6] * 16 + digits[7]) / R(255.) : R(1.)};
+                out = Color{(digits[0] * 16 + digits[1]) / real(255.), (digits[2] * 16 + digits[3]) / real(255.), (digits[4] * 16 + digits[5]) / real(255.), length == 8 ? (digits[6] * 16 + digits[7]) / real(255.) : real(1.)};
             }
 
             return true;
@@ -15221,14 +17515,14 @@ namespace {
         }
 
         if (equalsIgnoreCase(t->text, SV("transparent"))) {
-            out = Color{R(0.), R(0.), R(0.), R(0.)};
+            out = Color{real(0.), real(0.), real(0.), real(0.)};
 
             return true;
         }
 
         for (const NamedColor& named : namedColors) {
             if (equalsIgnoreCase(t->text, StringView(named.name))) {
-                out = Color{((named.rgb >> 16) & 0xff) / R(255.), ((named.rgb >> 8) & 0xff) / R(255.), (named.rgb & 0xff) / R(255.), R(1.)};
+                out = Color{real(((named.rgb >> 16) & 0xff)) / real(255.), real(((named.rgb >> 8) & 0xff)) / real(255.), real((named.rgb & 0xff)) / real(255.), real(1.)};
 
                 return true;
             }
@@ -15236,7 +17530,7 @@ namespace {
 
         for (const NamedColor& named : systemColors) {
             if (equalsIgnoreCase(t->text, StringView(named.name))) {
-                out = Color{((named.rgb >> 24) & 0xff) / R(255.), ((named.rgb >> 16) & 0xff) / R(255.), ((named.rgb >> 8) & 0xff) / R(255.), (named.rgb & 0xff) / R(255.)};
+                out = Color{real(((named.rgb >> 24) & 0xff)) / real(255.), real(((named.rgb >> 16) & 0xff)) / real(255.), real(((named.rgb >> 8) & 0xff)) / real(255.), (named.rgb & 0xff) / real(255.)};
 
                 return true;
             }
@@ -15358,7 +17652,7 @@ namespace {
                 bool measured = kind == 'L' || kind == 'D' || kind == 'A';
 
                 // A zero needs no unit.
-                if (!(accepted & (1u << units[i])) && !(measured && units[i] == 0 && args[i] == R(0.))) {
+                if (!(accepted & (1u << units[i])) && !(measured && units[i] == 0 && args[i] == real(0.))) {
                     return false;
                 }
             }
@@ -15384,7 +17678,7 @@ namespace {
         R t[4][4];
 
         if (!b.deep) {
-            R flat[4][4] = {{b.result.a, b.result.c, R(0.), b.result.e}, {b.result.b, b.result.d, R(0.), b.result.f}, {R(0.), R(0.), R(1.), R(0.)}, {R(0.), R(0.), R(0.), R(1.)}};
+            R flat[4][4] = {{b.result.a, b.result.c, real(0.), b.result.e}, {b.result.b, b.result.d, real(0.), b.result.f}, {real(0.), real(0.), real(1.), real(0.)}, {real(0.), real(0.), real(0.), real(1.)}};
 
             memcpy(b.m4, flat, sizeof(flat));
             b.deep = true;
@@ -15392,7 +17686,7 @@ namespace {
 
         for (int r = 0; r < 4; r++) {
             for (int c = 0; c < 4; c++) {
-                t[r][c] = (R)((R)b.m4[r][0] * n[0][c] + (R)b.m4[r][1] * n[1][c] + (R)b.m4[r][2] * n[2][c] + (R)b.m4[r][3] * n[3][c]);
+                t[r][c] = real((real(b.m4[r][0]) * n[0][c] + real(b.m4[r][1]) * n[1][c] + real(b.m4[r][2]) * n[2][c] + real(b.m4[r][3]) * n[3][c]));
             }
         }
 
@@ -15416,12 +17710,12 @@ namespace {
             // A math function's percentage in a translation is the length
             // that share of the box's side along its axis is, elsewhere a
             // percentage still.
-            Viewport box = basis ? basis->box : Viewport{R(0.), R(0.), R(0.), R(0.), R(16.)};
-            R fontSize = basis ? basis->fontSize : R(16.);
+            Viewport box = basis ? basis->box : Viewport{real(0.), real(0.), real(0.), real(0.), real(16.)};
+            R fontSize = basis ? basis->fontSize : real(16.);
             bool translate = equalsIgnoreCase(name, SV("translate")) || equalsIgnoreCase(name, SV("translate3d"));
             bool vertical = equalsIgnoreCase(name, SV("translateY")) || (translate && i == 1);
             bool along = (translate && i < 2) || equalsIgnoreCase(name, SV("translateX")) || vertical;
-            MathContext c{box, (Wide)fontSize, (Wide)(vertical ? box.height : box.width), along, false};
+            MathContext c{box, widen(fontSize), widen((vertical ? box.height : box.width)), along, false};
             MathValue math;
             Unit unit;
 
@@ -15447,7 +17741,7 @@ namespace {
                 return false;
             }
 
-            args[i] = t->number;
+            args[i] = num(t->number);
             units[i] = t->type == TokenType::Number ? 0 : (t->type == TokenType::Percentage ? 3 : 1);
 
             if (!css && units[i]) {
@@ -15460,7 +17754,7 @@ namespace {
 
             if (equalsIgnoreCase(t->text, SV("deg")) || equalsIgnoreCase(t->text, SV("rad")) || equalsIgnoreCase(t->text, SV("grad")) || equalsIgnoreCase(t->text, SV("turn"))) {
                 units[i] = 2;
-                args[i] *= equalsIgnoreCase(t->text, SV("rad")) ? R(180.) / pi : (equalsIgnoreCase(t->text, SV("grad")) ? R(0.9_d) : (equalsIgnoreCase(t->text, SV("turn")) ? R(360.) : R(1.)));
+                args[i] *= equalsIgnoreCase(t->text, SV("rad")) ? real(180.) / pi : (equalsIgnoreCase(t->text, SV("grad")) ? decimal<R>(0.9_d) : (equalsIgnoreCase(t->text, SV("turn")) ? real(360.) : real(1.)));
             } else if (lengthUnitOf(t->text, unit)) {
                 // A length of any unit, in pixels: font-relative ones of the
                 // element's font, viewport ones of the screen.
@@ -15486,9 +17780,9 @@ namespace {
 
         for (u32 i = 0; i < count; i++) {
             bool vertical = name == SV("translateY") || i == 1;
-            R side = basis ? (vertical ? basis->box.height : basis->box.width) : R(0.);
+            R side = basis ? (vertical ? basis->box.height : basis->box.width) : real(0.);
 
-            args[i] = units[i] == 3 ? args[i] / R(100.) * (scale ? R(1.) : side) : args[i];
+            args[i] = units[i] == 3 ? args[i] / real(100.) * (scale ? real(1.) : side) : args[i];
         }
 
         // A function of CSS alone comes here with its count: a declaration
@@ -15498,30 +17792,30 @@ namespace {
         } else if (name == SV("translateY")) {
             name = SV("translate");
             args[1] = args[0];
-            args[0] = R(0.);
+            args[0] = real(0.);
             count = 2;
         } else if (name == SV("scaleX")) {
             name = SV("scale");
-            args[1] = R(1.);
+            args[1] = real(1.);
             count = 2;
         } else if (name == SV("scaleY")) {
             name = SV("scale");
             args[1] = args[0];
-            args[0] = R(1.);
+            args[0] = real(1.);
             count = 2;
         } else if (name == SV("skew")) {
             name = SV("matrix");
-            args[1] = count == 2 ? tan(args[1] * pi / R(180.)) : R(0.);
-            args[2] = tan(args[0] * pi / R(180.));
-            args[0] = R(1.);
-            args[3] = R(1.);
-            args[4] = R(0.);
-            args[5] = R(0.);
+            args[1] = count == 2 ? tan(args[1] * pi / real(180.)) : real(0.);
+            args[2] = tan(args[0] * pi / real(180.));
+            args[0] = real(1.);
+            args[3] = real(1.);
+            args[4] = real(0.);
+            args[5] = real(0.);
             count = 6;
         }
 
         // The 3D functions of CSS Transforms 2.
-        R n[4][4] = {{R(1.), R(0.), R(0.), R(0.)}, {R(0.), R(1.), R(0.), R(0.)}, {R(0.), R(0.), R(1.), R(0.)}, {R(0.), R(0.), R(0.), R(1.)}};
+        R n[4][4] = {{real(1.), real(0.), real(0.), real(0.)}, {real(0.), real(1.), real(0.), real(0.)}, {real(0.), real(0.), real(1.), real(0.)}, {real(0.), real(0.), real(0.), real(1.)}};
         bool rotation = name == SV("rotateX") || name == SV("rotateY") || name == SV("rotateZ");
         bool three = true;
 
@@ -15538,14 +17832,14 @@ namespace {
         } else if (name == SV("scaleZ")) {
             n[2][2] = args[0];
         } else if (name == SV("rotate3d") || rotation) {
-            R axis[3] = {name == SV("rotateX") ? R(1.) : R(0.), name == SV("rotateY") ? R(1.) : R(0.), name == SV("rotateZ") ? R(1.) : R(0.)};
+            R axis[3] = {name == SV("rotateX") ? real(1.) : real(0.), name == SV("rotateY") ? real(1.) : real(0.), name == SV("rotateZ") ? real(1.) : real(0.)};
             R sn;
             R cs;
-            R length = rotation ? R(1.) : sqrt(args[0] * args[0] + args[1] * args[1] + args[2] * args[2]);
+            R length = rotation ? real(1.) : sqrt(args[0] * args[0] + args[1] * args[1] + args[2] * args[2]);
 
             // An axis of no length turns nothing.
             for (int k = 0; k < 3 && !rotation; k++) {
-                axis[k] = length > R(0.) ? args[k] / length : R(0.);
+                axis[k] = length > real(0.) ? args[k] / length : real(0.);
             }
 
             R x = axis[0];
@@ -15553,16 +17847,16 @@ namespace {
             R z = axis[2];
             // The half angle's sine times its cosine, and its sine squared,
             // of the whole angle's.
-            sinCosDegrees((Wide)(rotation ? args[0] : args[3]), sn, cs);
+            sinCosDegrees(widen((rotation ? args[0] : args[3])), sn, cs);
 
-            R sc = sn / R(2.);
-            R sq = (R(1.) - cs) / R(2.);
-            R turn[4][4] = {{R(1.) - R(2.) * (y * y + z * z) * sq, R(2.) * (x * y * sq - z * sc), R(2.) * (x * z * sq + y * sc), R(0.)}, {R(2.) * (x * y * sq + z * sc), R(1.) - R(2.) * (x * x + z * z) * sq, R(2.) * (y * z * sq - x * sc), R(0.)}, {R(2.) * (x * z * sq - y * sc), R(2.) * (y * z * sq + x * sc), R(1.) - R(2.) * (x * x + y * y) * sq, R(0.)}, {R(0.), R(0.), R(0.), R(1.)}};
+            R sc = sn / real(2.);
+            R sq = (real(1.) - cs) / real(2.);
+            R turn[4][4] = {{real(1.) - real(2.) * (y * y + z * z) * sq, real(2.) * (x * y * sq - z * sc), real(2.) * (x * z * sq + y * sc), real(0.)}, {real(2.) * (x * y * sq + z * sc), real(1.) - real(2.) * (x * x + z * z) * sq, real(2.) * (y * z * sq - x * sc), real(0.)}, {real(2.) * (x * z * sq - y * sc), real(2.) * (y * z * sq + x * sc), real(1.) - real(2.) * (x * x + y * y) * sq, real(0.)}, {real(0.), real(0.), real(0.), real(1.)}};
 
             memcpy(n, turn, sizeof(n));
-        } else if (name == SV("perspective") && args[0] >= R(0.)) {
+        } else if (name == SV("perspective") && args[0] >= real(0.)) {
             // A depth below a px is a px.
-            n[3][2] = -R(1.) / maxf(args[0], R(1.));
+            n[3][2] = -real(1.) / maxf(args[0], real(1.));
         } else if (name == SV("matrix3d")) {
             for (int k = 0; k < 16; k++) {
                 n[k % 4][k / 4] = args[k];
@@ -15580,30 +17874,30 @@ namespace {
         if (name == SV("matrix") && count == 6) {
             m = Matrix{args[0], args[1], args[2], args[3], args[4], args[5]};
         } else if (name == SV("translate") && (count == 1 || count == 2)) {
-            m = translation(args[0], count == 2 ? args[1] : R(0.));
+            m = translation(args[0], count == 2 ? args[1] : real(0.));
         } else if (name == SV("scale") && (count == 1 || count == 2)) {
             m = scaling(args[0], count == 2 ? args[1] : args[0]);
         } else if (name == SV("rotate") && (count == 1 || count == 3)) {
             R cs;
             R sn;
 
-            sinCosDegrees((Wide)args[0], sn, cs);
+            sinCosDegrees(widen(args[0]), sn, cs);
 
-            m = Matrix{cs, sn, -sn, cs, R(0.), R(0.)};
+            m = Matrix{cs, sn, -sn, cs, real(0.), real(0.)};
 
             if (count == 3) {
                 m = multiply(multiply(translation(args[1], args[2]), m), translation(-args[1], -args[2]));
             }
         } else if (name == SV("skewX") && count == 1) {
-            m = Matrix{R(1.), R(0.), tan(args[0] * pi / R(180.)), R(1.), R(0.), R(0.)};
+            m = Matrix{real(1.), real(0.), tan(args[0] * pi / real(180.)), real(1.), real(0.), real(0.)};
         } else if (name == SV("skewY") && count == 1) {
-            m = Matrix{R(1.), tan(args[0] * pi / R(180.)), R(0.), R(1.), R(0.), R(0.)};
+            m = Matrix{real(1.), tan(args[0] * pi / real(180.)), real(0.), real(1.), real(0.), real(0.)};
         } else {
             return false;
         }
 
         if (b.deep) {
-            R flat[4][4] = {{m.a, m.c, R(0.), m.e}, {m.b, m.d, R(0.), m.f}, {R(0.), R(0.), R(1.), R(0.)}, {R(0.), R(0.), R(0.), R(1.)}};
+            R flat[4][4] = {{m.a, m.c, real(0.), m.e}, {m.b, m.d, real(0.), m.f}, {real(0.), real(0.), real(1.), real(0.)}, {real(0.), real(0.), real(0.), real(1.)}};
 
             composeTransform(b, flat);
         } else {
@@ -15709,17 +18003,17 @@ namespace {
 
         if (b.deep) {
             const R(&m4)[4][4] = b.m4;
-            R w = m4[3][3] != R(0.) ? m4[3][3] : R(1.);
+            R w = m4[3][3] != real(0.) ? m4[3][3] : real(1.);
 
             result = Matrix{m4[0][0] / w, m4[1][0] / w, m4[0][1] / w, m4[1][1] / w, m4[0][3] / w, m4[1][3] / w};
 
-            if (perspective && (m4[3][0] != R(0.) || m4[3][1] != R(0.) || !(m4[3][3] > R(0.)))) {
+            if (perspective && (m4[3][0] != real(0.) || m4[3][1] != real(0.) || !(m4[3][3] > real(0.)))) {
                 *perspective = Projective{{m4[0][0], m4[0][1], m4[0][3], m4[1][0], m4[1][1], m4[1][3], m4[3][0], m4[3][1], m4[3][3]}, true, true, false};
             }
 
             if (perspective) {
                 perspective->solid = true;
-                perspective->back = m4[2][2] < R(0.);
+                perspective->back = m4[2][2] < real(0.);
             }
         }
 
@@ -15758,12 +18052,12 @@ namespace {
     // leaves 100grad, is one (D61).
     template <class M>
     void Render<M>::sinCosDegrees(Wide degrees, R& sn, R& cs) {
-        Wide turn = fmod(degrees, 360.);
-        Wide quarters = turn / 90.;
+        Wide turn = fmod(degrees, widen(360.));
+        Wide quarters = turn / widen(90.);
         Wide nearest = round(quarters);
 
         if (M::index == Precise::index ? quarters == nearest : fabs(quarters - nearest) <= 0x1p-48) {
-            static const R turns[4][2] = {{R(0.), R(1.)}, {R(1.), R(0.)}, {R(0.), -R(1.)}, {-R(1.), R(0.)}};
+            static const R turns[4][2] = {{real(0.), real(1.)}, {real(1.), real(0.)}, {real(0.), -real(1.)}, {-real(1.), real(0.)}};
             int k = ((int)nearest % 4 + 4) % 4;
 
             sn = turns[k][0];
@@ -15783,9 +18077,9 @@ namespace {
     template <class M>
     auto Render<M>::radians(Wide degrees) -> R {
         if constexpr (sizeof(R) > sizeof(double)) {
-            return R(degrees) * pi / R(180.);
+            return real(real(degrees)) * pi / real(180.);
         } else {
-            return (R)(degrees * (3.14159265358979323846 / 180.));
+            return real((degrees * (3.14159265358979323846 / 180.)));
         }
     }
 
@@ -15794,7 +18088,7 @@ namespace {
     // (D61).
     template <class M>
     auto Render<M>::narrowed(Wide v) -> R {
-        R r = (R)v;
+        R r = real(real(v));
 
         if (v != 0.0 && isfinite(v) && !isnormal(r)) {
             imprecise = true;
@@ -15808,7 +18102,9 @@ namespace {
     template <class M>
     template <typename Number>
     auto Render<M>::numberFrom(Wide v) -> Number {
-        if constexpr (Number(0.5) != Number(0) && sizeof(Number) < sizeof(Wide)) {
+        if constexpr (IsExact<Number>::value) {
+            return real(v);
+        } else if constexpr (Number(0.5) != Number(0) && sizeof(Number) < sizeof(Wide)) {
             return (Number)narrowed(v);
         } else {
             return (Number)v;
@@ -15866,10 +18162,10 @@ namespace {
             typename Parse::TransformBasis given;
 
             if (basis) {
-                given = typename Parse::TransformBasis{viewportAs<typename Parse::Viewport>(basis->box), (Wide)basis->fontSize};
+                given = typename Parse::TransformBasis{viewportAs<typename Parse::Viewport>(basis->box), widen(basis->fontSize)};
             }
 
-            if (!Parse::parseTransform(value, m, grammar, perspective ? &kind : nullptr, basis ? &given : nullptr, full ? &whole : nullptr)) {
+            if (!reader().parseTransform(value, m, grammar, perspective ? &kind : nullptr, basis ? &given : nullptr, full ? &whole : nullptr)) {
                 return false;
             }
 
@@ -15904,11 +18200,11 @@ namespace {
             int axis;
             R fraction;
         } keywords[] = {
-            {"left", 0, R(0.)},
-            {"right", 0, R(1.)},
-            {"top", 1, R(0.)},
-            {"bottom", 1, R(1.)},
-            {"center", 2, R(0.5)},
+            {"left", 0, real(0.)},
+            {"right", 0, real(1.)},
+            {"top", 1, real(0.)},
+            {"bottom", 1, real(1.)},
+            {"center", 2, real(0.5)},
         };
 
         skipWhitespace(p, end);
@@ -15935,8 +18231,8 @@ namespace {
         }
 
         axis = 3;
-        x = resolveAgainst(length, extentX, Viewport{extentX, extentY, extentX, extentY, R(16.)}, R(16.));
-        y = percentLength(length) ? resolveAgainst(length, extentY, Viewport{extentX, extentY, extentX, extentY, R(16.)}, R(16.)) : x;
+        x = resolveAgainst(length, extentX, Viewport{extentX, extentY, extentX, extentY, real(16.)}, real(16.));
+        y = percentLength(length) ? resolveAgainst(length, extentY, Viewport{extentX, extentY, extentX, extentY, real(16.)}, real(16.)) : x;
 
         return true;
     }
@@ -15955,22 +18251,22 @@ namespace {
         int a2;
 
         if (!readOrigin(p, end, extentX, extentY, x1, y1, a1)) {
-            return Point{R(0.), R(0.)};
+            return Point{real(0.), real(0.)};
         }
 
         if (!readOrigin(p, end, extentX, extentY, x2, y2, a2)) {
             if (a1 == 1) {
-                return Point{extentX / R(2.), y1};
+                return Point{extentX / real(2.), y1};
             }
 
-            return Point{x1, extentY / R(2.)};
+            return Point{x1, extentY / real(2.)};
         }
 
         if (z) {
             Length depth;
 
             skipWhitespace(p, end);
-            *z = readLength(p, end, depth) ? resolveAgainst(depth, R(0.), Viewport{extentX, extentY, extentX, extentY, R(16.)}, R(16.)) : R(0.);
+            *z = readLength(p, end, depth) ? resolveAgainst(depth, real(0.), Viewport{extentX, extentY, extentX, extentY, real(16.)}, real(16.)) : real(0.);
         }
 
         if (a1 == 1 || a2 == 0) {
@@ -15990,7 +18286,7 @@ namespace {
         Tokens words[4];
         u32 count = 0;
         const Token* p = value.begin;
-        auto number = [](Tokens w, R& v) {
+        auto number = [&](Tokens w, R& v) {
             return parseNumber(w, v);
         };
         auto constant = [](const char* text) {
@@ -16027,7 +18323,7 @@ namespace {
         if (property == AtomTranslate) {
             Length z;
             // A length of zero along z; a percentage there fails later.
-            bool flat = count < 3 || (parseLength(words[2], z) && !percentLength(z) && z.unit != Unit::Calc && z.value == R(0.));
+            bool flat = count < 3 || (parseLength(words[2], z) && !percentLength(z) && z.unit != Unit::Calc && z.value == real(0.));
 
             args[0] = words[0];
             args[1] = count > 1 ? words[1] : constant("0px");
@@ -16039,7 +18335,7 @@ namespace {
         if (property == AtomScale) {
             Length z;
             // A scale of one along z, as a number or 100%.
-            bool flat = count < 3 || (parseLength(words[2], z) && (z.unit == Unit::Number || z.unit == Unit::Percent) && z.value == (z.unit == Unit::Percent ? R(100.) : R(1.)));
+            bool flat = count < 3 || (parseLength(words[2], z) && (z.unit == Unit::Number || z.unit == Unit::Percent) && z.value == (z.unit == Unit::Percent ? real(100.) : real(1.)));
 
             args[0] = words[0];
             args[1] = count > 1 ? words[1] : words[0];
@@ -16085,7 +18381,7 @@ namespace {
 
         Tokens angle = words[last ? 3 : 0];
 
-        if (v[0] == R(0.) && v[1] == R(0.) && v[2] > R(0.)) {
+        if (v[0] == real(0.) && v[1] == real(0.) && v[2] > real(0.)) {
             return transformFunction(b, SV("rotate"), &angle, 1, grammar, basis);
         }
 
@@ -16122,7 +18418,7 @@ namespace {
                 return isKeyword(value, SV("auto")) || (parseLength(value, length) && nonNegative(length));
             case AtomD: {
                 const Token* data = t && isFunction(t, SV("path")) ? single(contents(t)) : nullptr;
-                Path probe;
+                Path probe(ctx);
 
                 // path() of good path data and some (css-shapes-1 3.1.5).
                 return isKeyword(value, SV("none")) || (data && data->type == TokenType::String && parsePathData(data->text, probe) && probe.verbs.length() > 0);
@@ -16146,7 +18442,7 @@ namespace {
                 int axis;
                 int count = 0;
 
-                while (count < 2 && readOrigin(p, end, R(0.), R(0.), x, y, axis)) {
+                while (count < 2 && readOrigin(p, end, real(0.), real(0.), x, y, axis)) {
                     count++;
                 }
 
@@ -16200,7 +18496,7 @@ namespace {
 
         skipBlank(x);
 
-        if (x.p != x.end || numbers[2] < R(0.) || numbers[3] < R(0.)) {
+        if (x.p != x.end || numbers[2] < real(0.) || numbers[3] < real(0.)) {
             return false;
         }
 
@@ -16245,8 +18541,8 @@ namespace {
     auto Render<M>::viewBoxTransform(const Document& doc, const Node* node, const Box& viewBox, R width, R height) -> Matrix {
         R vw = viewBox.x1 - viewBox.x0;
         R vh = viewBox.y1 - viewBox.y0;
-        R sx = (R)width / vw;
-        R sy = (R)height / vh;
+        R sx = real(width) / vw;
+        R sy = real(height) / vh;
         int alignX = 1;
         int alignY = 1;
         bool slice = false;
@@ -16291,10 +18587,10 @@ namespace {
         // The side that sets the scale is filled exactly; only the other is
         // aligned.
         R s = slice ? (sx > sy ? sx : sy) : (sx < sy ? sx : sy);
-        R offsetX = s == sx ? R(0.0) : (width - vw * s) * alignX * R(0.5);
-        R offsetY = s == sy ? R(0.0) : (height - vh * s) * alignY * R(0.5);
+        R offsetX = s == sx ? real(0.0) : (width - vw * s) * alignX * real(0.5);
+        R offsetY = s == sy ? real(0.0) : (height - vh * s) * alignY * real(0.5);
 
-        return Matrix{s, R(0.), R(0.), s, -(R)viewBox.x0 * s + offsetX, -(R)viewBox.y0 * s + offsetY, s * spread, maxf(fabs(viewBox.x0 * s), fabs(viewBox.y0 * s)) * spread + maxf(fabs(offsetX), fabs(offsetY))};
+        return Matrix{s, real(0.), real(0.), s, -real(viewBox.x0) * s + offsetX, -real(viewBox.y0) * s + offsetY, s * spread, maxf(fabs(viewBox.x0 * s), fabs(viewBox.y0 * s)) * spread + maxf(fabs(offsetX), fabs(offsetY))};
     }
 
     template <class M>
@@ -16332,10 +18628,10 @@ namespace {
             return;
         }
 
-        R rx = fabs((R)rxIn);
-        R ry = fabs((R)ryIn);
+        R rx = fabs(real(rxIn));
+        R ry = fabs(real(ryIn));
 
-        if (rx == R(0.0) || ry == R(0.0)) {
+        if (rx == real(0.0) || ry == real(0.0)) {
             lineTo(path, p1);
 
             return;
@@ -16345,8 +18641,8 @@ namespace {
         R sn;
 
         sinCosDegrees(angle, sn, cs);
-        R dx2 = (p0.x - p1.x) / R(2.0);
-        R dy2 = (p0.y - p1.y) / R(2.0);
+        R dx2 = (p0.x - p1.x) / real(2.0);
+        R dy2 = (p0.y - p1.y) / real(2.0);
         R x1p = cs * dx2 + sn * dy2;
         R y1p = -sn * dx2 + cs * dy2;
         // How far apart the ends are for the radii: past 1 the radii grow
@@ -16356,22 +18652,22 @@ namespace {
         // so that no radius of the floats underflows or overflows them. One
         // so far beyond the chord that the ratio is no number is a line.
         R s = hypot(x1p / rx, y1p / ry);
-        R coef = R(0.0);
+        R coef = real(0.0);
 
-        if (!(s > R(0.0))) {
+        if (!(s > real(0.0))) {
             lineTo(path, p1);
 
             return;
         }
 
-        if (s >= R(1.0)) {
+        if (s >= real(1.0)) {
             R grownX = hypot(x1p, y1p * (rx / ry));
             R grownY = hypot(x1p * (ry / rx), y1p);
 
             rx = grownX;
             ry = grownY;
         } else {
-            coef = sqrt((R(1.0) - s) * (R(1.0) + s)) / s;
+            coef = sqrt((real(1.0) - s) * (real(1.0) + s)) / s;
         }
 
         if (large == sweep) {
@@ -16380,8 +18676,8 @@ namespace {
 
         R cxp = coef * rx * y1p / ry;
         R cyp = -coef * ry * x1p / rx;
-        R cx = cs * cxp - sn * cyp + (p0.x + p1.x) / R(2.0);
-        R cy = sn * cxp + cs * cyp + (p0.y + p1.y) / R(2.0);
+        R cx = cs * cxp - sn * cyp + (p0.x + p1.x) / real(2.0);
+        R cy = sn * cxp + cs * cyp + (p0.y + p1.y) / real(2.0);
         R ux = (x1p - cxp) / rx;
         R uy = (y1p - cyp) / ry;
         R theta = atan2(uy, ux);
@@ -16389,27 +18685,27 @@ namespace {
         // circle, from v - u and v + u, which the ends' coordinates do not
         // cancel in: radii far beyond the chord leave u and v themselves
         // equal in doubles.
-        R ex = -R(2.0) * x1p / rx;
-        R ey = -R(2.0) * y1p / ry;
-        R delta = copysign(R(2.0) * atan2(hypot(ex, ey), hypot(R(2.0) * cxp / rx, R(2.0) * cyp / ry)), ux * ey - uy * ex);
+        R ex = -real(2.0) * x1p / rx;
+        R ey = -real(2.0) * y1p / ry;
+        R delta = copysign(real(2.0) * atan2(hypot(ex, ey), hypot(real(2.0) * cxp / rx, real(2.0) * cyp / ry)), ux * ey - uy * ex);
 
-        if (!sweep && delta > R(0.0)) {
-            delta -= R(2.0) * pi;
-        } else if (sweep && delta < R(0.0)) {
-            delta += R(2.0) * pi;
+        if (!sweep && delta > real(0.0)) {
+            delta -= real(2.0) * pi;
+        } else if (sweep && delta < real(0.0)) {
+            delta += real(2.0) * pi;
         }
 
         // Quarter-circle cubics are close in position, but their excess
         // length accumulates along a dash pattern. Half-quadrants keep that
         // error below the stroke's flattening target at ordinary sizes.
-        int segments = (int)ceil(fabs(delta) / (pi / R(4.0)) - R(1e-7));
+        int segments = (int)ceil(fabs(delta) / (pi / real(4.0)) - real(1e-7));
 
         if (segments < 1) {
             segments = 1;
         }
 
-        R step = delta / segments;
-        R k = R(4.0) / R(3.0) * tan(step / R(4.0));
+        R step = delta / real(segments);
+        R k = real(4.0) / real(3.0) * tan(step / real(4.0));
         DPoint from{p0.x, p0.y};
         size_t first = path.points.length();
 
@@ -16417,7 +18713,7 @@ namespace {
         // the arc's own ends taken as given: a centre far off would cancel
         // them away.
         for (int i = 0; i < segments; i++) {
-            R a0 = theta + step * i;
+            R a0 = theta + step * real(i);
             R a1 = a0 + step;
             R c0 = cos(a0);
             R s0 = sin(a0);
@@ -16451,7 +18747,7 @@ namespace {
     template <class M>
     void Render<M>::setBend(Path& path, size_t index, R value) {
         while (path.bends.length() <= index) {
-            path.bends.pushBack(R(0.));
+            path.bends.pushBack(real(0.));
             path.bent.pushBack(0);
         }
 
@@ -16470,13 +18766,13 @@ namespace {
         R uy = b.y - a.y;
         R length = lengthOf(ux, uy);
 
-        if (!(length > R(0.))) {
-            return R(0.);
+        if (!(length > real(0.))) {
+            return real(0.);
         }
 
         R cross = ux * (c.y - b.y) - uy * (c.x - b.x);
 
-        return R(2.) / R(3.) * cross / (length * length * length);
+        return real(2.) / real(3.) * cross / (length * length * length);
     }
 
     // The flag of an arc, where its argument starts.
@@ -16678,7 +18974,7 @@ namespace {
     bool Render<M>::parsePathData(StringView text, Path& path) {
         using Spot = typename Render<ParseMode>::DPoint;
         Spot storedSpot{0.0, 0.0};
-        Point storedPoint{R(0.), R(0.)};
+        Point storedPoint{real(0.), real(0.)};
         const u8* p = text.begin();
         const u8* end = text.end();
         Spot current{0.0, 0.0};
@@ -16727,7 +19023,7 @@ namespace {
             // A point of the data as stored; one apart from the one before
             // it, which this precision puts on it, needs more (D61).
             auto stored = [&](Spot q) {
-                Point at{narrowed(q.x), narrowed(q.y)};
+                Point at{narrowed(num(q.x)), narrowed(num(q.y))};
 
                 if ((q.x != storedSpot.x || q.y != storedSpot.y) && at.x == storedPoint.x && at.y == storedPoint.y) {
                     imprecise = true;
@@ -16892,9 +19188,9 @@ namespace {
                         if constexpr (sizeof(R) < sizeof(Wide)) {
                             // Its pieces are the data's too: made in double,
                             // each point rounded once as the others are.
-                            typename Render<ParseMode>::Path arc;
+                            typename Render<ParseMode>::Path arc(ctx);
 
-                            Render<ParseMode>::arcTo(arc, {current.x, current.y}, v[0], v[1], v[2], largeArc, sweepArc, {to.x, to.y});
+                            reader().arcTo(arc, {current.x, current.y}, v[0], v[1], v[2], largeArc, sweepArc, {to.x, to.y});
                             path.verbs.append(arc.verbs.data(), arc.verbs.length());
 
                             for (size_t k = 0; k + 1 < arc.points.length(); k++) {
@@ -16903,7 +19199,7 @@ namespace {
 
                             path.points.pushBack(end);
                         } else {
-                            arcTo(path, from, (double)v[0], (double)v[1], (double)v[2], largeArc, sweepArc, end);
+                            arcTo(path, from, num((double)v[0]), num((double)v[1]), num((double)v[2]), largeArc, sweepArc, end);
                         }
                     }
 
@@ -16965,8 +19261,8 @@ namespace {
     void Render<M>::ellipseQuarter(Path& path, DPoint center, DPoint u, DPoint v, Point end) {
         // The quarter's middle, at the half of its turn, and the arms of the
         // cubics of its halves, 4/3 tan(pi/16), as this mode has them.
-        const R diagonal = sizeof(R) > sizeof(double) ? sqrt(R(0.5)) : R(0.7071067811865475244);
-        const R k = sizeof(R) > sizeof(double) ? R(4.) / R(3.) * tan(pi / R(16.)) : R(0.2652164898395440093);
+        const R diagonal = sizeof(R) > sizeof(double) ? sqrt(real(0.5)) : real(0.7071067811865475244);
+        const R k = sizeof(R) > sizeof(double) ? real(real(4.)) / real(3.) * tan(real(pi) / real(16.)) : real(0.2652164898395440093);
         DPoint middle{center.x + (u.x + v.x) * diagonal, center.y + (u.y + v.y) * diagonal};
         DPoint tangent{(v.x - u.x) * diagonal, (v.y - u.y) * diagonal};
 
@@ -16981,10 +19277,10 @@ namespace {
         DPoint center{cx, cy};
 
         moveTo(path, Point{cx + rx, cy});
-        ellipseQuarter(path, center, DPoint{rx, R(0.0)}, DPoint{R(0.0), ry});
-        ellipseQuarter(path, center, DPoint{R(0.0), ry}, DPoint{-rx, R(0.0)});
-        ellipseQuarter(path, center, DPoint{-rx, R(0.0)}, DPoint{R(0.0), -ry});
-        ellipseQuarter(path, center, DPoint{R(0.0), -ry}, DPoint{rx, R(0.0)});
+        ellipseQuarter(path, center, DPoint{rx, real(0.0)}, DPoint{real(0.0), ry});
+        ellipseQuarter(path, center, DPoint{real(0.0), ry}, DPoint{-rx, real(0.0)});
+        ellipseQuarter(path, center, DPoint{-rx, real(0.0)}, DPoint{real(0.0), -ry});
+        ellipseQuarter(path, center, DPoint{real(0.0), -ry}, DPoint{rx, real(0.0)});
         closePath(path);
     }
 
@@ -17004,7 +19300,7 @@ namespace {
     template <class M>
     auto Render<M>::geometryFontSize(const Pass& l, const Node* node, Viewport vp, u32 depth) -> R {
         if (!node || depth >= 256) {
-            return R(16.);
+            return real(16.);
         }
 
         R parent = geometryFontSize(l, geometryParent(l, node), vp, depth + 1);
@@ -17035,7 +19331,7 @@ namespace {
             fontSize = geometryFontSize(l, source, vp);
         }
 
-        out = (R)resolveLength(length, axis, vp, (Wide)fontSize);
+        out = real(resolveLength(length, axis, vp, widen(fontSize)));
 
         return true;
     }
@@ -17063,9 +19359,9 @@ namespace {
                 }
 
                 if (d && M::index == Precise::index) {
-                    // The precise mode's numbers live in its drawing's
-                    // arena: its paths are parsed for each drawing.
-                    Path fresh;
+                    // The precise mode's numbers live with its drawing at
+                    // one precision: its paths are parsed for each drawing.
+                    Path fresh(ctx);
 
                     parsePathData(textOf(doc, d), fresh);
                     path.verbs.append(fresh.verbs.data(), fresh.verbs.length());
@@ -17079,7 +19375,9 @@ namespace {
 
                     if (!parsed[d]) {
                         bool before = imprecise;
-                        Path* fresh = doc.pool->template make<Path>();
+                        // Kept with the document past the drawing: in the
+                        // document's context.
+                        Path* fresh = doc.pool->template make<Path>(*doc.ctx);
 
                         imprecise = false;
                         parsePathData(textOf(doc, d), *fresh);
@@ -17097,33 +19395,33 @@ namespace {
                 }
             } break;
             case AtomRect: {
-                R x = shapeLengthOr(l, node, AtomX, Axis::X, vp, fs, R(0.));
-                R y = shapeLengthOr(l, node, AtomY, Axis::Y, vp, fs, R(0.));
-                R w = shapeLengthOr(l, node, AtomWidth, Axis::X, vp, fs, R(0.));
-                R h = shapeLengthOr(l, node, AtomHeight, Axis::Y, vp, fs, R(0.));
+                R x = shapeLengthOr(l, node, AtomX, Axis::X, vp, fs, real(0.));
+                R y = shapeLengthOr(l, node, AtomY, Axis::Y, vp, fs, real(0.));
+                R w = shapeLengthOr(l, node, AtomWidth, Axis::X, vp, fs, real(0.));
+                R h = shapeLengthOr(l, node, AtomHeight, Axis::Y, vp, fs, real(0.));
                 R rx;
                 R ry;
                 bool hasRx = shapeLengthOf(l, node, AtomRx, Axis::X, vp, fs, rx, true);
                 bool hasRy = shapeLengthOf(l, node, AtomRy, Axis::Y, vp, fs, ry, true);
 
-                if (w <= R(0.) || h <= R(0.)) {
+                if (w <= real(0.) || h <= real(0.)) {
                     return false;
                 }
 
                 if (!hasRx) {
-                    rx = hasRy ? ry : R(0.);
+                    rx = hasRy ? ry : real(0.);
                 }
 
                 if (!hasRy) {
-                    ry = hasRx ? rx : R(0.);
+                    ry = hasRx ? rx : real(0.);
                 }
 
-                rx = minf(rx, w / R(2.));
-                ry = minf(ry, h / R(2.));
+                rx = minf(rx, w / real(2.));
+                ry = minf(ry, h / real(2.));
                 resolved(x, w);
                 resolved(y, h);
 
-                if (rx > R(0.) && ry > R(0.)) {
+                if (rx > real(0.) && ry > real(0.)) {
                     resolved(x, rx);
                     resolved(y, ry);
 
@@ -17139,13 +19437,13 @@ namespace {
 
                     moveTo(path, Point{x0, y});
                     lineTo(path, Point{x1, y});
-                    ellipseQuarter(path, DPoint{x1, y0}, DPoint{R(0.0), -ry}, DPoint{rx, R(0.0)}, Point{x + w, y0});
+                    ellipseQuarter(path, DPoint{x1, y0}, DPoint{real(0.0), -ry}, DPoint{rx, real(0.0)}, Point{x + w, y0});
                     lineTo(path, Point{x + w, y1});
-                    ellipseQuarter(path, DPoint{x1, y1}, DPoint{rx, R(0.0)}, DPoint{R(0.0), ry}, Point{x1, y + h});
+                    ellipseQuarter(path, DPoint{x1, y1}, DPoint{rx, real(0.0)}, DPoint{real(0.0), ry}, Point{x1, y + h});
                     lineTo(path, Point{x0, y + h});
-                    ellipseQuarter(path, DPoint{x0, y1}, DPoint{R(0.0), ry}, DPoint{-rx, R(0.0)}, Point{x, y1});
+                    ellipseQuarter(path, DPoint{x0, y1}, DPoint{real(0.0), ry}, DPoint{-rx, real(0.0)}, Point{x, y1});
                     lineTo(path, Point{x, y0});
-                    ellipseQuarter(path, DPoint{x0, y0}, DPoint{-rx, R(0.0)}, DPoint{R(0.0), -ry}, Point{x0, y});
+                    ellipseQuarter(path, DPoint{x0, y0}, DPoint{-rx, real(0.0)}, DPoint{real(0.0), -ry}, Point{x0, y});
                     closePath(path);
                 } else {
                     moveTo(path, Point{x, y});
@@ -17158,14 +19456,14 @@ namespace {
                 break;
             }
             case AtomCircle: {
-                R r = shapeLengthOr(l, node, AtomR, Axis::Other, vp, fs, R(0.));
+                R r = shapeLengthOr(l, node, AtomR, Axis::Other, vp, fs, real(0.));
 
-                if (r <= R(0.)) {
+                if (r <= real(0.)) {
                     return false;
                 }
 
-                R cx = shapeLengthOr(l, node, AtomCx, Axis::X, vp, fs, R(0.));
-                R cy = shapeLengthOr(l, node, AtomCy, Axis::Y, vp, fs, R(0.));
+                R cx = shapeLengthOr(l, node, AtomCx, Axis::X, vp, fs, real(0.));
+                R cy = shapeLengthOr(l, node, AtomCy, Axis::Y, vp, fs, real(0.));
 
                 resolved(cx, r);
                 resolved(cy, r);
@@ -17179,19 +19477,19 @@ namespace {
                 bool hasRy = shapeLengthOf(l, node, AtomRy, Axis::Y, vp, fs, ry, true);
 
                 if (!hasRx) {
-                    rx = hasRy ? ry : R(0.);
+                    rx = hasRy ? ry : real(0.);
                 }
 
                 if (!hasRy) {
-                    ry = hasRx ? rx : R(0.);
+                    ry = hasRx ? rx : real(0.);
                 }
 
-                if (rx <= R(0.) || ry <= R(0.)) {
+                if (rx <= real(0.) || ry <= real(0.)) {
                     return false;
                 }
 
-                R cx = shapeLengthOr(l, node, AtomCx, Axis::X, vp, fs, R(0.));
-                R cy = shapeLengthOr(l, node, AtomCy, Axis::Y, vp, fs, R(0.));
+                R cx = shapeLengthOr(l, node, AtomCx, Axis::X, vp, fs, real(0.));
+                R cy = shapeLengthOr(l, node, AtomCy, Axis::Y, vp, fs, real(0.));
 
                 resolved(cx, rx);
                 resolved(cy, ry);
@@ -17199,13 +19497,13 @@ namespace {
                 break;
             }
             case AtomLine:
-                moveTo(path, Point{lengthOr(doc, node, AtomX1, Axis::X, vp, fs, R(0.)), lengthOr(doc, node, AtomY1, Axis::Y, vp, fs, R(0.))});
-                lineTo(path, Point{lengthOr(doc, node, AtomX2, Axis::X, vp, fs, R(0.)), lengthOr(doc, node, AtomY2, Axis::Y, vp, fs, R(0.))});
+                moveTo(path, Point{lengthOr(doc, node, AtomX1, Axis::X, vp, fs, real(0.)), lengthOr(doc, node, AtomY1, Axis::Y, vp, fs, real(0.))});
+                lineTo(path, Point{lengthOr(doc, node, AtomX2, Axis::X, vp, fs, real(0.)), lengthOr(doc, node, AtomY2, Axis::Y, vp, fs, real(0.))});
                 break;
             default: {
                 // AtomPolyline or AtomPolygon: the callers build shapes alone.
                 u32 value = attribute(node, AtomPoints);
-                Vector<Point> points;
+                Vector<Point> points(ctx);
 
                 if (value) {
                     parsePoints(*doc.pool, textOf(doc, value), points);
@@ -17234,9 +19532,9 @@ namespace {
 
     template <class M>
     auto Render<M>::cubicAt(Point p0, Point p1, Point p2, Point p3, R t) -> Point {
-        R u = R(1.) - t;
-        R b = R(3.) * u * u * t;
-        R c = R(3.) * u * t * t;
+        R u = real(1.) - t;
+        R b = real(3.) * u * u * t;
+        R c = real(3.) * u * t * t;
         R d = t * t * t;
 
         return Point{p0.x + b * (p1.x - p0.x) + c * (p2.x - p0.x) + d * (p3.x - p0.x), p0.y + b * (p1.y - p0.y) + c * (p2.y - p0.y) + d * (p3.y - p0.y)};
@@ -17244,18 +19542,18 @@ namespace {
 
     template <class M>
     bool Render<M>::straightCubic(Point p0, Point p1, Point p2, Point p3, bool stroked, R scale) {
-        R dx = (R)p3.x - p0.x;
-        R dy = (R)p3.y - p0.y;
+        R dx = real(p3.x) - p0.x;
+        R dy = real(p3.y) - p0.y;
         R length = dx * dx + dy * dy;
 
-        if (length == R(0.0)) {
+        if (length == real(0.0)) {
             return p1.x == p0.x && p1.y == p0.y && p2.x == p0.x && p2.y == p0.y;
         }
 
-        R x1 = (R)p1.x - p0.x;
-        R y1 = (R)p1.y - p0.y;
-        R x2 = (R)p2.x - p0.x;
-        R y2 = (R)p2.y - p0.y;
+        R x1 = real(p1.x) - p0.x;
+        R y1 = real(p1.y) - p0.y;
+        R x2 = real(p2.x) - p0.x;
+        R y2 = real(p2.y) - p0.y;
         R along1 = dx * x1 + dy * y1;
         R along2 = dx * x2 + dy * y2;
         R off1 = dx * y1 - dy * x1;
@@ -17264,9 +19562,9 @@ namespace {
         // Straight only exactly; for a stroke, whose ends' tangents its
         // joins take, a control point off the chord by under the rounding
         // of the points could be on it in another precision (D61).
-        R error = slack * R(4.) * (fabs(p0.x) + fabs(p0.y) + fabs(p1.x) + fabs(p1.y) + fabs(p2.x) + fabs(p2.y) + fabs(p3.x) + fabs(p3.y)) * sqrt(length);
+        R error = slack * real(4.) * (fabs(p0.x) + fabs(p0.y) + fabs(p1.x) + fabs(p1.y) + fabs(p2.x) + fabs(p2.y) + fabs(p3.x) + fabs(p3.y)) * sqrt(length);
 
-        if (stroked && ((off1 != R(0.) && fabs(off1) <= error) || (off2 != R(0.) && fabs(off2) <= error))) {
+        if (stroked && ((off1 != real(0.) && fabs(off1) <= error) || (off2 != real(0.) && fabs(off2) <= error))) {
             imprecise = true;
 
             // The best mode's control point within its rounding of the
@@ -17274,26 +19572,26 @@ namespace {
             // is within the position tolerance.
             if constexpr (!M::fallible) {
                 if (error / sqrt(length) * scale <= positionTolerance) {
-                    off1 = fabs(off1) <= error ? R(0.) : off1;
-                    off2 = fabs(off2) <= error ? R(0.) : off2;
+                    off1 = fabs(off1) <= error ? real(0.) : off1;
+                    off2 = fabs(off2) <= error ? real(0.) : off2;
                 }
             }
         }
 
-        return off1 == R(0.) && off2 == R(0.) && along1 >= R(0.0) && along2 >= along1 && along2 <= length;
+        return off1 == real(0.) && off2 == real(0.) && along1 >= real(0.0) && along2 >= along1 && along2 <= length;
     }
 
     // The points of a cubic after its start, to the tolerance.
     template <class M>
     void Render<M>::flattenCubic(Point p0, Point p1, Point p2, Point p3, R tol, Vector<Point>& points) {
-        R ddx = maxf(fabs(p0.x - R(2.) * p1.x + p2.x), fabs(p1.x - R(2.) * p2.x + p3.x));
-        R ddy = maxf(fabs(p0.y - R(2.) * p1.y + p2.y), fabs(p1.y - R(2.) * p2.y + p3.y));
+        R ddx = maxf(fabs(p0.x - real(2.) * p1.x + p2.x), fabs(p1.x - real(2.) * p2.x + p3.x));
+        R ddy = maxf(fabs(p0.y - real(2.) * p1.y + p2.y), fabs(p1.y - real(2.) * p2.y + p3.y));
         R dd = sqrt(ddx * ddx + ddy * ddy);
-        R steps = ceil(sqrt(R(0.75) * dd / tol));
-        int n = steps >= R(1.) ? (steps < R(512.) ? (int)steps : 512) : 1;
+        R steps = ceil(sqrt(real(0.75) * dd / tol));
+        int n = steps >= real(1.) ? (steps < real(512.) ? (int)steps : 512) : 1;
 
         for (int i = 1; i < n; i++) {
-            points.pushBack(cubicAt(p0, p1, p2, p3, (R)i / n));
+            points.pushBack(cubicAt(p0, p1, p2, p3, real(i) / real(n)));
         }
 
         points.pushBack(p3);
@@ -17324,25 +19622,25 @@ namespace {
 
     template <class M>
     auto Render<M>::powerAt(const Powers& q, R t) -> DPoint {
-        if (t == R(1.0)) {
+        if (t == real(1.0)) {
             return q.span;
         }
 
-        return DPoint{((q.c.x * t + R(3.0) * q.b.x) * t + R(3.0) * q.a.x) * t, ((q.c.y * t + R(3.0) * q.b.y) * t + R(3.0) * q.a.y) * t};
+        return DPoint{((q.c.x * t + real(3.0) * q.b.x) * t + real(3.0) * q.a.x) * t, ((q.c.y * t + real(3.0) * q.b.y) * t + real(3.0) * q.a.y) * t};
     }
 
     template <class M>
     auto Render<M>::powerVelocity(const Powers& q, R t) -> DPoint {
         // Bernstein differences preserve a stationary endpoint exactly;
         // evaluating expanded powers there can leave a false tangent.
-        R u = R(1.0) - t;
+        R u = real(1.0) - t;
 
-        return DPoint{u * u * q.a.x + R(2.0) * u * t * q.middle.x + t * t * q.last.x, u * u * q.a.y + R(2.0) * u * t * q.middle.y + t * t * q.last.y};
+        return DPoint{u * u * q.a.x + real(2.0) * u * t * q.middle.x + t * t * q.last.x, u * u * q.a.y + real(2.0) * u * t * q.middle.y + t * t * q.last.y};
     }
 
     template <class M>
     auto Render<M>::powerAcceleration(const Powers& q, R t) -> DPoint {
-        return DPoint{(R(1.0) - t) * q.b.x + t * (q.last.x - q.middle.x), (R(1.0) - t) * q.b.y + t * (q.last.y - q.middle.y)};
+        return DPoint{(real(1.0) - t) * q.b.x + t * (q.last.x - q.middle.x), (real(1.0) - t) * q.b.y + t * (q.last.y - q.middle.y)};
     }
 
     // The chord of a cubic from t to t + h, as powers of h, exact however
@@ -17354,7 +19652,7 @@ namespace {
         R wx = acceleration.x;
         R wy = acceleration.y;
 
-        return DPoint{((q.c.x * h + R(3.0) * wx) * h + R(3.0) * v.x) * h, ((q.c.y * h + R(3.0) * wy) * h + R(3.0) * v.y) * h};
+        return DPoint{((q.c.x * h + real(3.0) * wx) * h + real(3.0) * v.x) * h, ((q.c.y * h + real(3.0) * wy) * h + real(3.0) * v.y) * h};
     }
 
     // The length of a vector, whose square this precision is to hold as a
@@ -17364,7 +19662,7 @@ namespace {
     auto Render<M>::lengthOf(R dx, R dy) -> R {
         R square = dx * dx + dy * dy;
 
-        if ((dx != R(0.) || dy != R(0.)) && !isnormal(square)) {
+        if ((dx != real(0.) || dy != real(0.)) && !isnormal(square)) {
             imprecise = true;
         }
 
@@ -17375,7 +19673,7 @@ namespace {
     // cubic's end; none elsewhere.
     template <class M>
     auto Render<M>::armAt(const Flat& flat, size_t k) -> R {
-        return k < flat.arms.length() ? flat.arms[k] : R(0.);
+        return k < flat.arms.length() ? flat.arms[k] : real(0.);
     }
 
     template <class M>
@@ -17397,7 +19695,7 @@ namespace {
     auto Render<M>::leaving(const Powers& q, R t, R side, bool cusp) -> DPoint {
         DPoint v = powerVelocity(q, t);
 
-        if (cusp || (v.x == R(0.0) && v.y == R(0.0))) {
+        if (cusp || (v.x == real(0.0) && v.y == real(0.0))) {
             return powerAcceleration(q, t);
         }
 
@@ -17418,11 +19716,11 @@ namespace {
         while (k < 40) {
             DPoint chord = powerChord(q, t, side * step);
 
-            if (!(deviation(way, chord) > turn || fabs(way.x * chord.y - way.y * chord.x) > R(4.0) * tol * length)) {
+            if (!(deviation(way, chord) > turn || fabs(way.x * chord.y - way.y * chord.x) > real(4.0) * tol * length)) {
                 break;
             }
 
-            step *= R(0.5);
+            step *= real(0.5);
             k++;
         }
 
@@ -17464,17 +19762,17 @@ namespace {
         R angle = deviation(powerVelocity(q, t0), powerVelocity(q, t1));
         DPoint from = powerAt(q, t0);
         DPoint to = powerAt(q, t1);
-        R toA = ends.capA ? hypot(from.x - ends.a.x, from.y - ends.a.y) : INFINITY;
-        R toB = ends.capB ? hypot(to.x - ends.b.x, to.y - ends.b.y) : INFINITY;
-        bool tight = R(2.0) * ends.half * angle > hypot(to.x - from.x, to.y - from.y);
-        R room = tight ? INFINITY : fmin(ends.openA * toA, ends.openB * toB);
+        R toA = ends.capA ? hypot(from.x - ends.a.x, from.y - ends.a.y) : real(INFINITY);
+        R toB = ends.capB ? hypot(to.x - ends.b.x, to.y - ends.b.y) : real(INFINITY);
+        bool tight = real(2.0) * ends.half * angle > hypot(to.x - from.x, to.y - from.y);
+        R room = tight ? real(INFINITY) : fmin(ends.openA * toA, ends.openB * toB);
 
         // A bend past the numbers is no bend to halve.
         if (depth == 0 || !(angle > bend || (angle > ends.turn && ends.half * angle > room + ends.tol))) {
             return;
         }
 
-        R t = (t0 + t1) / R(2.0);
+        R t = (t0 + t1) / real(2.0);
 
         bendParameters(q, t0, t, bend, ends, depth - 1, out);
         out.pushBack(t);
@@ -17487,9 +19785,9 @@ namespace {
     void Render<M>::signChanges(R a, R b, R c, R* roots) {
         R d = b * b - a * c;
 
-        if (a == R(0.0)) {
-            roots[0] = b != R(0.0) ? -c / (R(2.0) * b) : -R(1.0);
-        } else if (d > R(0.0)) {
+        if (a == real(0.0)) {
+            roots[0] = b != real(0.0) ? -c / (real(2.0) * b) : -real(1.0);
+        } else if (d > real(0.0)) {
             R q = -(b + copysign(sqrt(d), b));
             R r0 = q / a;
             R r1 = c / q;
@@ -17510,29 +19808,29 @@ namespace {
         R qa = q.b.x * q.c.y - q.b.y * q.c.x;
         R qb = q.a.x * q.c.y - q.a.y * q.c.x;
         R qc = q.a.x * q.b.y - q.a.y * q.b.x;
-        R roots[2] = {-R(1.0), -R(1.0)};
+        R roots[2] = {-real(1.0), -real(1.0)};
 
-        line = qa == R(0.0) && qb == R(0.0) && qc == R(0.0);
+        line = qa == real(0.0) && qb == real(0.0) && qc == real(0.0);
         kind = PointCusp;
 
         if (line) {
             // Along a, or b where the first control is at the start: a cubic
             // with both there is straight and never comes here.
-            bool rest = q.a.x == R(0.0) && q.a.y == R(0.0);
+            bool rest = q.a.x == real(0.0) && q.a.y == real(0.0);
             DPoint u = rest ? q.b : q.a;
 
             signChanges(q.c.x * u.x + q.c.y * u.y, q.b.x * u.x + q.b.y * u.y, q.a.x * u.x + q.a.y * u.y, roots);
-        } else if (qa != R(0.0) && qb * qb == R(4.0) * qa * qc) {
-            roots[0] = -qb / (R(2.0) * qa);
+        } else if (qa != real(0.0) && qb * qb == real(4.0) * qa * qc) {
+            roots[0] = -qb / (real(2.0) * qa);
         } else {
-            signChanges(qa, qb / R(2.0), qc, roots);
+            signChanges(qa, qb / real(2.0), qc, roots);
             kind = PointSmooth;
         }
 
         int count = 0;
 
         for (R t : roots) {
-            if (t > R(0.0) && t < R(1.0)) {
+            if (t > real(0.0) && t < real(1.0)) {
                 out[count++] = t;
             }
         }
@@ -17550,9 +19848,9 @@ namespace {
         DPoint d = powerChord(q, from, t - from);
         R length = lengthOf(d.x, d.y);
 
-        out.points.pushBack(t == R(1.0) ? p3 : Point{(p0.x + at.x), (p0.y + at.y)});
+        out.points.pushBack(t == real(1.0) ? p3 : Point{(p0.x + at.x), (p0.y + at.y)});
         out.kinds.pushBack(PointSmooth);
-        out.dirs.pushBack(length > R(0.0) ? Point{(d.x / length), (d.y / length)} : Point{R(0.), R(0.)});
+        out.dirs.pushBack(length > real(0.0) ? Point{(d.x / length), (d.y / length)} : Point{real(0.), real(0.)});
 
         if (out.measured) {
             out.curveOf.pushBack((u32)out.curves.length() - 1);
@@ -17570,7 +19868,7 @@ namespace {
         R turning = fabs(v.x * a.y - v.y * a.x);
         R speed = sqrt(v.x * v.x + v.y * v.y);
 
-        return speed > R(0.0) ? fmax(R(1.0) - half * turning / (R(1.5) * speed * speed * speed), R(0.0)) : R(0.0);
+        return speed > real(0.0) ? fmax(real(1.0) - half * turning / (real(1.5) * speed * speed * speed), real(0.0)) : real(0.0);
     }
 
     // A stroke's piece of a cubic from ta to tb, its points after ta: the
@@ -17582,16 +19880,16 @@ namespace {
     void Render<M>::strokePiece(Flat& out, Point p0, Point p3, const Powers& q, R ta, R tb, bool cuspA, bool cuspB, R rate, R half, R tol, bool tangentA, bool tangentB, bool capA, bool capB) {
         // The turn a step may take, as the offset at the half width allows,
         // bounded for a stroke so wide that its points would know no end.
-        R turn = maxf(tol / half, R(1.) / R(1024.));
+        R turn = maxf(tol / half, real(1.) / real(1024.));
         R span = tb - ta;
         R steps = ceil(rate * span);
         // At least a point between the ends, each then refining a chord of
         // its own.
-        int n = steps >= R(2.0) ? (steps < R(512.0) ? (int)steps : 512) : 2;
-        R step = span / n;
-        int head = refinements(q, ta, step, R(1.0), cuspA, turn, tol);
-        int tail = refinements(q, tb, step, -R(1.0), cuspB, turn, tol);
-        Vector<R> ts;
+        int n = steps >= real(2.0) ? (steps < real(512.0) ? (int)steps : 512) : 2;
+        R step = span / real(n);
+        int head = refinements(q, ta, step, real(1.0), cuspA, turn, tol);
+        int tail = refinements(q, tb, step, -real(1.0), cuspB, turn, tol);
+        Vector<R> ts(ctx);
 
         ts.pushBack(ta);
 
@@ -17600,7 +19898,7 @@ namespace {
         }
 
         for (int i = 1; i < n; i++) {
-            ts.pushBack(ta + span * i / n);
+            ts.pushBack(ta + span * real(i) / n);
         }
 
         for (int k = 1; k <= tail; k++) {
@@ -17613,10 +19911,10 @@ namespace {
         // turn the offset allows, sqrt(8 turn), and near the ends within
         // what their normals leave.
         PieceEnds ends{powerAt(q, ta), powerAt(q, tb), capA, capB, openness(q, ta, half), openness(q, tb, half), half, tol, turn};
-        Vector<R> all;
+        Vector<R> all(ctx);
 
         for (size_t i = 1; i < ts.length(); i++) {
-            bendParameters(q, ts[i - 1], ts[i], sqrt(R(8.0) * turn), ends, 24, all);
+            bendParameters(q, ts[i - 1], ts[i], sqrt(real(8.0) * turn), ends, 24, all);
             all.pushBack(ts[i]);
         }
 
@@ -17631,11 +19929,11 @@ namespace {
         // The cubic's own ends are corners, whose joins and caps go by its
         // tangents there, not by the chords near them.
         if (tangentA) {
-            out.dirs.mut(first) = unitOf(leaving(q, ta, R(1.0), false));
+            out.dirs.mut(first) = unitOf(leaving(q, ta, real(1.0), false));
         }
 
         if (tangentB) {
-            DPoint back = leaving(q, tb, -R(1.0), false);
+            DPoint back = leaving(q, tb, -real(1.0), false);
 
             out.dirs.mutBack() = unitOf(DPoint{-back.x, -back.y});
         }
@@ -17645,10 +19943,10 @@ namespace {
     // differences.
     template <class M>
     auto Render<M>::curveRate(const Point* p, R tol) -> R {
-        R ddx = fmax(fabs((R)p[0].x - R(2.0) * p[1].x + p[2].x), fabs((R)p[1].x - R(2.0) * p[2].x + p[3].x));
-        R ddy = fmax(fabs((R)p[0].y - R(2.0) * p[1].y + p[2].y), fabs((R)p[1].y - R(2.0) * p[2].y + p[3].y));
+        R ddx = fmax(fabs(real(p[0].x) - real(2.0) * p[1].x + p[2].x), fabs(real(p[1].x) - real(2.0) * p[2].x + p[3].x));
+        R ddy = fmax(fabs(real(p[0].y) - real(2.0) * p[1].y + p[2].y), fabs(real(p[1].y) - real(2.0) * p[2].y + p[3].y));
 
-        return sqrt(R(0.75) * sqrt(ddx * ddx + ddy * ddy) / tol);
+        return sqrt(real(0.75) * sqrt(ddx * ddx + ddy * ddy) / tol);
     }
 
     // A stroke's cubic from ta to tb: its points after ta, their kinds and
@@ -17663,14 +19961,14 @@ namespace {
         // Converted conics already use part of the approximation budget;
         // reserve half for the cubic's flattening. An authored cubic has
         // no conversion error and keeps the whole flattening tolerance.
-        tol *= conic ? R(0.5) : R(1.);
+        tol *= conic ? real(0.5) : real(1.);
         Powers q = powers(p[0], p[1], p[2], p[3]);
         R at[2];
         u8 kind;
         bool line;
         int count = turnPoints(q, at, kind, line);
         R rate = curveRate(p, tol);
-        R cuts[4] = {ta, R(0.0), R(0.0), R(0.0)};
+        R cuts[4] = {ta, real(0.0), real(0.0), real(0.0)};
         int n = 1;
 
         for (int k = 0; k < count; k++) {
@@ -17703,7 +20001,7 @@ namespace {
             out.curves.pushBack(FlatCurve{{p0, p1, p2, p3}, conic});
         }
 
-        strokeRange(out, controls, R(0.0), R(1.0), tol, half, capA, capB, conic);
+        strokeRange(out, controls, real(0.0), real(1.0), tol, half, capA, capB, conic);
     }
 
     // A path's points to the tolerance; for a stroke of the half width,
@@ -17713,15 +20011,15 @@ namespace {
         const Point* pts = path.points.data();
         size_t pi = 0;
         bool open = false;
-        Point start{R(0.), R(0.)};
-        Point last{R(0.), R(0.)};
+        Point start{real(0.), real(0.)};
+        Point last{real(0.), real(0.)};
 
         // A fill's points are device positions: as precise as the map and
         // their reach from its origin let them be (D61). A stroke's are
         // its path's own, which lowerShape weighs.
-        if (half == R(0.) && path.points.length()) {
-            R x = R(0.);
-            R y = R(0.);
+        if (half == real(0.) && path.points.length()) {
+            R x = real(0.);
+            R y = real(0.);
 
             for (const Point& p : path.points) {
                 x = maxf(x, fabs(p.x));
@@ -17742,20 +20040,20 @@ namespace {
         // The point a verb adds for a stroke, unless a curve gave its own: a
         // corner, come to along the chord from the point before.
         auto mark = [&]() {
-            if (half > R(0.) && out.kinds.length() < out.points.length()) {
+            if (half > real(0.) && out.kinds.length() < out.points.length()) {
                 size_t k = out.points.length() - 1;
                 Point before = k ? out.points[k - 1] : out.points[k];
-                R dx = (R)out.points[k].x - before.x;
-                R dy = (R)out.points[k].y - before.y;
+                R dx = real(out.points[k].x) - before.x;
+                R dy = real(out.points[k].y) - before.y;
                 R length = lengthOf(dx, dy);
 
                 out.kinds.pushBack(PointCorner);
-                out.dirs.pushBack(length > R(0.0) ? Point{(dx / length), (dy / length)} : Point{R(0.), R(0.)});
+                out.dirs.pushBack(length > real(0.0) ? Point{(dx / length), (dy / length)} : Point{real(0.), real(0.)});
             }
 
             while (out.measured && out.curveOf.length() < out.points.length()) {
                 out.curveOf.pushBack(~0u);
-                out.paramOf.pushBack(R(0.0));
+                out.paramOf.pushBack(real(0.0));
             }
         };
 
@@ -17794,23 +20092,23 @@ namespace {
 
                     // A stroked curve's tangents, from its points, turn by
                     // their rounding over its extent (D61).
-                    if (half > R(0.)) {
+                    if (half > real(0.)) {
                         R magnitude = maxf(maxf(fabs(p0.x) + fabs(p0.y), fabs(p1.x) + fabs(p1.y)), maxf(fabs(p2.x) + fabs(p2.y), fabs(p3.x) + fabs(p3.y)));
                         R reach = maxf(maxf(hypot(p1.x - p0.x, p1.y - p0.y), hypot(p2.x - p0.x, p2.y - p0.y)), hypot(p3.x - p0.x, p3.y - p0.y));
 
-                        turned(half, tolerance / tol, R(1.), reach > R(0.) ? slack * R(2.) * magnitude / reach : R(0.));
+                        turned(half, tolerance / tol, real(1.), reach > real(0.) ? slack * real(2.) * magnitude / reach : real(0.));
                     }
 
                     // Subdividing a straight cubic with a stationary endpoint
                     // can round its final chord into a false stroke-join tangent.
-                    if (straightCubic(p0, p1, p2, p3, half > R(0.), tolerance / tol)) {
+                    if (straightCubic(p0, p1, p2, p3, half > real(0.), tolerance / tol)) {
                         out.points.pushBack(p3);
                         last = p3;
                         pi += 3;
                         break;
                     }
 
-                    if (half > R(0.)) {
+                    if (half > real(0.)) {
                         size_t first = out.points.length();
 
                         strokeCurve(out, p0, p1, p2, p3, tol, half, capped && path.verbs[v - 1] == VerbMove, capped && (v + 1 == verbCount || path.verbs[v + 1] == VerbMove), verb != VerbCubic);
@@ -17818,8 +20116,8 @@ namespace {
                         // Its curvature where it leaves its start and comes
                         // to its end, an arc's its own.
                         while (out.bendIn.length() < out.points.length()) {
-                            out.bendIn.pushBack(R(0.));
-                            out.bendOut.pushBack(R(0.));
+                            out.bendIn.pushBack(real(0.));
+                            out.bendOut.pushBack(real(0.));
                         }
 
                         if (first > 0 && out.points.length() > first) {
@@ -17835,15 +20133,15 @@ namespace {
                         R end1 = hypot(p3.x - p1.x, p3.y - p1.y);
 
                         while (out.arms.length() < out.points.length()) {
-                            out.arms.pushBack(R(0.));
+                            out.arms.pushBack(real(0.));
                         }
 
                         if (out.points.length() > first) {
-                            out.arms.mut(first) = start0 > R(0.) ? start0 : (start1 > R(0.) ? start1 : hypot(p3.x - p0.x, p3.y - p0.y));
-                            out.arms.mut(out.points.length() - 1) = end0 > R(0.) ? end0 : (end1 > R(0.) ? end1 : hypot(p3.x - p0.x, p3.y - p0.y));
+                            out.arms.mut(first) = start0 > real(0.) ? start0 : (start1 > real(0.) ? start1 : hypot(p3.x - p0.x, p3.y - p0.y));
+                            out.arms.mut(out.points.length() - 1) = end0 > real(0.) ? end0 : (end1 > real(0.) ? end1 : hypot(p3.x - p0.x, p3.y - p0.y));
                         }
                     } else {
-                        flattenCubic(p0, p1, p2, p3, verb == VerbCubic ? tol : tol * R(0.5), out.points);
+                        flattenCubic(p0, p1, p2, p3, verb == VerbCubic ? tol : tol * real(0.5), out.points);
                     }
 
                     last = p3;
@@ -17873,16 +20171,16 @@ namespace {
 
     template <class M>
     void Render<M>::flatten(const Path& path, const Matrix& m, R tol, Flat& out) {
-        flatten(path, m, tol, R(0.), out);
+        flatten(path, m, tol, real(0.), out);
     }
 
     // Widens a range by the extremes of a cubic's coordinate between its
     // ends: where its derivative, a quadratic in t, is zero inside (0, 1).
     template <class M>
     void Render<M>::cubicExtremes(R p0, R p1, R p2, R p3, R& lo, R& hi) {
-        R a = -(R)p0 + R(3.0) * p1 - R(3.0) * p2 + p3;
-        R b = R(2.0) * ((R)p0 - R(2.0) * p1 + p2);
-        R c = (R)p1 - p0;
+        R a = -real(p0) + real(3.0) * p1 - real(3.0) * p2 + p3;
+        R b = real(2.0) * (real(p0) - real(2.0) * p1 + p2);
+        R c = real(p1) - p0;
         R roots[2];
         int count = 0;
 
@@ -17890,19 +20188,19 @@ namespace {
         // first and the other from their product, so that no scale of the
         // coordinates and no small leading term loses either; with no
         // leading term the one root of the line (D61).
-        if (a == R(0.)) {
-            if (b != R(0.)) {
+        if (a == real(0.)) {
+            if (b != real(0.)) {
                 roots[count++] = -c / b;
             }
         } else {
-            R discriminant = b * b - R(4.0) * a * c;
+            R discriminant = b * b - real(4.0) * a * c;
 
-            if (discriminant >= R(0.0)) {
-                R q = -(b + copysign(sqrt(discriminant), b)) / R(2.);
+            if (discriminant >= real(0.0)) {
+                R q = -(b + copysign(sqrt(discriminant), b)) / real(2.);
 
                 roots[count++] = q / a;
 
-                if (q != R(0.)) {
+                if (q != real(0.)) {
                     roots[count++] = c / q;
                 }
             }
@@ -17911,9 +20209,9 @@ namespace {
         for (int i = 0; i < count; i++) {
             R t = roots[i];
 
-            if (t > R(0.0) && t < R(1.0)) {
-                R u = R(1.0) - t;
-                R at = (u * u * u * p0 + R(3.0) * u * u * t * p1 + R(3.0) * u * t * t * p2 + t * t * t * p3);
+            if (t > real(0.0) && t < real(1.0)) {
+                R u = real(1.0) - t;
+                R at = (u * u * u * p0 + real(3.0) * u * u * t * p1 + real(3.0) * u * t * t * p2 + t * t * t * p3);
 
                 lo = minf(lo, at);
                 hi = maxf(hi, at);
@@ -17928,8 +20226,8 @@ namespace {
         Box box = emptyBox();
         const Point* pts = path.points.data();
         size_t pi = 0;
-        Point start{R(0.), R(0.)};
-        Point last{R(0.), R(0.)};
+        Point start{real(0.), real(0.)};
+        Point last{real(0.), real(0.)};
         bool pendingMove = false;
 
         for (u8 verb : path.verbs) {
@@ -17993,13 +20291,13 @@ namespace {
     int Render<M>::arcSegments(R angle, R radius, R tol) {
         // Round caps and joins use the same circular-boundary budget as
         // converted conic paths, including their filled references.
-        tol *= R(0.5);
+        tol *= real(0.5);
         if (radius <= tol) {
             return 4;
         }
 
-        R step = R(2.) * acos(R(1.) - tol / radius);
-        int n = (int)ceil(fabs(angle) / maxf(step, R(0.01)));
+        R step = real(2.) * acos(real(1.) - tol / radius);
+        int n = (int)ceil(fabs(angle) / maxf(step, real(0.01)));
 
         return n < 2 ? 2 : (n > 256 ? 256 : n);
     }
@@ -18007,7 +20305,7 @@ namespace {
     template <class M>
     void Render<M>::addFan(Flat& out, Point center, R radius, R from, R sweep, R tol) {
         int n = arcSegments(sweep, radius, tol);
-        Vector<Point> fan;
+        Vector<Point> fan(ctx);
 
         fan.pushBack(center);
 
@@ -18053,11 +20351,11 @@ namespace {
         // separately rounded angles can put a near reversal across atan2's
         // cut and turn a half-circle into three halves. Only an exact
         // reversal needs a choice: sweep in front of the incoming segment.
-        if (cross == R(0.0) && dot < R(0.0)) {
-            return copysign(pi, (R)(d0.y * n0.x - d0.x * n0.y));
+        if (cross == real(0.0) && dot < real(0.0)) {
+            return copysign(pi, real((d0.y * n0.x - d0.x * n0.y)));
         }
 
-        return (R)atan2(cross, dot);
+        return real(atan2(cross, dot));
     }
 
     // The points of the join of a turn at p from d0 to d1 on its outer side,
@@ -18074,7 +20372,7 @@ namespace {
         }
 
         R cross = d0.x * d1.y - d0.y * d1.x;
-        R side = cross > R(0.) ? -R(1.) : R(1.);
+        R side = cross > real(0.) ? -real(1.) : real(1.);
         Point n0{-d0.y * side, d0.x * side};
         Point n1{-d1.y * side, d1.x * side};
 
@@ -18092,35 +20390,35 @@ namespace {
             // keeps its digits where 1 + dot, near a turn back, has none.
             Point m{n0.x + n1.x, n0.y + n1.y};
             R length = sqrt(m.x * m.x + m.y * m.y);
-            R cosHalf = length / R(2.);
+            R cosHalf = length / real(2.);
 
             // The normals do not cancel when the turn leaves a half angle.
             // The limit is decided past the turn's wobble, half of which
             // the cosine of its half may move by (D61).
-            if (cosHalf > R(1e-6) && !above(R(1.) / s.miterLimit, cosHalf, wobble / R(2.) + slack)) {
+            if (cosHalf > real(1e-6) && !above(real(1.) / s.miterLimit, cosHalf, wobble / real(2.) + slack)) {
                 R reach = s.half / cosHalf;
 
                 out.pushBack(Point{p.x + m.x / length * reach, p.y + m.y / length * reach});
             } else if (s.join == JoinMiterClip) {
                 // A turn back has its miter run on along d0 for ever.
-                Point u = cosHalf > R(1e-6) ? Point{m.x / length, m.y / length} : d0;
-                R limit = s.half * maxf(s.miterLimit, R(0.));
+                Point u = cosHalf > real(1e-6) ? Point{m.x / length, m.y / length} : d0;
+                R limit = s.half * maxf(s.miterLimit, real(0.));
                 R near = s.half * cosHalf;
                 Point a{p.x + n0.x * s.half, p.y + n0.y * s.half};
                 Point b{p.x + n1.x * s.half, p.y + n1.y * s.half};
 
                 if (limit >= near) {
                     // Along each offset edge on from its end to the tip.
-                    Point e0 = cosHalf > R(1e-6) ? Point{d0.x, d0.y} : u;
-                    Point e1 = cosHalf > R(1e-6) ? Point{-d1.x, -d1.y} : u;
-                    R along0 = (limit - near) / maxf(e0.x * u.x + e0.y * u.y, R(1e-6));
-                    R along1 = (limit - near) / maxf(e1.x * u.x + e1.y * u.y, R(1e-6));
+                    Point e0 = cosHalf > real(1e-6) ? Point{d0.x, d0.y} : u;
+                    Point e1 = cosHalf > real(1e-6) ? Point{-d1.x, -d1.y} : u;
+                    R along0 = (limit - near) / maxf(e0.x * u.x + e0.y * u.y, real(1e-6));
+                    R along1 = (limit - near) / maxf(e1.x * u.x + e1.y * u.y, real(1e-6));
 
                     out.pushBack(Point{a.x + e0.x * along0, a.y + e0.y * along0});
                     out.pushBack(Point{b.x + e1.x * along1, b.y + e1.y * along1});
                 } else {
                     // Back along each end towards p.
-                    R f = R(1.) - limit / near;
+                    R f = real(1.) - limit / near;
 
                     out.pushBack(Point{a.x + (p.x - a.x) * f, a.y + (p.y - a.y) * f});
                     out.pushBack(Point{b.x + (p.x - b.x) * f, b.y + (p.y - b.y) * f});
@@ -18147,7 +20445,7 @@ namespace {
     void Render<M>::addArcsJoin(Vector<Point>& out, const StrokeParams& s, Point p, Point d0, Point d1, R wobble, R bendIn, R bendOut) {
         StrokeParams other = s;
 
-        if (bendIn == R(0.) && bendOut == R(0.)) {
+        if (bendIn == real(0.) && bendOut == real(0.)) {
             other.join = JoinMiterClip;
             addJoin(out, other, p, d0, d1, wobble);
 
@@ -18155,14 +20453,14 @@ namespace {
         }
 
         R cross = d0.x * d1.y - d0.y * d1.x;
-        R side = cross > R(0.) ? -R(1.) : R(1.);
+        R side = cross > real(0.) ? -real(1.) : real(1.);
 
         // A turn back, to the rounding, turns the way its curves part: a
         // step on, the segment come along has turned by its curvature and
         // the one gone along by its own, a turn of -(bendIn + bendOut)
         // times half the step.
-        if (fabs(cross) <= R(8.) * M::roundoff && d0.x * d1.x + d0.y * d1.y < R(0.) && bendIn + bendOut != R(0.)) {
-            side = bendIn + bendOut < R(0.) ? -R(1.) : R(1.);
+        if (fabs(cross) <= real(8.) * M::roundoff && d0.x * d1.x + d0.y * d1.y < real(0.) && bendIn + bendOut != real(0.)) {
+            side = bendIn + bendOut < real(0.) ? -real(1.) : real(1.);
         }
 
         Point n0{-d0.y * side, d0.x * side};
@@ -18183,7 +20481,7 @@ namespace {
         };
 
         auto edgeOf = [&](R bend, Point d, Point end) {
-            Edge e{bend != R(0.), end, R(0.), Point{R(0.), R(0.)}, end, d};
+            Edge e{bend != real(0.), end, real(0.), Point{real(0.), real(0.)}, end, d};
 
             if (e.round) {
                 Point centre{p.x - d.y / bend, p.y + d.x / bend};
@@ -18192,7 +20490,7 @@ namespace {
 
                 e.centre = centre;
                 e.radius = lengthOf(dx, dy);
-                e.out = e.radius > R(0.) ? Point{dx / e.radius, dy / e.radius} : Point{R(0.), R(0.)};
+                e.out = e.radius > real(0.) ? Point{dx / e.radius, dy / e.radius} : Point{real(0.), real(0.)};
             }
 
             return e;
@@ -18201,7 +20499,7 @@ namespace {
         Edge e0 = edgeOf(bendIn, d0, a);
         Edge e1 = edgeOf(bendOut, d1, b);
 
-        if (fabs(bendIn) * s.half >= R(1.) || fabs(bendOut) * s.half >= R(1.) || (e0.round && !(e0.radius > R(0.))) || (e1.round && !(e1.radius > R(0.)))) {
+        if (fabs(bendIn) * s.half >= real(1.) || fabs(bendOut) * s.half >= real(1.) || (e0.round && !(e0.radius > real(0.))) || (e1.round && !(e1.radius > real(0.)))) {
             other.join = JoinRound;
             addJoin(out, other, p, d0, d1, wobble);
 
@@ -18212,9 +20510,9 @@ namespace {
         // divided by, as small as it may be: past the floats' digits for
         // the position tolerance, the precision is short (D61).
         R scale = tolerance / s.tol;
-        R magnitude = fabs(p.x) + fabs(p.y) + s.half + (e0.round ? e0.radius : R(0.)) + (e1.round ? e1.radius : R(0.));
+        R magnitude = fabs(p.x) + fabs(p.y) + s.half + (e0.round ? e0.radius : real(0.)) + (e1.round ? e1.radius : real(0.));
 
-        if (!(slack * magnitude * R(1e4) * scale <= positionTolerance)) {
+        if (!(slack * magnitude * real(1e4) * scale <= positionTolerance)) {
             imprecise = true;
         }
 
@@ -18222,7 +20520,7 @@ namespace {
             return (x.x - p.x) * (x.x - p.x) + (x.y - p.y) * (x.y - p.y);
         };
 
-        Point tip{R(0.), R(0.)};
+        Point tip{real(0.), real(0.)};
         bool met = false;
 
         // How far on from the first edge's end, along its circle or line,
@@ -18231,16 +20529,16 @@ namespace {
             if (!e0.round) {
                 R t = (x.x - a.x) * d0.x + (x.y - a.y) * d0.y;
 
-                return t >= R(0.) ? t : R(3e38);
+                return t >= real(0.) ? t : real(3e38);
             }
 
             R start = atan2(a.y - e0.centre.y, a.x - e0.centre.x);
             R sweep = atan2(x.y - e0.centre.y, x.x - e0.centre.x) - start;
             R way = (a.x - e0.centre.x) * d0.y - (a.y - e0.centre.y) * d0.x;
 
-            sweep = way >= R(0.) ? sweep : -sweep;
+            sweep = way >= real(0.) ? sweep : -sweep;
 
-            return sweep < R(0.) ? sweep + R(2.) * pi : sweep;
+            return sweep < real(0.) ? sweep + real(2.) * pi : sweep;
         };
 
         // The meeting nearest p; of two as near, to the rounding, the one
@@ -18249,7 +20547,7 @@ namespace {
             R fx = far2(x);
             R ft = far2(tip);
 
-            if (!met || fx < ft - R(1e-9) * (fx + ft) || (fx <= ft + R(1e-9) * (fx + ft) && reach(x) < reach(tip))) {
+            if (!met || fx < ft - real(1e-9) * (fx + ft) || (fx <= ft + real(1e-9) * (fx + ft) && reach(x) < reach(tip))) {
                 tip = x;
                 met = true;
             }
@@ -18267,29 +20565,29 @@ namespace {
         };
 
         // The least root at or above zero of a m^2 + b m + c, else -1.
-        auto least = [](R qa, R qb, R qc) {
-            R best = -R(1.);
+        auto least = [&](R qa, R qb, R qc) {
+            R best = -real(1.);
 
-            if (fabs(qa) <= R(1e-12) * (fabs(qb) + fabs(qc))) {
-                R m = qb != R(0.) ? -qc / qb : -R(1.);
+            if (fabs(qa) <= real(1e-12) * (fabs(qb) + fabs(qc))) {
+                R m = qb != real(0.) ? -qc / qb : -real(1.);
 
-                return m >= R(0.) ? m : -R(1.);
+                return m >= real(0.) ? m : -real(1.);
             }
 
-            R disc = qb * qb - R(4.) * qa * qc;
+            R disc = qb * qb - real(4.) * qa * qc;
 
-            if (disc < R(0.)) {
+            if (disc < real(0.)) {
                 return best;
             }
 
             R root = sqrt(disc);
             // The roots apart, one of them from the other's product.
-            R q = -(qb + copysign(root, qb)) / R(2.);
+            R q = -(qb + copysign(root, qb)) / real(2.);
             R m0 = q / qa;
-            R m1 = q != R(0.) ? qc / q : m0;
+            R m1 = q != real(0.) ? qc / q : m0;
 
             for (R m : {m0, m1}) {
-                if (m >= R(0.) && (best < R(0.) || m < best)) {
+                if (m >= real(0.) && (best < real(0.) || m < best)) {
                     best = m;
                 }
             }
@@ -18302,9 +20600,9 @@ namespace {
             R dy = e1.centre.y - e0.centre.y;
             R d = lengthOf(dx, dy);
 
-            if (d > R(0.) && d <= e0.radius + e1.radius && d >= fabs(e0.radius - e1.radius)) {
-                R l = (e0.radius - e1.radius) * (e0.radius + e1.radius) / (R(2.) * d) + d / R(2.);
-                R h = sqrt(maxf(e0.radius * e0.radius - l * l, R(0.)));
+            if (d > real(0.) && d <= e0.radius + e1.radius && d >= fabs(e0.radius - e1.radius)) {
+                R l = (e0.radius - e1.radius) * (e0.radius + e1.radius) / (real(2.) * d) + d / real(2.);
+                R h = sqrt(maxf(e0.radius * e0.radius - l * l, real(0.)));
                 Point m{e0.centre.x + dx * l / d, e0.centre.y + dy * l / d};
 
                 nearer(Point{m.x - dy * h / d, m.y + dx * h / d});
@@ -18318,16 +20616,16 @@ namespace {
                 R span = big.radius - small.radius;
                 Point d0v{big.centre.x - small.centre.x, big.centre.y - small.centre.y};
                 Point ev{big.out.x + small.out.x, big.out.y + small.out.y};
-                R m = least(ev.x * ev.x + ev.y * ev.y - R(4.), R(2.) * (d0v.x * ev.x + d0v.y * ev.y) + R(4.) * span, d0v.x * d0v.x + d0v.y * d0v.y - span * span);
+                R m = least(ev.x * ev.x + ev.y * ev.y - real(4.), real(2.) * (d0v.x * ev.x + d0v.y * ev.y) + real(4.) * span, d0v.x * d0v.x + d0v.y * d0v.y - span * span);
 
-                if (m >= R(0.) && m <= span / R(2.)) {
+                if (m >= real(0.) && m <= span / real(2.)) {
                     Edge g = grown(big, -m);
                     Edge k = grown(small, m);
                     R gx = k.centre.x - g.centre.x;
                     R gy = k.centre.y - g.centre.y;
                     R gl = lengthOf(gx, gy);
 
-                    if (gl > R(0.)) {
+                    if (gl > real(0.)) {
                         (first ? e0 : e1) = g;
                         (first ? e1 : e0) = k;
                         nearer(Point{g.centre.x + gx / gl * g.radius, g.centre.y + gy / gl * g.radius});
@@ -18338,16 +20636,16 @@ namespace {
                 Point d0v{e0.centre.x - e1.centre.x, e0.centre.y - e1.centre.y};
                 Point ev{e0.out.x - e1.out.x, e0.out.y - e1.out.y};
                 R sum = e0.radius + e1.radius;
-                R m = least(ev.x * ev.x + ev.y * ev.y - R(4.), -R(2.) * (d0v.x * ev.x + d0v.y * ev.y) - R(4.) * sum, d0v.x * d0v.x + d0v.y * d0v.y - sum * sum);
+                R m = least(ev.x * ev.x + ev.y * ev.y - real(4.), -real(2.) * (d0v.x * ev.x + d0v.y * ev.y) - real(4.) * sum, d0v.x * d0v.x + d0v.y * d0v.y - sum * sum);
 
-                if (m >= R(0.)) {
+                if (m >= real(0.)) {
                     Edge g = grown(e0, m);
                     Edge k = grown(e1, m);
                     R gx = k.centre.x - g.centre.x;
                     R gy = k.centre.y - g.centre.y;
                     R gl = lengthOf(gx, gy);
 
-                    if (gl > R(0.)) {
+                    if (gl > real(0.)) {
                         e0 = g;
                         e1 = k;
                         nearer(Point{g.centre.x + gx / gl * g.radius, g.centre.y + gy / gl * g.radius});
@@ -18364,18 +20662,18 @@ namespace {
             R off = wx * line.along.y - wy * line.along.x;
 
             if (fabs(off) <= c.radius) {
-                R h = sqrt(maxf((c.radius - fabs(off)) * (c.radius + fabs(off)), R(0.)));
+                R h = sqrt(maxf((c.radius - fabs(off)) * (c.radius + fabs(off)), real(0.)));
 
                 nearer(Point{line.end.x + line.along.x * (t - h), line.end.y + line.along.y * (t - h)});
                 nearer(Point{line.end.x + line.along.x * (t + h), line.end.y + line.along.y * (t + h)});
             } else {
                 // The circle alone grows or shrinks till it touches the line.
                 R k = c.out.x * line.along.y - c.out.y * line.along.x;
-                R best = R(0.);
+                R best = real(0.);
                 bool found = false;
 
-                for (R delta : {(off - c.radius) / (R(1.) + k), (off + c.radius) / (k - R(1.))}) {
-                    if (isfinite(delta) && c.radius + delta > R(0.) && (!found || fabs(delta) < fabs(best))) {
+                for (R delta : {(off - c.radius) / (real(1.) + k), (off + c.radius) / (k - real(1.))}) {
+                    if (isfinite(delta) && c.radius + delta > real(0.) && (!found || fabs(delta) < fabs(best))) {
                         best = delta;
                         found = true;
                     }
@@ -18391,12 +20689,12 @@ namespace {
             }
         }
 
-        R limit = s.half * maxf(s.miterLimit, R(0.));
+        R limit = s.half * maxf(s.miterLimit, real(0.));
 
         if (!met) {
             // Edges that turn back parallel: a rectangle on from the point
             // along the way it came, half the limit times the width long.
-            if (cross == R(0.) && d0.x * d1.x + d0.y * d1.y < R(0.)) {
+            if (cross == real(0.) && d0.x * d1.x + d0.y * d1.y < real(0.)) {
                 out.pushBack(Point{a.x + d0.x * limit, a.y + d0.y * limit});
                 out.pushBack(Point{b.x + d0.x * limit, b.y + d0.y * limit});
 
@@ -18411,7 +20709,7 @@ namespace {
 
         // The region: p, the end of the first edge, along it to the tip,
         // along the second to its end.
-        Vector<Point> region;
+        Vector<Point> region(ctx);
 
         // Along a circle from one point to another, the way it runs where
         // it has the edge's heading.
@@ -18420,13 +20718,13 @@ namespace {
             R sweep = atan2(to.y - e.centre.y, to.x - e.centre.x) - start;
             R way = (at.x - e.centre.x) * heading.y - (at.y - e.centre.y) * heading.x;
 
-            if (way >= R(0.)) {
-                while (sweep < R(0.)) {
-                    sweep += R(2.) * pi;
+            if (way >= real(0.)) {
+                while (sweep < real(0.)) {
+                    sweep += real(2.) * pi;
                 }
             } else {
-                while (sweep > R(0.)) {
-                    sweep -= R(2.) * pi;
+                while (sweep > real(0.)) {
+                    sweep -= real(2.) * pi;
                 }
             }
 
@@ -18454,26 +20752,26 @@ namespace {
         Point u{n0.x + n1.x, n0.y + n1.y};
         R ul = lengthOf(u.x, u.y);
 
-        u = ul > R(1e-6) ? Point{u.x / ul, u.y / ul} : d0;
+        u = ul > real(1e-6) ? Point{u.x / ul, u.y / ul} : d0;
 
         Point w{tip.x - p.x, tip.y - p.y};
         R chord = lengthOf(w.x, w.y);
         R bendAway = u.x * w.y - u.y * w.x;
         R angle = atan2(fabs(bendAway), u.x * w.x + u.y * w.y);
-        R length = !(chord > R(0.)) ? R(0.) : (angle > R(1e-9) ? chord * angle / sin(angle) : chord);
+        R length = !(chord > real(0.)) ? real(0.) : (angle > real(1e-9) ? chord * angle / sin(angle) : chord);
 
         if (length > limit) {
             // Where the arc has run the limit: its central angle there,
             // limit over the radius, chord over twice the angle's sine.
-            R phi = angle > R(1e-9) ? R(2.) * limit * sin(angle) / chord : R(0.);
-            R dir = bendAway >= R(0.) ? R(1.) : -R(1.);
+            R phi = angle > real(1e-9) ? real(2.) * limit * sin(angle) / chord : real(0.);
+            R dir = bendAway >= real(0.) ? real(1.) : -real(1.);
             Point v{-u.y * dir, u.x * dir};
-            R sincPhi = phi > R(1e-9) ? sin(phi) / phi : R(1.);
-            R sincHalf = phi > R(1e-9) ? sin(phi / R(2.)) / (phi / R(2.)) : R(1.);
-            R across = limit * sin(phi / R(2.)) * sincHalf;
+            R sincPhi = phi > real(1e-9) ? sin(phi) / phi : real(1.);
+            R sincHalf = phi > real(1e-9) ? sin(phi / real(2.)) / (phi / real(2.)) : real(1.);
+            R across = limit * sin(phi / real(2.)) * sincHalf;
             Point q{p.x + limit * sincPhi * u.x + across * v.x, p.y + limit * sincPhi * u.y + across * v.y};
             Point nu{cos(phi) * u.x + sin(phi) * v.x, cos(phi) * u.y + sin(phi) * v.y};
-            Vector<Point> kept;
+            Vector<Point> kept(ctx);
             size_t n = region.length();
 
             for (size_t k = 0; k < n; k++) {
@@ -18482,11 +20780,11 @@ namespace {
                 R fz = nu.x * (z.x - q.x) + nu.y * (z.y - q.y);
                 R fy = nu.x * (y.x - q.x) + nu.y * (y.y - q.y);
 
-                if (fz <= R(0.)) {
+                if (fz <= real(0.)) {
                     kept.pushBack(z);
                 }
 
-                if ((fz <= R(0.)) != (fy <= R(0.))) {
+                if ((fz <= real(0.)) != (fy <= real(0.))) {
                     R t = fz / (fz - fy);
 
                     kept.pushBack(Point{z.x + (y.x - z.x) * t, z.y + (y.y - z.y) * t});
@@ -18519,8 +20817,8 @@ namespace {
     // turning the way the outlines do.
     template <class M>
     void Render<M>::addJoinShape(Flat& out, const StrokeParams& s, Point p, Point d0, Point d1, R wobble, R bendIn, R bendOut) {
-        R side = d0.x * d1.y - d0.y * d1.x > R(0.) ? -R(1.) : R(1.);
-        Vector<Point> shape;
+        R side = d0.x * d1.y - d0.y * d1.x > real(0.) ? -real(1.) : real(1.);
+        Vector<Point> shape(ctx);
 
         shape.pushBack(p);
         shape.pushBack(Point{p.x - d0.y * s.half * side, p.y + d0.x * s.half * side});
@@ -18528,7 +20826,7 @@ namespace {
         shape.pushBack(Point{p.x - d1.y * s.half * side, p.y + d1.x * s.half * side});
 
         // Where the turn goes the other way, so does the shape.
-        if (side > R(0.)) {
+        if (side > real(0.)) {
             for (size_t k = 0; k < shape.length() / 2; k++) {
                 Point t = shape[k];
 
@@ -18563,7 +20861,7 @@ namespace {
 
     template <class M>
     bool Render<M>::nonZero(Point d) {
-        return d.x != R(0.) || d.y != R(0.);
+        return d.x != real(0.) || d.y != real(0.);
     }
 
     template <class M>
@@ -18588,25 +20886,25 @@ namespace {
     // points and the normals' sweep there goes in polygons of its own.
     template <class M>
     void Render<M>::strokePolyline(Flat& out, const StrokeParams& s, const Point* points, const u8* kinds, const Point* into, size_t count, bool closed, const R* arms, const R* bendIn, const R* bendOut) {
-        Vector<Point> pts;
-        Vector<u8> kind;
-        Vector<Point> came;
-        Vector<R> armOf;
-        Vector<R> inOf;
-        Vector<R> outOf;
+        Vector<Point> pts(ctx);
+        Vector<u8> kind(ctx);
+        Vector<Point> came(ctx);
+        Vector<R> armOf(ctx);
+        Vector<R> inOf(ctx);
+        Vector<R> outOf(ctx);
 
         // Each point after the first comes along the direction of its
         // segment, which may be shorter than the floats can tell; one come
         // along none, a line's after no length, goes, the corner before it
         // standing for it, and the segment after it leaving from there.
         for (size_t i = 0; i < count; i++) {
-            if (pts.length() == 0 || into[i].x != R(0.) || into[i].y != R(0.)) {
+            if (pts.length() == 0 || into[i].x != real(0.) || into[i].y != real(0.)) {
                 pts.pushBack(points[i]);
                 kind.pushBack(kinds[i]);
                 came.pushBack(into[i]);
-                armOf.pushBack(arms ? arms[i] : R(0.));
-                inOf.pushBack(bendIn ? bendIn[i] : R(0.));
-                outOf.pushBack(bendOut ? bendOut[i] : R(0.));
+                armOf.pushBack(arms ? arms[i] : real(0.));
+                inOf.pushBack(bendIn ? bendIn[i] : real(0.));
+                outOf.pushBack(bendOut ? bendOut[i] : real(0.));
             } else if (bendOut) {
                 outOf.mut(outOf.length() - 1) = bendOut[i];
             }
@@ -18615,9 +20913,9 @@ namespace {
         // A closed polyline comes back to its start along its last segment,
         // or where its last point is at the start, along that point's own.
         bool returned = closed && pts.length() > 1 && pts.back().x == pts[0].x && pts.back().y == pts[0].y;
-        Point closing{R(0.), R(0.)};
-        R closingArm = R(0.);
-        R closingBend = R(0.);
+        Point closing{real(0.), real(0.)};
+        R closingArm = real(0.);
+        R closingBend = real(0.);
 
         if (returned) {
             pts.popBack();
@@ -18633,10 +20931,10 @@ namespace {
         // along x.
         if (pts.length() == 1) {
             if (s.cap == CapRound) {
-                addFan(out, pts[0], s.half, R(0.), R(2.) * pi, s.tol);
+                addFan(out, pts[0], s.half, real(0.), real(2.) * pi, s.tol);
             } else if (s.cap == CapSquare) {
                 Point p = pts[0];
-                Point d = came[0].x != R(0.) || came[0].y != R(0.) ? came[0] : Point{R(1.), R(0.)};
+                Point d = came[0].x != real(0.) || came[0].y != real(0.) ? came[0] : Point{real(1.), real(0.)};
                 Point a{(d.x - d.y) * s.half, (d.y + d.x) * s.half};
                 Point b{(d.x + d.y) * s.half, (d.y - d.x) * s.half};
                 Point quad[4] = {Point{p.x - a.x, p.y - a.y}, Point{p.x + b.x, p.y + b.y}, Point{p.x + a.x, p.y + a.y}, Point{p.x - b.x, p.y - b.y}};
@@ -18649,8 +20947,8 @@ namespace {
 
         size_t n = pts.length();
         size_t segments = closed ? n : n - 1;
-        Vector<Point> dirs;
-        Vector<R> lengths;
+        Vector<Point> dirs(ctx);
+        Vector<R> lengths(ctx);
 
         for (size_t i = 0; i < segments; i++) {
             Point a = pts[i];
@@ -18665,7 +20963,7 @@ namespace {
 
         // Each side of the stroke, the left one along the points and the
         // right one along them too, then reversed.
-        Vector<Point> sides[2];
+        Vector<Point> sides[2] = {Vector<Point>(ctx), Vector<Point>(ctx)};
 
         auto offset = [&](Point p, Point d, R side) {
             return Point{p.x - d.y * s.half * side, p.y + d.x * s.half * side};
@@ -18686,7 +20984,7 @@ namespace {
             R sumX = d0.x + d1.x;
             R sumY = d0.y + d1.y;
             R twice = sumX * sumX + sumY * sumY;
-            R back = twice > R(2e-6) ? R(2.) * s.half * fabs(cross) / twice : lengths[in] + R(1.);
+            R back = twice > real(2e-6) ? real(2.) * s.half * fabs(cross) / twice : lengths[in] + real(1.);
 
             // Inside a curve tighter than the half width, h times the turn
             // past a segment's length, the crossing lies beyond the centre of
@@ -18694,7 +20992,7 @@ namespace {
             // through the point, and the sector covers what it leaves.
             bool inverted = kind[k] == PointSmooth && s.half * fabs(atan2(cross, dot)) > fmin(lengths[in], lengths[next]);
 
-            return !inverted && back <= lengths[in] && back <= lengths[next] ? back : -R(1.);
+            return !inverted && back <= lengths[in] && back <= lengths[next] ? back : -real(1.);
         };
 
         // The right side is outer where the turn at k is to the left. An
@@ -18704,22 +21002,22 @@ namespace {
             R cross = d0.x * d1.y - d0.y * d1.x;
             R bend = (k == 0 && returned ? closingBend : inOf[k]) + outOf[k];
 
-            if (s.join == JoinArcs && kind[k] == PointCorner && fabs(cross) <= R(8.) * M::roundoff && d0.x * d1.x + d0.y * d1.y < R(0.) && bend != R(0.)) {
-                return bend < R(0.) ? 1 : 0;
+            if (s.join == JoinArcs && kind[k] == PointCorner && fabs(cross) <= real(8.) * M::roundoff && d0.x * d1.x + d0.y * d1.y < real(0.) && bend != real(0.)) {
+                return bend < real(0.) ? 1 : 0;
             }
 
-            return cross > R(0.) ? 1 : 0;
+            return cross > real(0.) ? 1 : 0;
         };
 
-        Vector<R> cuts;
-        Vector<u8> inners;
+        Vector<R> cuts(ctx);
+        Vector<u8> inners(ctx);
 
         for (size_t k = 0; k < n; k++) {
             Point d0 = dirs[k == 0 ? segments - 1 : k - 1];
             Point d1 = dirs[k == segments ? k - 1 : k];
             bool turns = closed || (k > 0 && k + 1 < n);
 
-            cuts.pushBack(turns ? cutOf(k, k == 0 ? segments - 1 : k - 1, k) : -R(1.));
+            cuts.pushBack(turns ? cutOf(k, k == 0 ? segments - 1 : k - 1, k) : -real(1.));
             inners.pushBack(1 - outerAt(k, d0, d1));
         }
 
@@ -18734,13 +21032,13 @@ namespace {
         // runs along the points from the run's first anchor to its last,
         // and the steps go in one polygon on the curve's side of their
         // crossings and one beyond.
-        Vector<u32> run;
+        Vector<u32> run(ctx);
         int runSide = 0;
 
         auto addPositive = [&](Vector<Point>& shape) {
             // Its area from its first point, so that its sign is the
             // shape's own and not the roundings of where it lies.
-            R area = R(0.0);
+            R area = real(0.0);
             Point o = shape[0];
 
             for (size_t i = 1; i + 1 < shape.length(); i++) {
@@ -18750,7 +21048,7 @@ namespace {
                 area += (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
             }
 
-            if (area < R(0.0)) {
+            if (area < real(0.0)) {
                 for (size_t i = 0, j = shape.length() - 1; i < j; i++, j--) {
                     Point t = shape[i];
 
@@ -18765,24 +21063,25 @@ namespace {
         // The anchor of the segment from point i, clear of the cuts of its
         // ends on the side; a segment of one is smooth at an end, and at the
         // other a corner only where it is a cubic's first or last and takes
-        // the tangent there.
+        // the tangent there. A closed polyline's last segment ends at its
+        // first point.
         auto anchorOf = [&](size_t i, int inner) {
-            size_t next = i + 1;
-            R at = (kind[i] == PointCorner ? R(0.) : (kind[next] == PointCorner ? R(1.) : R(0.5))) * lengths[i];
+            size_t next = i + 1 < n ? i + 1 : 0;
+            R at = (kind[i] == PointCorner ? real(0.) : (kind[next] == PointCorner ? real(1.) : real(0.5))) * lengths[i];
 
-            if (inners[i] == inner && cuts[i] >= R(0.)) {
+            if (inners[i] == inner && cuts[i] >= real(0.)) {
                 at = fmax(at, cuts[i]);
             }
 
-            if (inners[next] == inner && cuts[next] >= R(0.)) {
+            if (inners[next] == inner && cuts[next] >= real(0.)) {
                 at = fmin(at, lengths[i] - cuts[next]);
             }
 
             Point a = pts[i];
             Point b = pts[next];
-            R t = fmin(fmax(at / lengths[i], R(0.)), R(1.));
+            R t = fmin(fmax(at / lengths[i], real(0.)), real(1.));
 
-            return t <= R(0.) ? a : (t >= R(1.) ? b : Point{a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t});
+            return t <= real(0.) ? a : (t >= real(1.) ? b : Point{a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t});
         };
 
         auto flushRun = [&]() {
@@ -18792,15 +21091,17 @@ namespace {
                 return;
             }
 
-            R side = runSide == 0 ? -R(1.) : R(1.);
+            R side = runSide == 0 ? -real(1.) : real(1.);
             // The run's anchors, the segments' inward normals there and
             // their far ends, one more than its points.
-            Vector<Point> anchors;
-            Vector<Point> normals;
-            Vector<Point> fars;
+            Vector<Point> anchors(ctx);
+            Vector<Point> normals(ctx);
+            Vector<Point> fars(ctx);
 
             for (size_t i = 0; i <= m; i++) {
-                size_t segment = i < m ? run[i] - 1 : run[m - 1];
+                // The segment before a closed polyline's first point is its
+                // last.
+                size_t segment = i < m ? (run[i] ? run[i] - 1 : segments - 1) : run[m - 1];
                 Point d = dirs[segment];
                 Point a = anchorOf(segment, runSide);
 
@@ -18812,10 +21113,10 @@ namespace {
             // Each step's normals cross where each has gone ta and tb from its
             // anchor, past the half width where they do not; the point
             // between turns them, never along a line.
-            Vector<R> tas;
-            Vector<R> tbs;
-            Vector<Point> crossings;
-            Vector<u8> crossed;
+            Vector<R> tas(ctx);
+            Vector<R> tbs(ctx);
+            Vector<Point> crossings(ctx);
+            Vector<u8> crossed(ctx);
 
             for (size_t i = 0; i < m; i++) {
                 Point a = anchors[i];
@@ -18827,15 +21128,15 @@ namespace {
                 R ey = b.y - a.y;
                 R ta = (ex * nb.y - ey * nb.x) / denom;
                 R tb = (ex * na.y - ey * na.x) / denom;
-                bool cross = fmin(ta, tb) > R(0.) && fmax(ta, tb) < s.half;
+                bool cross = fmin(ta, tb) > real(0.) && fmax(ta, tb) < s.half;
 
                 tas.pushBack(ta);
                 tbs.pushBack(tb);
                 crossed.pushBack(cross);
-                crossings.pushBack(cross ? Point{a.x + na.x * ta, a.y + na.y * ta} : Point{R(0.), R(0.)});
+                crossings.pushBack(cross ? Point{a.x + na.x * ta, a.y + na.y * ta} : Point{real(0.), real(0.)});
             }
 
-            Vector<Point> shape;
+            Vector<Point> shape(ctx);
 
             // The crossings on a normal of the steps either side lie about
             // where it touches the curve of the centres, the normals'
@@ -18848,7 +21149,7 @@ namespace {
             // Crossings that degenerate floats put at no distance or none
             // leave it at its anchor.
             auto touching = [&](size_t j) {
-                R e = j == 0 ? tas[0] : (j == m ? tbs[m - 1] : fmin(fmax((tbs[j - 1] + tas[j]) / R(2.), R(0.)), s.half));
+                R e = j == 0 ? tas[0] : (j == m ? tbs[m - 1] : fmin(fmax((tbs[j - 1] + tas[j]) / real(2.), real(0.)), s.half));
 
                 return Point{anchors[j].x + normals[j].x * e, anchors[j].y + normals[j].y * e};
             };
@@ -18866,7 +21167,7 @@ namespace {
                 shape.pushBack(a);
                 shape.pushBack(y);
                 shape.pushBack(b);
-                shape.pushBack(Point{(y.x + (a.x + b.x) / R(2.)) / R(2.), (y.y + (a.y + b.y) / R(2.)) / R(2.)});
+                shape.pushBack(Point{(y.x + (a.x + b.x) / real(2.)) / real(2.), (y.y + (a.y + b.y) / real(2.)) / real(2.)});
                 addPositive(shape);
             }
 
@@ -18930,20 +21231,20 @@ namespace {
             int inner = 1 - outer;
 
             for (int i = 0; i < 2; i++) {
-                sides[i].pushBack(offset(p, d0, i ? -R(1.) : R(1.)));
+                sides[i].pushBack(offset(p, d0, i ? -real(1.) : real(1.)));
             }
 
-            if (fabs(cross) < R(1e-6) && dot > R(0.)) {
+            if (fabs(cross) < real(1e-6) && dot > real(0.)) {
                 for (int i = 0; i < 2; i++) {
-                    sides[i].pushBack(offset(p, d1, i ? -R(1.) : R(1.)));
+                    sides[i].pushBack(offset(p, d1, i ? -real(1.) : real(1.)));
                 }
 
                 return;
             }
 
-            R side = outer ? -R(1.) : R(1.);
-            R from = R(0.);
-            R sweep = R(0.);
+            R side = outer ? -real(1.) : real(1.);
+            R from = real(0.);
+            R sweep = real(0.);
             bool arc = false;
 
             if (kind[k] == PointSmooth) {
@@ -18952,7 +21253,7 @@ namespace {
                 // The chord between the offset edges' ends does where it
                 // keeps to the tolerance of the arc, as the bends of a
                 // curve's points mostly keep it.
-                arc = s.half * (R(1.) - cos(sweep / R(2.))) > s.tol;
+                arc = s.half * (real(1.) - cos(sweep / real(2.))) > s.tol;
 
                 if (arc) {
                     addArcPoints(sides[outer], p, s.half, from, sweep, s.tol);
@@ -18977,15 +21278,15 @@ namespace {
             R back = cuts[k];
             size_t after = next + 1 == n ? 0 : next + 1;
 
-            if (inners[in] == inner && cuts[in] >= R(0.) && back + cuts[in] > lengths[in]) {
-                back = -R(1.);
+            if (inners[in] == inner && cuts[in] >= real(0.) && back + cuts[in] > lengths[in]) {
+                back = -real(1.);
             }
 
-            if (inners[after] == inner && cuts[after] >= R(0.) && back + cuts[after] > lengths[next]) {
-                back = -R(1.);
+            if (inners[after] == inner && cuts[after] >= real(0.) && back + cuts[after] > lengths[next]) {
+                back = -real(1.);
             }
 
-            if (back >= R(0.)) {
+            if (back >= real(0.)) {
                 Point q = sides[inner].back();
 
                 sides[inner].mut(sides[inner].length() - 1) = Point{q.x - d0.x * back, q.y - d0.y * back};
@@ -19030,7 +21331,7 @@ namespace {
 
         flushRun();
 
-        Vector<Point> outline;
+        Vector<Point> outline(ctx);
 
         if (closed) {
             for (int i = 0; i < 2; i++) {
@@ -19051,17 +21352,17 @@ namespace {
         Point d0 = dirs[0];
         Point d1 = dirs[segments - 1];
 
-        outline.pushBack(offset(pts[0], d0, R(1.)));
+        outline.pushBack(offset(pts[0], d0, real(1.)));
         outline.append(sides[0].data(), sides[0].length());
-        outline.pushBack(offset(pts[n - 1], d1, R(1.)));
+        outline.pushBack(offset(pts[n - 1], d1, real(1.)));
         addCapPoints(outline, s, pts[n - 1], d1);
-        outline.pushBack(offset(pts[n - 1], d1, -R(1.)));
+        outline.pushBack(offset(pts[n - 1], d1, -real(1.)));
 
         for (size_t k = sides[1].length(); k > 0; k--) {
             outline.pushBack(sides[1][k - 1]);
         }
 
-        outline.pushBack(offset(pts[0], d0, -R(1.)));
+        outline.pushBack(offset(pts[0], d0, -real(1.)));
         addCapPoints(outline, s, pts[0], Point{-d0.x, -d0.y});
 
         for (size_t k = 0; k < outline.length() / 2; k++) {
@@ -19089,7 +21390,7 @@ namespace {
             extend(box, points[i]);
         }
 
-        R reach = s.half * maxf(s.miterLimit, s.cap == CapSquare ? R(1.41421357) : R(1.)) + s.tol;
+        R reach = s.half * maxf(s.miterLimit, s.cap == CapSquare ? real(1.41421357) : real(1.)) + s.tol;
 
         return box.x1 + reach < cull->x0 || box.x0 - reach > cull->x1 || box.y1 + reach < cull->y0 || box.y0 - reach > cull->y1;
     }
@@ -19098,18 +21399,18 @@ namespace {
     // points: a stroke's chord spans a short piece of it, nearly straight.
     template <class M>
     auto Render<M>::arcLength(const Powers& q, R t0, R t1) -> R {
-        static const R nodes[4] = {R(0.1834346424956498), R(0.5255324099163290), R(0.7966664774136267), R(0.9602898564975363)};
-        static const R weights[4] = {R(0.3626837833783620), R(0.3137066458778873), R(0.2223810344533745), R(0.1012285362903763)};
-        R half = (t1 - t0) / R(2.0);
-        R sum = R(0.0);
+        static const R nodes[4] = {real(0.1834346424956498), real(0.5255324099163290), real(0.7966664774136267), real(0.9602898564975363)};
+        static const R weights[4] = {real(0.3626837833783620), real(0.3137066458778873), real(0.2223810344533745), real(0.1012285362903763)};
+        R half = (t1 - t0) / real(2.0);
+        R sum = real(0.0);
 
         for (int k = 0; k < 8; k++) {
-            DPoint v = powerVelocity(q, (t0 + t1) / R(2.0) + (k % 2 ? -half : half) * nodes[k / 2]);
+            DPoint v = powerVelocity(q, (t0 + t1) / real(2.0) + (k % 2 ? -half : half) * nodes[k / 2]);
 
             sum += weights[k / 2] * sqrt(v.x * v.x + v.y * v.y);
         }
 
-        return R(3.0) * half * sum;
+        return real(3.0) * half * sum;
     }
 
     // The parameter past t0, before t1, where a cubic has run length of
@@ -19122,7 +21423,7 @@ namespace {
         for (int k = 0; k < 4; k++) {
             DPoint v = powerVelocity(q, t);
 
-            t = fmin(fmax(t - (arcLength(q, t0, t) - length) / (R(3.0) * sqrt(v.x * v.x + v.y * v.y)), t0), t1);
+            t = fmin(fmax(t - (arcLength(q, t0, t) - length) / (real(3.0) * sqrt(v.x * v.x + v.y * v.y)), t0), t1);
         }
 
         return t;
@@ -19130,42 +21431,42 @@ namespace {
 
     template <class M>
     void Render<M>::dashPolyline(Flat& out, const StrokeParams& s, const Point* points, const u8* kinds, const Point* into, const u32* curveOf, const R* paramOf, const FlatCurve* curves, size_t count, bool closed, const R* dashes, u32 dashCount, R offset, const Box* cull, const R* bendIn, const R* bendOut) {
-        Vector<Point> loop;
-        Vector<u8> kind;
-        Vector<Point> came;
-        Vector<R> inOf;
-        Vector<R> outOf;
+        Vector<Point> loop(ctx);
+        Vector<u8> kind(ctx);
+        Vector<Point> came(ctx);
+        Vector<R> inOf(ctx);
+        Vector<R> outOf(ctx);
 
         loop.append(points, count);
         kind.append(kinds, count);
         came.append(into, count);
 
         for (size_t i = 0; i < count; i++) {
-            inOf.pushBack(bendIn ? bendIn[i] : R(0.));
-            outOf.pushBack(bendOut ? bendOut[i] : R(0.));
+            inOf.pushBack(bendIn ? bendIn[i] : real(0.));
+            outOf.pushBack(bendOut ? bendOut[i] : real(0.));
         }
 
         // A closed one comes back along the chord to its start, none where
         // it ends there.
         if (closed) {
-            R dx = (R)points[0].x - points[count - 1].x;
-            R dy = (R)points[0].y - points[count - 1].y;
+            R dx = real(points[0].x) - points[count - 1].x;
+            R dy = real(points[0].y) - points[count - 1].y;
             R length = lengthOf(dx, dy);
 
             loop.pushBack(points[0]);
             kind.pushBack(PointCorner);
-            came.pushBack(length > R(0.0) ? Point{(R)(dx / length), (R)(dy / length)} : Point{R(0.), R(0.)});
-            inOf.pushBack(length > R(0.0) ? R(0.) : inOf[count - 1]);
-            outOf.pushBack(R(0.));
+            came.pushBack(length > real(0.0) ? Point{real((dx / length)), real((dy / length))} : Point{real(0.), real(0.)});
+            inOf.pushBack(length > real(0.0) ? real(0.) : inOf[count - 1]);
+            outOf.pushBack(real(0.));
         }
 
-        R total = R(0.);
+        R total = real(0.);
 
         for (u32 i = 0; i < dashCount; i++) {
             total += dashes[i];
         }
 
-        R extent = R(0.0);
+        R extent = real(0.0);
 
         for (size_t i = 0; i + 1 < loop.length(); i++) {
             R dx = loop[i + 1].x - loop[i].x;
@@ -19184,13 +21485,13 @@ namespace {
 
         // The first pass counts the dashes inside the raster, the second
         // builds them; past the outline budget the stroke is solid too.
-        R capPoints = s.cap == CapRound ? (R)(arcSegments(pi, s.half, s.tol) + 2) : (s.cap == CapSquare ? R(4.) : R(0.));
-        R visible = R(0.0);
+        R capPoints = s.cap == CapRound ? real((arcSegments(pi, s.half, s.tol) + 2)) : (s.cap == CapSquare ? real(4.) : real(0.));
+        R visible = real(0.0);
 
         for (int pass = 0; pass < 2; pass++) {
             R phase = fmod(offset, total);
 
-            if (phase < R(0.)) {
+            if (phase < real(0.)) {
                 phase += total;
             }
 
@@ -19207,45 +21508,45 @@ namespace {
             bool on = index % 2 == 0;
             // How far the remainder has run since its entry began, whose
             // rounding it carries, and the device pixels to a unit (D61).
-            R spanned = R(0.);
+            R spanned = real(0.);
             // And the roundings of the points of the segments it spans,
             // which their lengths carry: apart from one another, they add
             // as squares, and along a straight run they cancel.
-            R carried = R(0.);
+            R carried = real(0.);
             R scale = tolerance / s.tol;
             // A dash's points, their kinds and the directions they come
             // along; its ends are cuts.
-            Vector<Point> piece;
-            Vector<u8> flags;
-            Vector<Point> ways;
+            Vector<Point> piece(ctx);
+            Vector<u8> flags(ctx);
+            Vector<Point> ways(ctx);
             // And its points' curvatures, of the segments to and from a
             // vertex of the polyline, none at a cut.
-            Vector<R> bin;
-            Vector<R> bout;
+            Vector<R> bin(ctx);
+            Vector<R> bout(ctx);
 
             if (on) {
                 piece.pushBack(loop[0]);
                 flags.pushBack(PointCorner);
                 ways.pushBack(came[0]);
-                bin.pushBack(R(0.));
-                bout.pushBack(R(0.));
+                bin.pushBack(real(0.));
+                bout.pushBack(real(0.));
             }
 
             // The direction the polyline comes to a point along, past
             // segments of no length.
-            Point incoming{R(0.), R(0.)};
+            Point incoming{real(0.), real(0.)};
             // A dash along a cubic takes its points from the cubic between
             // where it came on it, from, and where it leaves, flattened as a
             // stroke's cubic is, not from the chords it was measured on: a
             // cut close past one of their points would leave there a turn
             // too sharp for the step after it. run is that cubic, if any.
             u32 run = ~0u;
-            R from = R(0.0);
+            R from = real(0.0);
             // capped tells whether from is where the dash starts, a cut or
             // the start of an open polyline.
             bool capped = false;
             auto leave = [&](u32 cubic, R ta, R tb, u8 last, bool capA, bool capB, R lastIn, R lastOut) {
-                Flat span;
+                Flat span(ctx);
 
                 strokeRange(span, curves[cubic].p, ta, tb, s.tol, s.half, capA, capB, curves[cubic].conic);
                 piece.append(span.points.data(), span.points.length());
@@ -19253,8 +21554,8 @@ namespace {
                 ways.append(span.dirs.data(), span.dirs.length());
 
                 while (bin.length() < piece.length()) {
-                    bin.pushBack(R(0.));
-                    bout.pushBack(R(0.));
+                    bin.pushBack(real(0.));
+                    bout.pushBack(real(0.));
                 }
 
                 flags.mutBack() = last;
@@ -19271,26 +21572,26 @@ namespace {
                 R length = lengthOf(dx, dy);
                 // A small dash may advance a long segment thousands of times.
                 // Keep its distance and the remainder in the path's precision.
-                R travelled = R(0.0);
+                R travelled = real(0.0);
                 // What its ends' rounding moves its length by, each end
                 // by as much as a position of its size.
                 R ends = slack * (maxf(fabs(a.x), fabs(a.y)) + maxf(fabs(b.x), fabs(b.y)));
                 // The rounding the distance gathers as dashes advance it.
-                R drift = R(0.);
+                R drift = real(0.);
                 // A chord of a cubic is measured along the cubic, from t0,
                 // and a dash cut on it there.
                 u32 c = i + 1 < count ? curveOf[i + 1] : ~0u;
                 const FlatCurve* curve = c != ~0u ? &curves[c] : nullptr;
                 Powers q{};
-                R t0 = R(0.0);
+                R t0 = real(0.0);
 
                 if (curve) {
                     q = powers(curve->p[0], curve->p[1], curve->p[2], curve->p[3]);
-                    t0 = curveOf[i] == c ? paramOf[i] : R(0.0);
+                    t0 = curveOf[i] == c ? paramOf[i] : real(0.0);
                     length = arcLength(q, t0, paramOf[i + 1]);
                 }
 
-                if (came[i].x != R(0.) || came[i].y != R(0.)) {
+                if (came[i].x != real(0.) || came[i].y != real(0.)) {
                     incoming = came[i];
                 }
 
@@ -19314,10 +21615,10 @@ namespace {
                         imprecise = true;
                     }
 
-                    spanned = R(0.);
-                    carried = R(0.);
+                    spanned = real(0.);
+                    carried = real(0.);
 
-                    R at = R(0.0);
+                    R at = real(0.0);
                     Point cut{a.x + dx * travelled / length, a.y + dy * travelled / length};
 
                     if (curve) {
@@ -19325,7 +21626,7 @@ namespace {
 
                         DPoint along = powerAt(q, at);
 
-                        cut = Point{(R)(curve->p[0].x + along.x), (R)(curve->p[0].y + along.y)};
+                        cut = Point{real((curve->p[0].x + along.x)), real((curve->p[0].y + along.y))};
                     }
 
                     if (on) {
@@ -19336,13 +21637,13 @@ namespace {
                         bool corner = within(travelled, coverageTolerance / scale, slack * travelled);
 
                         if (curve && (run == c || !corner)) {
-                            leave(c, run == c ? from : t0, at, PointCorner, capped, true, R(0.), R(0.));
+                            leave(c, run == c ? from : t0, at, PointCorner, capped, true, real(0.), real(0.));
                         } else if (!corner) {
                             piece.pushBack(cut);
                             flags.pushBack(PointCorner);
                             ways.pushBack(came[i + 1]);
-                            bin.pushBack(R(0.));
-                            bout.pushBack(R(0.));
+                            bin.pushBack(real(0.));
+                            bout.pushBack(real(0.));
                         }
 
                         if (!strokeOutside(s, piece.data(), piece.length(), cull)) {
@@ -19357,7 +21658,7 @@ namespace {
                                     addJoinShape(out, s, a, incoming, came[i + 1], wobbleAt(a, i ? hypot(a.x - loop[i - 1].x, a.y - loop[i - 1].y) : length, length), inOf[i], outOf[i]);
                                 }
                             } else {
-                                visible += R(1.0);
+                                visible += real(1.0);
                             }
                         }
 
@@ -19370,8 +21671,8 @@ namespace {
                         piece.pushBack(cut);
                         flags.pushBack(PointCorner);
                         ways.pushBack(came[i + 1]);
-                        bin.pushBack(R(0.));
-                        bout.pushBack(R(0.));
+                        bin.pushBack(real(0.));
+                        bout.pushBack(real(0.));
                         run = curve ? c : ~0u;
                         from = at;
                         capped = true;
@@ -19382,7 +21683,7 @@ namespace {
                     remaining = dashes[index];
                 }
 
-                remaining = maxf(remaining - (length - travelled), R(0.));
+                remaining = maxf(remaining - (length - travelled), real(0.));
                 spanned += length;
                 carried += ends * ends;
 
@@ -19390,8 +21691,8 @@ namespace {
                     from = run == c ? from : t0;
                     run = c;
 
-                    if (paramOf[i + 1] == R(1.0)) {
-                        leave(c, from, R(1.0), kind[i + 1], capped, i + 2 == loop.length(), inOf[i + 1], outOf[i + 1]);
+                    if (paramOf[i + 1] == real(1.0)) {
+                        leave(c, from, real(1.0), kind[i + 1], capped, i + 2 == loop.length(), inOf[i + 1], outOf[i + 1]);
                     }
                 } else if (on) {
                     piece.pushBack(b);
@@ -19412,14 +21713,14 @@ namespace {
                     strokePolyline(out, s, piece.data(), flags.data(), ways.data(), piece.length(), false, nullptr, bin.data(), bout.data());
 
                     if (closed) {
-                        addJoinShape(out, s, loop[0], last.x != R(0.) || last.y != R(0.) ? last : incoming, came[1], wobbleAt(loop[0], hypot(loop[0].x - loop[loop.length() - 2].x, loop[0].y - loop[loop.length() - 2].y), hypot(loop[1].x - loop[0].x, loop[1].y - loop[0].y)), inOf[loop.length() - 1], outOf[0]);
+                        addJoinShape(out, s, loop[0], last.x != real(0.) || last.y != real(0.) ? last : incoming, came[1], wobbleAt(loop[0], hypot(loop[0].x - loop[loop.length() - 2].x, loop[0].y - loop[loop.length() - 2].y), hypot(loop[1].x - loop[0].x, loop[1].y - loop[0].y)), inOf[loop.length() - 1], outOf[0]);
                     }
                 } else {
-                    visible += R(1.0);
+                    visible += real(1.0);
                 }
             }
 
-            if (pass == 0 && visible * (R(4.0) + R(2.0) * capPoints) > maxOutline) {
+            if (pass == 0 && visible * (real(4.0) + real(2.0) * capPoints) > maxOutline) {
                 strokePolyline(out, s, points, kinds, into, count, closed, nullptr, bendIn, bendOut);
 
                 return;
@@ -19429,7 +21730,7 @@ namespace {
 
     template <class M>
     auto Render<M>::transformedPath(const Path& path, const Matrix& m) -> Path {
-        Path out;
+        Path out(ctx);
 
         out.verbs.append(path.verbs.data(), path.verbs.length());
 
@@ -19448,7 +21749,7 @@ namespace {
             bool visible = false;
 
             for (u32 i = 0; i < style.dashCount; i += 2) {
-                visible |= style.dashes[i] > R(0.);
+                visible |= style.dashes[i] > real(0.);
             }
 
             // Zero-length dashes with butt caps have no area, regardless of their spacing.
@@ -19457,13 +21758,13 @@ namespace {
             }
         }
 
-        Flat flat;
-        StrokeParams s{style.strokeWidth / R(2.), style.cap, style.join, style.miterLimit, tolerance / maxf(scale, R(1e-6))};
+        Flat flat(ctx);
+        StrokeParams s{style.strokeWidth / real(2.), style.cap, style.join, style.miterLimit, tolerance / maxf(scale, real(1e-6))};
         // The offset into the dashes, its whole patterns taken off in
         // double first: a large one rounded first would move the dashes by
         // its rounding (D61).
         Wide period = style.dashPeriod;
-        R phase = style.dashCount && period > 0. ? (R)fmod(style.dashOffset, period) : R(0.);
+        R phase = style.dashCount && period > 0. ? real(fmod(style.dashOffset, period)) : real(0.);
 
         flat.measured = style.dashCount > 0;
         flatten(path, identity(), s.tol, s.half, flat);
@@ -19474,7 +21775,7 @@ namespace {
         for (const Point& p : flat.points) {
             R sum = p.x + p.y;
 
-            if (!(sum - sum == R(0.))) {
+            if (!(sum - sum == real(0.))) {
                 imprecise = true;
 
                 return;
@@ -19502,22 +21803,22 @@ namespace {
                 Point p = flat.points[k];
                 bool first = k == from;
                 bool last = k + 1 == end;
-                R in = first ? R(0.) : (flat.kinds[k - 1] == PointSmooth ? armAt(flat, k) : hypot(p.x - flat.points[k - 1].x, p.y - flat.points[k - 1].y));
-                R out = last ? R(0.) : (flat.kinds[k + 1] == PointSmooth ? armAt(flat, k + 1) : hypot(flat.points[k + 1].x - p.x, flat.points[k + 1].y - p.y));
+                R in = first ? real(0.) : (flat.kinds[k - 1] == PointSmooth ? armAt(flat, k) : hypot(p.x - flat.points[k - 1].x, p.y - flat.points[k - 1].y));
+                R out = last ? real(0.) : (flat.kinds[k + 1] == PointSmooth ? armAt(flat, k + 1) : hypot(flat.points[k + 1].x - p.x, flat.points[k + 1].y - p.y));
                 R amplify;
 
                 if ((first || last) && !flat.closed[i]) {
-                    amplify = s.cap == CapRound ? R(0.) : R(1.);
+                    amplify = s.cap == CapRound ? real(0.) : real(1.);
                 } else if (s.join == JoinRound) {
-                    amplify = R(0.);
+                    amplify = real(0.);
                 } else if (s.join == JoinBevel || first || last) {
-                    amplify = R(1.);
+                    amplify = real(1.);
                 } else {
                     Point d0 = flat.dirs[k];
                     Point d1 = flat.dirs[k + 1];
-                    R bend = ((d0.x + d1.x) * (d0.x + d1.x) + (d0.y + d1.y) * (d0.y + d1.y)) / R(2.);
+                    R bend = ((d0.x + d1.x) * (d0.x + d1.x) + (d0.y + d1.y) * (d0.y + d1.y)) / real(2.);
 
-                    amplify = bend * s.miterLimit * s.miterLimit >= R(2.) ? maxf(R(1.), R(1.) / bend) : R(1.);
+                    amplify = bend * s.miterLimit * s.miterLimit >= real(2.) ? maxf(real(1.), real(1.) / bend) : real(1.);
                 }
 
                 turned(s.half, scale, amplify, wobbleAt(p, in, out));
@@ -19530,14 +21831,14 @@ namespace {
         // there goes: the subpath's first, else, as it has no length, the
         // path's last before it, a closing segment counting, or its first
         // after it (paths.md, TermPathSegmentStartDirection).
-        Point lastEnd{R(0.), R(0.)};
-        Point firstAny{R(0.), R(0.)};
+        Point lastEnd{real(0.), real(0.)};
+        Point firstAny{real(0.), real(0.)};
         u32 begin = 0;
 
         for (size_t i = 0; i < flat.ends.length(); i++) {
             u32 end = flat.ends[i];
-            Point first{R(0.), R(0.)};
-            Point last{R(0.), R(0.)};
+            Point first{real(0.), real(0.)};
+            Point last{real(0.), real(0.)};
             Point back = direction(flat.points[end - 1], flat.points[begin]);
             R length = lengthOf(back.x, back.y);
 
@@ -19550,8 +21851,8 @@ namespace {
 
             // A closing segment under the coverage tolerance turns the
             // stroke no way the segments before it do not (D61).
-            if (flat.closed[i] && above(length, coverageTolerance / maxf(scale, R(1e-6)), slack * (fabs(flat.points[end - 1].x) + fabs(flat.points[end - 1].y) + fabs(flat.points[begin].x) + fabs(flat.points[begin].y)))) {
-                last = Point{(R)(back.x / length), (R)(back.y / length)};
+            if (flat.closed[i] && above(length, coverageTolerance / maxf(scale, real(1e-6)), slack * (fabs(flat.points[end - 1].x) + fabs(flat.points[end - 1].y) + fabs(flat.points[begin].x) + fabs(flat.points[begin].y)))) {
+                last = Point{real((back.x / length)), real((back.y / length))};
             }
 
             flat.dirs.mut(begin) = nonZero(first) ? first : lastEnd;
@@ -19578,12 +21879,12 @@ namespace {
             size_t count = end - begin;
 
             while (flat.arms.length() < flat.points.length()) {
-                flat.arms.pushBack(R(0.));
+                flat.arms.pushBack(real(0.));
             }
 
             while (flat.bendIn.length() < flat.points.length()) {
-                flat.bendIn.pushBack(R(0.));
-                flat.bendOut.pushBack(R(0.));
+                flat.bendIn.pushBack(real(0.));
+                flat.bendOut.pushBack(real(0.));
             }
 
             const R* arms = flat.arms.data() + begin;
@@ -19599,7 +21900,7 @@ namespace {
                     // with very distant points, its two sides can otherwise
                     // collapse onto each other in float precision and fill
                     // the space between visible, separate legs.
-                    R reach = s.half * maxf(s.miterLimit, s.cap == CapSquare ? R(1.41421357) : R(1.)) + s.tol;
+                    R reach = s.half * maxf(s.miterLimit, s.cap == CapSquare ? real(1.41421357) : real(1.)) + s.tol;
                     size_t from = 0;
 
                     for (size_t k = 1; k + 1 < count; k++) {
@@ -19643,30 +21944,30 @@ namespace {
 
         memset(&style, 0, sizeof(style));
         style.fill.kind = PaintKind::Color;
-        style.fill.color = Color{R(0.), R(0.), R(0.), R(1.)};
+        style.fill.color = Color{real(0.), real(0.), real(0.), real(1.)};
         style.stroke.kind = PaintKind::None;
-        style.color = Color{R(0.), R(0.), R(0.), R(1.)};
-        style.stopColor = Color{R(0.), R(0.), R(0.), R(1.)};
-        style.fillOpacity = R(1.);
-        style.strokeOpacity = R(1.);
-        style.strokeWidth = R(1.);
-        style.miterLimit = R(4.);
+        style.color = Color{real(0.), real(0.), real(0.), real(1.)};
+        style.stopColor = Color{real(0.), real(0.), real(0.), real(1.)};
+        style.fillOpacity = real(1.);
+        style.strokeOpacity = real(1.);
+        style.strokeWidth = real(1.);
+        style.miterLimit = real(4.);
         style.paintOrder[0] = 0;
         style.paintOrder[1] = 1;
         style.paintOrder[2] = 2;
-        style.opacity = R(1.);
-        style.stopOpacity = R(1.);
-        style.fontSize = R(16.);
+        style.opacity = real(1.);
+        style.stopOpacity = real(1.);
+        style.fontSize = real(16.);
         style.fillRule = WindingNonZero;
         style.clipRule = WindingNonZero;
         style.cap = CapButt;
         style.join = JoinMiter;
         style.visible = true;
-        style.floodColor = Color{R(0.), R(0.), R(0.), R(1.)};
-        style.floodOpacity = R(1.);
-        style.lightingColor = Color{R(1.), R(1.), R(1.), R(1.)};
+        style.floodColor = Color{real(0.), real(0.), real(0.), real(1.)};
+        style.floodOpacity = real(1.);
+        style.lightingColor = Color{real(1.), real(1.), real(1.), real(1.)};
         style.linearFilters = true;
-        style.zoom = R(1.);
+        style.zoom = real(1.);
         // overflow's initial value is visible; the user agent's hidden for
         // some elements is a rule of its sheet, which initial overrides.
         style.overflowVisible = true;
@@ -19680,7 +21981,7 @@ namespace {
         const Token* end = args.end;
 
         if (p == end) {
-            out = R(1.);
+            out = real(1.);
 
             return true;
         }
@@ -19692,9 +21993,9 @@ namespace {
         }
 
         // A math function is clamped into the range (css-values-4 10.12).
-        out = math ? maxf(out, R(0.)) : out;
+        out = math ? maxf(out, real(0.)) : out;
 
-        return p == end && out >= R(0.);
+        return p == end && out >= real(0.);
     }
 
     // An angle at p (css-values-4 6.1): a dimension of an angle's unit, a
@@ -19723,7 +22024,7 @@ namespace {
             return true;
         }
 
-        Wide value = p->number;
+        Wide value = num(p->number);
 
         if (p->type == TokenType::Number) {
             out = value;
@@ -19738,11 +22039,11 @@ namespace {
         }
 
         if (equalsIgnoreCase(p->text, SV("rad"))) {
-            value *= 180. / piOf<Wide>();
+            value *= 180. / piIn<Wide>(ctx);
         } else if (equalsIgnoreCase(p->text, SV("grad"))) {
-            value *= Wide(0.9_d);
+            value *= decimal<Wide>(0.9_d);
         } else if (equalsIgnoreCase(p->text, SV("turn"))) {
-            value *= 360.;
+            value *= widen(360.);
         } else if (!equalsIgnoreCase(p->text, SV("deg"))) {
             return false;
         }
@@ -19760,7 +22061,7 @@ namespace {
         const Token* p = args.begin;
         bool unit;
 
-        out = 0.;
+        out = num(0.);
 
         if (p == args.end) {
             return true;
@@ -19779,37 +22080,37 @@ namespace {
 
         // A zero needs no unit, but one a math function gives (css-values-4
         // 5.3).
-        if (length.unit == Unit::Number && !unitless && (length.value != R(0.) || length.calc)) {
+        if (length.unit == Unit::Number && !unitless && (length.value != real(0.) || length.calc)) {
             return false;
         }
 
-        out = resolveLength(length, Axis::Other, vp, (Wide)style.fontSize);
+        out = resolveLength(length, Axis::Other, vp, widen(style.fontSize));
 
         return true;
     }
 
     template <class M>
     void Render<M>::amountMatrix(StringView name, R a, R* m) {
-        R b = R(1.) - a;
-        R identity[20] = {1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0};
+        R b = real(1.) - a;
+        R identity[20] = {num(1), num(0), num(0), num(0), num(0), num(0), num(1), num(0), num(0), num(0), num(0), num(0), num(1), num(0), num(0), num(0), num(0), num(0), num(1), num(0)};
 
         memcpy(m, identity, sizeof(identity));
 
         if (name == SV("grayscale")) {
-            R t[20] = {R(0.2126_d) + R(0.7874_d) * b, R(0.7152_d) - R(0.7152_d) * b, R(0.0722_d) - R(0.0722_d) * b, 0, 0, R(0.2126_d) - R(0.2126_d) * b, R(0.7152_d) + R(0.2848_d) * b, R(0.0722_d) - R(0.0722_d) * b, 0, 0, R(0.2126_d) - R(0.2126_d) * b, R(0.7152_d) - R(0.7152_d) * b, R(0.0722_d) + R(0.9278_d) * b, 0, 0, 0, 0, 0, 1, 0};
+            R t[20] = {decimal<R>(0.2126_d) + decimal<R>(0.7874_d) * b, decimal<R>(0.7152_d) - decimal<R>(0.7152_d) * b, decimal<R>(0.0722_d) - decimal<R>(0.0722_d) * b, num(0), num(0), decimal<R>(0.2126_d) - decimal<R>(0.2126_d) * b, decimal<R>(0.7152_d) + decimal<R>(0.2848_d) * b, decimal<R>(0.0722_d) - decimal<R>(0.0722_d) * b, num(0), num(0), decimal<R>(0.2126_d) - decimal<R>(0.2126_d) * b, decimal<R>(0.7152_d) - decimal<R>(0.7152_d) * b, decimal<R>(0.0722_d) + decimal<R>(0.9278_d) * b, num(0), num(0), num(0), num(0), num(0), num(1), num(0)};
 
             memcpy(m, t, sizeof(t));
         } else if (name == SV("sepia")) {
-            R t[20] = {R(0.393_d) + R(0.607_d) * b, R(0.769_d) - R(0.769_d) * b, R(0.189_d) - R(0.189_d) * b, 0, 0, R(0.349_d) - R(0.349_d) * b, R(0.686_d) + R(0.314_d) * b, R(0.168_d) - R(0.168_d) * b, 0, 0, R(0.272_d) - R(0.272_d) * b, R(0.534_d) - R(0.534_d) * b, R(0.131_d) + R(0.869_d) * b, 0, 0, 0, 0, 0, 1, 0};
+            R t[20] = {decimal<R>(0.393_d) + decimal<R>(0.607_d) * b, decimal<R>(0.769_d) - decimal<R>(0.769_d) * b, decimal<R>(0.189_d) - decimal<R>(0.189_d) * b, num(0), num(0), decimal<R>(0.349_d) - decimal<R>(0.349_d) * b, decimal<R>(0.686_d) + decimal<R>(0.314_d) * b, decimal<R>(0.168_d) - decimal<R>(0.168_d) * b, num(0), num(0), decimal<R>(0.272_d) - decimal<R>(0.272_d) * b, decimal<R>(0.534_d) - decimal<R>(0.534_d) * b, decimal<R>(0.131_d) + decimal<R>(0.869_d) * b, num(0), num(0), num(0), num(0), num(0), num(1), num(0)};
 
             memcpy(m, t, sizeof(t));
         } else if (name == SV("saturate")) {
-            R t[20] = {R(0.213_d) + R(0.787_d) * a, R(0.715_d) - R(0.715_d) * a, R(0.072_d) - R(0.072_d) * a, 0, 0, R(0.213_d) - R(0.213_d) * a, R(0.715_d) + R(0.285_d) * a, R(0.072_d) - R(0.072_d) * a, 0, 0, R(0.213_d) - R(0.213_d) * a, R(0.715_d) - R(0.715_d) * a, R(0.072_d) + R(0.928_d) * a, 0, 0, 0, 0, 0, 1, 0};
+            R t[20] = {decimal<R>(0.213_d) + decimal<R>(0.787_d) * a, decimal<R>(0.715_d) - decimal<R>(0.715_d) * a, decimal<R>(0.072_d) - decimal<R>(0.072_d) * a, num(0), num(0), decimal<R>(0.213_d) - decimal<R>(0.213_d) * a, decimal<R>(0.715_d) + decimal<R>(0.285_d) * a, decimal<R>(0.072_d) - decimal<R>(0.072_d) * a, num(0), num(0), decimal<R>(0.213_d) - decimal<R>(0.213_d) * a, decimal<R>(0.715_d) - decimal<R>(0.715_d) * a, decimal<R>(0.072_d) + decimal<R>(0.928_d) * a, num(0), num(0), num(0), num(0), num(0), num(1), num(0)};
 
             memcpy(m, t, sizeof(t));
         } else if (name == SV("invert")) {
             for (int k = 0; k < 3; k++) {
-                m[k * 6] = R(1.) - R(2.) * a;
+                m[k * 6] = real(1.) - real(2.) * a;
                 m[k * 5 + 4] = a;
             }
         } else if (name == SV("opacity")) {
@@ -19822,7 +22123,7 @@ namespace {
             // contrast, the last of the amounts.
             for (int k = 0; k < 3; k++) {
                 m[k * 6] = a;
-                m[k * 5 + 4] = R(0.5) - R(0.5) * a;
+                m[k * 5 + 4] = real(0.5) - real(0.5) * a;
             }
         }
     }
@@ -19834,26 +22135,26 @@ namespace {
 
         sinCosDegrees(degrees, sn, cs);
         R t[20] = {
-            R(0.213_d) + cs * R(0.787_d) - sn * R(0.213_d),
-            R(0.715_d) - cs * R(0.715_d) - sn * R(0.715_d),
-            R(0.072_d) - cs * R(0.072_d) + sn * R(0.928_d),
-            0,
-            0,
-            R(0.213_d) - cs * R(0.213_d) + sn * R(0.143_d),
-            R(0.715_d) + cs * R(0.285_d) + sn * R(0.140_d),
-            R(0.072_d) - cs * R(0.072_d) - sn * R(0.283_d),
-            0,
-            0,
-            R(0.213_d) - cs * R(0.213_d) - sn * R(0.787_d),
-            R(0.715_d) - cs * R(0.715_d) + sn * R(0.715_d),
-            R(0.072_d) + cs * R(0.928_d) + sn * R(0.072_d),
-            0,
-            0,
-            0,
-            0,
-            0,
-            1,
-            0,
+            decimal<R>(0.213_d) + cs * decimal<R>(0.787_d) - sn * decimal<R>(0.213_d),
+            decimal<R>(0.715_d) - cs * decimal<R>(0.715_d) - sn * decimal<R>(0.715_d),
+            decimal<R>(0.072_d) - cs * decimal<R>(0.072_d) + sn * decimal<R>(0.928_d),
+            num(0),
+            num(0),
+            decimal<R>(0.213_d) - cs * decimal<R>(0.213_d) + sn * decimal<R>(0.143_d),
+            decimal<R>(0.715_d) + cs * decimal<R>(0.285_d) + sn * decimal<R>(0.140_d),
+            decimal<R>(0.072_d) - cs * decimal<R>(0.072_d) - sn * decimal<R>(0.283_d),
+            num(0),
+            num(0),
+            decimal<R>(0.213_d) - cs * decimal<R>(0.213_d) - sn * decimal<R>(0.787_d),
+            decimal<R>(0.715_d) - cs * decimal<R>(0.715_d) + sn * decimal<R>(0.715_d),
+            decimal<R>(0.072_d) + cs * decimal<R>(0.928_d) + sn * decimal<R>(0.072_d),
+            num(0),
+            num(0),
+            num(0),
+            num(0),
+            num(0),
+            num(1),
+            num(0),
         };
 
         memcpy(m, t, sizeof(t));
@@ -19904,13 +22205,13 @@ namespace {
             hasColor = true;
         }
 
-        if (lengthCount < 2 || (lengthCount == 3 && lengths[2] < R(0.))) {
+        if (lengthCount < 2 || (lengthCount == 3 && lengths[2] < real(0.))) {
             return false;
         }
 
         item.values[0] = lengths[0];
         item.values[1] = lengths[1];
-        item.values[2] = lengthCount == 3 ? lengths[2] : R(0.);
+        item.values[2] = lengthCount == 3 ? lengths[2] : real(0.);
 
         return true;
     }
@@ -19946,9 +22247,9 @@ namespace {
                     item.reference = fragmentAtom(doc, StringView(reference.begin() + 1, reference.end()));
                 }
             } else if (equalsIgnoreCase(name, SV("blur"))) {
-                R sigma = R(0.);
+                R sigma = real(0.);
 
-                if (args.begin < args.end && (!readFilterLength(args, false, style, vp, sigma) || sigma < R(0.))) {
+                if (args.begin < args.end && (!readFilterLength(args, false, style, vp, sigma) || sigma < real(0.))) {
                     return false;
                 }
 
@@ -19986,7 +22287,7 @@ namespace {
                 }
 
                 if (known != SV("saturate") && known != SV("brightness") && known != SV("contrast")) {
-                    amount = amount > R(1.) ? R(1.) : amount;
+                    amount = amount > real(1.) ? real(1.) : amount;
                 }
 
                 item.kind = FilterFunction::Matrix;
@@ -20384,7 +22685,7 @@ namespace {
             Tokens how = nextWord(p, end);
             Tokens word = nextWord(p, end);
             Length& value = across ? out.end.x : out.end.y;
-            R at = -R(1.);
+            R at = -real(1.);
 
             out.kind = across ? 'H' : 'V';
             to = isKeyword(how, SV("to"));
@@ -20395,12 +22696,12 @@ namespace {
                 StringView low[2] = {across ? SV("left") : SV("top"), across ? SV("x-start") : SV("y-start")};
                 StringView high[2] = {across ? SV("right") : SV("bottom"), across ? SV("x-end") : SV("y-end")};
 
-                at = isKeyword(word, low[0]) || isKeyword(word, low[1]) ? R(0.) : at;
-                at = isKeyword(word, high[0]) || isKeyword(word, high[1]) ? R(100.) : at;
-                at = isKeyword(word, SV("center")) ? R(50.) : at;
+                at = isKeyword(word, low[0]) || isKeyword(word, low[1]) ? real(0.) : at;
+                at = isKeyword(word, high[0]) || isKeyword(word, high[1]) ? real(100.) : at;
+                at = isKeyword(word, SV("center")) ? real(50.) : at;
             }
 
-            if (at >= R(0.)) {
+            if (at >= real(0.)) {
                 value = Length{(double)at, Unit::Percent};
             } else if (!(to || isKeyword(how, SV("by"))) || !parseLength(word, value)) {
                 return false;
@@ -20505,8 +22806,8 @@ namespace {
     // start, then the commands apart by commas.
     template <class M>
     bool Render<M>::parseShapeCommands(ObjPool& pool, Tokens args, BasicShape& out) {
-        Vector<Tokens> items;
-        Vector<ShapeCommand> commands;
+        Vector<Tokens> items(ctx);
+        Vector<ShapeCommand> commands(ctx);
         ShapeCommand command;
 
         commaItems(args, items);
@@ -20572,8 +22873,8 @@ namespace {
 
         // path([<fill-rule>,] <string>): the data in the reference box.
         if (equalsIgnoreCase(name, SV("path"))) {
-            Vector<Tokens> items;
-            Path probe;
+            Vector<Tokens> items(ctx);
+            Path probe(ctx);
 
             out.kind = ShapeKind::Path;
             commaItems(args, items);
@@ -20686,8 +22987,8 @@ namespace {
         }
 
         if (equalsIgnoreCase(name, SV("polygon"))) {
-            Vector<Tokens> items;
-            Vector<Length> points;
+            Vector<Tokens> items(ctx);
+            Vector<Length> points(ctx);
 
             out.kind = ShapeKind::Polygon;
             out.values[0] = Length{0., Unit::Number};
@@ -20764,7 +23065,7 @@ namespace {
 
     template <class M>
     auto Render<M>::resolveHeld(const HeldLength& held, Viewport vp) -> R {
-        return resolveLength(held.length, Axis::Other, vp, (Wide)held.fontSize);
+        return resolveLength(held.length, Axis::Other, vp, widen(held.fontSize));
     }
 
     // Held dashes resolved against an element's viewport.
@@ -20774,12 +23075,12 @@ namespace {
 
         style.dashes = (R*)l.pool->allocate(sizeof(R) * held.count);
         style.dashCount = held.count;
-        style.dashPeriod = 0.;
+        style.dashPeriod = num(0.);
 
         for (u32 i = 0; i < held.count; i++) {
             Wide length = resolveLength(held.lengths[i].length, Axis::Other, vp, held.lengths[i].fontSize);
 
-            style.dashes[i] = (R)length;
+            style.dashes[i] = real(length);
             style.dashPeriod += length;
         }
     }
@@ -20790,10 +23091,10 @@ namespace {
         ComputedStyle initial = initialStyle();
         ComputedStyle style = parent;
 
-        style.opacity = R(1.);
+        style.opacity = real(1.);
         style.displayNone = false;
         style.stopColor = initial.stopColor;
-        style.stopOpacity = R(1.);
+        style.stopOpacity = real(1.);
         style.clipPath = 0;
         style.clipShape = nullptr;
         style.clipRect = nullptr;
@@ -20803,23 +23104,23 @@ namespace {
         style.isolate = false;
         style.backfaceHidden = false;
         style.preserve3d = false;
-        style.perspective = R(0.);
+        style.perspective = real(0.);
         style.perspectiveOriginValue = 0;
         style.objectFit = 0;
         style.objectPosition = 0;
-        style.outlineWidth = R(0.);
-        style.outlineOffset = R(0.);
+        style.outlineWidth = real(0.);
+        style.outlineOffset = real(0.);
         style.borderRadii = nullptr;
-        style.zoom = R(1.);
+        style.zoom = real(1.);
         memset(style.maskParts, 0, sizeof(style.maskParts));
         memset(style.maskBorder, 0, sizeof(style.maskBorder));
         style.maskType = 0;
-        style.floodColor = Color{R(0.), R(0.), R(0.), R(1.)};
-        style.floodOpacity = R(1.);
-        style.lightingColor = Color{R(1.), R(1.), R(1.), R(1.)};
+        style.floodColor = Color{real(0.), real(0.), real(0.), real(1.)};
+        style.floodOpacity = real(1.);
+        style.lightingColor = Color{real(1.), real(1.), real(1.), real(1.)};
         style.filters = nullptr;
         style.filterCount = 0;
-        style.background = Color{R(0.), R(0.), R(0.), R(0.)};
+        style.background = Color{real(0.), real(0.), real(0.), real(0.)};
         memset(style.backgroundParts, 0, sizeof(style.backgroundParts));
         style.overflowVisible = !((node->name == AtomSvg && node != doc.root) || node->name == AtomSymbol || node->name == AtomImage || node->name == AtomMarker || node->name == AtomPattern);
 
@@ -20830,7 +23131,7 @@ namespace {
         }
 
         if (style.offsetHeld) {
-            style.dashOffset = resolveLength(style.offsetHeld->length, Axis::Other, vp, (Wide)style.offsetHeld->fontSize);
+            style.dashOffset = resolveLength(style.offsetHeld->length, Axis::Other, vp, widen(style.offsetHeld->fontSize));
         }
 
         if (style.dashesHeld) {
@@ -20951,7 +23252,7 @@ namespace {
 
                         parseLength(value, length);
                         nonNegative(length);
-                        style.strokeWidth = resolveLength(length, Axis::Other, vp, (Wide)style.fontSize);
+                        style.strokeWidth = resolveLength(length, Axis::Other, vp, widen(style.fontSize));
                         style.widthHeld = holdLength(l, length, style.fontSize);
                     }
 
@@ -20992,7 +23293,7 @@ namespace {
 
                         // A limit under 1 is valid in SVG 2, every miter
                         // past it (painting.md, StrokeMiterlimitProperty).
-                        if (parseNumber(value, limit) && limit >= R(0.)) {
+                        if (parseNumber(value, limit) && limit >= real(0.)) {
                             style.miterLimit = limit;
                         }
                     }
@@ -21007,10 +23308,10 @@ namespace {
                     } else if (!inherit) {
                         // The cascade keeps the arrays of one length or more
                         // that parse, of no less than zero each.
-                        Vector<Length> lengths;
+                        Vector<Length> lengths(ctx);
                         const Token* p = value.begin;
                         const Token* end = value.end;
-                        R sum = R(0.);
+                        R sum = real(0.);
                         bool held = false;
 
                         for (;;) {
@@ -21023,7 +23324,7 @@ namespace {
                             }
 
                             readLength(p, end, length);
-                            sum += resolveLength(length, Axis::Other, vp, (Wide)style.fontSize);
+                            sum += resolveLength(length, Axis::Other, vp, widen(style.fontSize));
                             held = held || percentLength(length);
                             lengths.pushBack(length);
                             skipComma(p, end);
@@ -21031,7 +23332,7 @@ namespace {
 
                         style.dashesHeld = nullptr;
 
-                        if (sum <= R(0.)) {
+                        if (sum <= real(0.)) {
                             style.dashes = nullptr;
                             style.dashCount = 0;
                             break;
@@ -21041,12 +23342,12 @@ namespace {
 
                         style.dashes = (R*)l.pool->allocate(sizeof(R) * count);
                         style.dashCount = count;
-                        style.dashPeriod = 0.;
+                        style.dashPeriod = num(0.);
 
                         for (u32 i = 0; i < count; i++) {
-                            Wide dash = resolveLength(lengths[i % lengths.length()], Axis::Other, vp, (Wide)style.fontSize);
+                            Wide dash = resolveLength(lengths[i % lengths.length()], Axis::Other, vp, widen(style.fontSize));
 
-                            style.dashes[i] = (R)dash;
+                            style.dashes[i] = real(dash);
                             style.dashPeriod += dash;
                         }
 
@@ -21073,7 +23374,7 @@ namespace {
                         Length length;
 
                         if (parseLength(value, length)) {
-                            style.dashOffset = resolveLength(length, Axis::Other, vp, (Wide)style.fontSize);
+                            style.dashOffset = resolveLength(length, Axis::Other, vp, widen(style.fontSize));
                             style.offsetHeld = holdLength(l, length, style.fontSize);
                         }
                     }
@@ -21241,7 +23542,7 @@ namespace {
                     }
 
                     const Token* p = value.begin;
-                    R width = R(3.);
+                    R width = real(3.);
                     Color color = style.color;
                     bool solid = false;
                     bool automatic = false;
@@ -21259,13 +23560,13 @@ namespace {
                         } else if (isKeyword(word, SV("auto"))) {
                             automatic = true;
                         } else if (isKeyword(word, SV("thin"))) {
-                            width = R(1.);
+                            width = real(1.);
                         } else if (isKeyword(word, SV("medium"))) {
-                            width = R(3.);
+                            width = real(3.);
                         } else if (isKeyword(word, SV("thick"))) {
-                            width = R(5.);
+                            width = real(5.);
                         } else if (parseLength(word, length) && !percentLength(length)) {
-                            width = resolveLength(length, Axis::Other, vp, (Wide)style.fontSize);
+                            width = resolveLength(length, Axis::Other, vp, widen(style.fontSize));
                         } else if (!parseColor(word, color)) {
                             solid = false;
                             automatic = false;
@@ -21276,7 +23577,7 @@ namespace {
                     // CSS UI permits auto as a solid outline. Its width is
                     // chosen by the UA, ignoring the specified width; with
                     // an explicit solid style, auto is the current color.
-                    style.outlineWidth = solid ? width : automatic ? R(3.) : R(0.);
+                    style.outlineWidth = solid ? width : automatic ? real(3.) : real(0.);
                     style.outlineColor = color;
                     break;
                 }
@@ -21289,7 +23590,7 @@ namespace {
                         // validDeclaration already accepted this length,
                         // including after custom-property substitution.
                         parseLength(value, length);
-                        style.outlineOffset = resolveLength(length, Axis::Other, vp, (Wide)style.fontSize);
+                        style.outlineOffset = resolveLength(length, Axis::Other, vp, widen(style.fontSize));
                     }
 
                     break;
@@ -21324,12 +23625,12 @@ namespace {
                     if (keyword) {
                         style.zoom = source.zoom;
                     } else if (isKeyword(value, SV("normal")) || isKeyword(value, SV("reset"))) {
-                        style.zoom = R(1.);
+                        style.zoom = real(1.);
                     } else {
                         Length length;
 
-                        if (parseLength(value, length) && length.value > R(0.) && (length.unit == Unit::Number || length.unit == Unit::Percent)) {
-                            style.zoom = length.unit == Unit::Percent ? length.value / R(100.) : length.value;
+                        if (parseLength(value, length) && length.value > real(0.) && (length.unit == Unit::Number || length.unit == Unit::Percent)) {
+                            style.zoom = length.unit == Unit::Percent ? real(length.value) / real(100.) : real(length.value);
                         }
                     }
 
@@ -21416,14 +23717,14 @@ namespace {
                     if (keyword) {
                         style.perspective = source.perspective;
                     } else if (isKeyword(value, SV("none"))) {
-                        style.perspective = R(0.);
+                        style.perspective = real(0.);
                     } else {
                         // The cascade keeps lengths of no less than zero; one
                         // below a px draws as a px.
                         Length length;
 
                         parseLength(value, length);
-                        style.perspective = maxf(resolveLength(length, Axis::Other, vp, (Wide)style.fontSize), R(1.));
+                        style.perspective = maxf(resolveLength(length, Axis::Other, vp, widen(style.fontSize)), real(1.));
                     }
 
                     break;
@@ -21520,7 +23821,7 @@ namespace {
                         break;
                     }
 
-                    Vector<FilterItem> items;
+                    Vector<FilterItem> items(ctx);
 
                     if (parseFilterList(doc, value, style, vp, items)) {
                         style.filterCount = (u32)items.length();
@@ -21659,7 +23960,7 @@ namespace {
                         R vy = c.y - b.y;
                         R turn = ux * vx + uy * vy;
                         // A turn forward leaves the chord some length.
-                        bool near = turn > R(0.0) && turn * turn >= R(0.25) * (ux * ux + uy * uy) * (vx * vx + vy * vy);
+                        bool near = turn > real(0.0) && turn * turn >= real(0.25) * (ux * ux + uy * uy) * (vx * vx + vy * vy);
 
                         // Between the ends when its projection along the
                         // chord is within half the length of its middle.
@@ -21669,7 +23970,7 @@ namespace {
                             R cross = qx * dy - qy * dx;
                             R along = qx * dx + qy * dy;
 
-                            near = cross * cross <= R(0x1p-18) * length && fabs(R(2.0) * along - length) <= length;
+                            near = cross * cross <= real(0x1p-18) * length && fabs(real(2.0) * along - length) <= length;
                         }
 
                         if (near) {
@@ -21682,7 +23983,7 @@ namespace {
                     Point q = flat.points[k < end ? k : begin];
 
                     if (p.y != q.y) {
-                        l.edges.pushBack(Edge{(R)p.x, (R)p.y, (R)q.x, (R)q.y});
+                        l.edges.pushBack(Edge{real(p.x), real(p.y), real(q.x), real(q.y)});
                     }
 
                     a = k;
@@ -21721,7 +24022,7 @@ namespace {
                     extend(op.bounds, a);
 
                     if (a.y != b.y) {
-                        l.edges.pushBack(Edge{(R)a.x, (R)a.y, (R)b.x, (R)b.y});
+                        l.edges.pushBack(Edge{real(a.x), real(a.y), real(b.x), real(b.y)});
                     }
                 }
             }
@@ -21749,7 +24050,7 @@ namespace {
     auto Render<M>::solidPaint(Lowering& l, Color color, R opacity) -> DevicePaint* {
         R alpha = color.a * opacity;
 
-        if (alpha <= R(0.)) {
+        if (alpha <= real(0.)) {
             return nullptr;
         }
 
@@ -21864,10 +24165,10 @@ namespace {
         R sides[4];
 
         for (u32 side = 0; side < 4; side++) {
-            sides[side] = resolveLength(rect.values[side], Axis::Other, vp, (Wide)style.fontSize);
+            sides[side] = resolveLength(rect.values[side], Axis::Other, vp, widen(style.fontSize));
         }
 
-        out = Box{rect.autos & 8 ? R(0.) : sides[3], rect.autos & 1 ? R(0.) : sides[0], rect.autos & 2 ? w : sides[1], rect.autos & 4 ? h : sides[2]};
+        out = Box{rect.autos & 8 ? real(0.) : sides[3], rect.autos & 1 ? real(0.) : sides[0], rect.autos & 2 ? w : sides[1], rect.autos & 4 ? h : sides[2]};
 
         return true;
     }
@@ -21879,7 +24180,7 @@ namespace {
     template <class M>
     auto Render<M>::referencedTransform(Pass& l, Node* node, u32 transform, Box box, Viewport vp) -> Matrix {
         TransformBasis basis{Viewport{box.x1 - box.x0, box.y1 - box.y0, vp.screenWidth, vp.screenHeight, vp.rootFontSize}, documentStyle(l, node, vp).fontSize};
-        Vector<Token> scratch;
+        Vector<Token> scratch(ctx);
         Matrix m = flatTransform(readTokens(*l.doc, transform, scratch), &basis);
         u32 origin = attribute(node, AtomTransformOrigin);
         Token one;
@@ -21989,14 +24290,14 @@ namespace {
         R bw = bbox.x1 - bbox.x0;
         R bh = bbox.y1 - bbox.y0;
 
-        if ((boxUnits || boxContent) && (!boxValid(bbox) || bw <= R(0.) || bh <= R(0.))) {
+        if ((boxUnits || boxContent) && (!boxValid(bbox) || bw <= real(0.) || bh <= real(0.))) {
             return nullptr;
         }
 
-        R x = patternLength(l, pattern, AtomX, boxUnits, Axis::X, vp, R(0.));
-        R y = patternLength(l, pattern, AtomY, boxUnits, Axis::Y, vp, R(0.));
-        R w = patternLength(l, pattern, AtomWidth, boxUnits, Axis::X, vp, R(0.));
-        R h = patternLength(l, pattern, AtomHeight, boxUnits, Axis::Y, vp, R(0.));
+        R x = patternLength(l, pattern, AtomX, boxUnits, Axis::X, vp, real(0.));
+        R y = patternLength(l, pattern, AtomY, boxUnits, Axis::Y, vp, real(0.));
+        R w = patternLength(l, pattern, AtomWidth, boxUnits, Axis::X, vp, real(0.));
+        R h = patternLength(l, pattern, AtomHeight, boxUnits, Axis::Y, vp, real(0.));
 
         if (boxUnits) {
             x = bbox.x0 + x * bw;
@@ -22010,13 +24311,13 @@ namespace {
         // A width or height of zero disables the rendering of what it
         // paints, as a pattern of no content paints a clear tile: no paint,
         // and no fallback; one below zero is an error (D8).
-        if (w == R(0.) || h == R(0.) || (w > R(0.) && h > R(0.) && !content)) {
+        if (w == real(0.) || h == real(0.) || (w > real(0.) && h > real(0.) && !content)) {
             disabled = true;
 
             return nullptr;
         }
 
-        if (!(w > R(0.)) || !(h > R(0.))) {
+        if (!(w > real(0.)) || !(h > real(0.))) {
             return nullptr;
         }
 
@@ -22025,7 +24326,7 @@ namespace {
         Matrix local;
 
         if (transform) {
-            local = referencedTransform(l, pattern, transform, boxUnits ? bbox : Box{R(0.), R(0.), vp.width, vp.height}, vp);
+            local = referencedTransform(l, pattern, transform, boxUnits ? bbox : Box{real(0.), real(0.), vp.width, vp.height}, vp);
             space = multiply(space, local);
         }
 
@@ -22057,13 +24358,13 @@ namespace {
         R tw = wholeCeil(w * sx, coverageTolerance);
         R th = wholeCeil(h * sy, coverageTolerance);
 
-        if (!(tw >= R(1.)) || !(th >= R(1.))) {
-            tw = maxf(tw, R(1.));
-            th = maxf(th, R(1.));
+        if (!(tw >= real(1.)) || !(th >= real(1.))) {
+            tw = maxf(tw, real(1.));
+            th = maxf(th, real(1.));
         }
 
-        tw = minf(tw, R(2048.));
-        th = minf(th, R(2048.));
+        tw = minf(tw, real(2048.));
+        th = minf(th, real(2048.));
 
         DevicePaint* paint = l.pool->template make<DevicePaint>();
 
@@ -22073,7 +24374,7 @@ namespace {
         paint->imageHeight = (u32)th;
         paint->opacity = opacity;
 
-        if (!invert(multiply(space, scaling((R)w / tw, (R)h / th)), paint->inverse)) {
+        if (!invert(multiply(space, scaling(real(w) / tw, real(h) / th)), paint->inverse)) {
             return nullptr;
         }
 
@@ -22083,7 +24384,7 @@ namespace {
         // Content taken from a template is as if the using pattern's own
         // children, inheriting from it (svg2/pservers.md, D9).
         const ComputedStyle& contentStyle = documentStyle(l, pattern, vp);
-        Matrix matrix = multiply(scaling((R)tw / w, (R)th / h), inner);
+        Matrix matrix = multiply(scaling(real(tw) / w, real(th) / h), inner);
         Matrix screenInverse;
         Matrix host = invert(l.screen, screenInverse) ? multiply(matrix, screenInverse) : identity();
         PatternProgramKey key = patternProgramKey(l, pattern, content, matrix, host, vp, w, h, paint->imageWidth, paint->imageHeight);
@@ -22101,7 +24402,7 @@ namespace {
             }
         }
 
-        Vector<Op> program;
+        Vector<Op> program(ctx);
         Vector<Op>* saved = l.out;
         Matrix outerHost = l.host;
 
@@ -22121,12 +24422,12 @@ namespace {
         u32 cutIndex = (u32)l.out->length();
 
         if (cutting) {
-            Op op = groupOp(R(1.));
+            Op op = groupOp(real(1.));
 
             op.clipped = true;
             op.clipFirst = (u32)l.clips.length();
             op.clipCount = 1;
-            addRectClip(l, scaling(tw / w, th / h), cut.x0, cut.y0, maxf(cut.x1 - cut.x0, R(0.)), maxf(cut.y1 - cut.y0, R(0.)));
+            addRectClip(l, scaling(tw / w, th / h), cut.x0, cut.y0, maxf(cut.x1 - cut.x0, real(0.)), maxf(cut.y1 - cut.y0, real(0.)));
             l.out->pushBack(op);
         }
 
@@ -22139,7 +24440,7 @@ namespace {
             // takes, in that order, every tile's content that reaches it,
             // each a whole number of tiles, of its pixels, away (D7). What
             // the content draws, measured at the origin, says which reach.
-            Vector<Op> own;
+            Vector<Op> own(ctx);
             Vector<Op>* into = l.out;
 
             l.out = &own;
@@ -22147,25 +24448,25 @@ namespace {
             l.out = into;
 
             Box ink = groupBounds(own, 0);
-            R across = (R)paint->imageWidth;
-            R down = (R)paint->imageHeight;
-            R reach = R(1048576.);
-            R i0 = R(0.);
-            R i1 = R(0.);
-            R j0 = R(0.);
-            R j1 = R(0.);
+            R across = real(paint->imageWidth);
+            R down = real(paint->imageHeight);
+            R reach = real(1048576.);
+            R i0 = real(0.);
+            R i1 = real(0.);
+            R j0 = real(0.);
+            R j1 = real(0.);
 
             // A tile one past each side, whatever the rounding.
             if (boxValid(ink)) {
                 i0 = maxf(floor(-ink.x1 / across), -reach);
-                i1 = minf(ceil(R(1.) - ink.x0 / across), reach);
+                i1 = minf(ceil(real(1.) - ink.x0 / across), reach);
                 j0 = maxf(floor(-ink.y1 / down), -reach);
-                j1 = minf(ceil(R(1.) - ink.y0 / down), reach);
+                j1 = minf(ceil(real(1.) - ink.y0 / down), reach);
             }
 
-            for (R j = j0; j <= j1 && l.work; j += R(1.)) {
-                for (R i = i0; i <= i1 && l.work; i += R(1.)) {
-                    if (i == R(0.) && j == R(0.)) {
+            for (R j = j0; j <= j1 && l.work; j += real(1.)) {
+                for (R i = i0; i <= i1 && l.work; i += real(1.)) {
+                    if (i == real(0.) && j == real(0.)) {
                         l.out->append(own.data(), own.length());
                     } else {
                         lowerChildren(l, content, contentStyle, multiply(translation(i * across, j * down), matrix), vp);
@@ -22181,7 +24482,7 @@ namespace {
         l.patternDepth--;
         l.width = outerWidth;
         l.height = outerHeight;
-        l.host = outerHost;
+        l.host = num(outerHost);
         l.active.popBack();
         l.out = saved;
         paint->programFirst = (u32)l.programs.length();
@@ -22267,7 +24568,7 @@ namespace {
     bool Render<M>::singularTransform(const Document& doc, Node* server) {
         // As authored, in the parse precision (D61).
         if constexpr (sizeof(R) < sizeof(Wide)) {
-            return Render<ParseMode>::singularTransform(doc, server);
+            return reader().singularTransform(doc, server);
         }
 
         u32 value = server->name == AtomPattern ? patternAttribute(doc, server, AtomPatternTransform, nullptr) : gradientAttribute(doc, server, AtomGradientTransform);
@@ -22275,7 +24576,7 @@ namespace {
         Matrix inverse;
 
         if (value) {
-            Vector<Token> scratch;
+            Vector<Token> scratch(ctx);
 
             m = flatTransform(readTokens(doc, value, scratch));
         }
@@ -22291,10 +24592,10 @@ namespace {
         u32 units = gradientAttribute(doc, gradient, AtomGradientUnits);
         bool boxUnits = !units || textOf(doc, units) != SV("userSpaceOnUse");
         Node* stopsNode = gradientStops(doc, gradient);
-        Vector<GradientStop> stops;
+        Vector<GradientStop> stops(ctx);
 
         if (stopsNode) {
-            R previous = R(0.);
+            R previous = real(0.);
             // Stops taken from a template are as if the using gradient's
             // own children, inheriting from it (svg2/pservers.md, D9).
             ComputedStyle host = documentStyle(l, gradient, vp);
@@ -22304,7 +24605,7 @@ namespace {
                     continue;
                 }
 
-                R offset = R(0.);
+                R offset = real(0.);
                 u32 value = attribute(child, AtomOffset);
 
                 if (value) {
@@ -22314,7 +24615,7 @@ namespace {
                     bool math;
 
                     if (!readFraction(p, text.end, offset, math) || p != text.end) {
-                        offset = R(0.);
+                        offset = real(0.);
                     }
                 }
 
@@ -22336,7 +24637,7 @@ namespace {
         if (stops.length() == 1) {
             Color color = stops[0].color;
 
-            return solidPaint(l, Color{color.r, color.g, color.b, R(1.)}, color.a);
+            return solidPaint(l, Color{color.r, color.g, color.b, real(1.)}, color.a);
         }
 
         // Zero stops paint as none and one stop as a solid colour
@@ -22355,20 +24656,20 @@ namespace {
         // In bounding box units the transform works in the box's own
         // space, where it is the unit square.
         if (transform) {
-            gradientMatrix = referencedTransform(l, gradient, transform, boxUnits ? Box{R(0.), R(0.), R(1.), R(1.)} : Box{R(0.), R(0.), vp.width, vp.height}, vp);
+            gradientMatrix = referencedTransform(l, gradient, transform, boxUnits ? Box{real(0.), real(0.), real(1.), real(1.)} : Box{real(0.), real(0.), vp.width, vp.height}, vp);
         }
 
         if (boxUnits) {
             R bw = bbox.x1 - bbox.x0;
             R bh = bbox.y1 - bbox.y0;
 
-            if (!boxValid(bbox) || bw <= R(0.) || bh <= R(0.)) {
+            if (!boxValid(bbox) || bw <= real(0.) || bh <= real(0.)) {
                 invalid = true;
 
                 return nullptr;
             }
 
-            space = multiply(space, Matrix{bw, R(0.), R(0.), bh, bbox.x0, bbox.y0});
+            space = multiply(space, Matrix{bw, real(0.), real(0.), bh, bbox.x0, bbox.y0});
         }
 
         space = multiply(space, gradientMatrix);
@@ -22407,10 +24708,10 @@ namespace {
         Color last = stops.back().color;
 
         if (gradient->name == AtomLinearGradient) {
-            Wide x1 = gradientLength(l, gradient, AtomX1, boxUnits, Axis::X, vp, 0.0);
-            Wide y1 = gradientLength(l, gradient, AtomY1, boxUnits, Axis::Y, vp, 0.0);
-            Wide x2 = (Wide)gradientLength(l, gradient, AtomX2, boxUnits, Axis::X, vp, boxUnits ? 1.0 : (Wide)vp.width);
-            Wide y2 = gradientLength(l, gradient, AtomY2, boxUnits, Axis::Y, vp, 0.0);
+            Wide x1 = gradientLength(l, gradient, AtomX1, boxUnits, Axis::X, vp, num(0.0));
+            Wide y1 = gradientLength(l, gradient, AtomY1, boxUnits, Axis::Y, vp, num(0.0));
+            Wide x2 = widen(gradientLength(l, gradient, AtomX2, boxUnits, Axis::X, vp, boxUnits ? widen(1.0) : widen(vp.width)));
+            Wide y2 = gradientLength(l, gradient, AtomY2, boxUnits, Axis::Y, vp, num(0.0));
 
             paint->type = PaintType::Linear;
             paint->x1 = narrowed(x1);
@@ -22421,7 +24722,7 @@ namespace {
             // A vector of no length as resolved paints the last stop; one
             // this precision puts the ends of together needs more (D61).
             if (x1 == x2 && y1 == y2) {
-                return solidPaint(l, Color{last.r, last.g, last.b, R(1.)}, last.a);
+                return solidPaint(l, Color{last.r, last.g, last.b, real(1.)}, last.a);
             }
 
             Wide square = (x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1);
@@ -22437,10 +24738,10 @@ namespace {
             paint->placed = positioned(space, maxf(fabs(paint->x1), fabs(paint->x2)) + maxf(fabs(paint->y1), fabs(paint->y2)));
         } else {
             paint->type = PaintType::Radial;
-            Wide cx = gradientLength(l, gradient, AtomCx, boxUnits, Axis::X, vp, boxUnits ? 0.5 : (Wide)(vp.width / 2.));
-            Wide cy = gradientLength(l, gradient, AtomCy, boxUnits, Axis::Y, vp, boxUnits ? 0.5 : (Wide)(vp.height / 2.));
-            Wide r = gradientLength(l, gradient, AtomR, boxUnits, Axis::Other, vp, boxUnits ? 0.5 : resolveLength(Length{50.0, Unit::Percent}, Axis::Other, vp, 16.0));
-            Wide fr = gradientLength(l, gradient, AtomFr, boxUnits, Axis::Other, vp, 0.0);
+            Wide cx = gradientLength(l, gradient, AtomCx, boxUnits, Axis::X, vp, boxUnits ? widen(0.5) : widen((vp.width / 2.)));
+            Wide cy = gradientLength(l, gradient, AtomCy, boxUnits, Axis::Y, vp, boxUnits ? widen(0.5) : widen((vp.height / 2.)));
+            Wide r = gradientLength(l, gradient, AtomR, boxUnits, Axis::Other, vp, boxUnits ? widen(0.5) : resolveLength(Length{50.0, Unit::Percent}, Axis::Other, vp, widen(16.0)));
+            Wide fr = gradientLength(l, gradient, AtomFr, boxUnits, Axis::Other, vp, widen(0.0));
             Wide fx = gradientLength(l, gradient, AtomFx, boxUnits, Axis::X, vp, cx);
             Wide fy = gradientLength(l, gradient, AtomFy, boxUnits, Axis::Y, vp, cy);
 
@@ -22563,7 +24864,7 @@ namespace {
                 return false;
             }
 
-            v[k] = relative ? start[k % 2] + read : (Wide)read;
+            v[k] = relative ? start[k % 2] + widen(read) : widen(read);
         }
 
         out[0] = start[0];
@@ -22590,9 +24891,9 @@ namespace {
 
     template <class M>
     auto Render<M>::bezierAt(const Point* c, R t) -> Point {
-        R s = R(1.0) - t;
-        R b = R(3.0) * s * s * t;
-        R d = R(3.0) * s * t * t;
+        R s = real(1.0) - t;
+        R b = real(3.0) * s * s * t;
+        R d = real(3.0) * s * t * t;
         R e = t * t * t;
 
         // Relative coordinates retain a constant edge coordinate exactly,
@@ -22608,20 +24909,20 @@ namespace {
 
     template <class M>
     auto Render<M>::meshSlope(R before, R value, R after, R left, R right) -> R {
-        if (left <= R(0.) || right <= R(0.)) {
-            return R(0.);
+        if (left <= real(0.) || right <= real(0.)) {
+            return real(0.);
         }
 
         R a = (value - before) / left;
         R b = (after - value) / right;
 
-        if (a * b <= R(0.)) {
-            return R(0.);
+        if (a * b <= real(0.)) {
+            return real(0.);
         }
 
-        R magnitude = minf(fabs((a + b) * R(0.5)), R(3.) * minf(fabs(a), fabs(b)));
+        R magnitude = minf(fabs((a + b) * real(0.5)), real(3.) * minf(fabs(a), fabs(b)));
 
-        return a < R(0.) ? -magnitude : magnitude;
+        return a < real(0.) ? -magnitude : magnitude;
     }
 
     template <class M>
@@ -22654,7 +24955,7 @@ namespace {
                 R length = span;
                 const Color& a = colors[first];
                 const Color& b = colors[last];
-                Color secant = length > R(0.) ? Color{(b.r - a.r) / length, (b.g - a.g) / length, (b.b - a.b) / length, (b.a - a.a) / length} : Color{R(0.), R(0.), R(0.), R(0.)};
+                Color secant = length > real(0.) ? Color{(b.r - a.r) / length, (b.g - a.g) / length, (b.b - a.b) / length, (b.a - a.a) / length} : Color{real(0.), real(0.), real(0.), real(0.)};
 
                 slopes.mutData()[first] = secant;
                 slopes.mutData()[last] = secant;
@@ -22668,7 +24969,7 @@ namespace {
                 const Color& a = colors[k];
                 const Color& b = colors[neighbor];
                 const Color& d = slopes[neighbor];
-                R scale = length > R(0.) ? (end ? -R(2.) : R(2.)) / length : R(0.);
+                R scale = length > real(0.) ? (end ? -real(2.) : real(2.)) / length : real(0.);
 
                 slopes.mutData()[k] = Color{scale * (b.r - a.r) - d.r, scale * (b.g - a.g) - d.g, scale * (b.b - a.b) - d.b, scale * (b.a - a.a) - d.a};
             }
@@ -22680,9 +24981,9 @@ namespace {
         R square = t * t;
         R cube = square * t;
 
-        basis[0] = R(2.) * cube - R(3.) * square + R(1.);
-        basis[1] = R(1.) - basis[0];
-        basis[2] = cube - R(2.) * square + t;
+        basis[0] = real(2.) * cube - real(3.) * square + real(1.);
+        basis[1] = real(1.) - basis[0];
+        basis[2] = cube - real(2.) * square + t;
         basis[3] = cube - square;
     }
 
@@ -22697,7 +24998,7 @@ namespace {
         R heights[2] = {hypot(points[2].x - points[0].x, points[2].y - points[0].y), hypot(points[3].x - points[1].x, points[3].y - points[1].y)};
         R bu[4];
         R bv[4];
-        Color color{R(0.), R(0.), R(0.), R(0.)};
+        Color color{real(0.), real(0.), real(0.), real(0.)};
 
         meshBasis(u, bu);
         meshBasis(v, bv);
@@ -22726,7 +25027,7 @@ namespace {
         bool swap = v.x < u.x || (v.x == u.x && v.y < u.y);
         Point s = swap ? v : u;
         Point t = swap ? u : v;
-        R side = ((R)t.x - s.x) * ((R)py - s.y) - ((R)t.y - s.y) * ((R)px - s.x);
+        R side = (real(t.x) - s.x) * (real(py) - s.y) - (real(t.y) - s.y) * (real(px) - s.x);
 
         return swap ? -side : side;
     }
@@ -22739,27 +25040,27 @@ namespace {
         R dx = (v.x - u.x) * turn;
         R dy = (v.y - u.y) * turn;
 
-        return dy > R(0.) || (dy == R(0.) && dx > R(0.));
+        return dy > real(0.) || (dy == real(0.) && dx > real(0.));
     }
 
     template <class M>
     void Render<M>::meshTriangle(u16* buffer, int width, int height, const MeshVertex& a, const MeshVertex& b, const MeshVertex& c, u8 outer, R error) {
-        R area = ((R)b.p.x - a.p.x) * ((R)c.p.y - a.p.y) - ((R)c.p.x - a.p.x) * ((R)b.p.y - a.p.y);
+        R area = (real(b.p.x) - a.p.x) * (real(c.p.y) - a.p.y) - (real(c.p.x) - a.p.x) * (real(b.p.y) - a.p.y);
 
-        if (!isfinite(area) || fabs(area) < R(1e-12)) {
+        if (!isfinite(area) || fabs(area) < real(1e-12)) {
             return;
         }
 
-        R turn = area > R(0.) ? R(1.) : -R(1.);
+        R turn = area > real(0.) ? real(1.) : -real(1.);
 
         // A centre within its points' rounding, error, of an edge on the
         // mesh's outside, bits 1, 2 and 4 for bc, ca and ab, could fall
         // either side of it, which inside the mesh the next triangle's
         // colour hides (D61).
-        R reach[3] = {R(-1.), R(-1.), R(-1.)};
+        R reach[3] = {real(-1.), real(-1.), real(-1.)};
         bool unsure = false;
 
-        if (error > R(0.)) {
+        if (error > real(0.)) {
             const Point* ends[3][2] = {{&b.p, &c.p}, {&c.p, &a.p}, {&a.p, &b.p}};
 
             for (int k = 0; k < 3; k++) {
@@ -22769,15 +25070,15 @@ namespace {
             }
         }
 
-        int x0 = (int)floor(minf(maxf(minf(a.p.x, minf(b.p.x, c.p.x)), R(0.)), (R)width));
-        int y0 = (int)floor(minf(maxf(minf(a.p.y, minf(b.p.y, c.p.y)), R(0.)), (R)height));
-        int x1 = (int)ceil(minf(maxf(maxf(a.p.x, maxf(b.p.x, c.p.x)), R(0.)), (R)width));
-        int y1 = (int)ceil(minf(maxf(maxf(a.p.y, maxf(b.p.y, c.p.y)), R(0.)), (R)height));
+        int x0 = (int)floor(minf(maxf(minf(a.p.x, minf(b.p.x, c.p.x)), real(0.)), real(width)));
+        int y0 = (int)floor(minf(maxf(minf(a.p.y, minf(b.p.y, c.p.y)), real(0.)), real(height)));
+        int x1 = (int)ceil(minf(maxf(maxf(a.p.x, maxf(b.p.x, c.p.x)), real(0.)), real(width)));
+        int y1 = (int)ceil(minf(maxf(maxf(a.p.y, maxf(b.p.y, c.p.y)), real(0.)), real(height)));
 
         for (int y = y0; y < y1; y++) {
             for (int x = x0; x < x1; x++) {
-                R px = (R)x + R(0.5);
-                R py = (R)y + R(0.5);
+                R px = real(x) + real(0.5);
+                R py = real(y) + real(0.5);
                 R ea = edgeSide(b.p, c.p, px, py) * turn;
                 R eb = edgeSide(c.p, a.p, px, py) * turn;
                 R ec = edgeSide(a.p, b.p, px, py) * turn;
@@ -22789,13 +25090,13 @@ namespace {
                 // within the position tolerance.
                 if constexpr (!M::fallible) {
                     if (error <= positionTolerance) {
-                        ea = fabs(ea) <= reach[0] ? R(0.) : ea;
-                        eb = fabs(eb) <= reach[1] ? R(0.) : eb;
-                        ec = fabs(ec) <= reach[2] ? R(0.) : ec;
+                        ea = fabs(ea) <= reach[0] ? real(0.) : ea;
+                        eb = fabs(eb) <= reach[1] ? real(0.) : eb;
+                        ec = fabs(ec) <= reach[2] ? real(0.) : ec;
                     }
                 }
 
-                if (ea < R(0.) || eb < R(0.) || ec < R(0.) || (ea == R(0.) && !edgeOwns(b.p, c.p, turn)) || (eb == R(0.) && !edgeOwns(c.p, a.p, turn)) || (ec == R(0.) && !edgeOwns(a.p, b.p, turn))) {
+                if (ea < real(0.) || eb < real(0.) || ec < real(0.) || (ea == real(0.) && !edgeOwns(b.p, c.p, turn)) || (eb == real(0.) && !edgeOwns(c.p, a.p, turn)) || (ec == real(0.) && !edgeOwns(a.p, b.p, turn))) {
                     continue;
                 }
 
@@ -22803,7 +25104,7 @@ namespace {
                 R d[4];
 
                 for (int k = 0; k < 4; k++) {
-                    d[k] = (R)((ea * a.c[k] + eb * b.c[k] + ec * c.c[k]) / sum);
+                    d[k] = real(((ea * a.c[k] + eb * b.c[k] + ec * c.c[k]) / sum));
                 }
 
                 storePixel(buffer + ((size_t)y * width + x) * 4, d);
@@ -22860,11 +25161,11 @@ namespace {
             R bw = bbox.x1 - bbox.x0;
             R bh = bbox.y1 - bbox.y0;
 
-            if (!boxValid(bbox) || bw <= R(0.) || bh <= R(0.)) {
+            if (!boxValid(bbox) || bw <= real(0.) || bh <= real(0.)) {
                 return nullptr;
             }
 
-            space = multiply(space, Matrix{bw, R(0.), R(0.), bh, bbox.x0, bbox.y0});
+            space = multiply(space, Matrix{bw, real(0.), real(0.), bh, bbox.x0, bbox.y0});
         }
 
         // The 2016 draft names a mesh's own transform transform; the other
@@ -22877,22 +25178,22 @@ namespace {
         }
 
         if (transform) {
-            Vector<Token> scratch;
+            Vector<Token> scratch(ctx);
             Matrix m = flatTransform(readTokens(doc, transform, scratch));
 
             space = multiply(space, m);
         }
 
         u32 stride = columns + 1;
-        Vector<Point> corners;
-        Vector<Color> colors;
-        Vector<Point> horizontal;
-        Vector<Point> vertical;
+        Vector<Point> corners(ctx);
+        Vector<Color> colors(ctx);
+        Vector<Point> horizontal(ctx);
+        Vector<Point> vertical(ctx);
 
         // The corners as the data has them, in double, each rounded once
         // where it is stored: an edge's relative ends add up along a row of
         // patches as path data does (D61).
-        Vector<Wide> exact;
+        Vector<Wide> exact(ctx);
 
         corners.zero((size_t)(rows + 1) * stride);
         exact.zero((size_t)(rows + 1) * stride * 2);
@@ -22906,8 +25207,8 @@ namespace {
         u32 xValue = meshAttribute(doc, mesh, AtomX);
         u32 yValue = meshAttribute(doc, mesh, AtomY);
 
-        exact.mutData()[0] = xValue && attributeLength(doc, xValue, length) ? (boxUnits ? boxFraction(length, vp, 16.) : resolveLength(length, Axis::X, vp, 16.)) : 0.;
-        exact.mutData()[1] = yValue && attributeLength(doc, yValue, length) ? (boxUnits ? boxFraction(length, vp, 16.) : resolveLength(length, Axis::Y, vp, 16.)) : 0.;
+        exact.mutData()[0] = xValue && attributeLength(doc, xValue, length) ? (boxUnits ? boxFraction(length, vp, widen(16.)) : resolveLength(length, Axis::X, vp, widen(16.))) : widen(0.);
+        exact.mutData()[1] = yValue && attributeLength(doc, yValue, length) ? (boxUnits ? boxFraction(length, vp, widen(16.)) : resolveLength(length, Axis::Y, vp, widen(16.))) : widen(0.);
         corners.mutData()[0] = Point{narrowed(exact[0]), narrowed(exact[1])};
 
         // A template's rows are the mesh's own, inheriting from it (D9).
@@ -23008,8 +25309,8 @@ namespace {
 
         u32 type = meshAttribute(doc, mesh, AtomType);
         bool bicubic = type && textOf(doc, type) == SV("bicubic");
-        Vector<Color> horizontalSlopes;
-        Vector<Color> verticalSlopes;
+        Vector<Color> horizontalSlopes(ctx);
+        Vector<Color> verticalSlopes(ctx);
 
         if (bicubic) {
             meshSlopes(corners, colors, rows + 1, columns + 1, stride, 1, horizontalSlopes);
@@ -23026,10 +25327,10 @@ namespace {
             extend(device, apply(space, point));
         }
 
-        int x0 = (int)floor(minf(maxf(device.x0, R(0.)), (R)l.width));
-        int y0 = (int)floor(minf(maxf(device.y0, R(0.)), (R)l.height));
-        int x1 = (int)ceil(minf(maxf(device.x1, R(0.)), (R)l.width));
-        int y1 = (int)ceil(minf(maxf(device.y1, R(0.)), (R)l.height));
+        int x0 = (int)floor(minf(maxf(device.x0, real(0.)), real(l.width)));
+        int y0 = (int)floor(minf(maxf(device.y0, real(0.)), real(l.height)));
+        int x1 = (int)ceil(minf(maxf(device.x1, real(0.)), real(l.width)));
+        int y1 = (int)ceil(minf(maxf(device.y1, real(0.)), real(l.height)));
 
         if (x1 <= x0 || y1 <= y0) {
             return nullptr;
@@ -23038,8 +25339,8 @@ namespace {
         int width = x1 - x0;
         int height = y1 - y0;
         u16* buffer = (u16*)l.pool->allocate(sizeof(u16) * (size_t)width * height * 4);
-        Matrix local = multiply(translation(-(R)x0, -(R)y0), space);
-        R magnitude = R(0.);
+        Matrix local = multiply(translation(-real(x0), -real(y0)), space);
+        R magnitude = real(0.);
 
         for (const Point& p : corners) {
             magnitude = maxf(magnitude, fabs(p.x) + fabs(p.y));
@@ -23056,8 +25357,8 @@ namespace {
         // Patches sharing an edge cut it at the same points, or a pixel could
         // fall between their two chords: a row of patches takes one count down
         // its sides, a column one along its tops and bottoms.
-        Vector<int> along;
-        Vector<int> down;
+        Vector<int> along(ctx);
+        Vector<int> down(ctx);
 
         along.zero(columns);
         down.zero(rows);
@@ -23065,7 +25366,7 @@ namespace {
         for (u32 r = 0; r < rows; r++) {
             for (u32 c = 0; c < columns; c++) {
                 const Point* edges[4] = {horizontal.data() + ((size_t)r * columns + c) * 4, horizontal.data() + ((size_t)(r + 1) * columns + c) * 4, vertical.data() + ((size_t)r * stride + c) * 4, vertical.data() + ((size_t)r * stride + c + 1) * 4};
-                R extent = R(0.);
+                R extent = real(0.);
 
                 for (int k = 0; k < 3; k++) {
                     for (const Point* e : edges) {
@@ -23078,7 +25379,7 @@ namespace {
 
                 // A count whole within its rounding is that count, as each
                 // precision has it (D61).
-                int n = (int)wholeCeil(minf(maxf(extent * R(3.) / R(2.), R(1.)), R(128.)), coverageTolerance);
+                int n = (int)wholeCeil(minf(maxf(extent * real(3.) / real(2.), real(1.)), real(128.)), coverageTolerance);
 
                 along.mutData()[c] = along[c] > n ? along[c] : n;
                 down.mutData()[r] = down[r] > n ? down[r] : n;
@@ -23105,25 +25406,25 @@ namespace {
 
                 int nu = along[c];
                 int nv = down[r];
-                Vector<MeshVertex> grid;
+                Vector<MeshVertex> grid(ctx);
 
                 grid.zero((size_t)(nv + 1) * (nu + 1));
 
                 for (int a = 0; a <= nv; a++) {
-                    R v = (R)a / nv;
+                    R v = real(a) / real(nv);
                     Point l0 = bezierAt(left, v);
                     Point r0 = bezierAt(right, v);
 
                     for (int b = 0; b <= nu; b++) {
-                        R u = (R)b / nu;
+                        R u = real(b) / real(nu);
                         Point t0 = bezierAt(top, u);
                         Point b0 = bezierAt(bottom, u);
                         // The Coons sum has one copy of the patch's origin.
                         // Remove it before combining the edge displacements.
                         Point o = top[0];
                         Point p{
-                            o.x + (R(1.0) - v) * (t0.x - o.x) + v * (b0.x - o.x) + (R(1.0) - u) * (l0.x - o.x) + u * (r0.x - o.x) - (u * (R(1.0) - v) * (top[3].x - o.x) + (R(1.0) - u) * v * (bottom[0].x - o.x) + u * v * (bottom[3].x - o.x)),
-                            o.y + (R(1.0) - v) * (t0.y - o.y) + v * (b0.y - o.y) + (R(1.0) - u) * (l0.y - o.y) + u * (r0.y - o.y) - (u * (R(1.0) - v) * (top[3].y - o.y) + (R(1.0) - u) * v * (bottom[0].y - o.y) + u * v * (bottom[3].y - o.y)),
+                            o.x + (real(1.0) - v) * (t0.x - o.x) + v * (b0.x - o.x) + (real(1.0) - u) * (l0.x - o.x) + u * (r0.x - o.x) - (u * (real(1.0) - v) * (top[3].x - o.x) + (real(1.0) - u) * v * (bottom[0].x - o.x) + u * v * (bottom[3].x - o.x)),
+                            o.y + (real(1.0) - v) * (t0.y - o.y) + v * (b0.y - o.y) + (real(1.0) - u) * (l0.y - o.y) + u * (r0.y - o.y) - (u * (real(1.0) - v) * (top[3].y - o.y) + (real(1.0) - u) * v * (bottom[0].y - o.y) + u * v * (bottom[3].y - o.y)),
                         };
 
                         // On its sides a patch is its edges, and its corners
@@ -23139,8 +25440,8 @@ namespace {
                             p = a == 0 ? t0 : b0;
                         }
                         MeshVertex& vertex = grid.mutData()[(size_t)a * (nu + 1) + b];
-                        R w[4] = {(R)((R(1.0) - u) * (R(1.0) - v)), (R)(u * (R(1.0) - v)), (R)((R(1.0) - u) * v), (R)(u * v)};
-                        R color[4] = {R(0.), R(0.), R(0.), R(0.)};
+                        R w[4] = {real(((real(1.0) - u) * (real(1.0) - v))), real((u * (real(1.0) - v))), real(((real(1.0) - u) * v)), real((u * v))};
+                        R color[4] = {real(0.), real(0.), real(0.), real(0.)};
 
                         for (int k = 0; k < 4; k++) {
                             color[0] += corner[k].r * w[k];
@@ -23192,8 +25493,8 @@ namespace {
         paint->tile = buffer;
         paint->imageWidth = (u32)width;
         paint->imageHeight = (u32)height;
-        paint->inverse = translation(-(R)x0, -(R)y0);
-        paint->opacity = R(1.);
+        paint->inverse = translation(-real(x0), -real(y0));
+        paint->opacity = real(1.);
 
         return paint;
     }
@@ -23322,7 +25623,7 @@ namespace {
         Matrix full = multiply(m, boxTransform(p, child, inherited, vp));
 
         if (child->name == AtomUse) {
-            full = multiply(full, translation(lengthOr(*p.doc, child, AtomX, Axis::X, vp, inherited.fontSize, R(0.)), lengthOr(*p.doc, child, AtomY, Axis::Y, vp, inherited.fontSize, R(0.))));
+            full = multiply(full, translation(lengthOr(*p.doc, child, AtomX, Axis::X, vp, inherited.fontSize, real(0.)), lengthOr(*p.doc, child, AtomY, Axis::Y, vp, inherited.fontSize, real(0.))));
         }
 
         if (how.tight) {
@@ -23353,12 +25654,12 @@ namespace {
         Viewport inside{w, h, vp.screenWidth, vp.screenHeight, p.rootFontSize};
         Box viewBox;
 
-        if ((w <= R(0.) && !openWidth) || (h <= R(0.) && !openHeight)) {
+        if ((w <= real(0.) && !openWidth) || (h <= real(0.) && !openHeight)) {
             return;
         }
 
         if (parseViewBox(doc, node, viewBox)) {
-            if (viewBox.x1 <= viewBox.x0 || viewBox.y1 <= viewBox.y0 || w <= R(0.) || h <= R(0.)) {
+            if (viewBox.x1 <= viewBox.x0 || viewBox.y1 <= viewBox.y0 || w <= real(0.) || h <= real(0.)) {
                 return;
             }
 
@@ -23373,10 +25674,10 @@ namespace {
             R ry;
             bool hasX = referenceOf(doc, node, AtomRefX, Axis::X, inside, style.fontSize, inside.width, rx);
             bool hasY = referenceOf(doc, node, AtomRefY, Axis::Y, inside, style.fontSize, inside.height, ry);
-            Point ref = apply(boxed, Point{hasX ? rx : R(0.), hasY ? ry : R(0.)});
+            Point ref = apply(boxed, Point{hasX ? rx : real(0.), hasY ? ry : real(0.)});
 
-            x -= hasX ? ref.x : R(0.);
-            y -= hasY ? ref.y : R(0.);
+            x -= hasX ? ref.x : real(0.);
+            y -= hasY ? ref.y : real(0.);
         }
 
         Matrix content = multiply(multiply(m, translation(x, y)), boxed);
@@ -23394,11 +25695,11 @@ namespace {
     // miter; a limit under one counts as one, past which no miter shows.
     template <class M>
     auto Render<M>::strokeGrowth(const Node* node, const ComputedStyle& style) -> R {
-        R half = style.strokeWidth / R(2.);
-        R root2 = R(1.41421356);
+        R half = style.strokeWidth / real(2.);
+        R root2 = real(1.41421356);
 
-        if (style.stroke.kind == PaintKind::None || !(half > R(0.))) {
-            return R(0.);
+        if (style.stroke.kind == PaintKind::None || !(half > real(0.))) {
+            return real(0.);
         }
 
         if (node->name == AtomRect || node->name == AtomCircle || node->name == AtomEllipse) {
@@ -23406,7 +25707,7 @@ namespace {
         }
 
         if (style.join == JoinMiter || style.join == JoinMiterClip || style.join == JoinArcs) {
-            return half * (style.miterLimit < root2 && style.cap == CapSquare ? root2 : maxf(style.miterLimit, R(1.)));
+            return half * (style.miterLimit < root2 && style.cap == CapSquare ? root2 : maxf(style.miterLimit, real(1.)));
         }
 
         return style.cap == CapSquare ? half * root2 : half;
@@ -23442,16 +25743,16 @@ namespace {
         }
 
         if (symbol) {
-            R w = p.sizedWidth >= R(0.) ? p.sizedWidth : lengthOr(doc, node, AtomWidth, Axis::X, vp, fs, vp.width);
-            R h = p.sizedHeight >= R(0.) ? p.sizedHeight : lengthOr(doc, node, AtomHeight, Axis::Y, vp, fs, vp.height);
+            R w = p.sizedWidth >= real(0.) ? p.sizedWidth : lengthOr(doc, node, AtomWidth, Axis::X, vp, fs, vp.width);
+            R h = p.sizedHeight >= real(0.) ? p.sizedHeight : lengthOr(doc, node, AtomHeight, Axis::Y, vp, fs, vp.height);
 
-            viewportExtent(p, node, style, m, vp, lengthOr(doc, node, AtomX, Axis::X, vp, fs, R(0.)), lengthOr(doc, node, AtomY, Axis::Y, vp, fs, R(0.)), w, h, false, false, how, depth, box);
+            viewportExtent(p, node, style, m, vp, lengthOr(doc, node, AtomX, Axis::X, vp, fs, real(0.)), lengthOr(doc, node, AtomY, Axis::Y, vp, fs, real(0.)), w, h, false, false, how, depth, box);
 
             return;
         }
 
         if (isShape(node->name)) {
-            Path path;
+            Path path(ctx);
 
             if (!buildShape(p, node, style, vp, path)) {
                 return;
@@ -23460,7 +25761,7 @@ namespace {
             // A built path begins with a move, so its box is never empty;
             // a stroke grows it in the shape's own space, as it is.
             Box shape = pathBox(path, m);
-            R grow = how.stroke ? strokeGrowth(node, style) : R(0.);
+            R grow = how.stroke ? strokeGrowth(node, style) : real(0.);
 
             shape = Box{shape.x0 - grow, shape.y0 - grow, shape.x1 + grow, shape.y1 + grow};
 
@@ -23475,10 +25776,10 @@ namespace {
         }
 
         if (node->name == AtomImage) {
-            R x = lengthOr(doc, node, AtomX, Axis::X, vp, fs, R(0.));
-            R y = lengthOr(doc, node, AtomY, Axis::Y, vp, fs, R(0.));
-            R w = lengthOr(doc, node, AtomWidth, Axis::X, vp, fs, R(0.));
-            R h = lengthOr(doc, node, AtomHeight, Axis::Y, vp, fs, R(0.));
+            R x = lengthOr(doc, node, AtomX, Axis::X, vp, fs, real(0.));
+            R y = lengthOr(doc, node, AtomY, Axis::Y, vp, fs, real(0.));
+            R w = lengthOr(doc, node, AtomWidth, Axis::X, vp, fs, real(0.));
+            R h = lengthOr(doc, node, AtomHeight, Axis::Y, vp, fs, real(0.));
 
             // A side left auto is the source's.
             if (isAuto(doc, node, AtomWidth) || isAuto(doc, node, AtomHeight)) {
@@ -23494,7 +25795,7 @@ namespace {
                 }
             }
 
-            if (w > R(0.) && h > R(0.)) {
+            if (w > real(0.) && h > real(0.)) {
                 extendBy(box, m, Box{x, y, x + w, y + h});
             }
 
@@ -23502,10 +25803,10 @@ namespace {
         }
 
         if (node->name == AtomSvg && node != doc.root) {
-            R w = p.sized == node && p.sizedWidth >= R(0.) ? p.sizedWidth : lengthOr(doc, node, AtomWidth, Axis::X, vp, fs, vp.width);
-            R h = p.sized == node && p.sizedHeight >= R(0.) ? p.sizedHeight : lengthOr(doc, node, AtomHeight, Axis::Y, vp, fs, vp.height);
+            R w = p.sized == node && p.sizedWidth >= real(0.) ? p.sizedWidth : lengthOr(doc, node, AtomWidth, Axis::X, vp, fs, vp.width);
+            R h = p.sized == node && p.sizedHeight >= real(0.) ? p.sizedHeight : lengthOr(doc, node, AtomHeight, Axis::Y, vp, fs, vp.height);
 
-            viewportExtent(p, node, style, m, vp, lengthOr(doc, node, AtomX, Axis::X, vp, fs, R(0.)), lengthOr(doc, node, AtomY, Axis::Y, vp, fs, R(0.)), w, h, vp.width <= R(0.) && !givenSide(doc, node, AtomWidth), vp.height <= R(0.) && !givenSide(doc, node, AtomHeight), how, depth, box);
+            viewportExtent(p, node, style, m, vp, lengthOr(doc, node, AtomX, Axis::X, vp, fs, real(0.)), lengthOr(doc, node, AtomY, Axis::Y, vp, fs, real(0.)), w, h, vp.width <= real(0.) && !givenSide(doc, node, AtomWidth), vp.height <= real(0.) && !givenSide(doc, node, AtomHeight), how, depth, box);
 
             return;
         }
@@ -23535,10 +25836,10 @@ namespace {
                 R h = lengthOr(doc, node, AtomHeight, Axis::Y, vp, fs, lengthOr(doc, target, AtomHeight, Axis::Y, vp, tfs, vp.height));
 
                 if ((!targetStyle.displayNone || !svg) && passesConditions(doc, target)) {
-                    bool openWidth = vp.width <= R(0.) && !givenSide(doc, node, AtomWidth) && !givenSide(doc, target, AtomWidth);
-                    bool openHeight = vp.height <= R(0.) && !givenSide(doc, node, AtomHeight) && !givenSide(doc, target, AtomHeight);
+                    bool openWidth = vp.width <= real(0.) && !givenSide(doc, node, AtomWidth) && !givenSide(doc, target, AtomWidth);
+                    bool openHeight = vp.height <= real(0.) && !givenSide(doc, node, AtomHeight) && !givenSide(doc, target, AtomHeight);
 
-                    viewportExtent(p, target, targetStyle, multiply(m, boxTransform(p, target, style, vp)), vp, lengthOr(doc, target, AtomX, Axis::X, vp, tfs, R(0.)), lengthOr(doc, target, AtomY, Axis::Y, vp, tfs, R(0.)), w, h, openWidth, openHeight, how, depth, box);
+                    viewportExtent(p, target, targetStyle, multiply(m, boxTransform(p, target, style, vp)), vp, lengthOr(doc, target, AtomX, Axis::X, vp, tfs, real(0.)), lengthOr(doc, target, AtomY, Axis::Y, vp, tfs, real(0.)), w, h, openWidth, openHeight, how, depth, box);
                 }
             } else {
                 childExtent(p, target, m, style, vp, how, depth, box);
@@ -23673,7 +25974,7 @@ namespace {
 
     template <class M>
     void Render<M>::addClipShape(Lowering& l, const Path& path, const Matrix& m, u8 rule) {
-        Flat flat;
+        Flat flat(ctx);
         Box bounds = emptyBox();
         ClipShape shape;
 
@@ -23692,7 +25993,7 @@ namespace {
 
     template <class M>
     void Render<M>::addRectClip(Lowering& l, const Matrix& m, R x, R y, R w, R h) {
-        Path path;
+        Path path(ctx);
 
         moveTo(path, Point{x, y});
         lineTo(path, Point{x + w, y});
@@ -23721,7 +26022,7 @@ namespace {
 
         out.shape = child;
         out.own = multiply(space, boxTransform(l, child, documentStyle(l, child->parent, vp), vp));
-        out.space = out.own;
+        out.space = num(out.own);
 
         if (child->name == AtomUse) {
             out.shape = hrefTarget(doc, child);
@@ -23736,7 +26037,7 @@ namespace {
                 return false;
             }
 
-            out.space = multiply(out.space, translation(lengthOr(doc, child, AtomX, Axis::X, vp, useStyle.fontSize, R(0.)), lengthOr(doc, child, AtomY, Axis::Y, vp, useStyle.fontSize, R(0.))));
+            out.space = multiply(out.space, translation(lengthOr(doc, child, AtomX, Axis::X, vp, useStyle.fontSize, real(0.)), lengthOr(doc, child, AtomY, Axis::Y, vp, useStyle.fontSize, real(0.))));
             out.space = multiply(out.space, boxTransform(l, out.shape, useStyle, vp));
             out.style = computeStyle(l, out.shape, useStyle, vp);
         } else if (isShape(child->name)) {
@@ -23896,7 +26197,7 @@ namespace {
         u32 units = attribute(clip, AtomClipPathUnits);
         bool boxUnits = units && textOf(doc, units) == SV("objectBoundingBox");
         u32 transform = attribute(clip, AtomTransform);
-        Box box{R(0.), R(0.), vp.width, vp.height};
+        Box box{real(0.), real(0.), vp.width, vp.height};
 
         op.clipProgram = false;
         op.clipFirst = (u32)l.clips.length();
@@ -23912,13 +26213,13 @@ namespace {
         Matrix space = transform ? multiply(m, referencedTransform(l, clip, transform, box, vp)) : m;
 
         if (boxUnits) {
-            space = multiply(space, Matrix{box.x1 - box.x0, R(0.), R(0.), box.y1 - box.y0, box.x0, box.y0});
+            space = multiply(space, Matrix{box.x1 - box.x0, real(0.), real(0.), box.y1 - box.y0, box.x0, box.y0});
         }
 
         if (!clipNeedsProgram(l, clip, vp)) {
             for (Node* child = clip->first; child; child = child->next) {
                 ClipChild item;
-                Path path;
+                Path path(ctx);
 
                 if (clipChild(l, child, space, vp, item) && buildShape(l, item.shape, item.style, vp, path)) {
                     addClipShape(l, path, item.space, item.style.clipRule);
@@ -23930,10 +26231,10 @@ namespace {
             return true;
         }
 
-        Vector<Op> program;
+        Vector<Op> program(ctx);
         Vector<Op>* saved = l.out;
         const ComputedStyle& clipStyle = documentStyle(l, clip, vp);
-        Op outer = groupOp(R(1.));
+        Op outer = groupOp(real(1.));
 
         l.active.pushBack(clip);
         l.out = &program;
@@ -23947,14 +26248,14 @@ namespace {
 
         for (Node* child = clip->first; child; child = child->next) {
             ClipChild item;
-            Path path;
+            Path path(ctx);
 
             if (!clipChild(l, child, space, vp, item) || !buildShape(l, item.shape, item.style, vp, path)) {
                 continue;
             }
 
             const ComputedStyle& childStyle = documentStyle(l, child, vp);
-            Op inner = groupOp(R(1.));
+            Op inner = groupOp(real(1.));
 
             inner.clipped = childStyle.clipPath && resolveClip(l, child, clipStyle, childStyle, item.own, vp, inner);
 
@@ -23964,10 +26265,10 @@ namespace {
                 program.pushBack(inner);
             }
 
-            Flat flat;
+            Flat flat(ctx);
 
             flatten(path, item.space, tolerance, flat);
-            emitFill(l, flat, item.style.clipRule, solidPaint(l, Color{R(1.), R(1.), R(1.), R(1.)}, R(1.)), false);
+            emitFill(l, flat, item.style.clipRule, solidPaint(l, Color{real(1.), real(1.), real(1.), real(1.)}, real(1.)), false);
 
             if (inner.clipped) {
                 endGroup(l, innerIndex);
@@ -24013,15 +26314,15 @@ namespace {
     void Render<M>::roundedRectPath(Path& path, R x0, R y0, R x1, R y1, R* rx, R* ry) {
         R width = x1 - x0;
         R height = y1 - y0;
-        R scale = R(1.);
+        R scale = real(1.);
 
         // The corners by sides: top 0 1, right 1 2, bottom 2 3, left 3 0.
         for (int k = 0; k < 4; k++) {
             // Finite radii may sum past the range: the sum of their halves
             // never does, and against half the side gives the same
             // reduction, which still leaves a curved box.
-            R sum = k % 2 ? ry[k] / R(2.) + ry[(k + 1) % 4] / R(2.) : rx[k] / R(2.) + rx[(k + 1) % 4] / R(2.);
-            R side = (k % 2 ? height : width) / R(2.);
+            R sum = k % 2 ? ry[k] / real(2.) + ry[(k + 1) % 4] / real(2.) : rx[k] / real(2.) + rx[(k + 1) % 4] / real(2.);
+            R side = (k % 2 ? height : width) / real(2.);
 
             if (sum > side) {
                 scale = minf(scale, side / sum);
@@ -24035,13 +26336,13 @@ namespace {
 
         moveTo(path, Point{x0 + rx[0], y0});
         lineTo(path, Point{x1 - rx[1], y0});
-        ellipseQuarter(path, DPoint{x1 - rx[1], y0 + ry[1]}, DPoint{R(0.0), -ry[1]}, DPoint{rx[1], R(0.0)});
+        ellipseQuarter(path, DPoint{x1 - rx[1], y0 + ry[1]}, DPoint{real(0.0), -ry[1]}, DPoint{rx[1], real(0.0)});
         lineTo(path, Point{x1, y1 - ry[2]});
-        ellipseQuarter(path, DPoint{x1 - rx[2], y1 - ry[2]}, DPoint{rx[2], R(0.0)}, DPoint{R(0.0), ry[2]});
+        ellipseQuarter(path, DPoint{x1 - rx[2], y1 - ry[2]}, DPoint{rx[2], real(0.0)}, DPoint{real(0.0), ry[2]});
         lineTo(path, Point{x0 + rx[3], y1});
-        ellipseQuarter(path, DPoint{x0 + rx[3], y1 - ry[3]}, DPoint{R(0.0), ry[3]}, DPoint{-rx[3], R(0.0)});
+        ellipseQuarter(path, DPoint{x0 + rx[3], y1 - ry[3]}, DPoint{real(0.0), ry[3]}, DPoint{-rx[3], real(0.0)});
         lineTo(path, Point{x0, y0 + ry[0]});
-        ellipseQuarter(path, DPoint{x0 + rx[0], y0 + ry[0]}, DPoint{-rx[0], R(0.0)}, DPoint{R(0.0), -ry[0]});
+        ellipseQuarter(path, DPoint{x0 + rx[0], y0 + ry[0]}, DPoint{-rx[0], real(0.0)}, DPoint{real(0.0), -ry[0]});
         closePath(path);
     }
 
@@ -24063,14 +26364,14 @@ namespace {
         for (u32 k = 0; k < 4; k++) {
             rx[k] = resolveAgainst(style.borderRadii[2 * k].length, w, vp, style.borderRadii[2 * k].fontSize);
             ry[k] = resolveAgainst(style.borderRadii[2 * k + 1].length, h, vp, style.borderRadii[2 * k + 1].fontSize);
-            curved = curved || (rx[k] > R(0.) && ry[k] > R(0.));
+            curved = curved || (rx[k] > real(0.) && ry[k] > real(0.));
         }
 
         if (!curved) {
             return false;
         }
 
-        Path path;
+        Path path(ctx);
 
         roundedRectPath(path, x, y, x + w, y + h, rx, ry);
         addClipShape(l, path, m, WindingNonZero);
@@ -24084,18 +26385,18 @@ namespace {
     // about the start, or the start.
     template <class M>
     void Render<M>::shapeCommandsPath(const BasicShape& shape, R w, R h, Viewport vp, R fs, Path& path) {
-        Point current{R(0.), R(0.)};
-        Point subpath{R(0.), R(0.)};
-        Point quadratic{R(0.), R(0.)};
-        Point cubic{R(0.), R(0.)};
+        Point current{real(0.), real(0.)};
+        Point subpath{real(0.), real(0.)};
+        Point quadratic{real(0.), real(0.)};
+        Point cubic{real(0.), real(0.)};
         u8 previous = 0;
         auto point = [&](const ShapePoint& p, Point start, Point stop) {
-            Point base = p.anchor == ShapeAnchor::Start ? start : (p.anchor == ShapeAnchor::End ? stop : Point{R(0.), R(0.)});
+            Point base = p.anchor == ShapeAnchor::Start ? start : (p.anchor == ShapeAnchor::End ? stop : Point{real(0.), real(0.)});
 
             return Point{base.x + shapeLength(p.x, w, vp, fs), base.y + shapeLength(p.y, h, vp, fs)};
         };
         auto mirrored = [&](Point p) {
-            return Point{R(2.) * current.x - p.x, R(2.) * current.y - p.y};
+            return Point{real(2.) * current.x - p.x, real(2.) * current.y - p.y};
         };
 
         for (u32 i = 0; i < shape.commandCount; i++) {
@@ -24118,7 +26419,7 @@ namespace {
                 end = subpath;
             } else if (kind == 'A') {
                 // One radius is of the box's diagonal over the root of two.
-                R rx = shapeLength(c.radius[0], c.radii == 2 ? w : sqrt((w * w + h * h) / R(2.)), vp, fs);
+                R rx = shapeLength(c.radius[0], c.radii == 2 ? w : sqrt((w * w + h * h) / real(2.)), vp, fs);
                 R ry = c.radii == 2 ? shapeLength(c.radius[1], h, vp, fs) : rx;
 
                 arcTo(path, current, rx, ry, c.angle, c.large, c.sweep, end);
@@ -24130,7 +26431,7 @@ namespace {
 
                 if (quad) {
                     quadratic = first;
-                    cubicTo(path, Point{current.x + R(2.) / R(3.) * (first.x - current.x), current.y + R(2.) / R(3.) * (first.y - current.y)}, Point{end.x + R(2.) / R(3.) * (first.x - end.x), end.y + R(2.) / R(3.) * (first.y - end.y)}, end);
+                    cubicTo(path, Point{current.x + real(2.) / real(3.) * (first.x - current.x), current.y + real(2.) / real(3.) * (first.y - current.y)}, Point{end.x + real(2.) / real(3.) * (first.x - end.x), end.y + real(2.) / real(3.) * (first.y - end.y)}, end);
                 } else {
                     cubic = point(c.control[smooth ? 0 : 1], current, end);
                     cubicTo(path, first, cubic, end);
@@ -24147,7 +26448,7 @@ namespace {
     template <class M>
     void Render<M>::shapeClip(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp, Op& op) {
         const BasicShape& shape = *style.clipShape;
-        Box box = element == l.doc->root ? rootBox(l) : Box{R(0.), R(0.), vp.width, vp.height};
+        Box box = element == l.doc->root ? rootBox(l) : Box{real(0.), real(0.), vp.width, vp.height};
 
         op.clipProgram = false;
         op.clipFirst = (u32)l.clips.length();
@@ -24162,7 +26463,7 @@ namespace {
 
             if (shape.box == GeometryBox::Stroke || shape.box == GeometryBox::HalfBorder) {
                 Box stroke = strokeBox(l, element, parent, vp);
-                R part = shape.box == GeometryBox::Stroke ? R(1.) : R(0.5);
+                R part = shape.box == GeometryBox::Stroke ? real(1.) : real(0.5);
 
                 box = Box{box.x0 + (stroke.x0 - box.x0) * part, box.y0 + (stroke.y0 - box.y0) * part, box.x1 + (stroke.x1 - box.x1) * part, box.y1 + (stroke.y1 - box.y1) * part};
             }
@@ -24171,7 +26472,7 @@ namespace {
         R w = box.x1 - box.x0;
         R h = box.y1 - box.y0;
         R fs = style.fontSize;
-        Path path;
+        Path path(ctx);
 
         if (shape.kind == ShapeKind::Circle || shape.kind == ShapeKind::Ellipse) {
             R cx = box.x0 + shapeLength(shape.values[2], w, vp, fs);
@@ -24181,10 +26482,10 @@ namespace {
 
             for (int axis = 0; axis < 2; axis++) {
                 const Length& r = shape.values[shape.kind == ShapeKind::Circle ? 0 : axis];
-                R reference = shape.kind == ShapeKind::Circle ? sqrt((w * w + h * h) / R(2.)) : (axis ? h : w);
+                R reference = shape.kind == ShapeKind::Circle ? sqrt((w * w + h * h) / real(2.)) : (axis ? h : w);
 
-                if (r.unit == Unit::Number && r.value < R(0.)) {
-                    bool farthest = r.value < -R(1.5);
+                if (r.unit == Unit::Number && r.value < real(0.)) {
+                    bool farthest = r.value < -real(1.5);
 
                     if (shape.kind == ShapeKind::Circle) {
                         R a = minf(fabs(sides[0][0]), fabs(sides[0][1]));
@@ -24221,10 +26522,10 @@ namespace {
                 y1 = box.y1 - v[2];
             } else if (shape.kind == ShapeKind::Rect) {
                 // Every side from the top or left edge; auto is the box's side.
-                y0 = box.y0 + (shape.autos & 1 ? R(0.) : v[0]);
+                y0 = box.y0 + (shape.autos & 1 ? real(0.) : v[0]);
                 x1 = box.x0 + (shape.autos & 2 ? w : v[1]);
                 y1 = box.y0 + (shape.autos & 4 ? h : v[2]);
-                x0 = box.x0 + (shape.autos & 8 ? R(0.) : v[3]);
+                x0 = box.x0 + (shape.autos & 8 ? real(0.) : v[3]);
             } else {
                 x0 = box.x0 + shapeLength(shape.values[0], w, vp, fs);
                 y0 = box.y0 + shapeLength(shape.values[1], h, vp, fs);
@@ -24248,7 +26549,7 @@ namespace {
 
             return;
         } else {
-            Vector<Point> points;
+            Vector<Point> points(ctx);
             R radius = resolveLength(shape.values[0], Axis::Other, vp, fs);
             u32 n = shape.pointCount;
 
@@ -24265,12 +26566,12 @@ namespace {
                 Point b{points[(i + 1) % n].x - v.x, points[(i + 1) % n].y - v.y};
                 R la = sqrt(a.x * a.x + a.y * a.y);
                 R lb = sqrt(b.x * b.x + b.y * b.y);
-                R cosine = la > R(0.) && lb > R(0.) ? (a.x * b.x + a.y * b.y) / (la * lb) : -R(1.);
-                R half = sqrt(maxf(R(1.) - cosine, R(0.)) / maxf(R(1.) + cosine, R(1e-12)));
-                R r = minf(radius, minf(half * la, half * lb) / R(2.));
-                R d = r > R(0.) ? r / half : R(0.);
-                Point t1{v.x + (la > R(0.) ? a.x / la * d : R(0.)), v.y + (la > R(0.) ? a.y / la * d : R(0.))};
-                Point t2{v.x + (lb > R(0.) ? b.x / lb * d : R(0.)), v.y + (lb > R(0.) ? b.y / lb * d : R(0.))};
+                R cosine = la > real(0.) && lb > real(0.) ? (a.x * b.x + a.y * b.y) / (la * lb) : -real(1.);
+                R half = sqrt(maxf(real(1.) - cosine, real(0.)) / maxf(real(1.) + cosine, real(1e-12)));
+                R r = minf(radius, minf(half * la, half * lb) / real(2.));
+                R d = r > real(0.) ? r / half : real(0.);
+                Point t1{v.x + (la > real(0.) ? a.x / la * d : real(0.)), v.y + (la > real(0.) ? a.y / la * d : real(0.))};
+                Point t2{v.x + (lb > real(0.) ? b.x / lb * d : real(0.)), v.y + (lb > real(0.) ? b.y / lb * d : real(0.))};
 
                 if (i == 0) {
                     moveTo(path, t1);
@@ -24278,8 +26579,8 @@ namespace {
                     lineTo(path, t1);
                 }
 
-                if (d > R(0.)) {
-                    arcTo(path, t1, r, r, 0., false, a.x * b.y - a.y * b.x < R(0.), t2);
+                if (d > real(0.)) {
+                    arcTo(path, t1, r, r, num(0.), false, a.x * b.y - a.y * b.x < real(0.), t2);
                 }
             }
 
@@ -24301,7 +26602,7 @@ namespace {
             return fallback;
         }
 
-        return boxFraction(length, vp, (Wide)fontSize);
+        return boxFraction(length, vp, widen(fontSize));
     }
 
     // A mask element as a mask layer: its region in the user space of the
@@ -24336,34 +26637,34 @@ namespace {
             R bw = box.x1 - box.x0;
             R bh = box.y1 - box.y0;
 
-            x = box.x0 + unitFraction(doc, mask, AtomX, vp, maskStyle.fontSize, -R(0.1_d)) * bw;
-            y = box.y0 + unitFraction(doc, mask, AtomY, vp, maskStyle.fontSize, -R(0.1_d)) * bh;
-            w = unitFraction(doc, mask, AtomWidth, vp, maskStyle.fontSize, R(1.2_d)) * bw;
-            h = unitFraction(doc, mask, AtomHeight, vp, maskStyle.fontSize, R(1.2_d)) * bh;
+            x = box.x0 + unitFraction(doc, mask, AtomX, vp, maskStyle.fontSize, -decimal<R>(0.1_d)) * bw;
+            y = box.y0 + unitFraction(doc, mask, AtomY, vp, maskStyle.fontSize, -decimal<R>(0.1_d)) * bh;
+            w = unitFraction(doc, mask, AtomWidth, vp, maskStyle.fontSize, decimal<R>(1.2_d)) * bw;
+            h = unitFraction(doc, mask, AtomHeight, vp, maskStyle.fontSize, decimal<R>(1.2_d)) * bh;
         } else {
             R fs = maskStyle.fontSize;
 
-            x = lengthOr(doc, mask, AtomX, Axis::X, vp, fs, -R(0.1_d) * vp.width);
-            y = lengthOr(doc, mask, AtomY, Axis::Y, vp, fs, -R(0.1_d) * vp.height);
-            w = lengthOr(doc, mask, AtomWidth, Axis::X, vp, fs, R(1.2_d) * vp.width);
-            h = lengthOr(doc, mask, AtomHeight, Axis::Y, vp, fs, R(1.2_d) * vp.height);
+            x = lengthOr(doc, mask, AtomX, Axis::X, vp, fs, -decimal<R>(0.1_d) * vp.width);
+            y = lengthOr(doc, mask, AtomY, Axis::Y, vp, fs, -decimal<R>(0.1_d) * vp.height);
+            w = lengthOr(doc, mask, AtomWidth, Axis::X, vp, fs, decimal<R>(1.2_d) * vp.width);
+            h = lengthOr(doc, mask, AtomHeight, Axis::Y, vp, fs, decimal<R>(1.2_d) * vp.height);
         }
 
         // The clip property cuts the region at its offsets.
-        Box cut{R(0.), R(0.), w, h};
+        Box cut{real(0.), real(0.), w, h};
 
         clipCut(maskStyle, w, h, vp, cut);
 
-        R x0 = maxf(cut.x0, R(0.));
-        R y0 = maxf(cut.y0, R(0.));
+        R x0 = maxf(cut.x0, real(0.));
+        R y0 = maxf(cut.y0, real(0.));
 
         w = minf(cut.x1, w) - x0;
         h = minf(cut.y1, h) - y0;
         x += x0;
         y += y0;
 
-        if (w <= R(0.) || h <= R(0.)) {
-            addRectClip(l, m, R(0.), R(0.), R(0.), R(0.));
+        if (w <= real(0.) || h <= real(0.)) {
+            addRectClip(l, m, real(0.), real(0.), real(0.), real(0.));
 
             return true;
         }
@@ -24373,10 +26674,10 @@ namespace {
         Matrix content = m;
 
         if (boxContent) {
-            content = multiply(content, Matrix{box.x1 - box.x0, R(0.), R(0.), box.y1 - box.y0, box.x0, box.y0});
+            content = multiply(content, Matrix{box.x1 - box.x0, real(0.), real(0.), box.y1 - box.y0, box.x0, box.y0});
         }
 
-        Vector<Op> program;
+        Vector<Op> program(ctx);
         Vector<Op>* saved = l.out;
 
         l.out = &program;
@@ -24398,7 +26699,7 @@ namespace {
     // never empty: a box has width and height.
     template <class M>
     void Render<M>::cssStops(const CssGradient& g, R length, Viewport vp, R fs, Vector<GradientStop>& out) {
-        Vector<R> at;
+        Vector<R> at(ctx);
         size_t n = g.stops.length();
 
         at.zero(n);
@@ -24407,19 +26708,19 @@ namespace {
             const CssStop& s = g.stops[i];
 
             if (!s.placed) {
-                at.mut(i) = i == 0 ? R(0.) : (i + 1 == n ? R(1.) : -R(1e30));
+                at.mut(i) = i == 0 ? real(0.) : (i + 1 == n ? real(1.) : -real(1e30));
             } else if (s.angular) {
-                at.mut(i) = (R)(s.degrees / 360.);
+                at.mut(i) = real((s.degrees / widen(360.)));
             } else {
-                at.mut(i) = s.at.unit == Unit::Percent ? s.at.value / R(100.) : resolveAgainst(s.at, length, vp, fs) / length;
+                at.mut(i) = s.at.unit == Unit::Percent ? real(s.at.value) / real(100.) : resolveAgainst(s.at, length, vp, fs) / length;
             }
         }
 
         // No place before the largest before it; the unplaced spread evenly.
-        R largest = -R(1e30);
+        R largest = -real(1e30);
 
         for (size_t i = 0; i < n; i++) {
-            if (at[i] > -R(1e29)) {
+            if (at[i] > -real(1e29)) {
                 at.mut(i) = maxf(at[i], largest);
                 largest = at[i];
             }
@@ -24428,12 +26729,12 @@ namespace {
         for (size_t i = 0; i < n;) {
             size_t j = i + 1;
 
-            while (j < n && at[j] < -R(1e29)) {
+            while (j < n && at[j] < -real(1e29)) {
                 j++;
             }
 
             for (size_t k = i + 1; k < j; k++) {
-                at.mut(k) = at[i] + (at[j] - at[i]) * (R)(k - i) / (R)(j - i);
+                at.mut(k) = at[i] + (at[j] - at[i]) * real((k - i)) / real((j - i));
             }
 
             i = j;
@@ -24453,7 +26754,7 @@ namespace {
             }
 
             size_t before = i - 1;
-            R hint = g.stops[before].hint ? at[before] : -R(1.);
+            R hint = g.stops[before].hint ? at[before] : -real(1.);
 
             before -= g.stops[before].hint;
 
@@ -24463,23 +26764,23 @@ namespace {
             R to = at[i];
             // A hint's curve w = t^e is cut where w steps evenly, so a steep
             // end of it is followed as closely as a flat one.
-            int steps = hint >= R(0.) ? 64 : (a.a != b.a ? 16 : 1);
-            R h = to > from ? (hint - from) / (to - from) : R(0.5);
-            R e = hint >= R(0.) && h > R(0.) && h < R(1.) ? log(R(0.5)) / log(h) : R(1.);
+            int steps = hint >= real(0.) ? 64 : (a.a != b.a ? 16 : 1);
+            R h = to > from ? (hint - from) / (to - from) : real(0.5);
+            R e = hint >= real(0.) && h > real(0.) && h < real(1.) ? log(real(0.5)) / log(h) : real(1.);
 
             for (int k = 1; k <= steps; k++) {
-                R t = pow((R)k / (R)steps, R(1.) / e);
+                R t = pow(real(k) / real(steps), real(1.) / e);
                 R w = t;
 
-                if (hint >= R(0.) && to > from) {
-                    w = h <= R(0.) ? R(1.) : (h >= R(1.) ? R(0.) : (R)k / (R)steps);
+                if (hint >= real(0.) && to > from) {
+                    w = h <= real(0.) ? real(1.) : (h >= real(1.) ? real(0.) : real(k) / real(steps));
                 }
 
                 R alpha = a.a + (b.a - a.a) * w;
-                R wa = (R(1.) - w) * a.a;
+                R wa = (real(1.) - w) * a.a;
                 R wb = w * b.a;
                 R sum = wa + wb;
-                Color c = sum > R(0.) ? Color{(a.r * wa + b.r * wb) / sum, (a.g * wa + b.g * wb) / sum, (a.b * wa + b.b * wb) / sum, alpha} : Color{a.r + (b.r - a.r) * w, a.g + (b.g - a.g) * w, a.b + (b.b - a.b) * w, alpha};
+                Color c = sum > real(0.) ? Color{(a.r * wa + b.r * wb) / sum, (a.g * wa + b.g * wb) / sum, (a.b * wa + b.b * wb) / sum, alpha} : Color{a.r + (b.r - a.r) * w, a.g + (b.g - a.g) * w, a.b + (b.b - a.b) * w, alpha};
 
                 out.pushBack(GradientStop{from + (to - from) * t, c, {}});
             }
@@ -24493,17 +26794,17 @@ namespace {
     // stops spread evenly, as CSS Images has it.
     template <class M>
     auto Render<M>::flatGradient(Lowering& l, const CssGradient& g, R length, Viewport vp, R fs) -> DevicePaint* {
-        Vector<GradientStop> stops;
-        Vector<R> at;
-        Vector<Color> colors;
-        R sum[4] = {R(0.), R(0.), R(0.), R(0.)};
+        Vector<GradientStop> stops(ctx);
+        Vector<R> at(ctx);
+        Vector<Color> colors(ctx);
+        R sum[4] = {real(0.), real(0.), real(0.), real(0.)};
 
         cssStops(g, length, vp, fs, stops);
 
         Color last = stops.back().color;
 
         if (!g.repeating) {
-            return solidPaint(l, Color{last.r, last.g, last.b, R(1.)}, last.a);
+            return solidPaint(l, Color{last.r, last.g, last.b, real(1.)}, last.a);
         }
 
         // Spread evenly, the steps a hint or a change of alpha adds count
@@ -24511,7 +26812,7 @@ namespace {
         if (!(stops.back().offset > stops[0].offset)) {
             for (const CssStop& stop : g.stops) {
                 if (!stop.hint) {
-                    at.pushBack((R)colors.length());
+                    at.pushBack(real(colors.length()));
                     colors.pushBack(stop.color);
                 }
             }
@@ -24523,7 +26824,7 @@ namespace {
         }
 
         for (size_t i = 0; i + 1 < colors.length(); i++) {
-            R weight = (at[i + 1] - at[i]) / (at.back() - at[0]) / R(2.);
+            R weight = (at[i + 1] - at[i]) / (at.back() - at[0]) / real(2.);
             const Color& a = colors[i];
             const Color& b = colors[i + 1];
 
@@ -24533,14 +26834,14 @@ namespace {
             sum[3] += (a.a + b.a) * weight;
         }
 
-        return sum[3] > R(0.) ? solidPaint(l, Color{sum[0] / sum[3], sum[1] / sum[3], sum[2] / sum[3], R(1.)}, sum[3]) : nullptr;
+        return sum[3] > real(0.) ? solidPaint(l, Color{sum[0] / sum[3], sum[1] / sum[3], sum[2] / sum[3], real(1.)}, sum[3]) : nullptr;
     }
 
     // A CSS gradient's paint for an image of w by h, its space the user
     // space the matrix takes to the device, from the image's top left.
     template <class M>
     auto Render<M>::cssGradientPaint(Lowering& l, const CssGradient& g, R w, R h, const Matrix& space, Viewport vp, R fs) -> DevicePaint* {
-        Vector<GradientStop> stops;
+        Vector<GradientStop> stops(ctx);
         DevicePaint* paint = l.pool->template make<DevicePaint>();
         Matrix ellipse = identity();
         R length;
@@ -24550,12 +26851,12 @@ namespace {
         if (g.conic) {
             // Turns about the centre from the start angle; the table spans
             // the circle round the box's far corner.
-            length = R(1.);
+            length = real(1.);
             paint->type = PaintType::Conic;
             paint->cx = shapeLength(g.center[0], w, vp, fs);
             paint->cy = shapeLength(g.center[1], h, vp, fs);
-            paint->x1 = (R)fmod(g.angle, 360.);
-            paint->x2 = R(2.) * pi * hypot(w, h);
+            paint->x1 = real(fmod(g.angle, widen(360.)));
+            paint->x2 = real(2.) * pi * hypot(w, h);
         } else if (!g.radial) {
             // The line through the middle, as long as the box is across it.
             R dx;
@@ -24565,9 +26866,9 @@ namespace {
             dy = -dy;
 
             if (g.corner) {
-                R sx = g.corner & 1 ? -R(1.) : (g.corner & 2 ? R(1.) : R(0.));
-                R sy = g.corner & 4 ? -R(1.) : (g.corner & 8 ? R(1.) : R(0.));
-                bool both = sx != R(0.) && sy != R(0.);
+                R sx = g.corner & 1 ? -real(1.) : (g.corner & 2 ? real(1.) : real(0.));
+                R sy = g.corner & 4 ? -real(1.) : (g.corner & 8 ? real(1.) : real(0.));
+                bool both = sx != real(0.) && sy != real(0.);
                 R nx = both ? sx * h : sx;
                 R ny = both ? sy * w : sy;
                 R norm = hypot(nx, ny);
@@ -24578,10 +26879,10 @@ namespace {
 
             length = fabs(w * dx) + fabs(h * dy);
             paint->type = PaintType::Linear;
-            paint->x1 = w / R(2.) - dx * length / R(2.);
-            paint->y1 = h / R(2.) - dy * length / R(2.);
-            paint->x2 = w / R(2.) + dx * length / R(2.);
-            paint->y2 = h / R(2.) + dy * length / R(2.);
+            paint->x1 = w / real(2.) - dx * length / real(2.);
+            paint->y1 = h / real(2.) - dy * length / real(2.);
+            paint->x2 = w / real(2.) + dx * length / real(2.);
+            paint->y2 = h / real(2.) + dy * length / real(2.);
         } else {
             R cx = shapeLength(g.center[0], w, vp, fs);
             R cy = shapeLength(g.center[1], h, vp, fs);
@@ -24603,8 +26904,8 @@ namespace {
                 // ratio.
                 R corner = hypot(side[0], side[1]);
 
-                rx = g.circle ? corner : side[0] * R(1.41421356);
-                ry = g.circle ? corner : side[1] * R(1.41421356);
+                rx = g.circle ? corner : side[0] * real(1.41421356);
+                ry = g.circle ? corner : side[1] * real(1.41421356);
             }
 
             // CSS Images draws a circle of no radius as one a hair across,
@@ -24612,15 +26913,15 @@ namespace {
             // one a hair wide and as tall as can be, a line across mirrored
             // at the centre; and one of no height, as wide as can be, flat,
             // which percentages outweigh.
-            if (!(rx > R(0.))) {
-                rx = R(1.) / R(1024.);
-                ry = g.circle ? rx : rx * R(16777216.);
-            } else if (!(ry > R(0.))) {
-                return flatGradient(l, g, R(1048576.), vp, fs);
+            if (!(rx > real(0.))) {
+                rx = real(1.) / real(1024.);
+                ry = g.circle ? rx : rx * real(16777216.);
+            } else if (!(ry > real(0.))) {
+                return flatGradient(l, g, real(1048576.), vp, fs);
             }
 
             length = rx;
-            ellipse = multiply(multiply(translation(cx, cy), scaling(R(1.), ry / rx)), translation(-cx, -cy));
+            ellipse = multiply(multiply(translation(cx, cy), scaling(real(1.), ry / rx)), translation(-cx, -cy));
             paint->type = PaintType::Radial;
             paint->cx = cx;
             paint->cy = cy;
@@ -24638,15 +26939,15 @@ namespace {
         // centre by whole periods; else the line covers the stops past it,
         // a radial one's from its centre, a conic's whole turn.
         if (!g.repeating) {
-            lo = g.radial ? R(0.) : minf(lo, R(0.));
-            hi = maxf(hi, R(1.));
+            lo = g.radial ? real(0.) : minf(lo, real(0.));
+            hi = maxf(hi, real(1.));
         }
 
         if (!(hi > lo)) {
             return flatGradient(l, g, length, vp, fs);
         }
 
-        if (g.radial && lo < R(0.)) {
+        if (g.radial && lo < real(0.)) {
             R shift = ceil(-lo / (hi - lo)) * (hi - lo);
 
             for (size_t i = 0; i < stops.length(); i++) {
@@ -24697,14 +26998,14 @@ namespace {
         // Where its stops land over the image (D61).
         paint->placed = positioned(space, w + h);
 
-        return invert(multiply(space, ellipse), paint->inverse) ? paint : flatGradient(l, g, R(1048576.), vp, fs);
+        return invert(multiply(space, ellipse), paint->inverse) ? paint : flatGradient(l, g, real(1048576.), vp, fs);
     }
 
     // A box filled with a paint under the matrix.
     template <class M>
     void Render<M>::fillBox(Lowering& l, Box box, const Matrix& m, DevicePaint* paint) {
-        Path path;
-        Flat flat;
+        Path path(ctx);
+        Flat flat(ctx);
 
         if (!paint) {
             return;
@@ -24725,10 +27026,10 @@ namespace {
     template <class M>
     template <typename Draw>
     auto Render<M>::tilePaint(Lowering& l, const Matrix& space, R pw, R ph, Draw draw) -> DevicePaint* {
-        R tw = minf(maxf(wholeCeil(pw * hypot(space.a, space.b), coverageTolerance), R(1.)), R(2048.));
-        R th = minf(maxf(wholeCeil(ph * hypot(space.c, space.d), coverageTolerance), R(1.)), R(2048.));
+        R tw = minf(maxf(wholeCeil(pw * hypot(space.a, space.b), coverageTolerance), real(1.)), real(2048.));
+        R th = minf(maxf(wholeCeil(ph * hypot(space.c, space.d), coverageTolerance), real(1.)), real(2048.));
         DevicePaint* paint = l.pool->template make<DevicePaint>();
-        Vector<Op> program;
+        Vector<Op> program(ctx);
         Vector<Op>* saved = l.out;
         u32 width = l.width;
         u32 height = l.height;
@@ -24737,7 +27038,7 @@ namespace {
         paint->type = PaintType::Pattern;
         paint->imageWidth = (u32)tw;
         paint->imageHeight = (u32)th;
-        paint->opacity = R(1.);
+        paint->opacity = real(1.);
 
         if (!invert(multiply(space, scaling(pw / tw, ph / th)), paint->inverse)) {
             return nullptr;
@@ -24767,13 +27068,13 @@ namespace {
         R vw = image.viewBox.x1 - image.viewBox.x0;
         R vh = image.viewBox.y1 - image.viewBox.y0;
 
-        natural[0] = !image.nested || explicitSide(*image.nested, image.nested->root, AtomWidth) ? image.width : R(0.);
-        natural[1] = !image.nested || explicitSide(*image.nested, image.nested->root, AtomHeight) ? image.height : R(0.);
-        ratio = natural[0] > R(0.) && natural[1] > R(0.) ? natural[0] / natural[1] : (vw > R(0.) && vh > R(0.) ? vw / vh : R(0.));
+        natural[0] = !image.nested || explicitSide(*image.nested, image.nested->root, AtomWidth) ? image.width : real(0.);
+        natural[1] = !image.nested || explicitSide(*image.nested, image.nested->root, AtomHeight) ? image.height : real(0.);
+        ratio = natural[0] > real(0.) && natural[1] > real(0.) ? natural[0] / natural[1] : (vw > real(0.) && vh > real(0.) ? vw / vh : real(0.));
 
-        if (ratio > R(0.) && natural[0] > R(0.)) {
+        if (ratio > real(0.) && natural[0] > real(0.)) {
             natural[1] = natural[0] / ratio;
-        } else if (ratio > R(0.) && natural[1] > R(0.)) {
+        } else if (ratio > real(0.) && natural[1] > real(0.)) {
             natural[0] = natural[1] * ratio;
         }
     }
@@ -24786,11 +27087,11 @@ namespace {
     // draws nothing.
     template <class M>
     bool Render<M>::drawLayer(Lowering& l, const ComputedStyle& style, const MaskLayer& layer, const ImageSource* image, const Matrix& m, Viewport vp, Box area, Box painted) {
-        CssGradient gradient;
+        CssGradient gradient(ctx);
         R fs = style.fontSize;
         // The image's own size and ratio, none a gradient's.
-        R natural[2] = {R(0.), R(0.)};
-        R ratio = R(0.);
+        R natural[2] = {real(0.), real(0.)};
+        R ratio = real(0.);
 
         if (image) {
             imageNatural(*image, natural, ratio);
@@ -24802,7 +27103,7 @@ namespace {
         R span[2] = {area.x1 - area.x0, area.y1 - area.y0};
         R start[2] = {area.x0, area.y0};
         R size[2];
-        R gap[2] = {R(0.), R(0.)};
+        R gap[2] = {real(0.), real(0.)};
         R origin[2];
         bool repeats[2];
 
@@ -24811,14 +27112,14 @@ namespace {
         // the largest of its ratio inside the area, or the smallest over
         // it; one side given, the other keeps the ratio.
         bool given[2] = {!layer.size && !layer.fit[0], !layer.size && !layer.fit[1]};
-        u8 fit = layer.size ? layer.size : (!given[0] && !given[1] && ratio > R(0.) && !(natural[0] > R(0.)) ? 2 : 0);
+        u8 fit = layer.size ? layer.size : (!given[0] && !given[1] && ratio > real(0.) && !(natural[0] > real(0.)) ? 2 : 0);
 
         for (int axis = 0; axis < 2; axis++) {
-            size[axis] = given[axis] ? shapeLength(layer.extent[axis], span[axis], vp, fs) : (natural[axis] > R(0.) ? natural[axis] : span[axis]);
+            size[axis] = given[axis] ? shapeLength(layer.extent[axis], span[axis], vp, fs) : (natural[axis] > real(0.) ? natural[axis] : span[axis]);
         }
 
         if (fit) {
-            R r = ratio > R(0.) ? ratio : span[0] / span[1];
+            R r = ratio > real(0.) ? ratio : span[0] / span[1];
 
             size[0] = span[0];
             size[1] = span[0] / r;
@@ -24827,15 +27128,15 @@ namespace {
                 size[1] = span[1];
                 size[0] = span[1] * r;
             }
-        } else if (given[0] != given[1] && ratio > R(0.)) {
+        } else if (given[0] != given[1] && ratio > real(0.)) {
             size[given[0] ? 1 : 0] = given[0] ? size[0] / ratio : size[1] * ratio;
         }
 
         for (int axis = 0; axis < 2; axis++) {
             R was = size[axis];
 
-            if (layer.repeat[axis] == 2 && size[axis] > R(0.)) {
-                size[axis] = span[axis] / maxf(R(1.), nearest(span[axis] / size[axis]));
+            if (layer.repeat[axis] == 2 && size[axis] > real(0.)) {
+                size[axis] = span[axis] / maxf(real(1.), nearest(span[axis] / size[axis]));
 
                 // The other side of auto keeps the ratio.
                 if (layer.fit[1 - axis] && layer.repeat[1 - axis] != 2) {
@@ -24844,7 +27145,7 @@ namespace {
             }
         }
 
-        if (!(size[0] > R(0.)) || !(size[1] > R(0.))) {
+        if (!(size[0] > real(0.)) || !(size[1] > real(0.))) {
             return false;
         }
 
@@ -24862,10 +27163,10 @@ namespace {
             R count = fills ? round(fit) : floor(fit);
 
             origin[axis] = start[axis] + (layer.far[axis] ? span[axis] - size[axis] - offset : offset);
-            repeats[axis] = layer.repeat[axis] != 3 && !(layer.repeat[axis] == 1 && count < R(2.));
+            repeats[axis] = layer.repeat[axis] != 3 && !(layer.repeat[axis] == 1 && count < real(2.));
 
-            if (layer.repeat[axis] == 1 && count >= R(2.)) {
-                gap[axis] = fills ? R(0.) : (span[axis] - count * size[axis]) / (count - R(1.));
+            if (layer.repeat[axis] == 1 && count >= real(2.)) {
+                gap[axis] = fills ? real(0.) : (span[axis] - count * size[axis]) / (count - real(1.));
                 origin[axis] = start[axis];
             }
         }
@@ -24873,9 +27174,9 @@ namespace {
         Matrix space = multiply(m, translation(origin[0], origin[1]));
         auto draw = [&](const Matrix& tile) {
             if (image) {
-                drawImage(l, nullptr, *image, tile, vp, R(0.), R(0.), size[0], size[1], style.imageRendering);
+                drawImage(l, nullptr, *image, tile, vp, real(0.), real(0.), size[0], size[1], style.imageRendering);
             } else {
-                fillBox(l, Box{R(0.), R(0.), size[0], size[1]}, tile, cssGradientPaint(l, gradient, size[0], size[1], tile, vp, fs));
+                fillBox(l, Box{real(0.), real(0.), size[0], size[1]}, tile, cssGradientPaint(l, gradient, size[0], size[1], tile, vp, fs));
             }
         };
 
@@ -24903,12 +27204,12 @@ namespace {
 
         if (!across && !down) {
             draw(space);
-        } else if (image && image->cached && gap[0] == R(0.) && gap[1] == R(0.)) {
+        } else if (image && image->cached && gap[0] == real(0.) && gap[1] == real(0.)) {
             // A raster tiled edge to edge is one periodic image, sampled
             // round its sides, each tile's edge between its texels and the
             // next tile's; along an axis one tile spans, which repeats
             // nothing, its edge is its own.
-            fillBox(l, strip, m, rasterPaint(l, image->cached, multiply(space, scaling(size[0] / image->width, size[1] / image->height)), style.imageRendering, true, (u8)(across | down << 1), Box{R(0.), R(0.), image->width, image->height}));
+            fillBox(l, strip, m, rasterPaint(l, image->cached, multiply(space, scaling(size[0] / image->width, size[1] / image->height)), style.imageRendering, true, (u8)(across | down << 1), Box{real(0.), real(0.), image->width, image->height}));
         } else {
             fillBox(l, strip, m, tilePaint(l, space, size[0] + gap[0], size[1] + gap[1], draw));
         }
@@ -24934,16 +27235,16 @@ namespace {
         if (root) {
             fill = rootBox(l);
         } else if (!elementBox(l, element, parent, vp, fill, 0)) {
-            addRectClip(l, m, R(0.), R(0.), R(0.), R(0.));
+            addRectClip(l, m, real(0.), real(0.), real(0.), real(0.));
 
             return;
         }
 
         Box stroke = !root && (layer.origin == GeometryBox::Stroke || layer.clip == (u8)GeometryBox::Stroke) ? strokeBox(l, element, parent, vp) : fill;
         auto boxOf = [&](u8 kind) {
-            return kind == (u8)GeometryBox::View ? (root ? fill : Box{R(0.), R(0.), vp.width, vp.height}) : (kind == (u8)GeometryBox::Fill ? fill : stroke);
+            return kind == (u8)GeometryBox::View ? (root ? fill : Box{real(0.), real(0.), vp.width, vp.height}) : (kind == (u8)GeometryBox::Fill ? fill : stroke);
         };
-        Box painted = layer.clip == 255 ? Box{-R(3e7), -R(3e7), R(3e7), R(3e7)} : boxOf(layer.clip);
+        Box painted = layer.clip == 255 ? Box{-real(3e7), -real(3e7), real(3e7), real(3e7)} : boxOf(layer.clip);
 
         // A layer clipped to nothing is clipped to the raster, two pixels
         // round it, as its paint shows nowhere else: its far box would
@@ -24952,13 +27253,13 @@ namespace {
             Matrix inverse;
 
             if (invert(m, inverse)) {
-                Box seen = deviceBox(inverse, Box{-R(2.), -R(2.), (R)l.width + R(2.), (R)l.height + R(2.)});
+                Box seen = deviceBox(inverse, Box{-real(2.), -real(2.), real(l.width) + real(2.), real(l.height) + real(2.)});
 
                 painted = Box{maxf(painted.x0, seen.x0), maxf(painted.y0, seen.y0), minf(painted.x1, seen.x1), minf(painted.y1, seen.y1)};
             }
         }
 
-        Vector<Op> program;
+        Vector<Op> program(ctx);
         Vector<Op>* saved = l.out;
 
         l.out = &program;
@@ -24968,7 +27269,7 @@ namespace {
         l.out = saved;
 
         if (!drawn) {
-            addRectClip(l, m, R(0.), R(0.), R(0.), R(0.));
+            addRectClip(l, m, real(0.), real(0.), real(0.), real(0.));
 
             return;
         }
@@ -24995,11 +27296,11 @@ namespace {
     // without fill is opaque white.
     template <class M>
     void Render<M>::borderMaskLayer(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const MaskBorder& border, const ImageSource* image, const Matrix& m, Viewport vp, MaskLayerOp& out) {
-        CssGradient gradient;
+        CssGradient gradient(ctx);
         Box fill;
         R fs = style.fontSize;
-        R natural[2] = {R(0.), R(0.)};
-        R ratio = R(0.);
+        R natural[2] = {real(0.), real(0.)};
+        R ratio = real(0.);
 
         out.type = border.mode;
         out.first = (u32)l.programs.length();
@@ -25016,7 +27317,7 @@ namespace {
         bool root = element == l.doc->root;
 
         if (!root && !elementBox(l, element, parent, vp, fill, 0)) {
-            addRectClip(l, m, R(0.), R(0.), R(0.), R(0.));
+            addRectClip(l, m, real(0.), real(0.), real(0.), real(0.));
 
             return;
         }
@@ -25025,7 +27326,7 @@ namespace {
         R outset[4];
 
         for (int k = 0; k < 4; k++) {
-            outset[k] = border.outset[k].unit == Unit::Number ? R(0.) : resolveLength(border.outset[k], Axis::Other, vp, fs);
+            outset[k] = border.outset[k].unit == Unit::Number ? real(0.) : resolveLength(border.outset[k], Axis::Other, vp, fs);
         }
 
         Box area{box.x0 - outset[3], box.y0 - outset[0], box.x1 + outset[1], box.y1 + outset[2]};
@@ -25033,11 +27334,11 @@ namespace {
         R size[2];
 
         for (int axis = 0; axis < 2; axis++) {
-            size[axis] = natural[axis] > R(0.) ? natural[axis] : span[axis];
+            size[axis] = natural[axis] > real(0.) ? natural[axis] : span[axis];
         }
 
         // An image of a ratio alone fits inside the area.
-        if (ratio > R(0.) && !(natural[0] > R(0.))) {
+        if (ratio > real(0.) && !(natural[0] > real(0.))) {
             size[0] = minf(span[0], span[1] * ratio);
             size[1] = size[0] / ratio;
         }
@@ -25055,12 +27356,12 @@ namespace {
             const Length& at = border.slice[k];
             const Length& given = border.width[k];
 
-            exact[k] = fmin(percentLength(at) ? resolveAgainst(at, size[axis], vp, fs) : at.value, (Wide)size[axis]);
-            slice[k] = (R)exact[k];
-            width[k] = (border.autos >> k) & 1 ? (natural[axis] > R(0.) ? slice[k] : R(0.)) : (given.unit == Unit::Number ? R(0.) : resolveAgainst(given, span[axis], vp, fs));
+            exact[k] = fmin(percentLength(at) ? resolveAgainst(at, size[axis], vp, fs) : widen(at.value), widen(size[axis]));
+            slice[k] = real(exact[k]);
+            width[k] = (border.autos >> k) & 1 ? (natural[axis] > real(0.) ? slice[k] : real(0.)) : (given.unit == Unit::Number ? real(0.) : resolveAgainst(given, span[axis], vp, fs));
         }
 
-        R shrink = minf(R(1.), minf(span[0] / maxf(width[1] + width[3], R(1e-30)), span[1] / maxf(width[0] + width[2], R(1e-30))));
+        R shrink = minf(real(1.), minf(span[0] / maxf(width[1] + width[3], real(1e-30)), span[1] / maxf(width[0] + width[2], real(1e-30))));
 
         for (R& w : width) {
             w *= shrink;
@@ -25069,11 +27370,11 @@ namespace {
         // The regions' and the parts' edges, and the edges' scales.
         R dx[4] = {area.x0, area.x0 + width[3], area.x1 - width[1], area.x1};
         R dy[4] = {area.y0, area.y0 + width[0], area.y1 - width[2], area.y1};
-        R sx[4] = {R(0.), slice[3], size[0] - slice[1], size[0]};
-        R sy[4] = {R(0.), slice[0], size[1] - slice[2], size[1]};
-        Wide ex[4] = {0., exact[3], (Wide)size[0] - exact[1], (Wide)size[0]};
-        Wide ey[4] = {0., exact[0], (Wide)size[1] - exact[2], (Wide)size[1]};
-        Wide cut[4] = {0., 0., 0., 0.};
+        R sx[4] = {real(0.), slice[3], size[0] - slice[1], size[0]};
+        R sy[4] = {real(0.), slice[0], size[1] - slice[2], size[1]};
+        Wide ex[4] = {num(0.), exact[3], widen(size[0]) - exact[1], widen(size[0])};
+        Wide ey[4] = {num(0.), exact[0], widen(size[1]) - exact[2], widen(size[1])};
+        Wide cut[4] = {num(0.), num(0.), num(0.), num(0.)};
         // Device pixels to a unit along each axis, for the tolerance of the
         // tiles' decisions.
         R unit[2] = {hypot(m.a, m.b), hypot(m.c, m.d)};
@@ -25083,8 +27384,8 @@ namespace {
             scale[k] = width[k] / slice[k];
         }
 
-        auto usable = [](R k) {
-            return k > R(0.) && k < R(1e30);
+        auto usable = [&](R k) {
+            return k > real(0.) && k < real(1e30);
         };
         // A part of the image scaled onto a tile of w by h the matrix
         // places.
@@ -25097,13 +27398,13 @@ namespace {
                 R sx = image->width / size[0];
                 R sy = image->height / size[1];
 
-                Wide ratioX = (Wide)((Wide)image->width / size[0]);
-                Wide ratioY = (Wide)((Wide)image->height / size[1]);
+                Wide ratioX = widen((widen(image->width) / size[0]));
+                Wide ratioY = widen((widen(image->height) / size[1]));
                 Wide texels[4] = {cut[0] * ratioX, cut[1] * ratioY, cut[2] * ratioX, cut[3] * ratioY};
 
-                fillBox(l, part, space, rasterPaint(l, image->cached, multiply(space, scaling(R(1.) / sx, R(1.) / sy)), style.imageRendering, true, 0, Box{part.x0 * sx, part.y0 * sy, part.x1 * sx, part.y1 * sy}, texels));
+                fillBox(l, part, space, rasterPaint(l, image->cached, multiply(space, scaling(real(1.) / sx, real(1.) / sy)), style.imageRendering, true, 0, Box{part.x0 * sx, part.y0 * sy, part.x1 * sx, part.y1 * sy}, texels));
             } else {
-                Op op = groupOp(R(1.));
+                Op op = groupOp(real(1.));
                 u32 index = (u32)l.out->length();
 
                 op.clipped = true;
@@ -25111,11 +27412,11 @@ namespace {
                 op.clipCount = 1;
                 addRectClip(l, space, part.x0, part.y0, part.x1 - part.x0, part.y1 - part.y0);
                 l.out->pushBack(op);
-                drawImage(l, nullptr, *image, space, vp, R(0.), R(0.), size[0], size[1], style.imageRendering);
+                drawImage(l, nullptr, *image, space, vp, real(0.), real(0.), size[0], size[1], style.imageRendering);
                 endGroup(l, index);
             }
         };
-        Vector<Op> program;
+        Vector<Op> program(ctx);
         Vector<Op>* saved = l.out;
 
         l.out = &program;
@@ -25131,12 +27432,12 @@ namespace {
                 cut[2] = ex[c + 1];
                 cut[3] = ey[r + 1];
 
-                if (!(length[0] > R(0.)) || !(length[1] > R(0.))) {
+                if (!(length[0] > real(0.)) || !(length[1] > real(0.))) {
                     continue;
                 }
 
                 if (r == 1 && c == 1 && !border.fill) {
-                    fillBox(l, region, m, solidPaint(l, Color{R(1.), R(1.), R(1.), R(1.)}, R(1.)));
+                    fillBox(l, region, m, solidPaint(l, Color{real(1.), real(1.), real(1.), real(1.)}, real(1.)));
                     continue;
                 }
 
@@ -25145,11 +27446,11 @@ namespace {
                     continue;
                 }
 
-                R across = c != 1 ? length[0] : (part.x1 - part.x0) * (r != 1 ? scale[r] : (usable(scale[0]) ? scale[0] : (usable(scale[2]) ? scale[2] : R(1.))));
-                R down = r != 1 ? length[1] : (part.y1 - part.y0) * (c != 1 ? scale[3 - c] : (usable(scale[3]) ? scale[3] : (usable(scale[1]) ? scale[1] : R(1.))));
+                R across = c != 1 ? length[0] : (part.x1 - part.x0) * (r != 1 ? scale[r] : (usable(scale[0]) ? scale[0] : (usable(scale[2]) ? scale[2] : real(1.))));
+                R down = r != 1 ? length[1] : (part.y1 - part.y0) * (c != 1 ? scale[3 - c] : (usable(scale[3]) ? scale[3] : (usable(scale[1]) ? scale[1] : real(1.))));
                 R tile[2] = {across, down};
                 R start[2] = {region.x0, region.y0};
-                R gap[2] = {R(0.), R(0.)};
+                R gap[2] = {real(0.), real(0.)};
                 u8 repeat[2] = {c == 1 ? border.repeat[0] : (u8)0, r == 1 ? border.repeat[1] : (u8)0};
                 bool empty = false;
                 bool alone = true;
@@ -25164,11 +27465,11 @@ namespace {
                     if (repeat[axis] == 0) {
                         tile[axis] = length[axis];
                     } else if (repeat[axis] == 1) {
-                        start[axis] += (length[axis] - tile[axis]) / R(2.);
+                        start[axis] += (length[axis] - tile[axis]) / real(2.);
                     } else if (repeat[axis] == 2) {
-                        tile[axis] = length[axis] / maxf(R(1.), nearest(length[axis] / tile[axis]));
-                    } else if (count >= R(1.)) {
-                        gap[axis] = fills ? R(0.) : (length[axis] - count * tile[axis]) / (count + R(1.));
+                        tile[axis] = length[axis] / maxf(real(1.), nearest(length[axis] / tile[axis]));
+                    } else if (count >= real(1.)) {
+                        gap[axis] = fills ? real(0.) : (length[axis] - count * tile[axis]) / (count + real(1.));
                         start[axis] += gap[axis];
                     } else {
                         empty = true;
@@ -25215,7 +27516,7 @@ namespace {
 
             Token one;
             Tokens list = parts[k] ? valueTokens(doc, parts[k], one) : doc.values[keywordValue(doc, StringView(initials[k]))].tokens;
-            Vector<Tokens> items;
+            Vector<Tokens> items(ctx);
 
             commaItems(list, items);
 
@@ -25238,8 +27539,8 @@ namespace {
     template <class M>
     void Render<M>::resolveMask(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp, Op& op) {
         const Document& doc = *l.doc;
-        Vector<MaskLayer> layers;
-        Vector<Node*> targets;
+        Vector<MaskLayer> layers(ctx);
+        Vector<Node*> targets(ctx);
         u32 count = 0;
         bool images = false;
 
@@ -25284,7 +27585,7 @@ namespace {
                 out.first = (u32)l.programs.length();
                 out.count = 0;
                 out.region = (u32)l.clips.length();
-                addRectClip(l, m, R(0.), R(0.), R(0.), R(0.));
+                addRectClip(l, m, real(0.), real(0.), real(0.), real(0.));
             }
 
             count++;
@@ -25374,10 +27675,10 @@ namespace {
 
         // A side of no number, which coordinates past the floats' range
         // can make, leaves the box empty.
-        out.x0 = !(x0 <= (R)limit.x1) ? limit.x1 : (x0 < (R)limit.x0 ? limit.x0 : (int)x0);
-        out.y0 = !(y0 <= (R)limit.y1) ? limit.y1 : (y0 < (R)limit.y0 ? limit.y0 : (int)y0);
-        out.x1 = !(x1 >= (R)out.x0) ? out.x0 : (x1 > (R)limit.x1 ? limit.x1 : (int)x1);
-        out.y1 = !(y1 >= (R)out.y0) ? out.y0 : (y1 > (R)limit.y1 ? limit.y1 : (int)y1);
+        out.x0 = !(x0 <= real(limit.x1)) ? limit.x1 : (x0 < real(limit.x0) ? limit.x0 : (int)x0);
+        out.y0 = !(y0 <= real(limit.y1)) ? limit.y1 : (y0 < real(limit.y0) ? limit.y0 : (int)y0);
+        out.x1 = !(x1 >= real(out.x0)) ? out.x0 : (x1 > real(limit.x1) ? limit.x1 : (int)x1);
+        out.y1 = !(y1 >= real(out.y0)) ? out.y0 : (y1 > real(limit.y1) ? limit.y1 : (int)y1);
 
         return out;
     }
@@ -25445,18 +27746,18 @@ namespace {
         Box bbox;
 
         filter->doc = l.doc;
-        filter->ctm = m;
+        filter->ctm = num(m);
         filter->boxPrimitives = primitiveUnits && textOf(doc, primitiveUnits) == SV("objectBoundingBox");
         filter->region = IntBox{0, 0, 0, 0};
         filter->count = 0;
         filter->primitives = nullptr;
         filter->next = nullptr;
-        filter->device = Box{R(0.), R(0.), R(0.), R(0.)};
+        filter->device = Box{real(0.), real(0.), real(0.), real(0.)};
         filter->user = filter->device;
 
         bool hasBox = effectBox(l, element, parent, vp, bbox) && bbox.x1 > bbox.x0 && bbox.y1 > bbox.y0;
 
-        filter->bbox = hasBox ? bbox : Box{R(0.), R(0.), R(0.), R(0.)};
+        filter->bbox = hasBox ? bbox : Box{real(0.), real(0.), real(0.), real(0.)};
 
         // Bounding box units on an element with no width or height ignore
         // the filter (coords.md, ObjectBoundingBoxUnits).
@@ -25470,15 +27771,15 @@ namespace {
         R fs = documentStyle(l, filterNode, vp).fontSize;
 
         if (boxRegion) {
-            region.x0 = bbox.x0 + filterLength(doc, attribute(filterNode, AtomX), true, Axis::X, vp, fs, -R(0.1_d)) * bw;
-            region.y0 = bbox.y0 + filterLength(doc, attribute(filterNode, AtomY), true, Axis::Y, vp, fs, -R(0.1_d)) * bh;
-            region.x1 = region.x0 + filterLength(doc, attribute(filterNode, AtomWidth), true, Axis::X, vp, fs, R(1.2_d)) * bw;
-            region.y1 = region.y0 + filterLength(doc, attribute(filterNode, AtomHeight), true, Axis::Y, vp, fs, R(1.2_d)) * bh;
+            region.x0 = bbox.x0 + filterLength(doc, attribute(filterNode, AtomX), true, Axis::X, vp, fs, -decimal<R>(0.1_d)) * bw;
+            region.y0 = bbox.y0 + filterLength(doc, attribute(filterNode, AtomY), true, Axis::Y, vp, fs, -decimal<R>(0.1_d)) * bh;
+            region.x1 = region.x0 + filterLength(doc, attribute(filterNode, AtomWidth), true, Axis::X, vp, fs, decimal<R>(1.2_d)) * bw;
+            region.y1 = region.y0 + filterLength(doc, attribute(filterNode, AtomHeight), true, Axis::Y, vp, fs, decimal<R>(1.2_d)) * bh;
         } else {
-            region.x0 = filterLength(doc, attribute(filterNode, AtomX), false, Axis::X, vp, fs, -R(0.1_d) * vp.width);
-            region.y0 = filterLength(doc, attribute(filterNode, AtomY), false, Axis::Y, vp, fs, -R(0.1_d) * vp.height);
-            region.x1 = region.x0 + filterLength(doc, attribute(filterNode, AtomWidth), false, Axis::X, vp, fs, R(1.2_d) * vp.width);
-            region.y1 = region.y0 + filterLength(doc, attribute(filterNode, AtomHeight), false, Axis::Y, vp, fs, R(1.2_d) * vp.height);
+            region.x0 = filterLength(doc, attribute(filterNode, AtomX), false, Axis::X, vp, fs, -decimal<R>(0.1_d) * vp.width);
+            region.y0 = filterLength(doc, attribute(filterNode, AtomY), false, Axis::Y, vp, fs, -decimal<R>(0.1_d) * vp.height);
+            region.x1 = region.x0 + filterLength(doc, attribute(filterNode, AtomWidth), false, Axis::X, vp, fs, decimal<R>(1.2_d) * vp.width);
+            region.y1 = region.y0 + filterLength(doc, attribute(filterNode, AtomHeight), false, Axis::Y, vp, fs, decimal<R>(1.2_d) * vp.height);
         }
 
         // An empty region, or one of no number where a box past the floats
@@ -25492,8 +27793,8 @@ namespace {
         filter->region = pixelBox(filter->device, canvas);
 
         Node* content = filterNode;
-        Vector<FilterPrimitive> primitives;
-        Vector<Box> userBoxes;
+        Vector<FilterPrimitive> primitives(ctx);
+        Vector<Box> userBoxes(ctx);
 
         l.active.pushBack(filterNode);
 
@@ -25530,7 +27831,7 @@ namespace {
                 primitive.linear = false;
             }
 
-            Vector<int> inputs;
+            Vector<int> inputs(ctx);
 
             if (child->name == AtomFeMerge) {
                 for (Node* node = child->first; node; node = node->next) {
@@ -25582,7 +27883,7 @@ namespace {
             bool boxPrimitives = filter->boxPrimitives;
 
             if (xValue) {
-                R x = filterLength(doc, xValue, boxPrimitives, Axis::X, vp, childStyle.fontSize, R(0.));
+                R x = filterLength(doc, xValue, boxPrimitives, Axis::X, vp, childStyle.fontSize, real(0.));
                 R width = user.x1 - user.x0;
 
                 user.x0 = boxPrimitives ? bbox.x0 + x * bw : x;
@@ -25590,7 +27891,7 @@ namespace {
             }
 
             if (yValue) {
-                R y = filterLength(doc, yValue, boxPrimitives, Axis::Y, vp, childStyle.fontSize, R(0.));
+                R y = filterLength(doc, yValue, boxPrimitives, Axis::Y, vp, childStyle.fontSize, real(0.));
                 R height = user.y1 - user.y0;
 
                 user.y0 = boxPrimitives ? bbox.y0 + y * bh : y;
@@ -25598,13 +27899,13 @@ namespace {
             }
 
             if (wValue) {
-                R width = filterLength(doc, wValue, boxPrimitives, Axis::X, vp, childStyle.fontSize, R(0.));
+                R width = filterLength(doc, wValue, boxPrimitives, Axis::X, vp, childStyle.fontSize, real(0.));
 
                 user.x1 = user.x0 + (boxPrimitives ? width * bw : width);
             }
 
             if (hValue) {
-                R height = filterLength(doc, hValue, boxPrimitives, Axis::Y, vp, childStyle.fontSize, R(0.));
+                R height = filterLength(doc, hValue, boxPrimitives, Axis::Y, vp, childStyle.fontSize, real(0.));
 
                 user.y1 = user.y0 + (boxPrimitives ? height * bh : height);
             }
@@ -25614,11 +27915,11 @@ namespace {
             primitive.box = pixelBox(primitive.clip, filter->region);
 
             if (child->name == AtomFeImage) {
-                Vector<Op> program;
+                Vector<Op> program(ctx);
                 Vector<Op>* saved = l.out;
 
                 l.out = &program;
-                lowerImageContent(l, child, childStyle, m, vp, user.x0, user.y0, user.x1 - user.x0, user.y1 - user.y0, boxPrimitives ? bw : R(1.), boxPrimitives ? bh : R(1.));
+                lowerImageContent(l, child, childStyle, m, vp, user.x0, user.y0, user.x1 - user.x0, user.y1 - user.y0, boxPrimitives ? bw : real(1.), boxPrimitives ? bh : real(1.));
                 l.out = saved;
                 primitive.programFirst = (u32)l.programs.length();
                 primitive.programCount = (u32)program.length();
@@ -25650,20 +27951,20 @@ namespace {
         primitive->in1 = InputSourceGraphic;
         primitive->in2 = InputSourceGraphic;
         primitive->box = IntBox{0, 0, (int)l.width, (int)l.height};
-        primitive->clip = Box{R(0.), R(0.), (R)l.width, (R)l.height};
+        primitive->clip = Box{real(0.), real(0.), real(l.width), real(l.height)};
         primitive->flood = item.color;
         primitive->linear = linear;
         memcpy(primitive->params, item.values, sizeof(item.values));
 
         filter->doc = l.doc;
-        filter->ctm = m;
-        filter->bbox = Box{R(0.), R(0.), R(0.), R(0.)};
+        filter->ctm = num(m);
+        filter->bbox = Box{real(0.), real(0.), real(0.), real(0.)};
         filter->boxPrimitives = false;
         filter->region = primitive->box;
         filter->primitives = primitive;
         filter->count = 1;
         filter->next = nullptr;
-        filter->device = Box{R(0.), R(0.), (R)l.width, (R)l.height};
+        filter->device = Box{real(0.), real(0.), real(l.width), real(l.height)};
         filter->user = emptyBox();
 
         return filter;
@@ -25705,7 +28006,7 @@ namespace {
     auto Render<M>::lowerFilters(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp) -> Filter* {
         Filter* first = nullptr;
         Filter* last = nullptr;
-        Vector<Node*> targets;
+        Vector<Node*> targets(ctx);
 
         // A reference to anything but a filter element drops the whole list
         // (filter-effects-1.md, typedef-filter-url).
@@ -25845,7 +28146,7 @@ namespace {
     void Render<M>::markerVertices(const Path& path, bool completing, Vector<MarkerVertex>& out) {
         const Point* pts = path.points.data();
         size_t pi = 0;
-        Point current{R(0.), R(0.)};
+        Point current{real(0.), real(0.)};
         size_t start = 0;
         bool arc = false;
 
@@ -25859,7 +28160,7 @@ namespace {
                 last.hasOut = true;
             }
 
-            out.pushBack(MarkerVertex{end, endDir, Point{R(0.), R(0.)}, true, false});
+            out.pushBack(MarkerVertex{end, endDir, Point{real(0.), real(0.)}, true, false});
             current = end;
         };
 
@@ -25868,7 +28169,7 @@ namespace {
                 case VerbMove:
                     current = pts[pi++];
                     start = out.length();
-                    out.pushBack(MarkerVertex{current, Point{R(0.), R(0.)}, Point{R(0.), R(0.)}, false, false});
+                    out.pushBack(MarkerVertex{current, Point{real(0.), real(0.)}, Point{real(0.), real(0.)}, false, false});
                     arc = false;
                     break;
                 case VerbLine: {
@@ -25950,15 +28251,15 @@ namespace {
     template <class M>
     auto Render<M>::angleOf(Point d) -> R {
         // Along an axis exactly, a multiple of 90 exactly.
-        if (d.y == R(0.)) {
-            return d.x < R(0.) ? R(180.) : R(0.);
+        if (d.y == real(0.)) {
+            return d.x < real(0.) ? real(180.) : real(0.);
         }
 
-        if (d.x == R(0.)) {
-            return d.y < R(0.) ? -R(90.) : R(90.);
+        if (d.x == real(0.)) {
+            return d.y < real(0.) ? -real(90.) : real(90.);
         }
 
-        return atan2(d.y, d.x) * R(180.) / pi;
+        return atan2(d.y, d.x) * real(180.) / pi;
     }
 
     template <class M>
@@ -25967,7 +28268,7 @@ namespace {
             R a = angleOf(v.in);
             R turn = angleOf(v.out) - a;
 
-            turn += turn <= -R(180.) ? R(360.) : (turn > R(180.) ? -R(360.) : R(0.));
+            turn += turn <= -real(180.) ? real(360.) : (turn > real(180.) ? -real(360.) : real(0.));
 
             // Which way a turn of over a quarter goes is the sign of the
             // directions' cross product, not of the difference of their
@@ -25977,18 +28278,18 @@ namespace {
             // way in, as the angles' halves have it exactly (D61).
             R cross = v.in.x * v.out.y - v.in.y * v.out.x;
 
-            if (v.in.x * v.out.x + v.in.y * v.out.y < R(0.)) {
+            if (v.in.x * v.out.x + v.in.y * v.out.y < real(0.)) {
                 R scale = hypot(v.in.x, v.in.y) * hypot(v.out.x, v.out.y);
                 R reach = (fabs(v.p.x) + fabs(v.p.y)) * (fabs(v.in.x) + fabs(v.in.y) + fabs(v.out.x) + fabs(v.out.y)) + scale;
 
-                if (!above(fabs(cross), R(0x1p-48) * reach, slack * reach)) {
-                    turn = -R(180.);
-                } else if ((cross > R(0.)) != (turn > R(0.))) {
-                    turn += cross > R(0.) ? R(360.) : -R(360.);
+                if (!above(fabs(cross), real(0x1p-48) * reach, slack * reach)) {
+                    turn = -real(180.);
+                } else if ((cross > real(0.)) != (turn > real(0.))) {
+                    turn += cross > real(0.) ? real(360.) : -real(360.);
                 }
             }
 
-            return a + turn / R(2.);
+            return a + turn / real(2.);
         }
 
         if (v.hasOut) {
@@ -25999,7 +28300,7 @@ namespace {
             return angleOf(v.in);
         }
 
-        return R(0.);
+        return real(0.);
     }
 
     // Where a marker of a shape goes: its origin, through the user matrix
@@ -26012,14 +28313,14 @@ namespace {
         const ComputedStyle& markerStyle = documentStyle(p, marker, vp);
         R fs = markerStyle.fontSize;
 
-        w = lengthOr(doc, marker, AtomMarkerWidth, Axis::X, vp, fs, R(3.));
-        h = lengthOr(doc, marker, AtomMarkerHeight, Axis::Y, vp, fs, R(3.));
+        w = lengthOr(doc, marker, AtomMarkerWidth, Axis::X, vp, fs, real(3.));
+        h = lengthOr(doc, marker, AtomMarkerHeight, Axis::Y, vp, fs, real(3.));
 
-        if (w <= R(0.) || h <= R(0.)) {
+        if (w <= real(0.) || h <= real(0.)) {
             return false;
         }
 
-        Wide angle = 0.;
+        Wide angle = num(0.);
         bool unit;
         const MarkerVertex& angled = shapeStyle.nonScaling ? deviceVertex : userVertex;
         R autoAngle = vertexAngle(angled);
@@ -26034,19 +28335,19 @@ namespace {
 
             // The attribute's keywords are SVG's, of their case.
             if (keyword == SV("auto")) {
-                angle = (Wide)autoAngle;
+                angle = widen(autoAngle);
                 automatic = true;
             } else if (keyword == SV("auto-start-reverse")) {
-                angle = (Wide)(start ? autoAngle + R(180.) : autoAngle);
+                angle = widen((start ? autoAngle + real(180.) : autoAngle));
                 automatic = true;
             } else if (!readAngle(p, value.end, angle, unit) || p != value.end) {
-                angle = 0.;
+                angle = num(0.);
             }
         }
 
         u32 units = attribute(marker, AtomMarkerUnits);
         bool userUnits = units && trim(textOf(doc, units)) == SV("userSpaceOnUse");
-        R scale = userUnits ? R(1.) : shapeStyle.strokeWidth;
+        R scale = userUnits ? real(1.) : shapeStyle.strokeWidth;
         bool device = shapeStyle.nonScaling && !userUnits;
         const MarkerVertex& vertex = device ? deviceVertex : userVertex;
         const Matrix& m = device ? hostMatrix : userMatrix;
@@ -26060,13 +28361,13 @@ namespace {
         // An automatic angle turns with the directions it is taken from,
         // as their ends' rounding turns them over their lengths: the turn's
         // reach carries it, so that the content's positions weigh it (D61).
-        Matrix turn{cs, sn, -sn, cs, R(0.), R(0.)};
+        Matrix turn{cs, sn, -sn, cs, real(0.), real(0.)};
 
         if (automatic) {
-            R magnitude = R(2.) * (fabs(angled.p.x) + fabs(angled.p.y));
-            R in = angled.hasIn ? hypot(angled.in.x, angled.in.y) : R(0.);
-            R out = angled.hasOut ? hypot(angled.out.x, angled.out.y) : R(0.);
-            R swing = (in > R(0.) ? (magnitude + in) / in : R(0.)) + (out > R(0.) ? (magnitude + out) / out : R(0.));
+            R magnitude = real(2.) * (fabs(angled.p.x) + fabs(angled.p.y));
+            R in = angled.hasIn ? hypot(angled.in.x, angled.in.y) : real(0.);
+            R out = angled.hasOut ? hypot(angled.out.x, angled.out.y) : real(0.);
+            R swing = (in > real(0.) ? (magnitude + in) / in : real(0.)) + (out > real(0.) ? (magnitude + out) / out : real(0.));
 
             turn.reach = fabs(cs) + fabs(sn) + swing;
         }
@@ -26095,11 +28396,11 @@ namespace {
         R ry;
 
         if (!referenceOf(doc, marker, AtomRefX, Axis::X, inside, fs, inside.width, rx)) {
-            rx = R(0.);
+            rx = real(0.);
         }
 
         if (!referenceOf(doc, marker, AtomRefY, Axis::Y, inside, fs, inside.height, ry)) {
-            ry = R(0.);
+            ry = real(0.);
         }
 
         Point ref = apply(content, Point{rx, ry});
@@ -26126,12 +28427,12 @@ namespace {
         u32 clipIndex = (u32)l.out->length();
 
         if (clip) {
-            Op op = groupOp(R(1.));
+            Op op = groupOp(real(1.));
 
             op.clipped = true;
             op.clipFirst = (u32)l.clips.length();
             op.clipCount = 1;
-            addRectClip(l, origin, R(0.), R(0.), w, h);
+            addRectClip(l, origin, real(0.), real(0.), w, h);
             l.out->pushBack(op);
         }
 
@@ -26192,8 +28493,8 @@ namespace {
             return;
         }
 
-        Vector<MarkerVertex> vertices;
-        Vector<MarkerVertex> deviceVertices;
+        Vector<MarkerVertex> vertices(ctx);
+        Vector<MarkerVertex> deviceVertices(ctx);
         Matrix hostInverse;
 
         if (!invert(l.host, hostInverse)) {
@@ -26251,7 +28552,7 @@ namespace {
         // A marker that clips its overflow draws inside its viewport alone,
         // as lowerMarker clips it.
         if (!markerStyle.overflowVisible) {
-            Box view = deviceBox(origin, Box{R(0.), R(0.), w, h});
+            Box view = deviceBox(origin, Box{real(0.), real(0.), w, h});
 
             drawn = Box{maxf(drawn.x0, view.x0), maxf(drawn.y0, view.y0), minf(drawn.x1, view.x1), minf(drawn.y1, view.y1)};
         }
@@ -26270,8 +28571,8 @@ namespace {
             return;
         }
 
-        Vector<MarkerVertex> vertices;
-        Vector<MarkerVertex> deviceVertices;
+        Vector<MarkerVertex> vertices(ctx);
+        Vector<MarkerVertex> deviceVertices(ctx);
 
         markerVertices(path, completes(node), vertices);
         markerVertices(style.nonScaling ? transformedPath(path, m) : path, completes(node), deviceVertices);
@@ -26296,9 +28597,9 @@ namespace {
     auto Render<M>::pathLength(const Path& path) -> R {
         const Point* pts = path.points.data();
         size_t pi = 0;
-        Point start{R(0.), R(0.)};
-        Point last{R(0.), R(0.)};
-        R total = R(0.0);
+        Point start{real(0.), real(0.)};
+        Point last{real(0.), real(0.)};
+        R total = real(0.0);
 
         for (u8 verb : path.verbs) {
             switch (verb) {
@@ -26307,7 +28608,7 @@ namespace {
                     last = start;
                     break;
                 case VerbLine:
-                    total += hypot((R)pts[pi].x - last.x, (R)pts[pi].y - last.y);
+                    total += hypot(real(pts[pi].x) - last.x, real(pts[pi].y) - last.y);
                     last = pts[pi++];
                     break;
                 case VerbCubic:
@@ -26315,14 +28616,14 @@ namespace {
                 case VerbConicCubic: {
                     Point p[4] = {last, pts[pi], pts[pi + 1], pts[pi + 2]};
 
-                    if (straightCubic(p[0], p[1], p[2], p[3], false)) {
-                        total += hypot((R)p[3].x - p[0].x, (R)p[3].y - p[0].y);
+                    if (straightCubic(p[0], p[1], p[2], p[3], false, real(1.))) {
+                        total += hypot(real(p[3].x) - p[0].x, real(p[3].y) - p[0].y);
                     } else {
                         Powers q = powers(p[0], p[1], p[2], p[3]);
-                        int n = 1 + (int)fmin(curveRate(p, R(0.01)), R(1024.0));
+                        int n = 1 + (int)fmin(curveRate(p, real(0.01)), real(1024.0));
 
                         for (int k = 0; k < n; k++) {
-                            total += arcLength(q, (R)k / n, (R)(k + 1) / n);
+                            total += arcLength(q, real(k) / n, real((k + 1)) / n);
                         }
                     }
 
@@ -26332,13 +28633,13 @@ namespace {
                 }
                 default:
                     // VerbClose.
-                    total += hypot((R)start.x - last.x, (R)start.y - last.y);
+                    total += hypot(real(start.x) - last.x, real(start.y) - last.y);
                     last = start;
                     break;
             }
         }
 
-        return (R)total;
+        return real(total);
     }
 
     // The path-length property, whose attribute pathLength is a number of
@@ -26353,19 +28654,19 @@ namespace {
             return dashed;
         }
 
-        R author = resolveLength(length, Axis::Other, vp, (Wide)style.fontSize);
+        R author = resolveLength(length, Axis::Other, vp, widen(style.fontSize));
 
         R total = pathLength(path);
 
-        if (total > R(0.) && author == R(0.)) {
+        if (total > real(0.) && author == real(0.)) {
             dashed.dashes = nullptr;
             dashed.dashCount = 0;
-            dashed.dashOffset = 0.;
+            dashed.dashOffset = num(0.);
 
             return dashed;
         }
 
-        R scale = total > R(0.) ? total / author : R(0.);
+        R scale = total > real(0.) ? total / author : real(0.);
 
         dashed.dashes = (R*)l.pool->allocate(sizeof(R) * style.dashCount);
 
@@ -26373,15 +28674,15 @@ namespace {
             dashed.dashes[k] = style.dashes[k] * scale;
         }
 
-        dashed.dashOffset = (Wide)(style.dashOffset * scale);
-        dashed.dashPeriod = (Wide)(style.dashPeriod * scale);
+        dashed.dashOffset = widen((style.dashOffset * scale));
+        dashed.dashPeriod = widen((style.dashPeriod * scale));
 
         return dashed;
     }
 
     template <class M>
     void Render<M>::lowerShape(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp) {
-        Path path;
+        Path path(ctx);
 
         if (!buildShape(l, node, style, vp, path)) {
             return;
@@ -26395,23 +28696,23 @@ namespace {
         for (u8 layer : style.paintOrder) {
             if (layer == 0 && style.visible) {
                 if (DevicePaint* fill = devicePaint(l, node, AtomFill, style.fill, style.fillOpacity, style, style.fill.context ? contextBoxOf(l) : box, style.fill.context ? l.contextMatrix : m, vp)) {
-                    Flat flat;
+                    Flat flat(ctx);
 
                     flatten(path, m, tolerance, flat);
                     emitFill(l, flat, style.fillRule, fill, style.aliased, style.linearColors);
                 }
-            } else if (layer == 1 && style.visible && style.strokeWidth > R(0.)) {
+            } else if (layer == 1 && style.visible && style.strokeWidth > real(0.)) {
                 if (DevicePaint* stroke = devicePaint(l, node, AtomStroke, style.stroke, style.strokeOpacity, style, style.stroke.context ? contextBoxOf(l) : box, style.stroke.context ? l.contextMatrix : m, vp)) {
                     ComputedStyle dashed = authorDashes(l, node, path, style, vp);
-                    Flat outline;
-                    Flat device;
+                    Flat outline(ctx);
+                    Flat device(ctx);
 
-                    Box raster{R(0.), R(0.), (R)l.width, (R)l.height};
+                    Box raster{real(0.), real(0.), real(l.width), real(l.height)};
                     Box cull;
 
                     if (style.nonScaling) {
                         Matrix hostInverse;
-                        Flat hosted;
+                        Flat hosted(ctx);
                         bool culled = invert(l.host, hostInverse);
 
                         if (!culled) {
@@ -26424,10 +28725,10 @@ namespace {
 
                         if (boxValid(box)) {
                             positioned(hosting, extent);
-                            positioned(l.host, linearReach(hosting) * extent + shiftReach(hosting) + style.strokeWidth * maxf(style.miterLimit, R(1.)));
+                            positioned(l.host, linearReach(hosting) * extent + shiftReach(hosting) + style.strokeWidth * maxf(style.miterLimit, real(1.)));
                         }
 
-                        strokePath(transformedPath(path, hosting), dashed, R(1.), culled ? &cull : nullptr, hosted);
+                        strokePath(transformedPath(path, hosting), dashed, real(1.), culled ? &cull : nullptr, hosted);
                         device.ends.xchg(hosted.ends);
                         device.closed.xchg(hosted.closed);
 
@@ -26444,7 +28745,7 @@ namespace {
                         cull = culled ? deviceBox(inverse, raster) : raster;
 
                         if (boxValid(box)) {
-                            positioned(m, extent + style.strokeWidth * maxf(style.miterLimit, R(1.)));
+                            positioned(m, extent + style.strokeWidth * maxf(style.miterLimit, real(1.)));
                         }
 
                         strokePath(path, dashed, matrixScale(m), culled ? &cull : nullptr, outline);
@@ -26468,7 +28769,7 @@ namespace {
                     // within a millionth of a pixel of it, as a scale and a
                     // width that multiply to one exactly round to, is it.
                     R deviceWidth = style.strokeWidth * minimumScale(strokeMatrix);
-                    bool aliased = style.aliased && !above(R(1.0) - R(0x1p-20), deviceWidth, slack * deviceWidth);
+                    bool aliased = style.aliased && !above(real(1.0) - real(0x1p-20), deviceWidth, slack * deviceWidth);
 
                     emitFill(l, device, WindingNonZero, stroke, aliased, style.linearColors, true);
                 }
@@ -26490,7 +28791,7 @@ namespace {
 
     template <class M>
     void Render<M>::lowerViewport(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp, Node* content, R x, R y, R w, R h, bool clip) {
-        if (w <= R(0.) || h <= R(0.)) {
+        if (w <= real(0.) || h <= real(0.)) {
             return;
         }
 
@@ -26515,19 +28816,19 @@ namespace {
             R ry;
             bool hasX = referenceOf(*l.doc, node, AtomRefX, Axis::X, inside, style.fontSize, inside.width, rx);
             bool hasY = referenceOf(*l.doc, node, AtomRefY, Axis::Y, inside, style.fontSize, inside.height, ry);
-            Point ref = apply(boxed, Point{hasX ? rx : R(0.), hasY ? ry : R(0.)});
+            Point ref = apply(boxed, Point{hasX ? rx : real(0.), hasY ? ry : real(0.)});
 
-            x -= hasX ? ref.x : R(0.);
-            y -= hasY ? ref.y : R(0.);
+            x -= hasX ? ref.x : real(0.);
+            y -= hasY ? ref.y : real(0.);
         }
 
         Matrix inner = multiply(multiply(m, translation(x, y)), boxed);
 
         // The clip property cuts the viewport, overflow or not; not the
         // outermost svg's, whose CSS box is not absolutely positioned.
-        Box cut{R(0.), R(0.), w, h};
+        Box cut{real(0.), real(0.), w, h};
         bool cutting = node != l.doc->root && clipCut(style, w, h, vp, cut);
-        Box kept = clip ? Box{maxf(cut.x0, R(0.)), maxf(cut.y0, R(0.)), minf(cut.x1, w), minf(cut.y1, h)} : cut;
+        Box kept = clip ? Box{maxf(cut.x0, real(0.)), maxf(cut.y0, real(0.)), minf(cut.x1, w), minf(cut.y1, h)} : cut;
         u32 clipIndex = (u32)l.out->length();
 
         clip = clip || cutting;
@@ -26535,9 +28836,9 @@ namespace {
         if (clip) {
             u32 first = (u32)l.clips.length();
 
-            Op op = groupOp(R(1.));
+            Op op = groupOp(real(1.));
 
-            addRectClip(l, m, x + kept.x0, y + kept.y0, maxf(kept.x1 - kept.x0, R(0.)), maxf(kept.y1 - kept.y0, R(0.)));
+            addRectClip(l, m, x + kept.x0, y + kept.y0, maxf(kept.x1 - kept.x0, real(0.)), maxf(kept.y1 - kept.y0, real(0.)));
             op.clipped = true;
             op.clipFirst = first;
             op.clipCount = 1;
@@ -26545,7 +28846,7 @@ namespace {
         }
 
         if (node == l.doc->root) {
-            l.screen = inner;
+            l.screen = num(inner);
         }
 
         lowerChildren(l, content, style, inner, inside);
@@ -26560,33 +28861,33 @@ namespace {
     // or gives as a percentage, is zero.
     template <class M>
     void Render<M>::givenSize(const Document& doc, const Node* root, R& width, R& height) {
-        Viewport none{R(0.), R(0.), R(0.), R(0.), R(16.)};
+        Viewport none{real(0.), real(0.), real(0.), real(0.), real(16.)};
         Length w;
         Length h;
         Length size;
         u32 sizeValue = root->style[AtomFontSize - firstProperty];
         Token one;
-        R fontSize = R(16.);
+        R fontSize = real(16.);
 
         if (sizeValue && parseLength(valueTokens(doc, sizeValue, one), size) && nonNegative(size)) {
-            fontSize = resolveAgainst(size, R(16.), none, R(16.));
+            fontSize = resolveAgainst(size, real(16.), none, real(16.));
         }
 
         none.rootFontSize = fontSize;
         u32 widthValue = attribute(root, AtomWidth);
         u32 heightValue = attribute(root, AtomHeight);
-        bool hasWidth = widthValue && attributeLength(doc, widthValue, w) && !percentLength(w) && w.value > R(0.);
-        bool hasHeight = heightValue && attributeLength(doc, heightValue, h) && !percentLength(h) && h.value > R(0.);
+        bool hasWidth = widthValue && attributeLength(doc, widthValue, w) && !percentLength(w) && w.value > real(0.);
+        bool hasHeight = heightValue && attributeLength(doc, heightValue, h) && !percentLength(h) && h.value > real(0.);
         Box viewBox;
         bool hasViewBox = parseViewBox(doc, root, viewBox) && viewBox.x1 > viewBox.x0 && viewBox.y1 > viewBox.y0;
-        R ratio = hasViewBox ? (viewBox.x1 - viewBox.x0) / (viewBox.y1 - viewBox.y0) : R(0.);
+        R ratio = hasViewBox ? (viewBox.x1 - viewBox.x0) / (viewBox.y1 - viewBox.y0) : real(0.);
 
-        width = hasWidth ? resolveLength(w, Axis::X, none, fontSize) : R(0.);
-        height = hasHeight ? resolveLength(h, Axis::Y, none, fontSize) : R(0.);
+        width = hasWidth ? resolveLength(w, Axis::X, none, fontSize) : real(0.);
+        height = hasHeight ? resolveLength(h, Axis::Y, none, fontSize) : real(0.);
 
-        if (hasWidth && !hasHeight && ratio > R(0.)) {
+        if (hasWidth && !hasHeight && ratio > real(0.)) {
             height = width / ratio;
-        } else if (hasHeight && !hasWidth && ratio > R(0.)) {
+        } else if (hasHeight && !hasWidth && ratio > real(0.)) {
             width = height * ratio;
         } else if (!hasWidth && !hasHeight && hasViewBox) {
             width = viewBox.x1 - viewBox.x0;
@@ -26599,7 +28900,7 @@ namespace {
         u32 value = attribute(root, name);
         Length length;
 
-        return value && attributeLength(doc, value, length) && !percentLength(length) && length.value > R(0.);
+        return value && attributeLength(doc, value, length) && !percentLength(length) && length.value > real(0.);
     }
 
     // Whether an element gives a side as a length of its own, zero too,
@@ -26617,8 +28918,8 @@ namespace {
     template <class M>
     auto Render<M>::rootContent(Lowering& l, Node* node) -> Matrix {
         Box viewBox;
-        R cw = (R)l.width;
-        R ch = (R)l.height;
+        R cw = real(l.width);
+        R ch = real(l.height);
 
         if (parseViewBox(*l.doc, node, viewBox)) {
             return viewBoxTransform(*l.doc, node, viewBox, cw, ch);
@@ -26633,24 +28934,24 @@ namespace {
     // document's (D51). A document of no size has the raster's.
     template <class M>
     auto Render<M>::rootStretch(const Lowering& l) -> Matrix {
-        return l.docWidth > R(0.) && l.docHeight > R(0.) ? scaling((R)l.width / l.docWidth, (R)l.height / l.docHeight) : identity();
+        return l.docWidth > real(0.) && l.docHeight > real(0.) ? scaling(real(l.width) / l.docWidth, real(l.height) / l.docHeight) : identity();
     }
 
     template <class M>
     auto Render<M>::rootUnstretch(const Lowering& l) -> Matrix {
-        return l.docWidth > R(0.) && l.docHeight > R(0.) && l.width > 0 && l.height > 0 ? scaling(l.docWidth / (R)l.width, l.docHeight / (R)l.height) : identity();
+        return l.docWidth > real(0.) && l.docHeight > real(0.) && l.width > 0 && l.height > 0 ? scaling(l.docWidth / real(l.width), l.docHeight / real(l.height)) : identity();
     }
 
     template <class M>
     auto Render<M>::rootBox(const Lowering& l) -> Box {
-        return l.docWidth > R(0.) && l.docHeight > R(0.) ? Box{R(0.), R(0.), l.docWidth, l.docHeight} : Box{R(0.), R(0.), (R)l.width, (R)l.height};
+        return l.docWidth > real(0.) && l.docHeight > real(0.) ? Box{real(0.), real(0.), l.docWidth, l.docHeight} : Box{real(0.), real(0.), real(l.width), real(l.height)};
     }
 
     template <class M>
     void Render<M>::lowerSvg(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp) {
         if (node == l.doc->root) {
-            R w = (R)l.width;
-            R h = (R)l.height;
+            R w = real(l.width);
+            R h = real(l.height);
 
             l.rootFontSize = style.fontSize;
 
@@ -26662,15 +28963,15 @@ namespace {
                 R iw = l.docWidth;
                 R ih = l.docHeight;
 
-                if (iw <= R(0.) || ih <= R(0.)) {
+                if (iw <= real(0.) || ih <= real(0.)) {
                     return;
                 }
 
-                l.screen = multiply(m, scaling((R)w / iw, (R)h / ih));
+                l.screen = multiply(m, scaling(real(w) / iw, real(h) / ih));
 
                 // A root with no side of its own zooms its content.
-                if (style.zoom != R(1.) && !explicitSide(*l.doc, node, AtomWidth) && !explicitSide(*l.doc, node, AtomHeight)) {
-                    lowerViewport(l, node, style, multiply(l.screen, scaling(style.zoom, style.zoom)), vp, node, R(0.), R(0.), iw / style.zoom, ih / style.zoom, !style.overflowVisible);
+                if (style.zoom != real(1.) && !explicitSide(*l.doc, node, AtomWidth) && !explicitSide(*l.doc, node, AtomHeight)) {
+                    lowerViewport(l, node, style, multiply(l.screen, scaling(style.zoom, style.zoom)), vp, node, real(0.), real(0.), iw / style.zoom, ih / style.zoom, !style.overflowVisible);
 
                     return;
                 }
@@ -26679,9 +28980,9 @@ namespace {
 
                 if (!style.overflowVisible) {
                     u32 first = (u32)l.clips.length();
-                    Op op = groupOp(R(1.));
+                    Op op = groupOp(real(1.));
 
-                    addRectClip(l, l.screen, R(0.), R(0.), iw, ih);
+                    addRectClip(l, l.screen, real(0.), real(0.), iw, ih);
                     op.clipped = true;
                     op.clipFirst = first;
                     op.clipCount = 1;
@@ -26697,7 +28998,7 @@ namespace {
                 return;
             }
 
-            lowerViewport(l, node, style, m, vp, node, R(0.), R(0.), w, h, !style.overflowVisible);
+            lowerViewport(l, node, style, m, vp, node, real(0.), real(0.), w, h, !style.overflowVisible);
 
             return;
         }
@@ -26707,12 +29008,12 @@ namespace {
         R h = lengthOr(*l.doc, node, AtomHeight, Axis::Y, vp, fs, vp.height);
 
         if (l.sized == node) {
-            w = l.sizedWidth >= R(0.) ? l.sizedWidth : w;
-            h = l.sizedHeight >= R(0.) ? l.sizedHeight : h;
+            w = l.sizedWidth >= real(0.) ? l.sizedWidth : w;
+            h = l.sizedHeight >= real(0.) ? l.sizedHeight : h;
             l.sized = nullptr;
         }
 
-        lowerViewport(l, node, style, m, vp, node, lengthOr(*l.doc, node, AtomX, Axis::X, vp, fs, R(0.)), lengthOr(*l.doc, node, AtomY, Axis::Y, vp, fs, R(0.)), w, h, !style.overflowVisible);
+        lowerViewport(l, node, style, m, vp, node, lengthOr(*l.doc, node, AtomX, Axis::X, vp, fs, real(0.)), lengthOr(*l.doc, node, AtomY, Axis::Y, vp, fs, real(0.)), w, h, !style.overflowVisible);
     }
 
     template <class M>
@@ -26769,21 +29070,21 @@ namespace {
         l.hasContext = true;
         l.contextFill = contextPaint(style.fill, style);
         l.contextStroke = contextPaint(style.stroke, style);
-        l.contextMatrix = m;
+        l.contextMatrix = num(m);
         l.contextBox = emptyBox();
         l.contextTarget = target;
         l.contextStyle = &style;
         l.contextViewport = vp;
-        l.contextWidth = -R(1.);
-        l.contextHeight = -R(1.);
+        l.contextWidth = -real(1.);
+        l.contextHeight = -real(1.);
         l.active.pushBack(target);
         l.hosts.pushBack(target);
         l.hosts.pushBack(node);
 
         if (target->name == AtomSymbol || target->name == AtomSvg) {
             l.sized = target;
-            l.sizedWidth = lengthOr(*l.doc, node, AtomWidth, Axis::X, vp, fs, -R(1.));
-            l.sizedHeight = lengthOr(*l.doc, node, AtomHeight, Axis::Y, vp, fs, -R(1.));
+            l.sizedWidth = lengthOr(*l.doc, node, AtomWidth, Axis::X, vp, fs, -real(1.));
+            l.sizedHeight = lengthOr(*l.doc, node, AtomHeight, Axis::Y, vp, fs, -real(1.));
             l.contextWidth = l.sizedWidth;
             l.contextHeight = l.sizedHeight;
         }
@@ -26797,7 +29098,7 @@ namespace {
         l.hasContext = hadContext;
         l.contextFill = outerFill;
         l.contextStroke = outerStroke;
-        l.contextMatrix = outerMatrix;
+        l.contextMatrix = num(outerMatrix);
         l.contextBox = outerBox;
         l.contextTarget = outerTarget;
         l.contextStyle = outerStyle;
@@ -26948,16 +29249,21 @@ namespace {
     // A rendered image, whose destroy deletes the pool it is made in.
     struct RenderedImage {
         SvgImage image;
+        Context* ctx;
         ObjPool* pool;
         const u8* pixels;
         u32 width;
         u32 height;
 
-        RenderedImage(ObjPool* pool, const u8* pixels, u32 width, u32 height);
+        RenderedImage(Context* ctx, ObjPool* pool, const u8* pixels, u32 width, u32 height);
     };
 
+    // The pool first: its memory is the context's.
     static void destroyRendered(SvgImage* image) {
-        delete ((RenderedImage*)image)->pool;
+        Context* ctx = ((RenderedImage*)image)->ctx;
+
+        deletePool(((RenderedImage*)image)->pool);
+        delete ctx;
     }
 
     static const void* renderedData(const SvgImage* image) {
@@ -27055,7 +29361,7 @@ namespace {
 
                 seen[kind] = true;
 
-                Vector<Token> tokens;
+                Vector<Token> tokens(ctx);
 
                 if (kind == 2) {
                     tokenizeInto(pool, inner, tokens);
@@ -27067,7 +29373,7 @@ namespace {
             }
 
             viewBox = given;
-            transform = m;
+            transform = num(m);
 
             return !seen[0] || (viewBox.x1 > viewBox.x0 && viewBox.y1 > viewBox.y0);
         }
@@ -27086,10 +29392,10 @@ namespace {
                 return true;
             }
 
-            R sx = percent ? (viewBox.x1 - viewBox.x0) / R(100.) : R(1.);
-            R sy = percent ? (viewBox.y1 - viewBox.y0) / R(100.) : R(1.);
-            R ox = percent ? viewBox.x0 : R(0.);
-            R oy = percent ? viewBox.y0 : R(0.);
+            R sx = percent ? (viewBox.x1 - viewBox.x0) / real(100.) : real(1.);
+            R sy = percent ? (viewBox.y1 - viewBox.y0) / real(100.) : real(1.);
+            R ox = percent ? viewBox.x0 : real(0.);
+            R oy = percent ? viewBox.y0 : real(0.);
 
             viewBox = Box{ox + box.x0 * sx, oy + box.y0 * sy, ox + box.x1 * sx, oy + box.y1 * sy};
 
@@ -27111,7 +29417,7 @@ namespace {
         }
 
         StringView mime;
-        Buffer bytes;
+        Buffer bytes(ctx);
 
         out.nested = nullptr;
         out.raster = nullptr;
@@ -27154,7 +29460,7 @@ namespace {
                 return false;
             }
 
-            Document* nested = self ? l.doc : l.pool->template make<Document>();
+            Document* nested = self ? l.doc : l.pool->template make<Document>(ctx);
 
             if (!self) {
                 // An invalid image resource leaves the referring document
@@ -27187,7 +29493,7 @@ namespace {
                 // of no width or height disables rendering (svg2/coords.md,
                 // ViewBoxAttribute).
                 if (!boxed && !parseViewBox(*nested, nested->root, out.viewBox)) {
-                    out.viewBox = Box{R(0.), R(0.), out.width, out.height};
+                    out.viewBox = Box{real(0.), real(0.), out.width, out.height};
                 } else if (!(out.viewBox.x1 > out.viewBox.x0) || !(out.viewBox.y1 > out.viewBox.y0)) {
                     return false;
                 }
@@ -27216,9 +29522,9 @@ namespace {
         u32 height = svg_image_height(raster);
 
         out.raster = raster;
-        out.width = (R)width;
-        out.height = (R)height;
-        out.viewBox = Box{R(0.), R(0.), out.width, out.height};
+        out.width = real(width);
+        out.height = real(height);
+        out.viewBox = Box{real(0.), real(0.), out.width, out.height};
 
         CachedImage* cached = (CachedImage*)l.pool->allocate(sizeof(CachedImage));
 
@@ -27251,13 +29557,13 @@ namespace {
     // alpha: what halving it level by level comes to, without the levels
     // between or their rounding. Each output row sums its source rows into
     // one row of sums.
-    static u8* shrinkImage(const u8* pixels, u32 width, u32 height, u32 kx, u32 ky) {
+    static u8* shrinkImage(Context& ctx, const u8* pixels, u32 width, u32 height, u32 kx, u32 ky) {
         u64 bx = (u64)1 << kx;
         u64 by = (u64)1 << ky;
         u32 w = (u32)((width + bx - 1) >> kx);
         u32 h = (u32)((height + by - 1) >> ky);
-        u8* out = new u8[(size_t)w * h * 4];
-        Vector<u64> sums;
+        u8* out = (u8*)ctx.allocate((size_t)w * h * 4);
+        Vector<u64> sums(ctx);
         // The columns past the image that the last column stands for.
         u64 extra = ((u64)w << kx) - width;
 
@@ -27336,12 +29642,12 @@ namespace {
     // an affine map strays most at the corners.
     template <class M>
     bool Render<M>::imageGridAxis(R along, R across, R origin, R first, u64 count, R otherFirst, u64 other) {
-        R direction = along < R(0.0) ? -R(1.0) : R(1.0);
-        R offset = floor(origin + R(0.5));
-        R positions[2] = {first + R(0.5), first + (R)count - R(0.5)};
-        R sides[2] = {otherFirst + R(0.5), otherFirst + (R)other - R(0.5)};
-        R stray = R(0.);
-        R magnitude = R(0.);
+        R direction = along < real(0.0) ? -real(1.0) : real(1.0);
+        R offset = floor(origin + real(0.5));
+        R positions[2] = {first + real(0.5), first + real(count) - real(0.5)};
+        R sides[2] = {otherFirst + real(0.5), otherFirst + real(other) - real(0.5)};
+        R stray = real(0.);
+        R magnitude = real(0.);
 
         for (R position : positions) {
             for (R side : sides) {
@@ -27371,8 +29677,8 @@ namespace {
         R bx = xAlongY ? inverse.a : inverse.c;
         R ay = yAlongY ? inverse.d : inverse.b;
         R by = yAlongY ? inverse.b : inverse.d;
-        R dx = ax < R(0.0) ? -R(1.0) : R(1.0);
-        R dy = ay < R(0.0) ? -R(1.0) : R(1.0);
+        R dx = ax < real(0.0) ? -real(1.0) : real(1.0);
+        R dy = ay < real(0.0) ? -real(1.0) : real(1.0);
 
         // A tiny canvas can have a lone sample at a texel knot even under
         // a non-unit scale. The linear map itself must be unit, within the
@@ -27392,11 +29698,11 @@ namespace {
         R xb = place.c * h;
         R ya = place.b * w;
         R yb = place.d * h;
-        R spanX = ceil(fabs(xa) + fabs(xb)) + R(3.0);
-        R spanY = ceil(fabs(ya) + fabs(yb)) + R(3.0);
+        R spanX = ceil(fabs(xa) + fabs(xb)) + real(3.0);
+        R spanY = ceil(fabs(ya) + fabs(yb)) + real(3.0);
 
-        R x0 = floor(place.a * part.x0 + place.c * part.y0 + place.e + (xa < R(0.0) ? xa : R(0.0)) + (xb < R(0.0) ? xb : R(0.0))) - R(1.0);
-        R y0 = floor(place.b * part.x0 + place.d * part.y0 + place.f + (ya < R(0.0) ? ya : R(0.0)) + (yb < R(0.0) ? yb : R(0.0))) - R(1.0);
+        R x0 = floor(place.a * part.x0 + place.c * part.y0 + place.e + (xa < real(0.0) ? xa : real(0.0)) + (xb < real(0.0) ? xb : real(0.0))) - real(1.0);
+        R y0 = floor(place.b * part.x0 + place.d * part.y0 + place.f + (ya < real(0.0) ? ya : real(0.0)) + (yb < real(0.0) ? yb : real(0.0))) - real(1.0);
         // Raster sides are u32. Their nearly unit device footprint fits
         // in u64, including the extra boundary pixels, without truncation.
         u64 nx = (u64)spanX;
@@ -27431,8 +29737,8 @@ namespace {
         R scale = minf(hypot(place.a, place.b), hypot(place.c, place.d));
         // A unit scale, as a rotation's is, does not shrink, whatever its
         // computed length a hair below one (D61).
-        bool shrinks = above(R(1.) - scale, samplingTolerance, slack * scale);
-        int levels = shrinks ? (int)floor(maxf(-log2(scale) - R(0.5), R(0.)) + R(0.5)) : 0;
+        bool shrinks = above(real(1.) - scale, samplingTolerance, slack * scale);
+        int levels = shrinks ? (int)floor(maxf(-log2(scale) - real(0.5), real(0.)) + real(0.5)) : 0;
         // At its own size on whole pixels each device pixel is a texel,
         // which any filter is to give back as it is: the nearest does.
         bool onPixels = wholePlacement(place, part.x1 - part.x0, part.y1 - part.y0, samplingTolerance);
@@ -27452,8 +29758,8 @@ namespace {
             R h = part.y1 - part.y0;
             bool whole = within(fabs(sx - round(sx)) * w, samplingTolerance, slack * sx * w) && within(fabs(sy - round(sy)) * h, samplingTolerance, slack * sy * h);
 
-            paint->sharpX = whole ? R(0.) : round(sx);
-            paint->sharpY = whole ? R(0.) : round(sy);
+            paint->sharpX = whole ? real(0.) : round(sx);
+            paint->sharpY = whole ? real(0.) : round(sy);
         }
 
         // Each side halves as many of the levels as it has pixels to: a side
@@ -27478,9 +29784,9 @@ namespace {
         paint->imageHeight = (u32)((paint->imageHeight + ((u64)1 << ky) - 1) >> ky);
         cached->paintsLeft++;
 
-        paint->inverse = multiply(scaling(ldexp(R(1.), -(int)kx), ldexp(R(1.), -(int)ky)), inverse);
-        R sampleX = ldexp(R(1.0), -(int)kx);
-        R sampleY = ldexp(R(1.0), -(int)ky);
+        paint->inverse = multiply(scaling(ldexp(real(1.), -(int)kx), ldexp(real(1.), -(int)ky)), inverse);
+        R sampleX = ldexp(real(1.0), -(int)kx);
+        R sampleY = ldexp(real(1.0), -(int)ky);
 
         // Where the image's texels land, as precise as the placement and
         // their reach from its origin let them be (D61).
@@ -27507,7 +29813,7 @@ namespace {
         // whose samples over the image's footprint can stray further than
         // that cannot choose it (D61).
         if (!paint->smooth) {
-            R reach = R(0.);
+            R reach = real(0.);
 
             Point corners[4] = {Point{part.x0, part.y0}, Point{part.x1, part.y0}, Point{part.x0, part.y1}, Point{part.x1, part.y1}};
 
@@ -27522,9 +29828,9 @@ namespace {
             // the samples fall half a pixel's texels from any boundary.
             R texels = maxf(fabs(paint->imageInverse[0]) + fabs(paint->imageInverse[2]), fabs(paint->imageInverse[1]) + fabs(paint->imageInverse[3]));
             bool gridded = onPixels || (!tent && imageNativeGrid(inverse, place, part));
-            R clear = gridded && texels <= R(1.) + samplingTolerance ? R(0.5) * texels : samplingTolerance;
+            R clear = gridded && texels <= real(1.) + samplingTolerance ? real(0.5) * texels : samplingTolerance;
 
-            within(R(0.), clear, slack * magnitude);
+            within(real(0.), clear, slack * magnitude);
         }
 
         return paint;
@@ -27556,7 +29862,7 @@ namespace {
         // object-fit set the rectangle the image fills, of its own ratio, so
         // preserveAspectRatio does nothing; the box still cuts it.
         if (concrete) {
-            fit = Matrix{(concrete->x1 - concrete->x0) / (viewBox.x1 - viewBox.x0), R(0.), R(0.), (concrete->y1 - concrete->y0) / (viewBox.y1 - viewBox.y0), R(0.), R(0.)};
+            fit = Matrix{(concrete->x1 - concrete->x0) / (viewBox.x1 - viewBox.x0), real(0.), real(0.), (concrete->y1 - concrete->y0) / (viewBox.y1 - viewBox.y0), real(0.), real(0.)};
             fit.e = concrete->x0 - fit.a * viewBox.x0;
             fit.f = concrete->y0 - fit.d * viewBox.y0;
         }
@@ -27565,7 +29871,7 @@ namespace {
         CachedImage* cached = source.cached;
 
         if (cached) {
-            DevicePaint* paint = rasterPaint(l, cached, place, rendering, !node, 0, Box{R(0.), R(0.), source.width, source.height});
+            DevicePaint* paint = rasterPaint(l, cached, place, rendering, !node, 0, Box{real(0.), real(0.), source.width, source.height});
 
             if (!paint) {
                 return;
@@ -27584,8 +29890,8 @@ namespace {
                 rx1 = minf(rx1, x + w);
                 ry1 = minf(ry1, y + h);
             }
-            Path rect;
-            Flat flat;
+            Path rect(ctx);
+            Flat flat(ctx);
 
             moveTo(rect, Point{rx0, ry0});
             lineTo(rect, Point{rx1, ry0});
@@ -27598,7 +29904,7 @@ namespace {
             return;
         }
 
-        Op op = groupOp(R(1.));
+        Op op = groupOp(real(1.));
 
         op.clipped = clip;
         op.clipFirst = (u32)l.clips.length();
@@ -27608,13 +29914,13 @@ namespace {
         l.bindingScope = ++l.nextBindingScope;
         Document* outer = l.doc;
         Document* nested = source.nested;
-        Vector<ComputedStyle*> outerStyles;
+        Vector<ComputedStyle*> outerStyles(ctx);
 
         u32** outerInstance = l.instance;
-        Vector<Node*> outerTargets;
-        Vector<Node*> outerHosts;
-        Vector<u32> outerSets;
-        Vector<u32**> outerMaps;
+        Vector<Node*> outerTargets(ctx);
+        Vector<Node*> outerHosts(ctx);
+        Vector<u32> outerSets(ctx);
+        Vector<u32**> outerMaps(ctx);
 
         outerStyles.xchg(l.documentStyles);
         outerTargets.xchg(l.instanceTargets);
@@ -27637,7 +29943,7 @@ namespace {
         if (transformed(nested->root)) {
             Point a = apply(fit, Point{viewBox.x0, viewBox.y0});
             Point b = apply(fit, Point{viewBox.x1, viewBox.y1});
-            Viewport frame{b.x - a.x, b.y - a.y, source.width > R(0.) ? source.width : w, source.height > R(0.) ? source.height : h, rootStyle.fontSize};
+            Viewport frame{b.x - a.x, b.y - a.y, source.width > real(0.) ? source.width : w, source.height > real(0.) ? source.height : h, rootStyle.fontSize};
             Matrix root = boxTransform(l, nested->root, initialStyle(), frame);
 
             root = multiply(multiply(translation(a.x, a.y), root), translation(-a.x, -a.y));
@@ -27660,14 +29966,14 @@ namespace {
         }
 
         if (op.clipped) {
-            addRectClip(l, m, cut.x0, cut.y0, maxf(cut.x1 - cut.x0, R(0.)), maxf(cut.y1 - cut.y0, R(0.)));
+            addRectClip(l, m, cut.x0, cut.y0, maxf(cut.x1 - cut.x0, real(0.)), maxf(cut.y1 - cut.y0, real(0.)));
             op.clipCount = 1;
         }
 
         // The nested root's content, for its filters, stretches a side it
         // gives; a side it leaves open is the box's.
-        l.docWidth = explicitSide(*nested, nested->root, AtomWidth) ? source.width : (R)l.width;
-        l.docHeight = explicitSide(*nested, nested->root, AtomHeight) ? source.height : (R)l.height;
+        l.docWidth = real(explicitSide(*nested, nested->root, AtomWidth) ? source.width : real(l.width));
+        l.docHeight = real(explicitSide(*nested, nested->root, AtomHeight) ? source.height : real(l.height));
 
         l.backgroundInputs = l.backgroundInputs || usesBackground(*nested, nested->root);
 
@@ -27676,7 +29982,7 @@ namespace {
         l.out->pushBack(op);
         l.rootFontSize = rootStyle.fontSize;
         u32 cornerIndex = (u32)l.out->length();
-        Op corner = groupOp(R(1.));
+        Op corner = groupOp(real(1.));
 
         corner.clipFirst = (u32)l.clips.length();
         corner.clipCount = 1;
@@ -27686,7 +29992,7 @@ namespace {
             l.out->pushBack(corner);
         }
 
-        lowerChildren(l, nested->root, rootStyle, multiply(place, source.transform), Viewport{viewBox.x1 - viewBox.x0, viewBox.y1 - viewBox.y0, source.width > R(0.) ? source.width : w, source.height > R(0.) ? source.height : h, rootStyle.fontSize});
+        lowerChildren(l, nested->root, rootStyle, multiply(place, source.transform), Viewport{viewBox.x1 - viewBox.x0, viewBox.y1 - viewBox.y0, source.width > real(0.) ? source.width : w, source.height > real(0.) ? source.height : h, rootStyle.fontSize});
 
         if (corner.clipped) {
             endGroup(l, cornerIndex);
@@ -27722,8 +30028,8 @@ namespace {
         bool autoWidth = isAuto(doc, node, AtomWidth);
         bool autoHeight = isAuto(doc, node, AtomHeight);
 
-        if (source.nested && (autoWidth || autoHeight) && (source.width <= R(0.) || source.height <= R(0.))) {
-            Pass inner;
+        if (source.nested && (autoWidth || autoHeight) && (source.width <= real(0.) || source.height <= real(0.))) {
+            Pass inner(ctx);
 
             beginPass(inner, *source.nested, *p.pool, p.decode, p.decompress, p.fail, p.context);
             inner.imageDepth = p.imageDepth + 1;
@@ -27733,23 +30039,23 @@ namespace {
             p.work = inner.work;
 
             if (!source.ratio) {
-                source.viewBox = Box{R(0.), R(0.), source.width, source.height};
+                source.viewBox = Box{real(0.), real(0.), source.width, source.height};
             }
         }
 
-        x = lengthOr(doc, node, AtomX, Axis::X, vp, fs, R(0.));
-        y = lengthOr(doc, node, AtomY, Axis::Y, vp, fs, R(0.));
-        w = autoWidth ? source.width : lengthOr(doc, node, AtomWidth, Axis::X, vp, fs, R(0.));
-        h = autoHeight ? source.height : lengthOr(doc, node, AtomHeight, Axis::Y, vp, fs, R(0.));
+        x = lengthOr(doc, node, AtomX, Axis::X, vp, fs, real(0.));
+        y = lengthOr(doc, node, AtomY, Axis::Y, vp, fs, real(0.));
+        w = autoWidth ? source.width : lengthOr(doc, node, AtomWidth, Axis::X, vp, fs, real(0.));
+        h = autoHeight ? source.height : lengthOr(doc, node, AtomHeight, Axis::Y, vp, fs, real(0.));
 
         // A source of a size keeps its ratio.
-        if (autoWidth && !autoHeight && source.height > R(0.)) {
+        if (autoWidth && !autoHeight && source.height > real(0.)) {
             w = h * source.width / source.height;
-        } else if (autoHeight && !autoWidth && source.width > R(0.)) {
+        } else if (autoHeight && !autoWidth && source.width > real(0.)) {
             h = w * source.height / source.width;
         }
 
-        return w > R(0.) && h > R(0.);
+        return w > real(0.) && h > real(0.);
     }
 
     template <class M>
@@ -27769,9 +30075,9 @@ namespace {
         // the-object-fit; embedded.md, ImageElement).
         // Every document has a size (tst/spec/decisions.md, D10), so its
         // ratio is its size's; one of no size has none.
-        R ratio = source.width > R(0.) && source.height > R(0.) ? source.width / source.height : R(0.);
+        R ratio = source.width > real(0.) && source.height > real(0.) ? source.width / source.height : real(0.);
 
-        if (style.objectFit && ratio > R(0.)) {
+        if (style.objectFit && ratio > real(0.)) {
             bool wide = w / h > ratio;
             R cw = (style.objectFit == 2) == wide ? w : h * ratio;
             R ch = cw / ratio;
@@ -27823,11 +30129,11 @@ namespace {
         basis = TransformBasis{vp, documentStyle(l, node, vp).fontSize};
 
         if (z) {
-            *z = R(0.);
+            *z = real(0.);
         }
 
         if (!(fill || stroke)) {
-            o = origin ? transformOrigin(attributeTokens(doc, origin, one), vp.width, vp.height, z) : Point{vp.width / R(2.), vp.height / R(2.)};
+            o = origin ? transformOrigin(attributeTokens(doc, origin, one), vp.width, vp.height, z) : Point{vp.width / real(2.), vp.height / real(2.)};
 
             return origin || node == doc.root;
         }
@@ -27842,7 +30148,7 @@ namespace {
 
         basis.box.width = bounds.x1 - bounds.x0;
         basis.box.height = bounds.y1 - bounds.y0;
-        o = origin ? transformOrigin(attributeTokens(doc, origin, one), bounds.x1 - bounds.x0, bounds.y1 - bounds.y0, z) : (node == doc.root ? Point{(bounds.x1 - bounds.x0) / R(2.), (bounds.y1 - bounds.y0) / R(2.)} : Point{R(0.), R(0.)});
+        o = origin ? transformOrigin(attributeTokens(doc, origin, one), bounds.x1 - bounds.x0, bounds.y1 - bounds.y0, z) : (node == doc.root ? Point{(bounds.x1 - bounds.x0) / real(2.), (bounds.y1 - bounds.y0) / real(2.)} : Point{real(0.), real(0.)});
         o.x += bounds.x0;
         o.y += bounds.y0;
 
@@ -27859,7 +30165,7 @@ namespace {
         Tokens boxName = kind ? attributeTokens(*l.doc, kind, named) : Tokens{&named, &named};
         bool fill = isKeyword(boxName, SV("fill-box")) || isKeyword(boxName, SV("content-box"));
         bool stroke = isKeyword(boxName, SV("stroke-box")) || isKeyword(boxName, SV("border-box"));
-        Box box{R(0.), R(0.), vp.width, vp.height};
+        Box box{real(0.), real(0.), vp.width, vp.height};
         Box bounds;
         Length x;
         Length y;
@@ -27873,7 +30179,7 @@ namespace {
 
         parsePosition(style.perspectiveOriginValue ? valueTokens(*l.doc, style.perspectiveOriginValue, one) : Tokens{&one, &one}, x, y);
 
-        return Point{box.x0 + (R)resolveAgainst(x, box.x1 - box.x0, vp, style.fontSize), box.y0 + (R)resolveAgainst(y, box.y1 - box.y0, vp, style.fontSize)};
+        return Point{box.x0 + real(resolveAgainst(x, box.x1 - box.x0, vp, style.fontSize)), box.y0 + real(resolveAgainst(y, box.y1 - box.y0, vp, style.fontSize))};
     }
 
     // Whether an element has a transform: a translate, rotate, scale or
@@ -27893,7 +30199,7 @@ namespace {
 
         for (int k = 0; k < 3; k++) {
             u32 value = attribute(node, kept[k]);
-            Vector<Token> scratch;
+            Vector<Token> scratch(ctx);
             Tokens tokens = value ? readTokens(doc, value, scratch) : Tokens{nullptr, nullptr};
 
             if (value && !isKeyword(tokens, SV("none"))) {
@@ -27902,7 +30208,7 @@ namespace {
         }
 
         if (transform) {
-            Vector<Token> scratch;
+            Vector<Token> scratch(ctx);
             Tokens list = readTokens(doc, transform, scratch);
 
             if (!isKeyword(list, SV("none"))) {
@@ -27920,7 +30226,7 @@ namespace {
             using Parse = Render<ParseMode>;
             typename Parse::Projective kind{};
             typename Parse::Matrix4 whole;
-            Matrix m = matrixFrom(Parse::evaluateTransform(doc, node, typename Parse::TransformBasis{viewportAs<typename Parse::Viewport>(basis.box), (Wide)basis.fontSize}, perspective ? &kind : nullptr, full ? &whole : nullptr));
+            Matrix m = matrixFrom(reader().evaluateTransform(doc, node, typename Parse::TransformBasis{viewportAs<typename Parse::Viewport>(basis.box), widen(basis.fontSize)}, perspective ? &kind : nullptr, full ? &whole : nullptr));
 
             if (perspective) {
                 settle(*perspective, kind);
@@ -28020,7 +30326,7 @@ namespace {
 
         ImageSource source;
 
-        if (w > R(0.) && h > R(0.) && loadImage(l, node, source)) {
+        if (w > real(0.) && h > real(0.) && loadImage(l, node, source)) {
             drawImage(l, node, source, m, vp, x, y, w, h, style.imageRendering);
         }
     }
@@ -28081,11 +30387,11 @@ namespace {
                 break;
             case AtomSymbol: {
                 R fs = style.fontSize;
-                R w = l.sizedWidth >= R(0.) ? l.sizedWidth : lengthOr(*l.doc, node, AtomWidth, Axis::X, vp, fs, vp.width);
-                R h = l.sizedHeight >= R(0.) ? l.sizedHeight : lengthOr(*l.doc, node, AtomHeight, Axis::Y, vp, fs, vp.height);
+                R w = l.sizedWidth >= real(0.) ? l.sizedWidth : lengthOr(*l.doc, node, AtomWidth, Axis::X, vp, fs, vp.width);
+                R h = l.sizedHeight >= real(0.) ? l.sizedHeight : lengthOr(*l.doc, node, AtomHeight, Axis::Y, vp, fs, vp.height);
 
-                R x = lengthOr(*l.doc, node, AtomX, Axis::X, vp, fs, R(0.));
-                R y = lengthOr(*l.doc, node, AtomY, Axis::Y, vp, fs, R(0.));
+                R x = lengthOr(*l.doc, node, AtomX, Axis::X, vp, fs, real(0.));
+                R y = lengthOr(*l.doc, node, AtomY, Axis::Y, vp, fs, real(0.));
 
                 l.sized = nullptr;
                 lowerViewport(l, node, style, m, vp, node, x, y, w, h, !style.overflowVisible);
@@ -28115,57 +30421,57 @@ namespace {
     template <class M>
     bool Render<M>::primitiveReach(const Filter& f, const FilterPrimitive& p, R scaleX, R scaleY, R& reach) {
         const Document& doc = *f.doc;
-        R dx = R(0.);
-        R dy = R(0.);
-        R sx = R(0.);
-        R sy = R(0.);
+        R dx = real(0.);
+        R dy = real(0.);
+        R sx = real(0.);
+        R sy = real(0.);
 
         switch (p.kind) {
             case AtomFeOffset:
-                dx = userX(f, numberOf(doc, p.node, AtomDx, R(0.)));
-                dy = userY(f, numberOf(doc, p.node, AtomDy, R(0.)));
+                dx = userX(f, numberOf(doc, p.node, AtomDx, real(0.)));
+                dy = userY(f, numberOf(doc, p.node, AtomDy, real(0.)));
                 break;
             case AtomFeGaussianBlur:
                 if (!p.node) {
                     sx = p.params[0];
                     sy = p.params[1];
                 } else if (attribute(p.node, AtomStdDeviation) && !numberPair(doc, p.node, AtomStdDeviation, sx, sy)) {
-                    sx = R(0.);
-                    sy = R(0.);
+                    sx = real(0.);
+                    sy = real(0.);
                 }
 
                 break;
             case AtomFeDropShadow:
-                dx = p.node ? userX(f, numberOf(doc, p.node, AtomDx, R(2.))) : p.params[0];
-                dy = p.node ? userY(f, numberOf(doc, p.node, AtomDy, R(2.))) : p.params[1];
-                sx = p.node ? R(2.) : p.params[2];
+                dx = p.node ? userX(f, numberOf(doc, p.node, AtomDx, real(2.))) : p.params[0];
+                dy = p.node ? userY(f, numberOf(doc, p.node, AtomDy, real(2.))) : p.params[1];
+                sx = p.node ? real(2.) : p.params[2];
                 sy = sx;
 
                 if (p.node && attribute(p.node, AtomStdDeviation) && !numberPair(doc, p.node, AtomStdDeviation, sx, sy)) {
-                    sx = R(0.);
-                    sy = R(0.);
+                    sx = real(0.);
+                    sy = real(0.);
                 }
 
                 break;
             case AtomFeMorphology: {
-                R rx = R(0.);
-                R ry = R(0.);
+                R rx = real(0.);
+                R ry = real(0.);
 
                 if (!attribute(p.node, AtomRadius) || numberPair(doc, p.node, AtomRadius, rx, ry)) {
-                    reach += maxf(userX(f, rx) * scaleX, userY(f, ry) * scaleY) + R(1.);
+                    reach += maxf(userX(f, rx) * scaleX, userY(f, ry) * scaleY) + real(1.);
                 }
             } break;
             case AtomFeConvolveMatrix:
-                reach += R(32.);
+                reach += real(32.);
                 break;
             case AtomFeDisplacementMap: {
-                R scale = numberOf(doc, p.node, AtomScale, R(0.));
+                R scale = numberOf(doc, p.node, AtomScale, real(0.));
 
-                reach += maxf(fabs(userX(f, scale) * scaleX), fabs(userY(f, scale) * scaleY)) * R(0.5) + R(1.);
+                reach += maxf(fabs(userX(f, scale) * scaleX), fabs(userY(f, scale) * scaleY)) * real(0.5) + real(1.);
             } break;
             case AtomFeDiffuseLighting:
             case AtomFeSpecularLighting:
-                reach += R(1.);
+                reach += real(1.);
                 break;
             case AtomFeTile:
                 return false;
@@ -28174,22 +30480,22 @@ namespace {
         }
 
         // A negative deviation blurs nothing along its axis.
-        sx = maxf(sx, R(0.));
-        sy = maxf(sy, R(0.));
+        sx = maxf(sx, real(0.));
+        sy = maxf(sy, real(0.));
 
         int blurX = blurReach(userX(f, sx) * scaleX);
         int blurY = blurReach(userY(f, sy) * scaleY);
         R shift = maxf(fabs(f.ctm.a * dx + f.ctm.c * dy), fabs(f.ctm.b * dx + f.ctm.d * dy));
 
-        reach += (R)(blurX > blurY ? blurX : blurY);
-        reach += shift > R(0.) ? shift + R(1.) : R(0.);
+        reach += real((blurX > blurY ? blurX : blurY));
+        reach += shift > real(0.) ? shift + real(1.) : real(0.);
 
         return true;
     }
 
     template <class M>
     auto Render<M>::filterReach(const Filter* filter) -> R {
-        R reach = R(0.);
+        R reach = real(0.);
 
         for (const Filter* f = filter; f; f = f->next) {
             R scaleX = hypot(f->ctm.a, f->ctm.b);
@@ -28197,7 +30503,7 @@ namespace {
 
             for (u32 k = 0; k < f->count; k++) {
                 if (!primitiveReach(*f, f->primitives[k], scaleX, scaleY, reach)) {
-                    return -R(1.);
+                    return -real(1.);
                 }
             }
         }
@@ -28216,11 +30522,11 @@ namespace {
             out.y1 = maxf(out.y1, f->device.y1);
         }
 
-        R w = (R)l.width;
-        R h = (R)l.height;
+        R w = real(l.width);
+        R h = real(l.height);
 
         // The union of one filter or more is a box.
-        if (out.x0 >= -R(0.5) && out.y0 >= -R(0.5) && out.x1 <= w + R(0.5) && out.y1 <= h + R(0.5)) {
+        if (out.x0 >= -real(0.5) && out.y0 >= -real(0.5) && out.x1 <= w + real(0.5) && out.y1 <= h + real(0.5)) {
             return false;
         }
 
@@ -28228,17 +30534,17 @@ namespace {
         // the rest of the region is left out of the layer.
         R reach = filterReach(filter);
 
-        if (reach >= R(0.)) {
+        if (reach >= real(0.)) {
             out.x0 = maxf(out.x0, -reach);
             out.y0 = maxf(out.y0, -reach);
             out.x1 = minf(out.x1, w + reach);
             out.y1 = minf(out.y1, h + reach);
         }
 
-        out.x0 = floor(maxf(out.x0, -R(2.) * w));
-        out.y0 = floor(maxf(out.y0, -R(2.) * h));
-        out.x1 = ceil(minf(out.x1, R(3.) * w));
-        out.y1 = ceil(minf(out.y1, R(3.) * h));
+        out.x0 = floor(maxf(out.x0, -real(2.) * w));
+        out.y0 = floor(maxf(out.y0, -real(2.) * h));
+        out.x1 = ceil(minf(out.x1, real(3.) * w));
+        out.y1 = ceil(minf(out.y1, real(3.) * h));
 
         return out.x1 > out.x0 && out.y1 > out.y0;
     }
@@ -28262,7 +30568,7 @@ namespace {
             lw = fixed->x1 - fixed->x0;
             lh = fixed->y1 - fixed->y0;
         } else {
-            if (sx <= R(0.) || sy <= R(0.) || !invert(multiply(m, scaling(R(1.) / sx, R(1.) / sy)), toLayer)) {
+            if (sx <= real(0.) || sy <= real(0.) || !invert(multiply(m, scaling(real(1.) / sx, real(1.) / sy)), toLayer)) {
                 return false;
             }
 
@@ -28271,7 +30577,7 @@ namespace {
             // the filter instead of resampling its result at a fractional phase.
             R error = slack * (fabs(toLayer.a) + fabs(toLayer.b) + fabs(toLayer.c) + fabs(toLayer.d));
             auto small = [&](R v) {
-                return !above(fabs(v), R(1e-6), error);
+                return !above(fabs(v), real(1e-6), error);
             };
 
             if ((small(toLayer.b) && small(toLayer.c)) || (small(toLayer.a) && small(toLayer.d))) {
@@ -28279,17 +30585,17 @@ namespace {
                 toLayer.b = round(toLayer.b);
                 toLayer.c = round(toLayer.c);
                 toLayer.d = round(toLayer.d);
-                toLayer.e = R(0.);
-                toLayer.f = R(0.);
+                toLayer.e = real(0.);
+                toLayer.f = real(0.);
             }
 
-            Box visible = deviceBox(toLayer, Box{R(0.), R(0.), (R)l.width, (R)l.height});
-            R margin = R(0.25) * maxf(visible.x1 - visible.x0, visible.y1 - visible.y0);
-            R reach = measured ? filterReach(measured) : -R(1.);
+            Box visible = deviceBox(toLayer, Box{real(0.), real(0.), real(l.width), real(l.height)});
+            R margin = real(0.25) * maxf(visible.x1 - visible.x0, visible.y1 - visible.y0);
+            R reach = measured ? filterReach(measured) : -real(1.);
             Box wanted = visible;
 
-            if (reach >= R(0.)) {
-                margin = reach + R(1.);
+            if (reach >= real(0.)) {
+                margin = reach + real(1.);
             }
 
             wanted.x0 -= margin;
@@ -28326,7 +30632,7 @@ namespace {
         }
 
         // The box is of some size, fixed or wanted.
-        if (lw * lh > (fixed ? R(25.) : R(16.)) * (R)l.width * (R)l.height) {
+        if (lw * lh > (fixed ? real(25.) : real(16.)) * real(l.width) * real(l.height)) {
             return false;
         }
 
@@ -28340,7 +30646,7 @@ namespace {
 
         Filter* filter = lowerFilters(l, node, parent, style, inner, vp);
 
-        Vector<Op> content;
+        Vector<Op> content(ctx);
         Vector<Op>* saved = l.out;
 
         if (filter) {
@@ -28365,13 +30671,13 @@ namespace {
         op.filter = filter;
         op.layerWidth = (u32)lw;
         op.layerHeight = (u32)lh;
-        op.layerMatrix = layer;
+        op.layerMatrix = num(layer);
 
         Matrix toDevice;
 
         // The layer's frame inverts, as it came of an inverse.
         invert(layer, toDevice);
-        op.bounds = deviceBox(toDevice, Box{-R(4.), -R(4.), lw + R(4.), lh + R(4.)});
+        op.bounds = deviceBox(toDevice, Box{-real(4.), -real(4.), lw + real(4.), lh + real(4.)});
         l.programs.append(content.data(), content.length());
         l.out->pushBack(op);
 
@@ -28412,18 +30718,18 @@ namespace {
             return false;
         }
 
-        if (d[6] == R(0.) && d[7] == R(0.) && d[8] > R(0.)) {
+        if (d[6] == real(0.) && d[7] == real(0.) && d[8] > real(0.)) {
             toLayer = Matrix{d[0] / d[8], d[3] / d[8], d[1] / d[8], d[4] / d[8], d[2] / d[8], d[5] / d[8]};
-            lw = (R)l.width;
-            lh = (R)l.height;
+            lw = real(l.width);
+            lh = real(l.height);
         } else {
             if (!elementBox(l, node, parent, vp, local, 0)) {
                 return false;
             }
 
-            R margin = maxf(local.x1 - local.x0, local.y1 - local.y0) / R(2.) + style.strokeWidth;
+            R margin = maxf(local.x1 - local.x0, local.y1 - local.y0) / real(2.) + style.strokeWidth;
             Box area{local.x0 - margin, local.y0 - margin, local.x1 + margin, local.y1 + margin};
-            Point middle{(local.x0 + local.x1) / R(2.), (local.y0 + local.y1) / R(2.)};
+            Point middle{(local.x0 + local.x1) / real(2.), (local.y0 + local.y1) / real(2.)};
             Point at;
 
             if (!projectPoint(device, middle, at)) {
@@ -28435,8 +30741,8 @@ namespace {
             // gradient, over the weight.
             R weight = d[6] * middle.x + d[7] * middle.y + d[8];
             R columns[2][2] = {{(d[0] - at.x * d[6]) / weight, (d[3] - at.y * d[6]) / weight}, {(d[1] - at.x * d[7]) / weight, (d[4] - at.y * d[7]) / weight}};
-            R scale = minf(maxf(maxf(hypot(columns[0][0], columns[0][1]), hypot(columns[1][0], columns[1][1])), R(0.0625)), R(16.));
-            R budget = R(16.) * (R)l.width * (R)l.height;
+            R scale = minf(maxf(maxf(hypot(columns[0][0], columns[0][1]), hypot(columns[1][0], columns[1][1])), real(0.0625)), real(16.));
+            R budget = real(16.) * real(l.width) * real(l.height);
 
             lw = ceil((area.x1 - area.x0) * scale);
             lh = ceil((area.y1 - area.y0) * scale);
@@ -28462,7 +30768,7 @@ namespace {
         maps[0] = compose(projectiveOf(toLayer), fromDevice);
         maps[1] = compose(device, projectiveOf(fromLayer));
 
-        Vector<Op> content;
+        Vector<Op> content(ctx);
         Vector<Op>* saved = l.out;
         u32 width = l.width;
         u32 height = l.height;
@@ -28476,7 +30782,7 @@ namespace {
 
         if (plane) {
             l.planeMatrix = *plane;
-            l.planeFromLayer = fromLayer;
+            l.planeFromLayer = num(fromLayer);
             l.extends = true;
         }
 
@@ -28485,7 +30791,7 @@ namespace {
         l.width = width;
         l.height = height;
         l.planeMatrix = outerMatrix;
-        l.planeFromLayer = outerFromLayer;
+        l.planeFromLayer = num(outerFromLayer);
 
         out = LayerPlan{(u32)l.programs.length(), (u32)content.length(), (u32)lw, (u32)lh, toLayer, maps};
         l.programs.append(content.data(), content.length());
@@ -28504,9 +30810,9 @@ namespace {
         op.count = layer.count;
         op.layerWidth = layer.width;
         op.layerHeight = layer.height;
-        op.layerMatrix = layer.toLayer;
+        op.layerMatrix = num(layer.toLayer);
         op.perspective = layer.maps;
-        op.bounds = projectBox(layer.maps[1], Box{-R(2.), -R(2.), (R)layer.width + R(2.), (R)layer.height + R(2.)}, Box{R(0.), R(0.), (R)l.width, (R)l.height});
+        op.bounds = projectBox(layer.maps[1], Box{-real(2.), -real(2.), real(layer.width) + real(2.), real(layer.height) + real(2.)}, Box{real(0.), real(0.), real(l.width), real(l.height)});
 
         return op;
     }
@@ -28546,7 +30852,7 @@ namespace {
             }
         }
 
-        if (parent.perspective > R(0.)) {
+        if (parent.perspective > real(0.)) {
             out = multiply4(perspectiveMatrix(parent), out);
         }
 
@@ -28560,9 +30866,9 @@ namespace {
         Matrix4 p = identity4();
         Point at = style.perspectiveOrigin;
 
-        p.m[3][2] = -R(1.) / style.perspective;
+        p.m[3][2] = -real(1.) / style.perspective;
 
-        return multiply4(multiply4(translation4(at.x, at.y, R(0.)), p), translation4(-at.x, -at.y, R(0.)));
+        return multiply4(multiply4(translation4(at.x, at.y, real(0.)), p), translation4(-at.x, -at.y, real(0.)));
     }
 
     // Whether transform-style preserve-3d holds as used: with no grouping
@@ -28576,7 +30882,7 @@ namespace {
         u32 image = style.maskParts[MaskPartImage];
         u32 source = style.maskBorder[MaskBorderPartSource];
 
-        if (!style.preserve3d || style.opacity < R(1.) || style.filterCount || style.clipPath || style.clipShape || style.clipRect || style.isolate || style.blend || !style.overflowVisible) {
+        if (!style.preserve3d || style.opacity < real(1.) || style.filterCount || style.clipPath || style.clipShape || style.clipRect || style.isolate || style.blend || !style.overflowVisible) {
             return false;
         }
 
@@ -28614,6 +30920,11 @@ namespace {
     struct Render<M>::Context3D {
         Matrix target;
         Vector<Plane3D> planes;
+
+        explicit Context3D(Context& ctx)
+            : planes(ctx)
+        {
+        }
     };
 
     // Draws an element of a 3D rendering context on a plane of its own,
@@ -28640,7 +30951,7 @@ namespace {
         Plane3D& out = context.planes.mut(index);
 
         out.layer = layer;
-        out.content = Box{maxf(content.x0, R(0.)), maxf(content.y0, R(0.)), minf(content.x1, (R)layer.width), minf(content.y1, (R)layer.height)};
+        out.content = Box{maxf(content.x0, real(0.)), maxf(content.y0, real(0.)), minf(content.x1, real(layer.width)), minf(content.y1, real(layer.height))};
         out.drawn = boxValid(out.content);
     }
 
@@ -28668,9 +30979,9 @@ namespace {
     // none of a polygon of no area.
     template <class M>
     void Render<M>::polygonPlane(const Piece3D& piece, R* n) {
-        R c[3] = {R(0.0), R(0.0), R(0.0)};
+        R c[3] = {real(0.0), real(0.0), real(0.0)};
 
-        n[0] = n[1] = n[2] = R(0.0);
+        n[0] = n[1] = n[2] = real(0.0);
 
         for (u32 i = 0; i < piece.count; i++) {
             const R* p = piece.points[i];
@@ -28681,11 +30992,11 @@ namespace {
             n[2] += (p[0] - q[0]) * (p[1] + q[1]);
 
             for (int k = 0; k < 3; k++) {
-                c[k] += p[k] / piece.count;
+                c[k] += p[k] / real(piece.count);
             }
         }
 
-        R length = fmax(sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]), M::smallest);
+        R length = fmax(sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]), real(M::smallest));
 
         for (int k = 0; k < 3; k++) {
             n[k] /= length;
@@ -28748,7 +31059,7 @@ namespace {
 
             for (int h = 0; h < 2; h++) {
                 Cut3D* cut = (Cut3D*)l.pool->allocate(sizeof(Cut3D));
-                R sign = h ? -R(1.0) : R(1.0);
+                R sign = h ? -real(1.0) : real(1.0);
 
                 *cut = Cut3D{{n[0] * sign, n[1] * sign, n[2] * sign, n[3] * sign}, h == 1, piece.cuts};
                 halves[h] = Piece3D{piece.plane, 0, (R(*)[3])l.pool->allocate(sizeof(R) * 3 * (piece.count + 2)), cut, {piece.n[0], piece.n[1], piece.n[2], piece.n[3]}};
@@ -28781,7 +31092,7 @@ namespace {
 
         // The pieces in the plane stay in paint order, after those behind it
         // and before those in front, as the eye sees the plane's sides.
-        bool eyeInFront = n[2] > R(0.0);
+        bool eyeInFront = n[2] > real(0.0);
 
         sortPieces(l, eyeInFront ? back : front, eyeInFront ? backs : fronts, eps, out);
         out.append(on, ons);
@@ -28792,8 +31103,8 @@ namespace {
     // plane its layer, kept to the lines its cuts make across the device.
     template <class M>
     void Render<M>::emitContext(Lowering& l, const Context3D& context) {
-        Vector<Piece3D> pieces;
-        R scale = R(1.0);
+        Vector<Piece3D> pieces(ctx);
+        R scale = real(1.0);
 
         for (u32 i = 0; i < context.planes.length(); i++) {
             const Plane3D& plane = context.planes[i];
@@ -28816,15 +31127,15 @@ namespace {
                 Point p = apply(fromLayer, corners[k]);
 
                 for (int r = 0; r < 4; r++) {
-                    homogeneous[k][r] = (R)m[r][0] * p.x + (R)m[r][1] * p.y + (R)m[r][3];
+                    homogeneous[k][r] = real(m[r][0]) * p.x + real(m[r][1]) * p.y + real(m[r][3]);
                 }
             }
 
-            Piece3D piece{i, 0, (R(*)[3])l.pool->allocate(sizeof(R) * 3 * 8), nullptr, {R(0.0), R(0.0), R(0.0), R(0.0)}};
-            R front = M::smallest;
+            Piece3D piece{i, 0, (R(*)[3])l.pool->allocate(sizeof(R) * 3 * 8), nullptr, {real(0.0), real(0.0), real(0.0), real(0.0)}};
+            R front = num(M::smallest);
 
             for (int k = 0; k < 4; k++) {
-                front = fmax(front, homogeneous[k][3] * R(1e-6));
+                front = fmax(front, homogeneous[k][3] * real(1e-6));
             }
 
             for (int k = 0; k < 4; k++) {
@@ -28865,10 +31176,10 @@ namespace {
             pieces.pushBack(piece);
         }
 
-        Vector<Piece3D> sorted;
+        Vector<Piece3D> sorted(ctx);
         Matrix fromTarget;
 
-        sortPieces(l, pieces.data(), (u32)pieces.length(), scale * R(1e-6), sorted);
+        sortPieces(l, pieces.data(), (u32)pieces.length(), scale * real(1e-6), sorted);
         invert(context.target, fromTarget);
 
         for (const Piece3D& piece : sorted) {
@@ -28894,10 +31205,10 @@ namespace {
                 R d = c[3] - c[2] * n[3] / n[2];
                 const Matrix& f = fromTarget;
 
-                lines[k * 4 + 0] = (R)(a * f.a + b * f.b);
-                lines[k * 4 + 1] = (R)(a * f.c + b * f.d);
-                lines[k * 4 + 2] = (R)(a * f.e + b * f.f + d);
-                lines[k * 4 + 3] = cut->strict ? R(1.) : R(0.);
+                lines[k * 4 + 0] = real((a * f.a + b * f.b));
+                lines[k * 4 + 1] = real((a * f.c + b * f.d));
+                lines[k * 4 + 2] = real((a * f.e + b * f.f + d));
+                lines[k * 4 + 3] = cut->strict ? real(1.) : real(0.);
             }
 
             op.cuts = lines;
@@ -28915,10 +31226,10 @@ namespace {
     // perspective.
     template <class M>
     void Render<M>::lowerContext(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& ctm, const Matrix4& own, Viewport vp) {
-        Context3D context;
+        Context3D context(ctx);
         Context3D* outer = l.context3d;
 
-        context.target = ctm;
+        context.target = num(ctm);
         l.context3d = &context;
         lowerPlane(l, node, parent, style, own, vp);
         l.context3d = outer;
@@ -28948,16 +31259,16 @@ namespace {
         R bc = ctm.b * ctm.c;
         R area = fabs(fma(ctm.a, ctm.d, -bc) + fma(-ctm.b, ctm.c, bc));
         R root = sqrt(area);
-        Matrix linear{ctm.a, ctm.b, ctm.c, ctm.d, R(0.), R(0.)};
+        Matrix linear{ctm.a, ctm.b, ctm.c, ctm.d, real(0.), real(0.)};
 
-        if (size && !(area > R(0.))) {
+        if (size && !(area > real(0.))) {
             return m;
         }
 
         if (size && rotation) {
             linear = identity();
         } else if (size) {
-            linear = Matrix{ctm.a / root, ctm.b / root, ctm.c / root, ctm.d / root, R(0.), R(0.)};
+            linear = Matrix{ctm.a / root, ctm.b / root, ctm.c / root, ctm.d / root, real(0.), real(0.)};
         } else if (rotation) {
             linear = scaling(root, root);
         }
@@ -28978,13 +31289,13 @@ namespace {
     // nothing.
     template <class M>
     void Render<M>::paintCanvas(Lowering& l, const ComputedStyle& style, Viewport vp) {
-        Box raster{R(0.), R(0.), vp.width, vp.height};
+        Box raster{real(0.), real(0.), vp.width, vp.height};
         Box box = rootBox(l);
         Matrix stretch = rootStretch(l);
-        Vector<MaskLayer> layers;
+        Vector<MaskLayer> layers(ctx);
 
-        if (style.background.a > R(0.)) {
-            fillBox(l, raster, identity(), solidPaint(l, style.background, R(1.)));
+        if (style.background.a > real(0.)) {
+            fillBox(l, raster, identity(), solidPaint(l, style.background, real(1.)));
         }
 
         maskLayersOf(*l.doc, style.backgroundParts, true, layers);
@@ -29040,13 +31351,13 @@ namespace {
 
         // A symbol a use instances displays inline, whatever its display
         // (struct.md, SymbolNotes), as does a marker being drawn.
-        if ((style.displayNone && node != l.doc->root && !instance) || style.opacity <= R(0.)) {
+        if ((style.displayNone && node != l.doc->root && !instance) || style.opacity <= real(0.)) {
             return;
         }
 
         // perspective-origin is a point of the element's box, which takes
         // its style to measure.
-        if (style.perspective > R(0.)) {
+        if (style.perspective > real(0.)) {
             style.perspectiveOrigin = perspectiveOriginOf(l, node, parent, vp, style);
         }
 
@@ -29099,12 +31410,12 @@ namespace {
             }
 
             // A ctm of no area draws nothing whatever its inverse.
-            if (parent.perspective > R(0.)) {
+            if (parent.perspective > real(0.)) {
                 Matrix fromParent = identity();
 
                 invert(ctm, fromParent);
                 l.planeMatrix = multiply4(through, perspectiveMatrix(parent));
-                l.planeFromLayer = fromParent;
+                l.planeFromLayer = num(fromParent);
             }
         }
 
@@ -29139,18 +31450,18 @@ namespace {
         Matrix m = multiply(ctm, own);
         Op op = groupOp(style.opacity);
 
-        Op corner = groupOp(R(1.));
+        Op corner = groupOp(real(1.));
 
         corner.clipFirst = (u32)l.clips.length();
         corner.clipCount = 1;
-        corner.clipped = root && rootCornerClip(l, style, multiply(m, stretch), vp, R(0.), R(0.), rootSize.x1, rootSize.y1);
+        corner.clipped = root && rootCornerClip(l, style, multiply(m, stretch), vp, real(0.), real(0.), rootSize.x1, rootSize.y1);
 
         if (style.vectorEffects && (isShape(node->name) || node->name == AtomImage || node->name == AtomUse)) {
             m = vectorEffectMatrix(l.host, m, own, style.vectorEffects);
         }
 
         if (node->name == AtomUse) {
-            m = multiply(m, translation(lengthOr(*l.doc, node, AtomX, Axis::X, vp, style.fontSize, R(0.)), lengthOr(*l.doc, node, AtomY, Axis::Y, vp, style.fontSize, R(0.))));
+            m = multiply(m, translation(lengthOr(*l.doc, node, AtomX, Axis::X, vp, style.fontSize, real(0.)), lengthOr(*l.doc, node, AtomY, Axis::Y, vp, style.fontSize, real(0.))));
         }
 
         // The space of the element's own boxes, the root's its CSS box.
@@ -29170,7 +31481,7 @@ namespace {
         // A filter in a space turned or flipped from the device's, by more
         // than 10^-6 of its scale, is drawn in its own (D61).
         R magnitude = fabs(m.a) + fabs(m.b) + fabs(m.c) + fabs(m.d);
-        bool complex = style.filterCount && node != l.doc->root && (above(fabs(m.b), R(1e-6) * magnitude, slack * magnitude) || above(fabs(m.c), R(1e-6) * magnitude, slack * magnitude) || m.a < R(0.) || m.d < R(0.));
+        bool complex = style.filterCount && node != l.doc->root && (above(fabs(m.b), real(1e-6) * magnitude, slack * magnitude) || above(fabs(m.c), real(1e-6) * magnitude, slack * magnitude) || m.a < real(0.) || m.d < real(0.));
         bool offscreen = false;
         Box extent;
         const Filter* measured = nullptr;
@@ -29192,7 +31503,7 @@ namespace {
         // drawn apart to be.
         // A 3D transform isolates, as a layer, though it is affine; a 2D
         // one does not (compositing-1.md, csscompositingrules_SVG).
-        bool layer = op.clipped || op.masked || op.filter || style.opacity < R(1.) || style.blend || style.isolate || perspective.solid || (op.linear && node->name == AtomImage);
+        bool layer = op.clipped || op.masked || op.filter || style.opacity < real(1.) || style.blend || style.isolate || perspective.solid || (op.linear && node->name == AtomImage);
 
         u32 index = (u32)l.out->length();
 
@@ -29221,7 +31532,7 @@ namespace {
         l.extends = participates && preserves;
 
         if ((offscreen || complex) && !lowerFilteredLayer(l, node, parent, style, m, vp, offscreen ? &extent : nullptr, measured)) {
-            Op fallback = groupOp(R(1.));
+            Op fallback = groupOp(real(1.));
             u32 fallbackIndex = (u32)l.out->length();
 
             fallback.filter = lowerFilters(l, node, parent, style, m, vp);
@@ -29234,18 +31545,18 @@ namespace {
 
         Box outline;
 
-        if (node != l.doc->root && style.outlineWidth > R(0.) && style.outlineColor.a > R(0.) && elementBox(l, node, parent, vp, outline, 0)) {
+        if (node != l.doc->root && style.outlineWidth > real(0.) && style.outlineColor.a > real(0.) && elementBox(l, node, parent, vp, outline, 0)) {
             R w = style.outlineWidth;
             // A negative offset shrinks each axis independently. Keeping
             // the inner box nonnegative leaves an outer size of at least
             // twice the outline width, as CSS UI recommends.
-            R dx = fmax(style.outlineOffset, -(outline.x1 - outline.x0) * R(0.5));
-            R dy = fmax(style.outlineOffset, -(outline.y1 - outline.y0) * R(0.5));
+            R dx = fmax(style.outlineOffset, -(outline.x1 - outline.x0) * real(0.5));
+            R dy = fmax(style.outlineOffset, -(outline.y1 - outline.y0) * real(0.5));
 
             outline = Box{outline.x0 - dx, outline.y0 - dy, outline.x1 + dx, outline.y1 + dy};
 
-            Path ring;
-            Flat flat;
+            Path ring(ctx);
+            Flat flat(ctx);
 
             moveTo(ring, Point{outline.x0 - w, outline.y0 - w});
             lineTo(ring, Point{outline.x1 + w, outline.y0 - w});
@@ -29260,7 +31571,7 @@ namespace {
                 closePath(ring);
             }
             flatten(ring, m, tolerance, flat);
-            emitFill(l, flat, WindingEvenOdd, solidPaint(l, style.outlineColor, R(1.)), false);
+            emitFill(l, flat, WindingEvenOdd, solidPaint(l, style.outlineColor, real(1.)), false);
         }
 
         l.depth--;
@@ -29275,8 +31586,8 @@ namespace {
     }
 
     // The pixels of a buffer of the given pixels, zero.
-    static u16* makePixels(size_t count) {
-        u16* data = new u16[count * 4];
+    static u16* makePixels(Context& ctx, size_t count) {
+        u16* data = (u16*)ctx.allocate(sizeof(u16) * count * 4);
 
         memset(data, 0, sizeof(u16) * count * 4);
 
@@ -29284,14 +31595,17 @@ namespace {
     }
 
     // A box is empty as boxInside leaves it, by its x.
-    static Plane makePlane(IntBox box) {
+    static Plane makePlane(Context& ctx, IntBox box) {
         size_t count = box.x1 > box.x0 ? (size_t)(box.x1 - box.x0) * (size_t)(box.y1 - box.y0) : 0;
 
-        return Plane{count ? makePixels(count) : nullptr, box};
+        return Plane{count ? makePixels(ctx, count) : nullptr, box};
     }
 
-    static void releasePlane(Plane& plane) {
-        delete[] plane.data;
+    static void releasePlane(Context& ctx, Plane& plane) {
+        if (plane.data) {
+            ctx.release(plane.data);
+        }
+
         plane.data = nullptr;
     }
 
@@ -29365,10 +31679,10 @@ namespace {
             return IntBox{0, 0, 0, 0};
         }
 
-        R x0 = floor(maxf(bounds.x0, (R)canvas.x0));
-        R y0 = floor(maxf(bounds.y0, (R)canvas.y0));
-        R x1 = ceil(minf(bounds.x1, (R)canvas.x1));
-        R y1 = ceil(minf(bounds.y1, (R)canvas.y1));
+        R x0 = floor(maxf(bounds.x0, real(canvas.x0)));
+        R y0 = floor(maxf(bounds.y0, real(canvas.y0)));
+        R x1 = ceil(minf(bounds.x1, real(canvas.x1)));
+        R y1 = ceil(minf(bounds.y1, real(canvas.y1)));
 
         if (!(x1 > x0) || !(y1 > y0)) {
             return IntBox{0, 0, 0, 0};
@@ -29381,7 +31695,7 @@ namespace {
     // Keep the fractions until the complete pixel has been accumulated.
     template <class M>
     i64 Render<M>::fixedCover(R v) {
-        return (i64)rint(v * R(0x1p32));
+        return (i64)rint(v * real(0x1p32));
     }
 
     // A line's coverage of the rows it crosses, a cell at a time: each cell
@@ -29394,7 +31708,7 @@ namespace {
             return;
         }
 
-        R dir = R(1.);
+        R dir = real(1.);
 
         if (y0 > y1) {
             R tx = x0;
@@ -29404,11 +31718,11 @@ namespace {
             y0 = y1;
             x1 = tx;
             y1 = ty;
-            dir = -R(1.);
+            dir = -real(1.);
         }
 
         // A line spans a band of one row of the raster, its cuts.
-        R w = (R)width;
+        R w = real(width);
         R dxdy = (x1 - x0) / (y1 - y0);
         R x = x0;
         u32 ystart = (u32)y0;
@@ -29417,12 +31731,12 @@ namespace {
         for (u32 y = ystart; y < yend; y++) {
             u64* line = acc + (size_t)y * stride;
             u32* cells = reach + (size_t)y * 2;
-            R below = minf((R)(y + 1), y1);
-            R dy = below - maxf((R)y, y0);
+            R below = minf(real((y + 1)), y1);
+            R dy = below - maxf(real(y), y0);
             R xnext = x0 + dxdy * (below - y0);
             R d = dy * dir;
-            R xa = minf(maxf(minf(x, xnext), R(0.)), w);
-            R xb = minf(maxf(maxf(x, xnext), R(0.)), w);
+            R xa = minf(maxf(minf(x, xnext), real(0.)), w);
+            R xb = minf(maxf(maxf(x, xnext), real(0.)), w);
             R x0floor = floor(xa);
             int x0i = (int)x0floor;
             R x1ceil = ceil(xb);
@@ -29432,35 +31746,35 @@ namespace {
             cells[0] = minf(cells[0], (u32)x0i);
 
             if (x1i <= x0i + 1) {
-                R xmf = R(0.5) * (xa + xb) - x0floor;
+                R xmf = real(0.5) * (xa + xb) - x0floor;
                 i64 first = fixedCover(d - d * xmf);
 
                 line[x0i] += (u64)first;
                 line[x0i + 1] += (u64)(total - first);
                 cells[1] = maxf(cells[1], (u32)x0i + 2);
             } else {
-                R s = R(1.) / (xb - xa);
+                R s = real(1.) / (xb - xa);
                 R x0f = xa - x0floor;
-                R a0 = R(0.5) * s * (R(1.) - x0f) * (R(1.) - x0f);
-                R x1f = xb - x1ceil + R(1.);
-                R am = R(0.5) * s * x1f * x1f;
+                R a0 = real(0.5) * s * (real(1.) - x0f) * (real(1.) - x0f);
+                R x1f = xb - x1ceil + real(1.);
+                R am = real(0.5) * s * x1f * x1f;
                 i64 done = fixedCover(d * a0);
                 i64 next;
 
                 line[x0i] += (u64)done;
 
                 if (x1i > x0i + 2) {
-                    R a1 = s * (R(1.5) - x0f);
+                    R a1 = s * (real(1.5) - x0f);
 
                     // The running total through each cell before the last two.
                     for (int xi = x0i + 1; xi < x1i - 1; xi++) {
-                        next = fixedCover(d * (a1 + (R)(xi - x0i - 1) * s));
+                        next = fixedCover(d * (a1 + real((xi - x0i - 1)) * s));
                         line[xi] += (u64)(next - done);
                         done = next;
                     }
                 }
 
-                next = fixedCover(d * (R(1.) - am));
+                next = fixedCover(d * (real(1.) - am));
                 line[x1i - 1] += (u64)(next - done);
                 line[x1i] += (u64)(total - next);
                 cells[1] = maxf(cells[1], (u32)x1i + 1);
@@ -29472,8 +31786,8 @@ namespace {
 
     template <class M>
     void Render<M>::addEdge(u64* acc, u32* reach, u32 stride, u32 width, Edge e) {
-        R w = (R)width;
-        R bounds[2] = {R(0.), w};
+        R w = real(width);
+        R bounds[2] = {real(0.), w};
         R ts[2];
         u32 cuts = 0;
 
@@ -29481,7 +31795,7 @@ namespace {
             if ((e.x0 < bound) != (e.x1 < bound)) {
                 R t = (bound - e.x0) / (e.x1 - e.x0);
 
-                if (t > R(0.) && t < R(1.)) {
+                if (t > real(0.) && t < real(1.)) {
                     ts[cuts++] = t;
                 }
             }
@@ -29515,13 +31829,13 @@ namespace {
         for (u32 i = 0; i + 1 < count; i++) {
             R ax = px[i];
             R bx = px[i + 1];
-            R mid = (ax + bx) * R(0.5);
+            R mid = (ax + bx) * real(0.5);
 
             // A piece left of the raster covers from its first cell; one
             // right of it adds past the last, so that its rows reach there.
-            if (mid <= R(0.)) {
-                ax = R(0.);
-                bx = R(0.);
+            if (mid <= real(0.)) {
+                ax = real(0.);
+                bx = real(0.);
             }
 
             if (mid >= w) {
@@ -29558,9 +31872,9 @@ namespace {
         }
 
         if (spread == SpreadReflect) {
-            R m = fmod(fabs(t), R(2.));
+            R m = fmod(fabs(t), real(2.));
 
-            return m > R(1.) ? R(2.) - m : m;
+            return m > real(1.) ? real(2.) - m : m;
         }
 
         return clampUnit(t);
@@ -29629,31 +31943,31 @@ namespace {
     // their conversion back to sRGB.
     template <class M>
     void Render<M>::gradientMean(const DevicePaint& paint, u16* out) {
-        R sums[4] = {0, 0, 0, 0};
+        R sums[4] = {num(0), num(0), num(0), num(0)};
         auto interval = [&](const GradientStop& a, const GradientStop& b, R span) {
-            if (span <= R(0.0)) {
+            if (span <= real(0.0)) {
                 return;
             }
 
-            R a0 = a.stored[3] / R(65535.0);
-            R a1 = b.stored[3] / R(65535.0);
+            R a0 = real(a.stored[3]) / real(65535.0);
+            R a1 = real(b.stored[3]) / real(65535.0);
 
-            sums[3] += span * (a.stored[3] + b.stored[3]) / R(2.0);
+            sums[3] += span * real((a.stored[3] + b.stored[3])) / real(2.0);
 
             for (int k = 0; k < 3; k++) {
-                R c0 = a.stored[k];
-                R c1 = b.stored[k];
+                R c0 = num(a.stored[k]);
+                R c1 = num(b.stored[k]);
 
                 if (!paint.linear) {
-                    sums[k] += span * (R(2.0) * c0 * a0 + c0 * a1 + c1 * a0 + R(2.0) * c1 * a1) / R(6.0);
+                    sums[k] += span * (real(2.0) * c0 * a0 + c0 * a1 + c1 * a0 + real(2.0) * c1 * a1) / real(6.0);
                 } else {
                     constexpr int samples = 64;
 
                     for (int j = 0; j < samples; j++) {
-                        R f = (j + R(.5)) / samples;
-                        R color = linearToSrgb((R)((c0 + (c1 - c0) * f) / R(65535.0)));
+                        R f = (real(j) + real(.5)) / samples;
+                        R color = linearToSrgb(real(((c0 + (c1 - c0) * f) / real(65535.0))));
 
-                        sums[k] += span / samples * color * (a0 + (a1 - a0) * f) * R(65535.0);
+                        sums[k] += span / samples * color * (a0 + (a1 - a0) * f) * real(65535.0);
                     }
                 }
             }
@@ -29662,19 +31976,19 @@ namespace {
         interval(paint.stops[0], paint.stops[0], paint.stops[0].offset);
 
         for (u32 i = 1; i < paint.stopCount; i++) {
-            R span = (R)paint.stops[i].offset - paint.stops[i - 1].offset;
+            R span = real(paint.stops[i].offset) - paint.stops[i - 1].offset;
 
-            if (span > R(0.0)) {
+            if (span > real(0.0)) {
                 interval(paint.stops[i - 1], paint.stops[i], span);
             }
         }
 
         const GradientStop& last = paint.stops[paint.stopCount - 1];
 
-        interval(last, last, R(1.0) - last.offset);
+        interval(last, last, real(1.0) - last.offset);
 
         for (int k = 0; k < 4; k++) {
-            out[k] = (u16)toUnit16((R)(sums[k] / R(65535.0)));
+            out[k] = (u16)toUnit16(real((sums[k] / real(65535.0))));
         }
     }
 
@@ -29704,11 +32018,11 @@ namespace {
                 R tx = m.a * paint.ux + m.b * paint.uy;
                 R ty = m.c * paint.ux + m.d * paint.uy;
 
-                mean = fabs(tx) >= R(256.0) || fabs(ty) >= R(256.0);
+                mean = fabs(tx) >= real(256.0) || fabs(ty) >= real(256.0);
             } else {
                 R step = maxf(hypot(m.a, m.b), hypot(m.c, m.d));
 
-                mean = step >= R(256.0) * (fabs(paint.dr) + hypot(paint.cdx, paint.cdy));
+                mean = step >= real(256.0) * (fabs(paint.dr) + hypot(paint.cdx, paint.cdy));
             }
 
             if (mean) {
@@ -29724,7 +32038,7 @@ namespace {
         R length = extent * frobenius / fabs(m.a * m.d - m.b * m.c);
         u32 size = 16;
 
-        while (size < 4096 && (R)size < R(2.) * length) {
+        while (size < 4096 && real(size) < real(2.) * length) {
             size *= 2;
         }
 
@@ -29735,7 +32049,7 @@ namespace {
         u64 sums[4] = {0, 0, 0, 0};
 
         for (u32 i = 0; i < size; i++) {
-            gradientColor(paint, (R)i / (R)(size - 1), paint.table + (size_t)i * 4);
+            gradientColor(paint, real(i) / real((size - 1)), paint.table + (size_t)i * 4);
 
             for (int k = 0; k < 4; k++) {
                 sums[k] += paint.table[(size_t)i * 4 + k];
@@ -29755,33 +32069,33 @@ namespace {
         // them is rounded apart from the entries' own t, is taken as at it,
         // so that the step that holds it is a kink whichever it is.
         for (u32 k = 0; k < paint.stopCount; k++) {
-            R at = paint.stops[k].offset * (R)(size - 1);
+            R at = paint.stops[k].offset * real((size - 1));
             R entry = round(at);
 
-            if (fabs(at - entry) <= R(0x1p-10)) {
-                paint.kinks[(u32)minf(entry, (R)(size - 2))] = 1;
-                paint.kinks[(u32)maxf(entry - R(1.), R(0.))] = 1;
+            if (fabs(at - entry) <= real(0x1p-10)) {
+                paint.kinks[(u32)minf(entry, real((size - 2)))] = 1;
+                paint.kinks[(u32)maxf(entry - real(1.), real(0.))] = 1;
             } else {
-                paint.kinks[(u32)minf(floor(at), (R)(size - 2))] = 1;
+                paint.kinks[(u32)minf(floor(at), real((size - 2)))] = 1;
             }
         }
 
         paint.jumps = (R*)l.pool->allocate(sizeof(R) * paint.stopCount);
         paint.jumpCount = 0;
-        paint.steep = R(0.);
+        paint.steep = real(0.);
 
         for (u32 k = 1; k < paint.stopCount; k++) {
             const GradientStop& a = paint.stops[k - 1];
             const GradientStop& b = paint.stops[k];
-            R rise = R(0.);
+            R rise = real(0.);
 
             for (int c = 0; c < 4; c++) {
-                rise = maxf(rise, fabs((R)b.stored[c] - (R)a.stored[c]));
+                rise = maxf(rise, fabs(real(b.stored[c]) - real(a.stored[c])));
             }
 
             if (b.offset > a.offset) {
                 paint.steep = maxf(paint.steep, rise / (b.offset - a.offset));
-            } else if (rise > R(0.)) {
+            } else if (rise > real(0.)) {
                 paint.jumps[paint.jumpCount++] = b.offset;
             }
         }
@@ -29792,8 +32106,8 @@ namespace {
     // Where t falls in the gradient's table: the step and how far into it.
     template <class M>
     u32 Render<M>::tableStep(const DevicePaint& paint, R t, u32& f) {
-        R at = minf(maxf(t, R(0.)), R(1.)) * (R)(paint.tableSize - 1);
-        R whole = minf(floor(at), (R)(paint.tableSize - 2));
+        R at = minf(maxf(t, real(0.)), real(1.)) * real((paint.tableSize - 1));
+        R whole = minf(floor(at), real((paint.tableSize - 2)));
 
         f = toUnit16(at - whole);
 
@@ -29809,7 +32123,7 @@ namespace {
         const u16* a = paint.table + (size_t)i * 4;
 
         if (paint.kinks[i]) {
-            gradientColor(paint, minf(maxf(t, R(0.)), R(1.)), out);
+            gradientColor(paint, minf(maxf(t, real(0.)), real(1.)), out);
 
             return;
         }
@@ -29892,8 +32206,8 @@ namespace {
         // zero there alone, a start circle over the end circle drawing
         // nothing.
         if (g.beyond) {
-            t = c / (R(2.) * b);
-            kept = b != R(0.);
+            t = c / (real(2.) * b);
+            kept = b != real(0.);
         } else {
             // The roots from the one whose terms add, and their product
             // c / a, rather than one whose terms cancel.
@@ -29907,17 +32221,17 @@ namespace {
             unsure |= tangent;
 
             if constexpr (!M::fallible) {
-                disc = tangent && g.placed ? R(0.) : disc;
+                disc = tangent && g.placed ? real(0.) : disc;
             }
 
             R root = sqrt(disc);
             R q = b + copysign(root, b);
             R t1 = q / g.a;
-            R t2 = q != R(0.) ? c / q : t1;
+            R t2 = q != real(0.) ? c / q : t1;
 
             t = maxf(t1, t2);
-            t = g.fr + t * g.dr < R(0.) ? minf(t1, t2) : t;
-            kept = !(disc < R(0.));
+            t = g.fr + t * g.dr < real(0.) ? minf(t1, t2) : t;
+            kept = !(disc < real(0.));
         }
 
         R edge = g.fr + t * g.dr;
@@ -29927,17 +32241,17 @@ namespace {
 
         // The best mode's circle within its rounding of no radius has none.
         if constexpr (!M::fallible) {
-            edge = rim && g.placed ? R(0.) : edge;
+            edge = rim && g.placed ? real(0.) : edge;
         }
 
-        return kept && !(edge < R(0.));
+        return kept && !(edge < real(0.));
     }
 
     // A conic's turn from straight up, clockwise, past its start, at an
     // offset from its centre: from 0 up to 1.
     template <class M>
     auto Render<M>::conicTurn(const DevicePaint& paint, R dx, R dy) -> R {
-        R turn = atan2(dx, dy) / (R(2.) * pi) - paint.x1 / R(360.);
+        R turn = atan2(dx, dy) / (real(2.) * pi) - paint.x1 / real(360.);
 
         return turn - floor(turn);
     }
@@ -30008,10 +32322,10 @@ namespace {
 
         v = fabs(v - knot) <= samplingTolerance ? knot : v;
 
-        R period = fmax((R)(hi - lo), R(1.0));
-        R wrapped = v - period * floor((v - lo) / period);
+        R period = fmax(real((hi - lo)), real(1.0));
+        R wrapped = v - period * floor((v - real(lo)) / period);
 
-        return fmin(fmax(wrap ? wrapped : v, -R(1073741824.0)), R(1073741824.0));
+        return fmin(fmax(wrap ? wrapped : v, -real(1073741824.0)), real(1073741824.0));
     }
 
     // The paint at x, y stored premultiplied; false where it has none.
@@ -30029,8 +32343,8 @@ namespace {
             const R* inverse = paint.imageInverse;
 
             p = Point{
-                (R)texelCoordinate(inverse[0] * x + inverse[2] * y + inverse[4], paint.texels.x0, paint.texels.x1, paint.wraps & 1),
-                (R)texelCoordinate(inverse[1] * x + inverse[3] * y + inverse[5], paint.texels.y0, paint.texels.y1, paint.wraps & 2),
+                real(texelCoordinate(inverse[0] * x + inverse[2] * y + inverse[4], paint.texels.x0, paint.texels.x1, paint.wraps & 1)),
+                real(texelCoordinate(inverse[1] * x + inverse[3] * y + inverse[5], paint.texels.y0, paint.texels.y1, paint.wraps & 2)),
             };
         } else {
             p = apply(paint.inverse, Point{x, y});
@@ -30038,7 +32352,7 @@ namespace {
 
         if (paint.type == PaintType::Mesh) {
             // Within the raster, before the point becomes a texel's index.
-            if (!(p.x >= R(0.)) || !(p.y >= R(0.)) || !(p.x < (R)paint.imageWidth) || !(p.y < (R)paint.imageHeight)) {
+            if (!(p.x >= real(0.)) || !(p.y >= real(0.)) || !(p.x < real(paint.imageWidth)) || !(p.y < real(paint.imageHeight))) {
                 return false;
             }
 
@@ -30058,27 +32372,27 @@ namespace {
                 return false;
             }
 
-            R fx = p.x - R(0.5);
-            R fy = p.y - R(0.5);
+            R fx = p.x - real(0.5);
+            R fy = p.y - real(0.5);
             R x0 = floor(fx);
             R y0 = floor(fy);
-            R tx = (R)(fx - x0);
-            R ty = (R)(fy - y0);
+            R tx = real((fx - x0));
+            R ty = real((fy - y0));
             // A tile pixel is in the window once, at its unwrapped place:
             // the column of the texel at or before v and of the one after
             // it, from lo, along a period. A windowed tile holds every
             // sample, so both lie in it, one a rounding puts past its edge
             // taking the edge; in the whole tile the texels wrap into the
             // period, within an int by its remainder, as fmod has it.
-            auto place = [](R v, int period, int lo, int hi, int& u, int& next) {
+            auto place = [&](R v, int period, int lo, int hi, int& u, int& next) {
                 if (hi - lo < period) {
-                    u = (int)fmin(fmax(v - lo, R(0.0)), (R)(hi - lo - 2));
+                    u = (int)fmin(fmax(v - real(lo), real(0.0)), real((hi - lo - 2)));
                     next = u + 1;
 
                     return;
                 }
 
-                int i = fabs(v) < R(2147483648.0) ? (int)((i64)v % period) : (int)fmod(v, (R)period);
+                int i = fabs(v) < real(2147483648.0) ? (int)((i64)v % period) : (int)fmod(v, real(period));
 
                 u = i < 0 ? i + period : i;
                 next = u + 1 == period ? 0 : u + 1;
@@ -30110,16 +32424,16 @@ namespace {
             // pixelated past a whole multiple: the four texels of the image
             // scaled up whole by nearest neighbour around the point, mixed by
             // their nearness.
-            if (paint.sharpX > R(0.)) {
-                R qx = p.x * paint.sharpX - R(0.5);
-                R qy = p.y * paint.sharpY - R(0.5);
+            if (paint.sharpX > real(0.)) {
+                R qx = p.x * paint.sharpX - real(0.5);
+                R qy = p.y * paint.sharpY - real(0.5);
                 R x0 = floor(qx);
                 R y0 = floor(qy);
                 u16 c[4][4];
 
                 for (int k = 0; k < 4; k++) {
-                    int x = texel((int)floor((x0 + (R)(k & 1)) / paint.sharpX), paint.texels.x0, paint.texels.x1, paint.wraps & 1);
-                    int y = texel((int)floor((y0 + (R)(k >> 1)) / paint.sharpY), paint.texels.y0, paint.texels.y1, paint.wraps & 2);
+                    int x = texel((int)floor((x0 + real((k & 1))) / paint.sharpX), paint.texels.x0, paint.texels.x1, paint.wraps & 1);
+                    int y = texel((int)floor((y0 + real((k >> 1))) / paint.sharpY), paint.texels.y0, paint.texels.y1, paint.wraps & 2);
                     const u8* t = paint.image + ((size_t)y * paint.imageWidth + x) * 4;
                     u32 a = t[3] * 257u;
 
@@ -30153,8 +32467,8 @@ namespace {
             // A CSS image's four texels, premultiplied, weighed by their
             // nearness.
             if (paint.tent) {
-                R fx = p.x - R(0.5);
-                R fy = p.y - R(0.5);
+                R fx = p.x - real(0.5);
+                R fy = p.y - real(0.5);
                 R x0 = floor(fx);
                 R y0 = floor(fy);
                 u16 c[4][4];
@@ -30182,8 +32496,8 @@ namespace {
             // weights of its column, rounded once a row, then by the weights
             // of its row. The negative lobes can take a sum below none or
             // past the alpha, where it clamps.
-            R fx = p.x - R(0.5);
-            R fy = p.y - R(0.5);
+            R fx = p.x - real(0.5);
+            R fy = p.y - real(0.5);
             R x0 = floor(fx);
             R y0 = floor(fy);
             i32 wx[4];
@@ -30191,8 +32505,8 @@ namespace {
             int xs[4];
             int ys[4];
 
-            mitchellWeights((i64)((fx - x0) * R(65536.) + R(0.5)), wx);
-            mitchellWeights((i64)((fy - y0) * R(65536.) + R(0.5)), wy);
+            mitchellWeights((i64)((fx - x0) * real(65536.) + real(0.5)), wx);
+            mitchellWeights((i64)((fy - y0) * real(65536.) + real(0.5)), wy);
 
             for (int i = 0; i < 4; i++) {
                 int x = (int)x0 - 1 + i;
@@ -30268,11 +32582,11 @@ namespace {
             return x1;
         }
 
-        R from = (R)y - y0;
-        R to = (R)y1 - y;
-        R dy = (R)y1 - y0;
+        R from = real(y) - y0;
+        R to = real(y1) - y;
+        R dy = real(y1) - y0;
 
-        return (R)((R)x0 * (to / dy) + (R)x1 * (from / dy));
+        return real((real(x0) * (to / dy) + real(x1) * (from / dy)));
     }
 
     template <class M>
@@ -30289,11 +32603,11 @@ namespace {
         // column's, could fall either side (D61). The best mode's is on
         // the centre.
         bool unsure = false;
-        R across = error * (R(1.) + fabs((e.x1 - e.x0) / (e.y1 - e.y0)));
-        R top = e.y0 + R(0.5);
-        R bottom = e.y1 + R(0.5);
+        R across = error * (real(1.) + fabs((e.x1 - e.x0) / (e.y1 - e.y0)));
+        R top = e.y0 + real(0.5);
+        R bottom = e.y1 + real(0.5);
 
-        if (error > R(0.)) {
+        if (error > real(0.)) {
             bool onTop = fabs(top - round(top)) <= error;
             bool onBottom = fabs(bottom - round(bottom)) <= error;
 
@@ -30307,11 +32621,11 @@ namespace {
 
         // Rows and columns clamp to the raster; one that is not a number
         // takes its start.
-        int y0 = (int)minf(maxf(floor(top), R(0.)), (R)height);
-        int y1 = (int)minf(maxf(floor(bottom), R(0.)), (R)height);
+        int y0 = (int)minf(maxf(floor(top), real(0.)), real(height));
+        int y1 = (int)minf(maxf(floor(bottom), real(0.)), real(height));
 
         for (int y = y0; y < y1; y++) {
-            R x = edgeX(e.x0, e.y0, e.x1, e.y1, (R)y + R(.5)) + R(0.5);
+            R x = edgeX(e.x0, e.y0, e.x1, e.y1, real(y) + real(.5)) + real(0.5);
             bool onColumn = fabs(x - round(x)) <= across;
 
             unsure |= onColumn;
@@ -30320,7 +32634,7 @@ namespace {
                 x = onColumn && error <= positionTolerance ? round(x) : x;
             }
 
-            int column = (int)minf(maxf(floor(x), R(0.)), (R)width);
+            int column = (int)minf(maxf(floor(x), real(0.)), real(width));
 
             acc[(size_t)y * stride + column] += dir;
         }
@@ -30378,7 +32692,7 @@ namespace {
         size_t counts[256];
 
         for (size_t i = 0; i < count; i++) {
-            data[i].x = data[i].x < R(0.) ? R(0.) : (data[i].x > width ? width : data[i].x);
+            data[i].x = data[i].x < real(0.) ? real(0.) : (data[i].x > width ? width : data[i].x);
         }
 
         // A double-double sorts by x and then by direction, as the passes of
@@ -30497,9 +32811,9 @@ namespace {
     // coordinates have equal bits.
     template <class M>
     auto Render<M>::bandCoordinate(R v) -> R {
-        constexpr R limit = R(3.40282347e38);
+        const R limit = real(3.40282347e38);
 
-        return v > -limit ? minf(v, limit) + R(0.) : -limit;
+        return v > -limit ? minf(v, limit) + real(0.) : -limit;
     }
 
     // The band edge of an edge of the lowering, its ends in order of y and
@@ -30526,7 +32840,7 @@ namespace {
     // no row of any raster. Clamping its ends instead would turn it.
     template <class M>
     void Render<M>::bandEdges(Edge e, R ox, R oy, i64 weight, Vector<BandEdge>& out) {
-        constexpr R limit = R(3.40282347e38);
+        const R limit = real(3.40282347e38);
         R x0 = e.x0 - ox;
         R y0 = e.y0 - oy;
         R x1 = e.x1 - ox;
@@ -30581,11 +32895,11 @@ namespace {
             R ay = ys[k];
             R bx = xs[k + 1];
             R by = ys[k + 1];
-            R mid = ax / R(2.) + bx / R(2.);
+            R mid = ax / real(2.) + bx / real(2.);
 
             // A piece past the range to a side runs up its side.
             if (fabs(mid) > limit) {
-                ax = bx = mid < R(0.) ? -limit : limit;
+                ax = bx = mid < real(0.) ? -limit : limit;
             }
 
             // Of it, the part within the range in y.
@@ -30594,14 +32908,14 @@ namespace {
             }
 
             if (fabs(ay) > limit) {
-                R c = ay < R(0.) ? -limit : limit;
+                R c = ay < real(0.) ? -limit : limit;
 
                 ax = ax == bx ? ax : crossing(ay, ax, by, bx, c);
                 ay = c;
             }
 
             if (fabs(by) > limit) {
-                R c = by < R(0.) ? -limit : limit;
+                R c = by < real(0.) ? -limit : limit;
 
                 bx = ax == bx ? bx : crossing(by, bx, ay, ax, c);
                 by = c;
@@ -30617,17 +32931,17 @@ namespace {
     // itself adds as much as it takes away.
     template <class M>
     void Render<M>::addSpan(u64* acc, u32 w, R x0, R x1, i64 weight) {
-        R limit = (R)w;
+        R limit = real(w);
 
-        x0 = minf(maxf(x0, R(0.)), limit);
-        x1 = minf(maxf(x1, R(0.)), limit);
+        x0 = minf(maxf(x0, real(0.)), limit);
+        x1 = minf(maxf(x1, real(0.)), limit);
 
         R c0 = floor(x0);
         R c1 = floor(x1);
         u32 i0 = (u32)c0;
         u32 i1 = (u32)c1;
-        i64 a = (i64)rint((R(1.0) - ((R)x0 - c0)) * (R)weight);
-        i64 b = (i64)rint((R(1.0) - ((R)x1 - c1)) * (R)weight);
+        i64 a = (i64)rint((real(1.0) - (real(x0) - c0)) * real(weight));
+        i64 b = (i64)rint((real(1.0) - (real(x1) - c1)) * real(weight));
 
         acc[i0] += (u64)a;
         acc[i0 + 1] += (u64)(weight - a);
@@ -30640,13 +32954,13 @@ namespace {
     // and is left in the x order of its last scanline, then the rest.
     template <class M>
     void Render<M>::sampleRow(u64* line, u32 w, const BandEdge* edges, Vector<u32>& order, R top, u8 rule, Vector<Crossing>& crossings, Vector<Crossing>& scratch, Vector<u32>& rest, R& low, R& high) {
-        int subs = (int)minf(maxf(R(16384.) / (R)order.length(), R(4.)), R(16.));
+        int subs = (int)minf(maxf(real(16384.) / real(order.length()), real(4.)), real(16.));
 
         for (int sub = 0; sub < subs; sub++) {
             i64 winding = 0;
-            R start = R(0.);
+            R start = real(0.);
 
-            scanCrossings(edges, order, top + (sub + R(.5)) / (R)subs, (R)w, crossings, scratch, rest);
+            scanCrossings(edges, order, top + (real(sub) + real(.5)) / real(subs), real(w), crossings, scratch, rest);
 
             for (const Crossing& c : crossings) {
                 bool before = insideWinding(winding, rule);
@@ -30818,6 +33132,28 @@ namespace {
         Vector<SweepCrossing> heap;
         Vector<SweepKey> keys;
         Vector<u32> group;
+
+        explicit RowSweep(Context& ctx)
+            : slots(ctx)
+            , count(ctx)
+            , chain(ctx)
+            , rank(ctx)
+            , block(ctx)
+            , slot(ctx)
+            , side(ctx)
+            , from(ctx)
+            , winding(ctx)
+            , slope(ctx)
+            , stamp(ctx)
+            , marked(ctx)
+            , carried(ctx)
+            , starting(ctx)
+            , ending(ctx)
+            , heap(ctx)
+            , keys(ctx)
+            , group(ctx)
+        {
+        }
     };
 
     // No edge: past either end of the order, or the block of an edge out
@@ -30961,7 +33297,7 @@ namespace {
     // Its coverage takes bandX.
     template <class M>
     auto Render<M>::sweepX(const RowSweep& s, const BandEdge* edges, u32 e, R y) -> R {
-        return edges[e].x0 + ((R)y - edges[e].y0) * s.slope[e];
+        return edges[e].x0 + (real(y) - edges[e].y0) * s.slope[e];
     }
 
     // Whether a is left of b where both are at one x: by slope, then index.
@@ -31103,7 +33439,7 @@ namespace {
 
             for (u32 e : s.marked) {
                 if (s.block[e] != noEdge) {
-                    s.keys.pushBack(SweepKey{(R)s.rank[s.block[e]] * sweepBlock + s.slot[e], e});
+                    s.keys.pushBack(SweepKey{real(s.rank[s.block[e]]) * real(sweepBlock) + real(s.slot[e]), e});
                 }
             }
 
@@ -31116,7 +33452,7 @@ namespace {
             work += kept * (size_t)(64 - __builtin_clzll((u64)kept | 1));
 
             if (kept > 1) {
-                quickSort(s.keys.mutBegin(), s.keys.mutEnd(), [](const SweepKey& p, const SweepKey& q) {
+                quickSort(ctx, s.keys.mutBegin(), s.keys.mutEnd(), [](const SweepKey& p, const SweepKey& q) {
                     return p.x < q.x;
                 });
             }
@@ -31171,7 +33507,7 @@ namespace {
             R xb = edges[b].y1 == end ? edges[b].x1 : sweepX(s, edges, b, end);
 
             if (xa > xb) {
-                R meet = ((R)edges[b].x0 - edges[a].x0 + edges[a].y0 * ka - edges[b].y0 * kb) / (ka - kb);
+                R meet = (real(edges[b].x0) - edges[a].x0 + edges[a].y0 * ka - edges[b].y0 * kb) / (ka - kb);
                 SweepCrossing c{meet < end ? maxf(meet, y) : end, a, b};
                 size_t k = s.heap.length();
 
@@ -31279,7 +33615,7 @@ namespace {
             }
 
             if (moves > 4 * n) {
-                quickSort(s.keys.mutBegin(), s.keys.mutEnd(), keyBefore);
+                quickSort(ctx, s.keys.mutBegin(), s.keys.mutEnd(), keyBefore);
             }
 
             // The blocks start three quarters full.
@@ -31355,13 +33691,13 @@ namespace {
                 // Where they meet, within the stretch where both are: lines
                 // all but parallel meet anywhere for their roundings, and a
                 // point far off would draw edges pixels away into it.
-                R py = minf(maxf(((R)edges[c.b].x0 - edges[c.a].x0 + edges[c.a].y0 * ka - edges[c.b].y0 * kb) / (ka - kb), y), minf(edges[c.a].y1, edges[c.b].y1));
-                R px = sweepX(s, edges, fabs(ka) < fabs(kb) ? c.a : c.b, (R)py);
-                R near = R(0x1p-10) + (fabs(px) + fabs(py)) * R(0x1p-20);
+                R py = minf(maxf((real(edges[c.b].x0) - edges[c.a].x0 + edges[c.a].y0 * ka - edges[c.b].y0 * kb) / (ka - kb), y), minf(edges[c.a].y1, edges[c.b].y1));
+                R px = sweepX(s, edges, fabs(ka) < fabs(kb) ? c.a : c.b, real(py));
+                R near = real(0x1p-10) + (fabs(px) + fabs(py)) * real(0x1p-20);
                 auto through = [&](u32 e) {
                     R off = edges[e].x0 + (py - edges[e].y0) * s.slope[e] - px;
 
-                    return fabs(off) <= near * (R(1.) + fabs(s.slope[e])) && (off * s.slope[e] >= R(0.) || off * (edges[e].x1 - px) <= R(0.));
+                    return fabs(off) <= near * (real(1.) + fabs(s.slope[e])) && (off * s.slope[e] >= real(0.) || off * (edges[e].x1 - px) <= real(0.));
                 };
                 u32 first = c.a;
                 u32 last = c.b;
@@ -31388,7 +33724,7 @@ namespace {
                 u32 i = s.slot[first];
                 i64 winding = s.winding[first];
 
-                quickSort(s.group.mutBegin(), s.group.mutEnd(), [&](u32 p, u32 q) {
+                quickSort(ctx, s.group.mutBegin(), s.group.mutEnd(), [&](u32 p, u32 q) {
                     return sweepTie(s, p, q);
                 });
 
@@ -31424,13 +33760,13 @@ namespace {
             // order, matched by x. The sorts below break ties by index, so
             // that every run goes the same way.
             if (endsTo - nextEnd > 1 && startsTo > nextStart) {
-                quickSort(s.ending.mutData() + nextEnd, s.ending.mutData() + endsTo, [&](const SweepEvent& a, const SweepEvent& b) {
+                quickSort(ctx, s.ending.mutData() + nextEnd, s.ending.mutData() + endsTo, [&](const SweepEvent& a, const SweepEvent& b) {
                     return edges[a.edge].x1 != edges[b.edge].x1 ? edges[a.edge].x1 < edges[b.edge].x1 : a.edge < b.edge;
                 });
             }
 
             if (startsTo - nextStart > 1 && endsTo > nextEnd) {
-                quickSort(s.starting.mutData() + nextStart, s.starting.mutData() + startsTo, [&](const SweepEvent& a, const SweepEvent& b) {
+                quickSort(ctx, s.starting.mutData() + nextStart, s.starting.mutData() + startsTo, [&](const SweepEvent& a, const SweepEvent& b) {
                     return edges[a.edge].x0 != edges[b.edge].x0 ? edges[a.edge].x0 < edges[b.edge].x0 : a.edge < b.edge;
                 });
             }
@@ -31522,13 +33858,13 @@ namespace {
     // wrote none, low infinite and high its negative, reaches from w.
     template <class M>
     void Render<M>::rowReach(u32* reach, R low, R high, u32 w) {
-        reach[0] = minf(reach[0], (u32)minf(maxf(floor(low), R(0.)), (R)w));
-        reach[1] = maxf(reach[1], (u32)minf(maxf(floor(high), R(0.)), (R)w) + 2);
+        reach[0] = minf(reach[0], (u32)minf(maxf(floor(low), real(0.)), real(w)));
+        reach[1] = maxf(reach[1], (u32)minf(maxf(floor(high), real(0.)), real(w)) + 2);
     }
 
     template <class M>
     void Render<M>::rasterizeUnion(u64* acc, u32* reach, u32 stride, u32 w, u32 h, const Lowering& l, u32 first, u32 count, R ox, R oy, u8 rule, u32 bands, bool aliased) {
-        Vector<BandEdge> edges;
+        Vector<BandEdge> edges(ctx);
 
         // An edge level in y is no band edge.
         for (u32 i = first; i < first + count; i++) {
@@ -31551,7 +33887,7 @@ namespace {
         // Coincident edges add their windings into the first of them, and
         // go where those cancel: each is looked up by its coordinates' bits
         // in a table twice their number, open from the slot of its hash.
-        Vector<u32> table;
+        Vector<u32> table(ctx);
         size_t mask = clp2(edges.length() * 2) - 1;
         size_t kept = 0;
 
@@ -31601,9 +33937,9 @@ namespace {
 
         // The edges in order of their tops, and their ends in order of
         // their bottoms; where they tie, in the order of the edges.
-        Vector<SweepEvent> ends;
-        Vector<SweepEvent> sorting;
-        Vector<BandEdge> sorted;
+        Vector<SweepEvent> ends(ctx);
+        Vector<SweepEvent> sorting(ctx);
+        Vector<BandEdge> sorted(ctx);
 
         for (size_t k = 0; k < edges.length(); k++) {
             ends.pushBack(SweepEvent{edges[k].y0, (u32)k});
@@ -31625,10 +33961,10 @@ namespace {
 
         sortEvents(ends, sorting);
 
-        Vector<u32> order;
-        Vector<u32> rest;
-        Vector<Crossing> crossings;
-        Vector<Crossing> scratch;
+        Vector<u32> order(ctx);
+        Vector<u32> rest(ctx);
+        Vector<Crossing> crossings(ctx);
+        Vector<Crossing> scratch(ctx);
         size_t next = 0;
         // Passes the edges that start above y; the first of them.
         auto startAbove = [&](R y) {
@@ -31649,12 +33985,12 @@ namespace {
         // Aliased, a row takes the windings at its middle.
         if (aliased) {
             for (u32 row = 0; row < h; row++) {
-                R top = (R)row;
-                R bottom = (R)(row + 1);
+                R top = real(row);
+                R bottom = real((row + 1));
                 u64* line = acc + (size_t)row * stride;
                 i64 winding = 0;
-                R low = INFINITY;
-                R high = -INFINITY;
+                R low = num(INFINITY);
+                R high = num(-INFINITY);
                 size_t kept = 0;
 
                 for (size_t k = 0; k < order.length(); k++) {
@@ -31672,7 +34008,7 @@ namespace {
                     order.pushBack((u32)k);
                 }
 
-                scanCrossings(edges.data(), order, top + R(.5), (R)w, crossings, scratch, rest);
+                scanCrossings(edges.data(), order, top + real(.5), real(w), crossings, scratch, rest);
 
                 for (const Crossing& c : crossings) {
                     bool before = insideWinding(winding, rule);
@@ -31682,7 +34018,7 @@ namespace {
                     bool after = insideWinding(winding, rule);
 
                     if (before != after) {
-                        R x = minf(maxf(floor(c.x + R(.5)), R(0.)), (R)w);
+                        R x = minf(maxf(floor(c.x + real(.5)), real(0.)), real(w));
 
                         line[(u32)x] += after ? 0x100000000ull : 0ull - 0x100000000ull;
                         low = minf(low, x);
@@ -31696,7 +34032,7 @@ namespace {
             return;
         }
 
-        RowSweep sweep;
+        RowSweep sweep(ctx);
         sweep.block.zero(edges.length());
         sweep.slot.zero(edges.length());
         sweep.side.zero(edges.length());
@@ -31709,13 +34045,13 @@ namespace {
             const BandEdge& e = edges[k];
 
             sweep.block.mut(k) = noEdge;
-            sweep.slope.mut(k) = ((R)e.x1 - e.x0) / ((R)e.y1 - e.y0);
+            sweep.slope.mut(k) = (real(e.x1) - e.x0) / (real(e.y1) - e.y0);
         }
 
         // Edges from above the raster are carried to its top; the rest
         // start in their rows.
-        for (size_t k = startAbove(R(0.)); k < next; k++) {
-            if (edges[k].y1 > R(0.)) {
+        for (size_t k = startAbove(real(0.)); k < next; k++) {
+            if (edges[k].y1 > real(0.)) {
                 sweep.carried.pushBack((u32)k);
             }
         }
@@ -31725,8 +34061,8 @@ namespace {
         size_t nextEnd = 0;
 
         for (u32 row = 0; row < h; row++) {
-            R top = (R)row;
-            R bottom = (R)(row + 1);
+            R top = real(row);
+            R bottom = real((row + 1));
             size_t from = startAbove(bottom);
             size_t endFrom = nextEnd;
 
@@ -31755,8 +34091,8 @@ namespace {
             // start in it, each once. The runs end at its top, the row is
             // drawn afresh, and the next row builds the order anew.
             u64* line = acc + (size_t)row * stride;
-            R low = INFINITY;
-            R high = -INFINITY;
+            R low = num(INFINITY);
+            R high = num(-INFINITY);
             u32 seen = ++sweep.settling;
             auto add = [&](u32 e) {
                 if (sweep.stamp[e] != seen) {
@@ -31799,7 +34135,7 @@ namespace {
             }
         }
 
-        sweepStop(acc, reach, stride, w, edges.data(), sweep, (R)h);
+        sweepStop(acc, reach, stride, w, edges.data(), sweep, real(h));
     }
 
     // Rasterizes the edges within the clip, the pixels the fill can reach.
@@ -31807,10 +34143,10 @@ namespace {
     bool Render<M>::rasterize(Raster& r, const Lowering& l, u32 first, u32 count, Box bounds, bool aliased, const IntBox& clip, u32& ix0, u32& iy0, u32& w, u32& h, u8 rule, u32 bands) {
         r.fullCoverage = false;
 
-        R bx0 = floor(maxf(bounds.x0, (R)clip.x0));
-        R by0 = floor(maxf(bounds.y0, (R)clip.y0));
-        R bx1 = ceil(minf(bounds.x1, (R)clip.x1));
-        R by1 = ceil(minf(bounds.y1, (R)clip.y1));
+        R bx0 = floor(maxf(bounds.x0, real(clip.x0)));
+        R by0 = floor(maxf(bounds.y0, real(clip.y0)));
+        R bx1 = ceil(minf(bounds.x1, real(clip.x1)));
+        R by1 = ceil(minf(bounds.y1, real(clip.y1)));
 
         if (!(bx1 > bx0) || !(by1 > by0)) {
             return false;
@@ -31851,7 +34187,7 @@ namespace {
         }
 
         if (!aliased || bands) {
-            rasterizeUnion(acc, reach, stride, w, h, l, first, count, (R)ix0, (R)iy0, rule, bands, aliased);
+            rasterizeUnion(acc, reach, stride, w, h, l, first, count, real(ix0), real(iy0), rule, bands, aliased);
 
             return true;
         }
@@ -31859,7 +34195,7 @@ namespace {
         for (u32 i = first; i < first + count; i++) {
             Edge e = l.edges[i];
 
-            addAliasedEdge(acc, stride, w, h, Edge{e.x0 - ix0, e.y0 - iy0, e.x1 - ix0, e.y1 - iy0}, slack * (fabs(e.x0) + fabs(e.y0) + fabs(e.x1) + fabs(e.y1)));
+            addAliasedEdge(acc, stride, w, h, Edge{e.x0 - real(ix0), e.y0 - real(iy0), e.x1 - real(ix0), e.y1 - real(iy0)}, slack * (fabs(e.x0) + fabs(e.y0) + fabs(e.x1) + fabs(e.y1)));
         }
 
         for (u32 y = 0; y < h; y++) {
@@ -31903,15 +34239,15 @@ namespace {
             // place of the terms of the map.
             R ax = maxf(fabs(s.x0), fabs(s.x1));
             R ay = maxf(fabs(s.y0), fabs(s.y1));
-            R mx = ceil(R(0x1p-21) * (fabs(m.a) * ax + fabs(m.c) * ay + fabs(m.e))) + R(1.);
-            R my = ceil(R(0x1p-21) * (fabs(m.b) * ax + fabs(m.d) * ay + fabs(m.f))) + R(1.);
-            R x0 = floor(b.x0 - R(0.5)) - mx;
-            R y0 = floor(b.y0 - R(0.5)) - my;
-            R x1 = floor(b.x1 - R(0.5)) + R(2.) + mx;
-            R y1 = floor(b.y1 - R(0.5)) + R(2.) + my;
+            R mx = ceil(real(0x1p-21) * (fabs(m.a) * ax + fabs(m.c) * ay + fabs(m.e))) + real(1.);
+            R my = ceil(real(0x1p-21) * (fabs(m.b) * ax + fabs(m.d) * ay + fabs(m.f))) + real(1.);
+            R x0 = floor(b.x0 - real(0.5)) - mx;
+            R y0 = floor(b.y0 - real(0.5)) - my;
+            R x1 = floor(b.x1 - real(0.5)) + real(2.) + mx;
+            R y1 = floor(b.y1 - real(0.5)) + real(2.) + my;
 
             // Far from the origin a pixel is no longer exact in a float.
-            windowed = x1 - x0 < (R)tw && y1 - y0 < (R)th && fabs(x0) + fabs(y0) < R(16777216.);
+            windowed = x1 - x0 < real(tw) && y1 - y0 < real(th) && fabs(x0) + fabs(y0) < real(16777216.);
 
             if (windowed) {
                 window = IntBox{(int)x0, (int)y0, (int)x1, (int)y1};
@@ -31919,10 +34255,10 @@ namespace {
         }
 
         size_t size = (size_t)(window.x1 - window.x0) * (size_t)(window.y1 - window.y0);
-        Raster tile;
+        Raster tile(ctx);
 
         paint.window = window;
-        paint.tile = makePixels(size);
+        paint.tile = makePixels(ctx, size);
         l.held.paints.pushBack(&paint);
         tile.width = paint.imageWidth;
         tile.height = paint.imageHeight;
@@ -31953,7 +34289,7 @@ namespace {
                 int px = floorMod(xs[i], tw);
                 int py = floorMod(ys[j], th);
                 IntBox shown{px, py, px + xs[i + 1] - xs[i], py + ys[j + 1] - ys[j]};
-                Plane part = makePlane(shown);
+                Plane part = makePlane(ctx, shown);
 
                 runProgram(tile, l, l.programs.data() + paint.programFirst, paint.programCount, part);
 
@@ -31961,7 +34297,7 @@ namespace {
                     memcpy(planeAt(whole, xs[i], ys[j] + y - shown.y0), planeAt(part, shown.x0, y), sizeof(u16) * 4 * (size_t)(shown.x1 - shown.x0));
                 }
 
-                releasePlane(part);
+                releasePlane(ctx, part);
             }
         }
     }
@@ -32050,6 +34386,16 @@ namespace {
         Vector<u32> step;
         Vector<u16> between;
         Vector<u16> entries;
+
+        explicit PaintRows(Context& ctx)
+            : t(ctx)
+            , error(ctx)
+            , painted(ctx)
+            , step(ctx)
+            , between(ctx)
+            , entries(ctx)
+        {
+        }
     };
 
     // The paint of count pixels from x on row y, stored premultiplied; a
@@ -32060,7 +34406,7 @@ namespace {
     void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16* cover, u16* out, PaintRows& rows) {
         if (paint.type != PaintType::Linear && paint.type != PaintType::Radial && paint.type != PaintType::Conic) {
             for (u32 i = 0; i < count; i++) {
-                if (!paintAt(paint, (R)(x + (int)i) + R(0.5), (R)y + R(0.5), out + (size_t)i * 4)) {
+                if (!paintAt(paint, real((x + (int)i)) + real(0.5), real(y) + real(0.5), out + (size_t)i * 4)) {
                     cover[i] = 0;
                 }
             }
@@ -32083,7 +34429,7 @@ namespace {
         // The row's part of the map to the gradient's space, the products
         // apply forms, taken once.
         Matrix m = paint.inverse;
-        R py = (R)y + R(0.5);
+        R py = real(y) + real(0.5);
         R rowX = m.c * py;
         R rowY = m.d * py;
 
@@ -32094,7 +34440,7 @@ namespace {
             R uy = paint.uy;
 
             for (u32 i = 0; i < count; i++) {
-                R px = (R)(x + (int)i) + R(0.5);
+                R px = real((x + (int)i)) + real(0.5);
 
                 ts[i] = linearT(x1, y1, ux, uy, m.a * px + rowX + m.e, m.b * px + rowY + m.f);
                 painted[i] = 1;
@@ -32106,7 +34452,7 @@ namespace {
             bool unsure = false;
 
             for (u32 i = 0; i < count; i++) {
-                R px = (R)(x + (int)i) + R(0.5);
+                R px = real((x + (int)i)) + real(0.5);
 
                 painted[i] = radialT(g, m.a * px + rowX + m.e - fx, m.b * px + rowY + m.f - fy, ts[i], unsure);
             }
@@ -32124,13 +34470,13 @@ namespace {
             rows.error.zero(count);
 
             R* errors = rows.error.mutData();
-            R along = (R)count + fabs((R)x) + R(1.);
-            R reach = R(2.) * slack * (fabs(m.a) * along + fabs(rowX) + fabs(m.e) + fabs(m.b) * along + fabs(rowY) + fabs(m.f) + fabs(paint.cx) + fabs(paint.cy));
+            R along = real(count) + fabs(real(x)) + real(1.);
+            R reach = real(2.) * slack * (fabs(m.a) * along + fabs(rowX) + fabs(m.e) + fabs(m.b) * along + fabs(rowY) + fabs(m.f) + fabs(paint.cx) + fabs(paint.cy));
             R span = paint.r - paint.fr;
             bool unsure = false;
 
             for (u32 i = 0; i < count; i++) {
-                R px = (R)(x + (int)i) + R(0.5);
+                R px = real((x + (int)i)) + real(0.5);
                 R dx = m.a * px + rowX + m.e - paint.cx;
                 R dy = paint.cy - (m.b * px + rowY + m.f);
                 R turn = conicTurn(paint, dx, dy);
@@ -32139,17 +34485,17 @@ namespace {
                 if (!(distance > reach)) {
                     unsure = true;
                 } else {
-                    R error = R(3.) * (reach / (R(2.) * pi * distance) + slack * (R(2.) + fabs(paint.x1) / R(360.)));
+                    R error = real(3.) * (reach / (real(2.) * pi * distance) + slack * (real(2.) + fabs(paint.x1) / real(360.)));
 
                     if (fabs(turn - round(turn)) <= error) {
                         unsure = true;
 
                         if constexpr (!M::fallible) {
-                            turn = paint.placed ? R(0.) : turn;
+                            turn = paint.placed ? real(0.) : turn;
                         }
                     }
 
-                    errors[i] = (error + R(3.) * slack * (R(1.) + fabs(paint.fr))) / fabs(span);
+                    errors[i] = (error + real(3.) * slack * (real(1.) + fabs(paint.fr))) / fabs(span);
                 }
 
                 ts[i] = (turn - paint.fr) / span;
@@ -32165,19 +34511,19 @@ namespace {
         // computed from over the span, a conic's for each pixel: a pixel it
         // could carry across a jump of the colour, or that moves its colour
         // by half a level along its steepest stops, needs more (D61).
-        R spanError = R(0.);
+        R spanError = real(0.);
 
-        if (slack > R(0.)) {
-            R along = (R)count + fabs((R)x) + R(1.);
+        if (slack > real(0.)) {
+            R along = real(count) + fabs(real(x)) + real(1.);
             R far = fabs(m.a) * along + fabs(rowX) + fabs(m.e);
             R down = fabs(m.b) * along + fabs(rowY) + fabs(m.f);
 
             if (paint.type == PaintType::Linear) {
-                spanError = R(3.) * slack * (fabs(paint.ux) * (far + fabs(paint.x1)) + fabs(paint.uy) * (down + fabs(paint.y1)));
+                spanError = real(3.) * slack * (fabs(paint.ux) * (far + fabs(paint.x1)) + fabs(paint.uy) * (down + fabs(paint.y1)));
             } else if (paint.type == PaintType::Radial) {
                 R opening = fabs(paint.dr) - hypot(paint.cdx, paint.cdy);
 
-                spanError = R(4.) * slack * (far + down + fabs(paint.fx) + fabs(paint.fy) + fabs(paint.fr)) / maxf(opening > R(0.) ? opening : fabs(paint.dr), M::smallest);
+                spanError = real(4.) * slack * (far + down + fabs(paint.fx) + fabs(paint.fy) + fabs(paint.fr)) / maxf(opening > real(0.) ? opening : fabs(paint.dr), real(M::smallest));
             }
 
             bool unsure = false;
@@ -32208,8 +34554,8 @@ namespace {
 
                 // And at a jump, the jump nearest: t moved by as much as t
                 // as the stops take it is off.
-                R nearestJump = R(0.);
-                R nearestOff = R(INFINITY);
+                R nearestJump = real(0.);
+                R nearestOff = real(INFINITY);
 
                 for (u32 k = 0; k < paint.jumpCount; k++) {
                     R off = fabs(t - paint.jumps[k]);
@@ -32233,19 +34579,19 @@ namespace {
 
                 // Along a stop steep enough for the error to move its
                 // colour by half a level.
-                if (error * paint.steep > R(128.)) {
+                if (error * paint.steep > real(128.)) {
                     for (u32 k = 1; k < paint.stopCount; k++) {
                         const GradientStop& a = paint.stops[k - 1];
                         const GradientStop& b = paint.stops[k];
 
                         if (b.offset > a.offset && t >= a.offset && t <= b.offset) {
-                            R rise = R(0.);
+                            R rise = real(0.);
 
                             for (int c = 0; c < 4; c++) {
-                                rise = maxf(rise, fabs((R)b.stored[c] - (R)a.stored[c]));
+                                rise = maxf(rise, fabs(real(b.stored[c]) - real(a.stored[c])));
                             }
 
-                            unsure |= error * rise > R(128.) * (b.offset - a.offset);
+                            unsure |= error * rise > real(128.) * (b.offset - a.offset);
                         }
                     }
                 }
@@ -32267,11 +34613,11 @@ namespace {
             }
         }
 
-        R last = (R)(paint.tableSize - 1);
-        R top = (R)(paint.tableSize - 2);
+        R last = real((paint.tableSize - 1));
+        R top = real((paint.tableSize - 2));
 
         for (u32 i = 0; i < count; i++) {
-            R at = minf(maxf(ts[i], R(0.)), R(1.)) * last;
+            R at = minf(maxf(ts[i], real(0.)), real(1.)) * last;
             R whole = minf(floor(at), top);
 
             between[i] = (u16)toUnit16(at - whole);
@@ -32294,7 +34640,7 @@ namespace {
                 }
             } else if (paint.kinks[steps[i]]) {
                 between[i] = 0;
-                gradientColor(paint, minf(maxf(ts[i], R(0.)), R(1.)), pair);
+                gradientColor(paint, minf(maxf(ts[i], real(0.)), real(1.)), pair);
             } else {
                 memcpy(pair, paint.table + (size_t)steps[i] * 4, sizeof(u16) * 8);
                 continue;
@@ -32317,7 +34663,7 @@ namespace {
         const u8* pixels = (const u8*)svg_image_data(paint.source->source.raster);
 
         if (paint.kx || paint.ky) {
-            paint.shrunk = shrinkImage(pixels, paint.source->width, paint.source->height, paint.kx, paint.ky);
+            paint.shrunk = shrinkImage(ctx, pixels, paint.source->width, paint.source->height, paint.kx, paint.ky);
             pixels = paint.shrunk;
             l.held.paints.pushBack(&paint);
         }
@@ -32350,9 +34696,16 @@ namespace {
             return;
         }
 
-        delete[] paint.tile;
+        if (paint.tile) {
+            ctx.release(paint.tile);
+        }
+
         paint.tile = nullptr;
-        delete[] paint.shrunk;
+
+        if (paint.shrunk) {
+            ctx.release(paint.shrunk);
+        }
+
         paint.shrunk = nullptr;
         paint.image = nullptr;
 
@@ -32366,16 +34719,16 @@ namespace {
         // A fill paints what of its box the layer holds, while the drawing
         // has the area left; past that no fill is drawn (D59).
         const IntBox& layer = r.layers.back().box;
-        R width = fmax(fmin(op.bounds.x1, (R)layer.x1) - fmax(op.bounds.x0, (R)layer.x0), R(0.0));
-        R height = fmax(fmin(op.bounds.y1, (R)layer.y1) - fmax(op.bounds.y0, (R)layer.y0), R(0.0));
+        R width = fmax(fmin(op.bounds.x1, real(layer.x1)) - fmax(op.bounds.x0, real(layer.x0)), real(0.0));
+        R height = fmax(fmin(op.bounds.y1, real(layer.y1)) - fmax(op.bounds.y0, real(layer.y0)), real(0.0));
 
         if (width * height > r.paintLeft) {
-            r.paintLeft = 0.0;
+            r.paintLeft = num(0.0);
 
             return emptyBox();
         }
 
-        r.paintLeft -= (Wide)(width * height);
+        r.paintLeft -= widen((width * height));
         preparePaint(l, *op.paint);
 
         u32 ix0;
@@ -32397,10 +34750,10 @@ namespace {
         IntBox fill{(int)ix0, (int)iy0, (int)(ix0 + w), (int)(iy0 + h)};
         bool solid = paint.type == PaintType::Solid;
         bool plain = solid && !op.linear;
-        Vector<u16> cover;
-        Vector<u16> colors;
-        Vector<u16> source;
-        PaintRows rows;
+        Vector<u16> cover(ctx);
+        Vector<u16> colors(ctx);
+        Vector<u16> source(ctx);
+        PaintRows rows(ctx);
 
         ensure(r.layers.back(), r.dirty.mut(r.dirty.length() - 1), fill);
 
@@ -32675,7 +35028,7 @@ namespace {
     template <class M>
     u32 Render<M>::curveValue(const Curve& curve, u32 v) {
         if (!curve.known[v]) {
-            R unit = (R)v / R(65535.);
+            R unit = real(v) / real(65535.);
 
             curve.values[v] = (u16)toUnit16(curve.toLinear ? srgbToLinear(unit) : linearToSrgb(unit));
             curve.known[v] = 1;
@@ -32811,16 +35164,24 @@ namespace {
         u32 backgroundAlphaReaders;
         R scaleX;
         R scaleY;
+
+        explicit FilterRun(Context& ctx)
+            : results(ctx)
+            , linearCache(ctx)
+            , srgbCache(ctx)
+            , readers(ctx)
+        {
+        }
     };
 
     template <class M>
     auto Render<M>::srgbToLinear(R c) -> R {
-        return c <= R(0.04045_d) ? c / R(12.92_d) : pow((c + R(0.055_d)) / R(1.055_d), R(2.4_d));
+        return c <= decimal<R>(0.04045_d) ? c / decimal<R>(12.92_d) : pow((c + decimal<R>(0.055_d)) / decimal<R>(1.055_d), decimal<R>(2.4_d));
     }
 
     template <class M>
     auto Render<M>::linearToSrgb(R c) -> R {
-        return c <= R(0.0031308_d) ? c * R(12.92_d) : R(1.055_d) * pow(c, R(1.) / R(2.4_d)) - R(0.055_d);
+        return c <= decimal<R>(0.0031308_d) ? c * decimal<R>(12.92_d) : decimal<R>(1.055_d) * pow(c, real(1.) / decimal<R>(2.4_d)) - decimal<R>(0.055_d);
     }
 
     template <class M>
@@ -32882,7 +35243,7 @@ namespace {
 
     template <class M>
     Plane Render<M>::convertBuffer(Raster& r, const Plane& src, bool toLinear) {
-        Plane out = makePlane(src.box);
+        Plane out = makePlane(ctx, src.box);
 
         convertRows(r, src, out, src.box, toLinear);
 
@@ -32908,7 +35269,7 @@ namespace {
     // its children form the background.
     template <class M>
     Plane Render<M>::backgroundBuffer(Raster& r, const IntBox& box) {
-        Plane out = makePlane(box);
+        Plane out = makePlane(ctx, box);
         bool apart = r.layers.empty();
 
         copyBox(apart ? r.backdrop : r.layers.back(), out, apart ? box : boxInside(r.dirty.back(), box));
@@ -32978,7 +35339,7 @@ namespace {
 
             // A paint has no extent: its plane is the raster.
             if (!buffer.data) {
-                buffer = makePlane(run.canvas);
+                buffer = makePlane(ctx, run.canvas);
                 DevicePaint* paint = kind ? run.filter->strokePaint : run.filter->fillPaint;
 
                 if (paint) {
@@ -32988,7 +35349,7 @@ namespace {
                         for (int x = run.canvas.x0; x < run.canvas.x1; x++) {
                             u16 color[4];
 
-                            if (paintAt(*paint, (R)x + R(.5), (R)y + R(.5), color)) {
+                            if (paintAt(*paint, real(x) + real(.5), real(y) + real(.5), color)) {
                                 memcpy(planeAt(buffer, x, y), color, sizeof(color));
                             }
                         }
@@ -33024,7 +35385,7 @@ namespace {
                 if (!run.backgroundAlpha.data) {
                     const IntBox& box = run.background.box;
 
-                    run.backgroundAlpha = makePlane(box);
+                    run.backgroundAlpha = makePlane(ctx, box);
 
                     for (int y = box.y0; y < box.y1; y++) {
                         for (int x = box.x0; x < box.x1; x++) {
@@ -33047,7 +35408,7 @@ namespace {
             if (!run.sourceAlpha.data) {
                 const IntBox& box = run.filter->region;
 
-                run.sourceAlpha = makePlane(box);
+                run.sourceAlpha = makePlane(ctx, box);
 
                 for (int y = box.y0; y < box.y1; y++) {
                     for (int x = box.x0; x < box.x1; x++) {
@@ -33149,23 +35510,23 @@ namespace {
     template <class M>
     void Render<M>::coverEdges(const Plane& plane, const Box& box) {
         const IntBox& b = plane.box;
-        int whole = (int)fmin(fmax(ceil(box.x0), (R)b.x0), (R)b.x1);
-        int edge = (int)fmin(fmax(floor(box.x1), (R)whole), (R)b.x1);
+        int whole = (int)fmin(fmax(ceil(box.x0), real(b.x0)), real(b.x1));
+        int edge = (int)fmin(fmax(floor(box.x1), real(whole)), real(b.x1));
         auto cover = [&](int x0, int x1, int y, R cy) {
             for (int x = x0; x < x1; x++) {
-                R c = cy * clampUnit(minf((R)x + R(1.), box.x1) - maxf((R)x, box.x0));
+                R c = cy * clampUnit(minf(real(x) + real(1.), box.x1) - maxf(real(x), box.x0));
                 u16* v = planeAt(plane, x, y);
 
                 for (int k = 0; k < 4; k++) {
-                    v[k] = (u16)((R)v[k] * c + R(0.5));
+                    v[k] = (u16)(real(v[k]) * c + real(0.5));
                 }
             }
         };
 
         for (int y = b.y0; y < b.y1; y++) {
-            R cy = clampUnit(minf((R)y + R(1.), box.y1) - maxf((R)y, box.y0));
+            R cy = clampUnit(minf(real(y) + real(1.), box.y1) - maxf(real(y), box.y0));
 
-            if (cy < R(1.)) {
+            if (cy < real(1.)) {
                 cover(b.x0, b.x1, y, cy);
             } else {
                 cover(b.x0, whole, y, cy);
@@ -33179,7 +35540,7 @@ namespace {
     // hundredth of a pixel is the same edge.
     template <class M>
     auto Render<M>::interiorCut(const Box& clip, const Box& hard) -> Box {
-        return Box{clip.x0 > hard.x0 + R(1e-2) ? clip.x0 : -INFINITY, clip.y0 > hard.y0 + R(1e-2) ? clip.y0 : -INFINITY, clip.x1 < hard.x1 - R(1e-2) ? clip.x1 : INFINITY, clip.y1 < hard.y1 - R(1e-2) ? clip.y1 : INFINITY};
+        return Box{clip.x0 > hard.x0 + real(1e-2) ? clip.x0 : real(-INFINITY), clip.y0 > hard.y0 + real(1e-2) ? clip.y0 : real(-INFINITY), clip.x1 < hard.x1 - real(1e-2) ? clip.x1 : real(INFINITY), clip.y1 < hard.y1 - real(1e-2) ? clip.y1 : real(INFINITY)};
     }
 
     // Clears a result past the pixels its support touches, all of it where
@@ -33280,14 +35641,14 @@ namespace {
         R number;
 
         if (readMathNumber(p, value.end, number)) {
-            return p == value.end ? (int)maxf(minf(floor(number + R(0.5)), R(2147483520.)), -R(2147483648.)) : fallback;
+            return p == value.end ? (int)maxf(minf(floor(number + real(0.5)), real(2147483520.)), -real(2147483648.)) : fallback;
         }
 
         if (value.end - p != 1 || !isInteger(p)) {
             return fallback;
         }
 
-        return p->number > R(2147483647.0) ? 2147483647 : (p->number < -R(2147483648.0) ? (int)-2147483648ll : (int)p->number);
+        return p->number > real(2147483647.0) ? 2147483647 : (p->number < -real(2147483648.0) ? (int)-2147483648ll : (int)p->number);
     }
 
     template <class M>
@@ -33323,7 +35684,7 @@ namespace {
 
     template <class M>
     bool Render<M>::numberPair(const Document& doc, const Node* node, u32 name, R& a, R& b) {
-        Vector<R> values;
+        Vector<R> values(ctx);
 
         if (!numberList(doc, node, name, values) || values.length() == 0 || values.length() > 2) {
             return false;
@@ -33375,9 +35736,9 @@ namespace {
     // plane, as 2^24 does.
     template <class M>
     auto Render<M>::shiftLimited(R d) -> R {
-        const R limit = R(16777216.);
+        const R limit = real(16777216.);
 
-        return d >= -limit && d <= limit ? d : (d > R(0.) ? limit : -limit);
+        return d >= -limit && d <= limit ? d : (d > real(0.) ? limit : -limit);
     }
 
     template <class M>
@@ -33415,7 +35776,7 @@ namespace {
         Shift shift = shiftBy(dx, dy);
         int n = b.x1 - b.x0;
 
-        if (shift.fx == R(0.) && shift.fy == R(0.)) {
+        if (shift.fx == real(0.) && shift.fy == real(0.)) {
             for (int y = b.y0; y < b.y1; y++) {
                 readStored(in, b.x0 - shift.ox, b.x1 - shift.ox, y - shift.oy, planeAt(out, b.x0, y));
             }
@@ -33423,8 +35784,8 @@ namespace {
             return;
         }
 
-        Vector<u16> upper;
-        Vector<u16> lower;
+        Vector<u16> upper(ctx);
+        Vector<u16> lower(ctx);
 
         upper.zero((size_t)(n + 1) * 4);
         lower.zero((size_t)(n + 1) * 4);
@@ -33442,8 +35803,8 @@ namespace {
     auto Render<M>::filterOffset(FilterRun& run, const FilterPrimitive& p, const Plane& out) -> Point {
         const Filter& f = *run.filter;
         const Document& doc = *f.doc;
-        R dx = userX(f, numberOf(doc, p.node, AtomDx, R(0.)));
-        R dy = userY(f, numberOf(doc, p.node, AtomDy, R(0.)));
+        R dx = userX(f, numberOf(doc, p.node, AtomDx, real(0.)));
+        R dy = userY(f, numberOf(doc, p.node, AtomDy, real(0.)));
         R sx = f.ctm.a * dx + f.ctm.c * dy;
         R sy = f.ctm.b * dx + f.ctm.d * dy;
         Plane in = filterInputBuffer(run, p.in1, p.linear);
@@ -33455,15 +35816,15 @@ namespace {
 
     template <class M>
     int Render<M>::blurReach(R sigma) {
-        if (!(sigma > R(0.))) {
+        if (!(sigma > real(0.))) {
             return 0;
         }
 
-        if (sigma < R(2.)) {
-            return (int)ceil(sigma * R(3.));
+        if (sigma < real(2.)) {
+            return (int)ceil(sigma * real(3.));
         }
 
-        int d = (int)minf(nearest(sigma * R(3.) * sqrt(R(2.) * pi) / R(4.)), (R)(1 << 26));
+        int d = (int)minf(nearest(sigma * real(3.) * sqrt(real(2.) * pi) / real(4.)), real((1 << 26)));
 
         return 3 * (d / 2 + 1);
     }
@@ -33519,6 +35880,13 @@ namespace {
         Vector<u32> first;
         Vector<u32> second;
         Vector<u64> sum;
+
+        explicit BlurScratch(Context& ctx)
+            : first(ctx)
+            , second(ctx)
+            , sum(ctx)
+        {
+        }
     };
 
     // Where the lanes of a line lie: a position and a group step apart.
@@ -33533,6 +35901,13 @@ namespace {
         Vector<u16> line;
         Vector<u16> g;
         Vector<u16> h;
+
+        explicit MorphologyScratch(Context& ctx)
+            : line(ctx)
+            , g(ctx)
+            , h(ctx)
+        {
+        }
     };
 
     // The small Gaussian's normalized fixed-point taps. Its centre takes
@@ -33540,24 +35915,24 @@ namespace {
     // read, even when the supplied deviation is positive.
     template <class M>
     int Render<M>::gaussianWeights(R sigma, u32* weights) {
-        if (!(sigma > R(0.))) {
+        if (!(sigma > real(0.))) {
             weights[0] = 65536;
             return 0;
         }
 
-        int radius = (int)ceil(sigma * R(3.));
+        int radius = (int)ceil(sigma * real(3.));
         R kernel[13];
-        R total = R(0.);
+        R total = real(0.);
         u32 sum = 0;
 
         for (int k = -radius; k <= radius; k++) {
             // Avoid 0/0 at the centre if sigma squared underflows.
-            kernel[k + radius] = k ? exp(-(R)(k * k) / (R(2.) * sigma * sigma)) : R(1.);
+            kernel[k + radius] = k ? exp(-real((k * k)) / (real(2.) * sigma * sigma)) : real(1.);
             total += kernel[k + radius];
         }
 
         for (int k = 0; k <= 2 * radius; k++) {
-            weights[k] = (u32)(kernel[k] / total * R(65536.) + R(0.5));
+            weights[k] = (u32)(kernel[k] / total * real(65536.) + real(0.5));
             sum += weights[k];
         }
 
@@ -33567,7 +35942,7 @@ namespace {
 
     template <class M>
     bool Render<M>::blurKeepsAxis(R sigma) {
-        if (!(sigma < R(2.))) {
+        if (!(sigma < real(2.))) {
             return false;
         }
 
@@ -33587,7 +35962,7 @@ namespace {
             dst[i * to.position + (ptrdiff_t)(c >> 2) * to.group + (ptrdiff_t)(c & 3)] = (u16)value;
         };
 
-        if (!(sigma > R(0.))) {
+        if (!(sigma > real(0.))) {
             for (int i = 0; i < count; i++) {
                 for (int g = 0; g < groups; g++) {
                     memcpy(dst + i * to.position + g * to.group, src + i * from.position + g * from.group, sizeof(u16) * 4);
@@ -33597,8 +35972,8 @@ namespace {
             return;
         }
 
-        R window = nearest(sigma * R(3.) * sqrt(R(2.) * pi) / R(4.));
-        bool boxes = sigma >= R(2.) && window < R(2.0) * count;
+        R window = nearest(sigma * real(3.) * sqrt(real(2.) * pi) / real(4.));
+        bool boxes = sigma >= real(2.) && window < real(2.0) * real(count);
         // The boxes' length, which a window past the line's needs not, nor
         // could an int hold.
         int d = boxes ? (int)window : 0;
@@ -33624,7 +35999,7 @@ namespace {
             }
         }
 
-        if (sigma < R(2.)) {
+        if (sigma < real(2.)) {
             // A sigma below 2 reaches 6 pixels at most.
             u32 weights[13];
             int radius = gaussianWeights(sigma, weights);
@@ -33655,25 +36030,25 @@ namespace {
         if (!boxes) {
             // The central part of three convolved boxes is a quadratic. Integrate
             // it from the input moments instead of allocating padding proportional to sigma.
-            bool even = fmod(window, R(2.0)) == R(0.0);
-            R center = (R(3.0) * window * window + (even ? R(2.0) * window : R(1.0))) / R(4.0);
-            R divisor = window * window * (even ? window + R(1.0) : window);
+            bool even = fmod(window, real(2.0)) == real(0.0);
+            R center = (real(3.0) * window * window + (even ? real(2.0) * window : real(1.0))) / real(4.0);
+            R divisor = window * window * (even ? window + real(1.0) : window);
 
             for (size_t c = 0; c < lanes; c++) {
                 R moments[3] = {};
 
                 for (int i = 0; i < count; i++) {
-                    R value = first[(size_t)i * lanes + c];
+                    R value = num(first[(size_t)i * lanes + c]);
 
                     moments[0] += value;
-                    moments[1] += i * value;
-                    moments[2] += (R)i * i * value;
+                    moments[1] += real(i) * value;
+                    moments[2] += real(i) * real(i) * value;
                 }
 
                 for (int i = 0; i < count; i++) {
-                    R value = ((center - (R)i * i) * moments[0] + R(2.0) * i * moments[1] - moments[2]) / divisor;
+                    R value = ((center - real(i) * real(i)) * moments[0] + real(2.0) * real(i) * moments[1] - moments[2]) / divisor;
 
-                    store(i, c, (u32)(minf(maxf((R)value, R(0.)), R(65535.)) + R(0.5)));
+                    store(i, c, (u32)(minf(maxf(real(value), real(0.)), real(65535.)) + real(0.5)));
                 }
             }
 
@@ -33708,13 +36083,13 @@ namespace {
     template <class M>
     void Render<M>::readHeld(const Plane& in, int x, int y, const Box& support, u16* out, u8 axes) {
         const u16* s = planeRead(in, x, y);
-        R inside = (axes & 1 ? maxf(minf(minf((R)x + R(1.), support.x1) - maxf((R)x, support.x0), R(1.)), R(0.)) : R(1.)) * (axes & 2 ? maxf(minf(minf((R)y + R(1.), support.y1) - maxf((R)y, support.y0), R(1.)), R(0.)) : R(1.));
+        R inside = (axes & 1 ? maxf(minf(minf(real(x) + real(1.), support.x1) - maxf(real(x), support.x0), real(1.)), real(0.)) : real(1.)) * (axes & 2 ? maxf(minf(minf(real(y) + real(1.), support.y1) - maxf(real(y), support.y0), real(1.)), real(0.)) : real(1.));
 
         // A pixel past the support holds nothing, as it is cleared there.
-        R scale = R(1.) / maxf(inside, R(1e-6));
+        R scale = real(1.) / maxf(inside, real(1e-6));
 
         for (int k = 0; k < 4; k++) {
-            out[k] = inside < R(1.) ? (u16)minf((R)s[k] * scale + R(0.5), R(65535.)) : s[k];
+            out[k] = inside < real(1.) ? (u16)minf(real(s[k]) * scale + real(0.5), real(65535.)) : s[k];
         }
     }
 
@@ -33728,7 +36103,7 @@ namespace {
     template <class M>
     void Render<M>::blurBuffer(FilterRun& run, const Plane& in, const Plane& out, const IntBox& box, R sigmaX, R sigmaY, bool consume, EdgeMode edge, const IntBox& src, const Box& support) {
         bool edged = edge != EdgeMode::None;
-        R limit = R(2.) * (R)(src.x1 - src.x0 > src.y1 - src.y0 ? src.x1 - src.x0 : src.y1 - src.y0);
+        R limit = real(2.) * real((src.x1 - src.x0 > src.y1 - src.y0 ? src.x1 - src.x0 : src.y1 - src.y0));
 
         sigmaX = edged ? minf(sigmaX, limit) : sigmaX;
         sigmaY = edged ? minf(sigmaY, limit) : sigmaY;
@@ -33740,9 +36115,9 @@ namespace {
         int x1 = box.x1 + reachX < bound.x1 ? box.x1 + reachX : bound.x1;
         int y0 = box.y0 - reachY > bound.y0 ? box.y0 - reachY : bound.y0;
         int y1 = box.y1 + reachY < bound.y1 ? box.y1 + reachY : bound.y1;
-        BlurScratch scratch;
-        Vector<u16> rows;
-        Vector<u16> columns;
+        BlurScratch scratch(ctx);
+        Vector<u16> rows(ctx);
+        Vector<u16> columns(ctx);
 
         // An empty box is empty by its x, as boxInside leaves it.
         if (box.x1 <= box.x0) {
@@ -33752,7 +36127,7 @@ namespace {
         // The horizontal pass goes over the input itself when the input is
         // dead after the blur: a row is read whole before it is written.
         bool inPlace = consume && !edged && x0 >= in.box.x0 && y0 >= in.box.y0 && x1 <= in.box.x1 && y1 <= in.box.y1;
-        Plane horizontal = inPlace ? in : makePlane(IntBox{x0, y0, x1, y1});
+        Plane horizontal = inPlace ? in : makePlane(ctx, IntBox{x0, y0, x1, y1});
 
         size_t rowLength = (size_t)(x1 - x0) * 4;
         ptrdiff_t across = (ptrdiff_t)planeWidth(horizontal) * 4;
@@ -33780,7 +36155,7 @@ namespace {
                     if (edge == EdgeMode::Duplicate) {
                         // An identity axis keeps its stored fractional edge;
                         // only axes which blur extend the held colour.
-                        readHeld(in, fx, sy, support, t, (sigmaX > R(0.) ? 1 : 0) | (sigmaY > R(0.) ? 2 : 0));
+                        readHeld(in, fx, sy, support, t, (sigmaX > real(0.) ? 1 : 0) | (sigmaY > real(0.) ? 2 : 0));
                     } else {
                         memcpy(t, planeRead(in, fx, sy), sizeof(u16) * 4);
                     }
@@ -33802,7 +36177,7 @@ namespace {
         }
 
         if (!inPlace) {
-            releasePlane(horizontal);
+            releasePlane(ctx, horizontal);
         }
     }
 
@@ -33810,8 +36185,8 @@ namespace {
     template <class M>
     u8 Render<M>::filterBlur(FilterRun& run, const FilterPrimitive& p, const Plane& out) {
         const Filter& f = *run.filter;
-        R sx = R(0.);
-        R sy = R(0.);
+        R sx = real(0.);
+        R sy = real(0.);
         Plane in = filterInputBuffer(run, p.in1, p.linear);
 
         bool valid = true;
@@ -33834,7 +36209,7 @@ namespace {
         sx = userX(f, sx) * run.scaleX;
         sy = userY(f, sy) * run.scaleY;
 
-        if (sx < R(0.) || sy < R(0.)) {
+        if (sx < real(0.) || sy < real(0.)) {
             copyBox(in, out, p.box);
 
             return 3;
@@ -33848,8 +36223,8 @@ namespace {
             return 3;
         }
 
-        sx = keepX ? R(0.) : sx;
-        sy = keepY ? R(0.) : sy;
+        sx = keepX ? real(0.) : sx;
+        sy = keepY ? real(0.) : sy;
 
         if (p.in1 == InputFillPaint || p.in1 == InputStrokePaint) {
             const DevicePaint* paint = p.in1 == InputFillPaint ? f.fillPaint : f.strokePaint;
@@ -33874,11 +36249,11 @@ namespace {
     template <class M>
     bool Render<M>::filterDropShadow(FilterRun& run, const FilterPrimitive& p, const Plane& out) {
         const Filter& f = *run.filter;
-        R sx = R(2.);
-        R sy = R(2.);
+        R sx = real(2.);
+        R sy = real(2.);
         Plane in = filterInputBuffer(run, p.in1, p.linear);
-        R dx = p.node ? userX(f, numberOf(*f.doc, p.node, AtomDx, R(2.))) : p.params[0];
-        R dy = p.node ? userY(f, numberOf(*f.doc, p.node, AtomDy, R(2.))) : p.params[1];
+        R dx = p.node ? userX(f, numberOf(*f.doc, p.node, AtomDx, real(2.))) : p.params[0];
+        R dy = p.node ? userY(f, numberOf(*f.doc, p.node, AtomDy, real(2.))) : p.params[1];
 
         if (!p.node) {
             sx = p.params[2];
@@ -33890,17 +36265,17 @@ namespace {
         // The deviation goes to a blur, which a negative one disables.
         Color c = toSpace(p.flood, p.linear);
 
-        if (c.a == R(0.)) {
+        if (c.a == real(0.)) {
             copyBox(in, out, p.box);
 
             return true;
         }
 
         IntBox all = run.filter->region;
-        Plane shadow = makePlane(all);
+        Plane shadow = makePlane(ctx, all);
 
-        if (sx >= R(0.) && sy >= R(0.) && (userX(f, sx) * run.scaleX > R(0.) || userY(f, sy) * run.scaleY > R(0.))) {
-            blurBuffer(run, in, shadow, all, userX(f, sx) * run.scaleX, userY(f, sy) * run.scaleY, false, EdgeMode::None, all, Box{R(0.), R(0.), R(0.), R(0.)});
+        if (sx >= real(0.) && sy >= real(0.) && (userX(f, sx) * run.scaleX > real(0.) || userY(f, sy) * run.scaleY > real(0.))) {
+            blurBuffer(run, in, shadow, all, userX(f, sx) * run.scaleX, userY(f, sy) * run.scaleY, false, EdgeMode::None, all, Box{real(0.), real(0.), real(0.), real(0.)});
         } else {
             copyBox(in, shadow, all);
         }
@@ -33909,10 +36284,10 @@ namespace {
         // over it, a row at a time.
         const IntBox& b = p.box;
         size_t n = (size_t)(b.x1 - b.x0);
-        Plane moved = makePlane(b);
+        Plane moved = makePlane(ctx, b);
         u16 flood[4];
-        Vector<u16> row;
-        Vector<u16> shade;
+        Vector<u16> row(ctx);
+        Vector<u16> shade(ctx);
 
         shiftBuffer(shadow, moved, b, f.ctm.a * dx + f.ctm.c * dy, f.ctm.b * dx + f.ctm.d * dy);
         storeColor(flood, Color{c.r * c.a, c.g * c.a, c.b * c.a, c.a});
@@ -33934,8 +36309,8 @@ namespace {
             memcpy(planeAt(out, b.x0, y), sh, sizeof(u16) * 4 * n);
         }
 
-        releasePlane(moved);
-        releasePlane(shadow);
+        releasePlane(ctx, moved);
+        releasePlane(ctx, shadow);
 
         return false;
     }
@@ -33975,7 +36350,7 @@ namespace {
 
     template <class M>
     auto Render<M>::fixedCoefficient(R v) -> R {
-        return v == v ? (R)minf(maxf(v, -R(0x1p24)), R(0x1p24)) : R(0.0);
+        return v == v ? real(minf(maxf(v, -real(0x1p24)), real(0x1p24))) : real(0.0);
     }
 
     // Fixes the coefficients into factors, and the constant, in stored
@@ -33985,17 +36360,17 @@ namespace {
         for (int level = 16;; level--) {
             u32 shift = level > 0 ? (u32)level : 0u;
             u32 drop = level < 0 ? (u32)-level : 0u;
-            R scale = ldexp(R(1.0), (int)shift);
-            R fixedConstant = floor(fixedCoefficient(constant) * R(65535.0) * ldexp(R(1.0), (int)shift - (int)drop) + R(0.5));
+            R scale = ldexp(real(1.0), (int)shift);
+            R fixedConstant = floor(fixedCoefficient(constant) * real(65535.0) * ldexp(real(1.0), (int)shift - (int)drop) + real(0.5));
             R bound = fabs(fixedConstant);
 
             for (size_t k = 0; k < count; k++) {
-                bound += fabs(floor(fixedCoefficient(coefficients[k]) * scale + R(0.5))) * (R)(65535u >> drop);
+                bound += fabs(floor(fixedCoefficient(coefficients[k]) * scale + real(0.5))) * real((65535u >> drop));
             }
 
-            if (bound < R(0x1p30)) {
+            if (bound < real(0x1p30)) {
                 for (size_t k = 0; k < count; k++) {
-                    factors[k] = (i32)floor(fixedCoefficient(coefficients[k]) * scale + R(0.5));
+                    factors[k] = (i32)floor(fixedCoefficient(coefficients[k]) * scale + real(0.5));
                 }
 
                 return FixedSum{(i32)fixedConstant, shift, drop, drop ? 65536u >> drop : 0x40000000u, shift ? 1u << (shift - 1) : 0u};
@@ -34018,10 +36393,10 @@ namespace {
     bool Render<M>::filterColorMatrix(FilterRun& run, const FilterPrimitive& p, const Plane& out) {
         const Document& doc = *run.filter->doc;
         Plane in = filterInputBuffer(run, p.in1, p.linear);
-        R m[20] = {1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0};
+        R m[20] = {num(1), num(0), num(0), num(0), num(0), num(0), num(1), num(0), num(0), num(0), num(0), num(0), num(1), num(0), num(0), num(0), num(0), num(0), num(1), num(0)};
         u32 type = p.node ? attribute(p.node, AtomType) : 0;
         StringView kind = type ? trim(textOf(doc, type)) : SV("matrix");
-        Vector<R> values;
+        Vector<R> values(ctx);
         bool hasValues = p.node && numberList(doc, p.node, AtomValues, values);
 
         if (kind != SV("saturate") && kind != SV("hueRotate") && kind != SV("luminanceToAlpha")) {
@@ -34031,43 +36406,43 @@ namespace {
         if (!p.node) {
             memcpy(m, p.params, sizeof(m));
         } else if (kind == SV("saturate")) {
-            R s = hasValues && values.length() == 1 ? values[0] : R(1.);
-            R t[20] = {R(0.213_d) + R(0.787_d) * s, R(0.715_d) - R(0.715_d) * s, R(0.072_d) - R(0.072_d) * s, 0, 0, R(0.213_d) - R(0.213_d) * s, R(0.715_d) + R(0.285_d) * s, R(0.072_d) - R(0.072_d) * s, 0, 0, R(0.213_d) - R(0.213_d) * s, R(0.715_d) - R(0.715_d) * s, R(0.072_d) + R(0.928_d) * s, 0, 0, 0, 0, 0, 1, 0};
+            R s = hasValues && values.length() == 1 ? values[0] : real(1.);
+            R t[20] = {decimal<R>(0.213_d) + decimal<R>(0.787_d) * s, decimal<R>(0.715_d) - decimal<R>(0.715_d) * s, decimal<R>(0.072_d) - decimal<R>(0.072_d) * s, num(0), num(0), decimal<R>(0.213_d) - decimal<R>(0.213_d) * s, decimal<R>(0.715_d) + decimal<R>(0.285_d) * s, decimal<R>(0.072_d) - decimal<R>(0.072_d) * s, num(0), num(0), decimal<R>(0.213_d) - decimal<R>(0.213_d) * s, decimal<R>(0.715_d) - decimal<R>(0.715_d) * s, decimal<R>(0.072_d) + decimal<R>(0.928_d) * s, num(0), num(0), num(0), num(0), num(0), num(1), num(0)};
 
             memcpy(m, t, sizeof(m));
         } else if (kind == SV("hueRotate")) {
             R cs;
             R sn;
 
-            Vector<double> degrees;
+            Vector<double> degrees(ctx);
 
-            sinCosDegrees(Render<ParseMode>::numberList(doc, p.node, AtomValues, degrees) && degrees.length() == 1 ? degrees[0] : 0., sn, cs);
+            sinCosDegrees(widen(reader().numberList(doc, p.node, AtomValues, degrees) && degrees.length() == 1 ? degrees[0] : 0.), sn, cs);
             R t[20] = {
-                R(0.213_d) + cs * R(0.787_d) - sn * R(0.213_d),
-                R(0.715_d) - cs * R(0.715_d) - sn * R(0.715_d),
-                R(0.072_d) - cs * R(0.072_d) + sn * R(0.928_d),
-                0,
-                0,
-                R(0.213_d) - cs * R(0.213_d) + sn * R(0.143_d),
-                R(0.715_d) + cs * R(0.285_d) + sn * R(0.140_d),
-                R(0.072_d) - cs * R(0.072_d) - sn * R(0.283_d),
-                0,
-                0,
-                R(0.213_d) - cs * R(0.213_d) - sn * R(0.787_d),
-                R(0.715_d) - cs * R(0.715_d) + sn * R(0.715_d),
-                R(0.072_d) + cs * R(0.928_d) + sn * R(0.072_d),
-                0,
-                0,
-                0,
-                0,
-                0,
-                1,
-                0,
+                decimal<R>(0.213_d) + cs * decimal<R>(0.787_d) - sn * decimal<R>(0.213_d),
+                decimal<R>(0.715_d) - cs * decimal<R>(0.715_d) - sn * decimal<R>(0.715_d),
+                decimal<R>(0.072_d) - cs * decimal<R>(0.072_d) + sn * decimal<R>(0.928_d),
+                num(0),
+                num(0),
+                decimal<R>(0.213_d) - cs * decimal<R>(0.213_d) + sn * decimal<R>(0.143_d),
+                decimal<R>(0.715_d) + cs * decimal<R>(0.285_d) + sn * decimal<R>(0.140_d),
+                decimal<R>(0.072_d) - cs * decimal<R>(0.072_d) - sn * decimal<R>(0.283_d),
+                num(0),
+                num(0),
+                decimal<R>(0.213_d) - cs * decimal<R>(0.213_d) - sn * decimal<R>(0.787_d),
+                decimal<R>(0.715_d) - cs * decimal<R>(0.715_d) + sn * decimal<R>(0.715_d),
+                decimal<R>(0.072_d) + cs * decimal<R>(0.928_d) + sn * decimal<R>(0.072_d),
+                num(0),
+                num(0),
+                num(0),
+                num(0),
+                num(0),
+                num(1),
+                num(0),
             };
 
             memcpy(m, t, sizeof(m));
         } else if (kind == SV("luminanceToAlpha")) {
-            R t[20] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, R(0.2125_d), R(0.7154_d), R(0.0721_d), 0, 0};
+            R t[20] = {num(0), num(0), num(0), num(0), num(0), num(0), num(0), num(0), num(0), num(0), num(0), num(0), num(0), num(0), num(0), decimal<R>(0.2125_d), decimal<R>(0.7154_d), decimal<R>(0.0721_d), num(0), num(0)};
 
             memcpy(m, t, sizeof(m));
         } else if (hasValues && values.length() == 20) {
@@ -34088,7 +36463,7 @@ namespace {
 
         const IntBox& b = p.box;
         size_t n = (size_t)(b.x1 - b.x0);
-        Vector<u16> row;
+        Vector<u16> row(ctx);
 
         row.zero(n * 4);
 
@@ -34118,7 +36493,7 @@ namespace {
             }
         }
 
-        return m[19] > R(0.);
+        return m[19] > real(0.);
     }
 
     // A transfer function over a stored channel not premultiplied: a table
@@ -34139,6 +36514,12 @@ namespace {
         FixedSum line;
         u32 lastIn;
         u32 lastOut;
+
+        explicit TransferFunction(Context& ctx)
+            : table(ctx)
+            , values(ctx)
+        {
+        }
     };
 
     template <class M>
@@ -34177,7 +36558,7 @@ namespace {
             case 4:
                 if (c != f.lastIn) {
                     f.lastIn = c;
-                    f.lastOut = toUnit16(f.amplitude * pow((R)c / R(65535.), f.exponent) + f.offset);
+                    f.lastOut = toUnit16(f.amplitude * pow(real(c) / real(65535.), f.exponent) + f.offset);
                 }
 
                 return f.lastOut;
@@ -34191,17 +36572,17 @@ namespace {
     bool Render<M>::filterComponentTransfer(FilterRun& run, const FilterPrimitive& p, const Plane& out) {
         const Document& doc = *run.filter->doc;
         Plane in = filterInputBuffer(run, p.in1, p.linear);
-        TransferFunction functions[4];
+        TransferFunction functions[4] = {TransferFunction(ctx), TransferFunction(ctx), TransferFunction(ctx), TransferFunction(ctx)};
         u32 names[4] = {AtomFeFuncR, AtomFeFuncG, AtomFeFuncB, AtomFeFuncA};
 
         // A channel without a function is passed as it is.
         for (TransferFunction& f : functions) {
             f.type = 0;
-            f.slope = R(1.);
-            f.intercept = R(0.);
-            f.amplitude = R(1.);
-            f.exponent = R(1.);
-            f.offset = R(0.);
+            f.slope = real(1.);
+            f.intercept = real(0.);
+            f.amplitude = real(1.);
+            f.exponent = real(1.);
+            f.offset = real(0.);
         }
 
         for (Node* child = p.node->first; child; child = child->next) {
@@ -34217,11 +36598,11 @@ namespace {
                 f.table.clear();
                 f.type = kind == SV("table") ? 1 : kind == SV("discrete") ? 2 : kind == SV("linear") ? 3 : kind == SV("gamma") ? 4 : 0;
                 numberList(doc, child, AtomTableValues, f.table);
-                f.slope = numberOf(doc, child, AtomSlope, R(1.));
-                f.intercept = numberOf(doc, child, AtomIntercept, R(0.));
-                f.amplitude = numberOf(doc, child, AtomAmplitude, R(1.));
-                f.exponent = numberOf(doc, child, AtomExponent, R(1.));
-                f.offset = numberOf(doc, child, AtomOffset, R(0.));
+                f.slope = numberOf(doc, child, AtomSlope, real(1.));
+                f.intercept = numberOf(doc, child, AtomIntercept, real(0.));
+                f.amplitude = numberOf(doc, child, AtomAmplitude, real(1.));
+                f.exponent = numberOf(doc, child, AtomExponent, real(1.));
+                f.offset = numberOf(doc, child, AtomOffset, real(0.));
             }
         }
 
@@ -34229,7 +36610,7 @@ namespace {
             f.values.zero(f.table.length());
 
             for (size_t k = 0; k < f.table.length(); k++) {
-                f.values.mut(k) = (i64)floor(fixedCoefficient(f.table[k]) * R(65535.0) + R(0.5));
+                f.values.mut(k) = (i64)floor(fixedCoefficient(f.table[k]) * real(65535.0) + real(0.5));
             }
 
             f.line = fixSum(&f.slope, 1, f.intercept, &f.factor);
@@ -34242,7 +36623,7 @@ namespace {
         // it comes to.
         const IntBox& b = p.box;
         size_t n = (size_t)(b.x1 - b.x0);
-        Vector<u16> row;
+        Vector<u16> row(ctx);
 
         row.zero(n * 4);
 
@@ -34337,10 +36718,10 @@ namespace {
         Plane b = filterInputBuffer(run, p.in2, p.linear);
         u32 op = attribute(p.node, AtomOperator);
         StringView kind = op ? trim(textOf(doc, op)) : SV("over");
-        R k1 = numberOf(doc, p.node, AtomK1, R(0.));
-        R k2 = numberOf(doc, p.node, AtomK2, R(0.));
-        R k3 = numberOf(doc, p.node, AtomK3, R(0.));
-        R k4 = numberOf(doc, p.node, AtomK4, R(0.));
+        R k1 = numberOf(doc, p.node, AtomK1, real(0.));
+        R k2 = numberOf(doc, p.node, AtomK2, real(0.));
+        R k3 = numberOf(doc, p.node, AtomK3, real(0.));
+        R k4 = numberOf(doc, p.node, AtomK4, real(0.));
         const IntBox& box = p.box;
         size_t n = (size_t)(box.x1 - box.x0);
         bool arithmetic = kind == SV("arithmetic");
@@ -34359,10 +36740,10 @@ namespace {
         R coefficients[3] = {k1, k2, k3};
         i32 q[3];
         FixedSum sum = fixSum(coefficients, 3, k4, q);
-        Vector<u16> rowA;
-        Vector<u16> rowB;
-        Vector<u16> fa;
-        Vector<u16> fb;
+        Vector<u16> rowA(ctx);
+        Vector<u16> rowB(ctx);
+        Vector<u16> fa(ctx);
+        Vector<u16> fb(ctx);
 
         rowA.zero(n * 4);
         rowB.zero(n * 4);
@@ -34410,7 +36791,7 @@ namespace {
         // Over, in, out, atop, xor and lighter.
         static const u8 kept[6] = {KeepsA | KeepsB, KeepsBoth, KeepsA, KeepsB, KeepsA | KeepsB, KeepsA | KeepsB};
 
-        return arithmetic ? (u8)((k1 != R(0.) ? KeepsBoth : 0) | (k2 != R(0.) ? KeepsA : 0) | (k3 != R(0.) ? KeepsB : 0) | (k4 > R(0.) ? KeepsAll : 0)) : kept[mode];
+        return arithmetic ? (u8)((k1 != real(0.) ? KeepsBoth : 0) | (k2 != real(0.) ? KeepsA : 0) | (k3 != real(0.) ? KeepsB : 0) | (k4 > real(0.) ? KeepsAll : 0)) : kept[mode];
     }
 
     static int blendMode(StringView text) {
@@ -34876,8 +37257,8 @@ namespace {
         bool composite = !attribute(p.node, AtomNoComposite);
         const IntBox& box = p.box;
         size_t n = (size_t)(box.x1 - box.x0);
-        Vector<u16> rowA;
-        Vector<u16> rowB;
+        Vector<u16> rowA(ctx);
+        Vector<u16> rowB(ctx);
 
         rowA.zero(n * 4);
         rowB.zero(n * 4);
@@ -35006,17 +37387,17 @@ namespace {
         Plane in = filterInputBuffer(run, p.in1, p.linear);
         u32 op = attribute(p.node, AtomOperator);
         bool dilate = op && trim(textOf(*f.doc, op)) == SV("dilate");
-        R rx = R(0.);
-        R ry = R(0.);
+        R rx = real(0.);
+        R ry = real(0.);
 
         bool valid = !attribute(p.node, AtomRadius) || numberPair(*f.doc, p.node, AtomRadius, rx, ry);
 
         // A nonpositive radius, in either axis, disables the primitive
         // (filter-effects-1.md, feMorphology's radius).
-        if (!valid || rx <= R(0.) || ry <= R(0.)) {
+        if (!valid || rx <= real(0.) || ry <= real(0.)) {
             copyBox(in, out, p.box);
 
-            return Point{R(0.), R(0.)};
+            return Point{real(0.), real(0.)};
         }
 
         // An infinite constant paint is unchanged by either extreme.
@@ -35026,7 +37407,7 @@ namespace {
             if (!paint || paint->type == PaintType::Solid) {
                 copyBox(in, out, p.box);
 
-                return Point{R(0.), R(0.)};
+                return Point{real(0.), real(0.)};
             }
         }
 
@@ -35035,14 +37416,14 @@ namespace {
         // The radii rounded to whole pixels, half up: one within the
         // coverage tolerance of a half is one, as rational scales put it
         // there, so that every precision takes the same pixel (D61).
-        R ux = userX(f, rx) * run.scaleX + R(0.5);
-        R uy = userY(f, ry) * run.scaleY + R(0.5);
-        int ix = (int)minf(wholeFloor(ux, coverageTolerance), (R)width);
-        int iy = (int)minf(wholeFloor(uy, coverageTolerance), (R)height);
-        Point radius{(R)(dilate ? ix : -ix), (R)(dilate ? iy : -iy)};
+        R ux = userX(f, rx) * run.scaleX + real(0.5);
+        R uy = userY(f, ry) * run.scaleY + real(0.5);
+        int ix = (int)minf(wholeFloor(ux, coverageTolerance), real(width));
+        int iy = (int)minf(wholeFloor(uy, coverageTolerance), real(height));
+        Point radius{real((dilate ? ix : -ix)), real((dilate ? iy : -iy))};
         const IntBox& box = p.box;
-        MorphologyScratch scratch;
-        Vector<u16> rows;
+        MorphologyScratch scratch(ctx);
+        Vector<u16> rows(ctx);
 
         // An empty box is empty by its x, as boxInside leaves it.
         if (box.x1 <= box.x0) {
@@ -35053,7 +37434,7 @@ namespace {
         int x1 = box.x1 + ix < width ? box.x1 + ix : width;
         int y0 = box.y0 - iy > 0 ? box.y0 - iy : 0;
         int y1 = box.y1 + iy < height ? box.y1 + iy : height;
-        Plane pass = makePlane(IntBox{box.x0, y0, box.x1, y1});
+        Plane pass = makePlane(ctx, IntBox{box.x0, y0, box.x1, y1});
         size_t rowLength = (size_t)(x1 - x0) * 4;
         ptrdiff_t passAcross = (ptrdiff_t)planeWidth(pass) * 4;
         ptrdiff_t outAcross = (ptrdiff_t)planeWidth(out) * 4;
@@ -35076,7 +37457,7 @@ namespace {
             slideExtreme(planeAt(pass, x, y0), LineLayout{passAcross, 4}, planeAt(out, x, box.y0), LineLayout{outAcross, 4}, y1 - y0, group, iy, box.y0 - y0, box.y1 - y0, dilate, scratch);
         }
 
-        releasePlane(pass);
+        releasePlane(ctx, pass);
 
         return radius;
     }
@@ -35106,8 +37487,8 @@ namespace {
             R x = fmod(user.x - tile.x0, tw);
             R y = fmod(user.y - tile.y0, th);
 
-            user.x = tile.x0 + (x < R(0.0) ? x + tw : x);
-            user.y = tile.y0 + (y < R(0.0) ? y + th : y);
+            user.x = tile.x0 + (x < real(0.0) ? x + tw : x);
+            user.y = tile.y0 + (y < real(0.0) ? y + th : y);
 
             return apply(f.ctm, user);
         };
@@ -35126,14 +37507,14 @@ namespace {
 
             int ix = (int)floor(at.x);
             int iy = (int)floor(at.y);
-            R cx = maxf(R(0.0), minf((R)ix + R(1.0), clip.x1) - maxf((R)ix, clip.x0));
-            R cy = maxf(R(0.0), minf((R)iy + R(1.0), clip.y1) - maxf((R)iy, clip.y0));
+            R cx = maxf(real(0.0), minf(real(ix) + real(1.0), clip.x1) - maxf(real(ix), clip.x0));
+            R cy = maxf(real(0.0), minf(real(iy) + real(1.0), clip.y1) - maxf(real(iy), clip.y0));
             R area = cx * cy;
             const u16* source = planeRead(in, ix, iy);
 
             // A tap whose pixel misses the clip has no area and reads nothing.
             for (int k = 0; k < 4; k++) {
-                pixel[k] = (u16)((R)(area > R(0.0)) * minf(R(65535.0), floor((R)source[k] / fmax(area, M::smallest) + R(0.5))));
+                pixel[k] = (u16)(real((area > real(0.0))) * minf(real(65535.0), floor(real(source[k]) / fmax(area, real(M::smallest)) + real(0.5))));
             }
         };
 
@@ -35141,24 +37522,24 @@ namespace {
 
         for (int y = box.y0; y < box.y1; y++) {
             for (int x = box.x0; x < box.x1; x++) {
-                Point at = repeat(Point{(R)x + R(0.5), (R)y + R(0.5)});
+                Point at = repeat(Point{real(x) + real(0.5), real(y) + real(0.5)});
 
                 // Past the finite numbers a position reads outside the
                 // input, nothing, which the plane holds already.
-                at = Point{fmin(fmax(at.x, -R(1e9)), R(1e9)), fmin(fmax(at.y, -R(1e9)), R(1e9))};
+                at = Point{fmin(fmax(at.x, -real(1e9)), real(1e9)), fmin(fmax(at.y, -real(1e9)), real(1e9))};
 
-                R ix = floor(at.x - R(0.5));
-                R iy = floor(at.y - R(0.5));
+                R ix = floor(at.x - real(0.5));
+                R iy = floor(at.y - real(0.5));
                 u16 a[4];
                 u16 b[4];
                 u16 c[4];
                 u16 d[4];
 
-                read(ix + R(0.5), iy + R(0.5), a);
-                read(ix + R(1.5), iy + R(0.5), b);
-                read(ix + R(0.5), iy + R(1.5), c);
-                read(ix + R(1.5), iy + R(1.5), d);
-                bilinear(a, b, c, d, (R)(at.x - R(0.5) - ix), (R)(at.y - R(0.5) - iy), planeAt(out, x, y));
+                read(ix + real(0.5), iy + real(0.5), a);
+                read(ix + real(1.5), iy + real(0.5), b);
+                read(ix + real(0.5), iy + real(1.5), c);
+                read(ix + real(1.5), iy + real(1.5), d);
+                bilinear(a, b, c, d, real((at.x - real(0.5) - ix)), real((at.y - real(0.5) - iy)), planeAt(out, x, y));
             }
         }
     }
@@ -35168,17 +37549,17 @@ namespace {
     bool Render<M>::filterConvolve(FilterRun& run, const FilterPrimitive& p, const Plane& out) {
         const Document& doc = *run.filter->doc;
         Plane in = filterInputBuffer(run, p.in1, p.linear);
-        R ox = R(3.);
-        R oy = R(3.);
+        R ox = real(3.);
+        R oy = real(3.);
 
         // Invalid attributes take their initial value (SVG 2, types 4.2).
         // A fractional order truncating to zero is invalid too.
-        if (attribute(p.node, AtomOrder) && (!numberPair(doc, p.node, AtomOrder, ox, oy) || !(ox >= R(1.)) || !(oy >= R(1.)))) {
-            ox = oy = R(3.);
+        if (attribute(p.node, AtomOrder) && (!numberPair(doc, p.node, AtomOrder, ox, oy) || !(ox >= real(1.)) || !(oy >= real(1.)))) {
+            ox = oy = real(3.);
         }
 
         // Bound the work before converting an order that may exceed int.
-        if (!(ox < R(33.)) || !(oy < R(33.))) {
+        if (!(ox < real(33.)) || !(oy < real(33.))) {
             return false;
         }
 
@@ -35186,7 +37567,7 @@ namespace {
         int orderX = (int)ox;
         int orderY = (int)oy;
 
-        Vector<R> kernel;
+        Vector<R> kernel(ctx);
 
         // A kernel of another count passes the input through.
         if (!numberList(doc, p.node, AtomKernelMatrix, kernel) || kernel.length() != (size_t)(orderX * orderY)) {
@@ -35199,24 +37580,26 @@ namespace {
         // lost in the rounding of its values to binary: within a millionth
         // of their magnitude. The sum and the divisor are those parsed, in
         // the parse precision in every mode (D61).
-        Vector<double> parsed;
-        Wide total = 0.0;
-        Wide magnitude = 0.0;
+        Vector<double> parsed(ctx);
+        Wide total = num(0.0);
+        Wide magnitude = num(0.0);
 
-        Render<ParseMode>::numberList(doc, p.node, AtomKernelMatrix, parsed);
+        reader().numberList(doc, p.node, AtomKernelMatrix, parsed);
 
-        for (Wide k : parsed) {
+        for (double each : parsed) {
+            Wide k = widen(each);
+
             total += k;
             magnitude += fabs(k);
         }
 
-        Wide whole = fabs(total) <= magnitude * 0x1p-20 ? 0.0 : total;
-        Wide given = Render<ParseMode>::numberOf(doc, p.node, AtomDivisor, NAN);
-        R divisor = narrowed(given == given && given != 0.0 ? given : (whole == 0.0 ? 1.0 : whole));
+        Wide whole = fabs(total) <= magnitude * widen(0x1p-20) ? widen(0.0) : total;
+        Wide given = num(reader().numberOf(doc, p.node, AtomDivisor, NAN));
+        R divisor = narrowed(given == given && given != 0.0 ? given : (whole == 0.0 ? widen(1.0) : whole));
 
-        R bias = numberOf(doc, p.node, AtomBias, R(0.));
-        int targetX = (int)numberOf(doc, p.node, AtomTargetX, (R)(orderX / 2));
-        int targetY = (int)numberOf(doc, p.node, AtomTargetY, (R)(orderY / 2));
+        R bias = numberOf(doc, p.node, AtomBias, real(0.));
+        int targetX = (int)numberOf(doc, p.node, AtomTargetX, real((orderX / 2)));
+        int targetY = (int)numberOf(doc, p.node, AtomTargetY, real((orderY / 2)));
 
         if (targetX < 0 || targetX >= orderX || targetY < 0 || targetY >= orderY) {
             return false;
@@ -35225,19 +37608,19 @@ namespace {
         EdgeMode edge = edgeModeOf(doc, p.node, EdgeMode::Duplicate);
         // The kernel unit in pixels: a pixel, or kernelUnitLength in
         // primitive units, which must be above zero.
-        R unitX = R(1.);
-        R unitY = R(1.);
+        R unitX = real(1.);
+        R unitY = real(1.);
 
-        if (attribute(p.node, AtomKernelUnitLength) && numberPair(doc, p.node, AtomKernelUnitLength, unitX, unitY) && unitX > R(0.) && unitY > R(0.)) {
+        if (attribute(p.node, AtomKernelUnitLength) && numberPair(doc, p.node, AtomKernelUnitLength, unitX, unitY) && unitX > real(0.) && unitY > real(0.)) {
             unitX = userX(*run.filter, unitX) * run.scaleX;
             unitY = userY(*run.filter, unitY) * run.scaleY;
         } else {
-            unitX = R(1.);
-            unitY = R(1.);
+            unitX = real(1.);
+            unitY = real(1.);
         }
 
         // A unit within the sampling tolerance of a pixel is one (D61).
-        bool spaced = !within(fabs(unitX - R(1.)), samplingTolerance, slack * unitX) || !within(fabs(unitY - R(1.)), samplingTolerance, slack * unitY);
+        bool spaced = !within(fabs(unitX - real(1.)), samplingTolerance, slack * unitX) || !within(fabs(unitY - real(1.)), samplingTolerance, slack * unitY);
         u32 preserveValue = attribute(p.node, AtomPreserveAlpha);
         bool preserve = preserveValue && trim(textOf(doc, preserveValue)) == SV("true");
         IntBox src = inputBox(run, p.in1);
@@ -35246,18 +37629,18 @@ namespace {
         int span = n + orderX - 1;
         // The input column each column of the taps reads, after the edge
         // mode; -1 for none.
-        Vector<int> columns;
+        Vector<int> columns(ctx);
         // The rows of taps: each input pixel as a tap reads it, once, in a
         // ring of the kernel's rows; which row each slot holds.
-        Vector<u16> ring;
-        Vector<int> held;
+        Vector<u16> ring(ctx);
+        Vector<int> held(ctx);
         // The kernel turned to the order of the taps and over the divisor,
         // fixed with the bias as a sum; a tap of no factor is not read.
-        Vector<R> weights;
-        Vector<i32> factors;
-        Vector<i32> acc;
-        Vector<u16> row;
-        Vector<u16> spacedTaps;
+        Vector<R> weights(ctx);
+        Vector<i32> factors(ctx);
+        Vector<i32> acc(ctx);
+        Vector<u16> row(ctx);
+        Vector<u16> spacedTaps(ctx);
 
         columns.zero((size_t)span);
         ring.zero((size_t)span * 4 * (size_t)orderY);
@@ -35274,7 +37657,7 @@ namespace {
             for (int i = 0; i < orderX; i++) {
                 R k = kernel[(size_t)((orderY - 1 - j) * orderX + (orderX - 1 - i))];
 
-                pointwise = pointwise && (k == R(0.) || (i == targetX && j == targetY));
+                pointwise = pointwise && (k == real(0.) || (i == targetX && j == targetY));
                 weights.mut((size_t)(j * orderX + i)) = k / divisor;
             }
         }
@@ -35350,18 +37733,18 @@ namespace {
         // interpolation filter-effects-1.md recommends for the resampling.
         auto spacedRow = [&](R tx, R ty) {
             int y0 = (int)floor(ty);
-            R wy = ty - (R)y0;
+            R wy = ty - real(y0);
 
             for (int x = 0; x < n; x++) {
-                R fx = (R)(box.x0 + x) + tx;
+                R fx = real((box.x0 + x)) + tx;
                 int x0 = (int)floor(fx);
-                R wx = fx - (R)x0;
-                R mixed[4] = {R(0.), R(0.), R(0.), R(0.)};
+                R wx = fx - real(x0);
+                R mixed[4] = {real(0.), real(0.), real(0.), real(0.)};
 
                 for (int k = 0; k < 4; k++) {
                     int sx = edgeFold(x0 + (k & 1), src.x0, src.x1, edge);
                     int sy = edgeFold(y0 + (k >> 1), src.y0, src.y1, edge);
-                    R w = (k & 1 ? wx : R(1.) - wx) * (k >> 1 ? wy : R(1.) - wy);
+                    R w = (k & 1 ? wx : real(1.) - wx) * (k >> 1 ? wy : real(1.) - wy);
                     u32 c[4];
 
                     if (sx < 0 || sy < 0) {
@@ -35371,12 +37754,12 @@ namespace {
                     read(sx, sy, c);
 
                     for (int ch = 0; ch < 4; ch++) {
-                        mixed[ch] += w * (R)c[ch];
+                        mixed[ch] += w * real(c[ch]);
                     }
                 }
 
                 for (int ch = 0; ch < 4; ch++) {
-                    spacedTaps.mut((size_t)x * 4 + (size_t)ch) = (u16)(mixed[ch] + R(0.5));
+                    spacedTaps.mut((size_t)x * 4 + (size_t)ch) = (u16)(mixed[ch] + real(0.5));
                 }
             }
 
@@ -35405,7 +37788,7 @@ namespace {
                         t = taps(y - targetY + j);
                     }
 
-                    const u16* tap = spaced ? spacedRow((R)(i - targetX) * unitX, (R)y + (R)(j - targetY) * unitY) : t + (size_t)i * 4;
+                    const u16* tap = spaced ? spacedRow(real((i - targetX)) * unitX, real(y) + real((j - targetY)) * unitY) : t + (size_t)i * 4;
 
                     for (size_t c = 0; c < lanes; c++) {
                         sums[c] += q * (i32)(tap[c] >> fixed.drop);
@@ -35458,7 +37841,7 @@ namespace {
         // uncovered edge colour (D48); wrap and mirror extend past src.
         bool unextended = edge == EdgeMode::None || (edge != EdgeMode::Duplicate && box.x0 >= src.x0 && box.y0 >= src.y0 && box.x1 <= src.x1 && box.y1 <= src.y1);
 
-        return preserve || (pointwise && bias <= R(0.) && unextended);
+        return preserve || (pointwise && bias <= real(0.) && unextended);
     }
 
     // The noise is the spec's code in the drawing's precision: in double,
@@ -35480,7 +37863,7 @@ namespace {
     // any cell a sample reaches, so that every tile and octave converts.
     template <class M>
     i64 Render<M>::latticeCells(R cells) {
-        constexpr R limit = R(0x1p40);
+        const R limit = real(0x1p40);
 
         return cells != cells ? 0 : (i64)(cells < -limit ? -limit : (cells > limit ? limit : cells));
     }
@@ -35514,13 +37897,13 @@ namespace {
                 do {
                     for (j = 0; j < 2; j++) {
                         seed = turbulenceRandom(seed);
-                        t.gradient[i][j][k] = (R)((seed % (0x100 + 0x100)) - 0x100) / 0x100;
+                        t.gradient[i][j][k] = real(((seed % (0x100 + 0x100)) - 0x100)) / real(0x100);
                     }
-                } while (t.gradient[i][0][k] == R(0.) && t.gradient[i][1][k] == R(0.));
+                } while (t.gradient[i][0][k] == real(0.) && t.gradient[i][1][k] == real(0.));
 
                 R s = sqrt(t.gradient[i][0][k] * t.gradient[i][0][k] + t.gradient[i][1][k] * t.gradient[i][1][k]);
 
-                if (s > R(1.)) {
+                if (s > real(1.)) {
                     i--;
                     continue;
                 }
@@ -35551,7 +37934,7 @@ namespace {
 
     template <class M>
     auto Render<M>::sCurve(R t) -> R {
-        return t * t * (R(3.) - R(2.) * t);
+        return t * t * (real(3.) - real(2.) * t);
     }
 
     template <class M>
@@ -35561,43 +37944,43 @@ namespace {
 
     template <class M>
     void Render<M>::noise2(const Turbulence& tb, R vx, R vy, const Stitch* stitch, R* out) {
-        R t = vx + 0x1000;
+        R t = vx + real(0x1000);
 
         // The lattice repeats every 256 cells, so a far coordinate keeps its
         // cell modulo 256; one that is not finite has no cell and takes 0.
-        if (!(t >= -R(2147483647.) && t <= R(2147483520.))) {
-            t = isfinite(t) ? fmod(t, R(256.)) : R(0.);
+        if (!(t >= -real(2147483647.) && t <= real(2147483520.))) {
+            t = isfinite(t) ? fmod(t, real(256.)) : real(0.);
         }
 
         int bx0 = (int)t;
-        R rx0 = t - bx0;
+        R rx0 = t - real(bx0);
 
-        if (rx0 < R(0.)) {
+        if (rx0 < real(0.)) {
             // Choose the cell below the point, rather than extrapolating from
             // the next cell when the coordinate is below -4096.
             bx0--;
-            rx0 += R(1.);
+            rx0 += real(1.);
         }
 
         int bx1 = bx0 + 1;
-        R rx1 = rx0 - R(1.);
+        R rx1 = rx0 - real(1.);
 
-        t = vy + 0x1000;
+        t = vy + real(0x1000);
 
-        if (!(t >= -R(2147483647.) && t <= R(2147483520.))) {
-            t = isfinite(t) ? fmod(t, R(256.)) : R(0.);
+        if (!(t >= -real(2147483647.) && t <= real(2147483520.))) {
+            t = isfinite(t) ? fmod(t, real(256.)) : real(0.);
         }
 
         int by0 = (int)t;
-        R ry0 = t - by0;
+        R ry0 = t - real(by0);
 
-        if (ry0 < R(0.)) {
+        if (ry0 < real(0.)) {
             by0--;
-            ry0 += R(1.);
+            ry0 += real(1.);
         }
 
         int by1 = by0 + 1;
-        R ry1 = ry0 - R(1.);
+        R ry1 = ry0 - real(1.);
 
         // Narrowing a wrapped cell keeps its low byte, all the lattice reads.
         if (stitch) {
@@ -35649,24 +38032,24 @@ namespace {
     // octave, as feTurbulence stitches its tiles.
     template <class M>
     void Render<M>::stitchTiles(R& fx, R& fy, R tileX, R tileY, R tileW, R tileH, Stitch& stitch) {
-        if (fx != R(0.0)) {
+        if (fx != real(0.0)) {
             R low = floor(tileW * fx) / tileW;
             R high = ceil(tileW * fx) / tileW;
 
             fx = fx / low < high / fx ? low : high;
         }
 
-        if (fy != R(0.0)) {
+        if (fy != real(0.0)) {
             R low = floor(tileH * fy) / tileH;
             R high = ceil(tileH * fy) / tileH;
 
             fy = fy / low < high / fy ? low : high;
         }
 
-        stitch.width = latticeCells(tileW * fx + R(0.5));
-        stitch.wrapX = latticeCells(tileX * fx + 0x1000 + stitch.width);
-        stitch.height = latticeCells(tileH * fy + R(0.5));
-        stitch.wrapY = latticeCells(tileY * fy + 0x1000 + stitch.height);
+        stitch.width = latticeCells(tileW * fx + real(0.5));
+        stitch.wrapX = latticeCells(tileX * fx + real(0x1000) + real(stitch.width));
+        stitch.height = latticeCells(tileH * fy + real(0.5));
+        stitch.wrapY = latticeCells(tileY * fy + real(0x1000) + real(stitch.height));
     }
 
     template <class M>
@@ -35680,9 +38063,9 @@ namespace {
         }
 
         R sum[4] = {};
-        R vx = (R)(px * fx);
-        R vy = (R)(py * fy);
-        R weight = R(1.);
+        R vx = real((px * fx));
+        R vy = real((py * fy));
+        R weight = real(1.);
 
         for (int octave = 0; octave < octaves; octave++) {
             R noise[4];
@@ -35694,20 +38077,20 @@ namespace {
                 sum[channel] += fractal ? noise[channel] * weight : fabs(noise[channel]) * weight;
             }
 
-            vx *= 2;
-            vy *= 2;
-            weight *= R(0.5);
+            vx *= real(2);
+            vy *= real(2);
+            weight *= real(0.5);
 
             if (active) {
-                stitch.width = latticeCells(R(2.0) * stitch.width);
-                stitch.wrapX = latticeCells(R(2.0) * stitch.wrapX - 0x1000);
-                stitch.height = latticeCells(R(2.0) * stitch.height);
-                stitch.wrapY = latticeCells(R(2.0) * stitch.wrapY - 0x1000);
+                stitch.width = latticeCells(real(2.0) * real(stitch.width));
+                stitch.wrapX = latticeCells(real(2.0) * real(stitch.wrapX) - real(0x1000));
+                stitch.height = latticeCells(real(2.0) * real(stitch.height));
+                stitch.wrapY = latticeCells(real(2.0) * real(stitch.wrapY) - real(0x1000));
             }
         }
 
         for (int channel = 0; channel < 4; channel++) {
-            out[channel] = fractal ? (sum[channel] + R(1.)) * R(0.5) : sum[channel];
+            out[channel] = fractal ? (sum[channel] + real(1.)) * real(0.5) : sum[channel];
         }
     }
 
@@ -35715,14 +38098,14 @@ namespace {
     void Render<M>::filterTurbulence(FilterRun& run, const FilterPrimitive& p, const Plane& out) {
         const Filter& f = *run.filter;
         const Document& doc = *f.doc;
-        R fx = R(0.);
-        R fy = R(0.);
+        R fx = real(0.);
+        R fy = real(0.);
 
         if (attribute(p.node, AtomBaseFrequency) && !numberPair(doc, p.node, AtomBaseFrequency, fx, fy)) {
             return;
         }
 
-        if (fx < R(0.) || fy < R(0.)) {
+        if (fx < real(0.) || fy < real(0.)) {
             return;
         }
 
@@ -35739,8 +38122,8 @@ namespace {
 
         // The seed saturates to 32 bits before it is truncated; turbulenceInit
         // clamps the large ones further.
-        R seedValue = numberOf(doc, p.node, AtomSeed, R(0.));
-        long seed = seedValue >= R(2147483648.) ? 2147483647 : (seedValue < -R(2147483648.) ? -2147483647 - 1 : (long)seedValue);
+        R seedValue = numberOf(doc, p.node, AtomSeed, real(0.));
+        long seed = seedValue >= real(2147483648.) ? 2147483647 : (seedValue < -real(2147483648.) ? -2147483647 - 1 : (long)seedValue);
         u32 type = attribute(p.node, AtomType);
         bool fractal = type && trim(textOf(doc, type)) == SV("fractalNoise");
         u32 stitchValue = attribute(p.node, AtomStitchTiles);
@@ -35773,15 +38156,15 @@ namespace {
         // frequency's magnitude plus the offset, into colour: over all the
         // octaves 4u (octaves reach + 8192), past a level of which the
         // noise needs more (D61).
-        if (M::margin > R(0.)) {
-            R reach = R(0.);
-            Point ends[4] = {apply(inverse, Point{(R)box.x0, (R)box.y0}), apply(inverse, Point{(R)box.x1, (R)box.y0}), apply(inverse, Point{(R)box.x0, (R)box.y1}), apply(inverse, Point{(R)box.x1, (R)box.y1})};
+        if (M::margin > real(0.)) {
+            R reach = real(0.);
+            Point ends[4] = {apply(inverse, Point{real(box.x0), real(box.y0)}), apply(inverse, Point{real(box.x1), real(box.y0)}), apply(inverse, Point{real(box.x0), real(box.y1)}), apply(inverse, Point{real(box.x1), real(box.y1)})};
 
             for (const Point& e : ends) {
                 reach = maxf(reach, maxf(fabs(e.x) * frequencyX, fabs(e.y) * frequencyY));
             }
 
-            if (R(4.) * M::margin * ((R)octaves * reach + R(8192.)) > R(1. / 255.)) {
+            if (real(4.) * real(M::margin) * (real(octaves) * reach + real(8192.)) > real(1. / 255.)) {
                 imprecise = true;
             }
         }
@@ -35789,15 +38172,15 @@ namespace {
         // The noise of a row at the pixel centres in its space, premultiplied
         // and stored at once.
         size_t n = (size_t)(box.x1 - box.x0);
-        Vector<R> noise;
-        Vector<R> row;
+        Vector<R> noise(ctx);
+        Vector<R> row(ctx);
 
         noise.zero(n * 4);
         row.zero(n * 4);
 
         for (int y = box.y0; y < box.y1; y++) {
             for (int x = box.x0; x < box.x1; x++) {
-                Point point = apply(inverse, Point{(R)x + R(0.5), (R)y + R(0.5)});
+                Point point = apply(inverse, Point{real(x) + real(0.5), real(y) + real(0.5)});
 
                 turbulenceAt(*tb, point.x, point.y, frequencyX, frequencyY, octaves, fractal, stitching ? &stitch : nullptr, noise.mutData() + (size_t)(x - box.x0) * 4);
             }
@@ -35812,11 +38195,11 @@ namespace {
         const Filter& f = *run.filter;
         const Document& doc = *f.doc;
         Plane in = filterInputBuffer(run, p.in1, p.linear);
-        R scale = numberOf(doc, p.node, AtomScale, R(0.));
+        R scale = numberOf(doc, p.node, AtomScale, real(0.));
         R sx = userX(f, scale) * run.scaleX;
         R sy = userY(f, scale) * run.scaleY;
 
-        if (sx == R(0.) && sy == R(0.)) {
+        if (sx == real(0.) && sy == real(0.)) {
             copyBox(in, out, p.box);
 
             reach = supportOf(run, p.in1);
@@ -35836,7 +38219,7 @@ namespace {
         int cy = channel(AtomYChannelSelector);
         const IntBox& box = p.box;
         size_t n = (size_t)(box.x1 - box.x0);
-        Vector<u16> row;
+        Vector<u16> row(ctx);
         Box movement = emptyBox();
         bool samplesX = false;
         bool samplesY = false;
@@ -35860,14 +38243,14 @@ namespace {
                 unpremultiplyStored(row.data() + (size_t)(x - box.x0) * 4, m);
 
                 // Far past the raster is far enough, and an int holds it.
-                R fx = maxf(minf((R)x + sx * ((R)m[cx] / R(65535.) - R(0.5)), R(1e9)), -R(1e9));
-                R fy = maxf(minf((R)y + sy * ((R)m[cy] / R(65535.) - R(0.5)), R(1e9)), -R(1e9));
+                R fx = maxf(minf(real(x) + sx * (real(m[cx]) / real(65535.) - real(0.5)), real(1e9)), -real(1e9));
+                R fy = maxf(minf(real(y) + sy * (real(m[cy]) / real(65535.) - real(0.5)), real(1e9)), -real(1e9));
                 R x0 = floor(fx);
                 R y0 = floor(fy);
                 int tx = (int)x0;
                 int ty = (int)y0;
 
-                extend(movement, Point{(R)x - fx, (R)y - fy});
+                extend(movement, Point{real(x) - fx, real(y) - fy});
                 samplesX = samplesX || fx != x0;
                 samplesY = samplesY || fy != y0;
 
@@ -35921,7 +38304,7 @@ namespace {
     auto Render<M>::normalize3(Vector3 v) -> Vector3 {
         R length = sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
 
-        return length > R(0.) ? Vector3{v.x / length, v.y / length, v.z / length} : Vector3{R(0.), R(0.), R(0.)};
+        return length > real(0.) ? Vector3{v.x / length, v.y / length, v.z / length} : Vector3{real(0.), real(0.), real(0.)};
     }
 
     template <class M>
@@ -35935,15 +38318,15 @@ namespace {
         const Document& doc = *f.doc;
         Plane in = filterInputBuffer(run, p.in1, p.linear);
         bool specular = p.kind == AtomFeSpecularLighting;
-        R surfaceScale = numberOf(doc, p.node, AtomSurfaceScale, R(1.));
+        R surfaceScale = numberOf(doc, p.node, AtomSurfaceScale, real(1.));
         Matrix inverse;
 
         if (!invert(f.ctm, inverse)) {
             return;
         }
 
-        R constant = numberOf(doc, p.node, specular ? AtomSpecularConstant : AtomDiffuseConstant, R(1.));
-        R shininess = numberOf(doc, p.node, AtomSpecularExponent, R(1.));
+        R constant = numberOf(doc, p.node, specular ? AtomSpecularConstant : AtomDiffuseConstant, real(1.));
+        R shininess = numberOf(doc, p.node, AtomSpecularExponent, real(1.));
         Node* light = nullptr;
 
         for (Node* child = p.node->first; child; child = child->next) {
@@ -35957,37 +38340,37 @@ namespace {
             return;
         }
 
-        constant = constant < R(0.) ? R(0.) : constant;
-        shininess = shininess < R(1.) ? R(1.) : (shininess > R(128.) ? R(128.) : shininess);
+        constant = constant < real(0.) ? real(0.) : constant;
+        shininess = shininess < real(1.) ? real(1.) : (shininess > real(128.) ? real(128.) : shininess);
 
         // The specular power of a cosine, tabulated over 0 to 1.
         constexpr int powerEntries = 2048;
         R powers[powerEntries + 2];
 
         for (int i = 0; i <= powerEntries + 1; i++) {
-            powers[i] = pow(minf((R)i / (R)powerEntries, R(1.)), shininess);
+            powers[i] = pow(minf(real(i) / real(powerEntries), real(1.)), shininess);
         }
 
         Color lightColor = toSpace(p.lighting, p.linear);
         R bw = f.bbox.x1 - f.bbox.x0;
         R bh = f.bbox.y1 - f.bbox.y0;
         auto position = [&](u32 nx, u32 ny, u32 nz) {
-            R x = numberOf(doc, light, nx, R(0.));
-            R y = numberOf(doc, light, ny, R(0.));
-            R z = numberOf(doc, light, nz, R(0.));
+            R x = numberOf(doc, light, nx, real(0.));
+            R y = numberOf(doc, light, ny, real(0.));
+            R z = numberOf(doc, light, nz, real(0.));
 
             if (f.boxPrimitives) {
                 x = f.bbox.x0 + x * bw;
                 y = f.bbox.y0 + y * bh;
-                z *= sqrt((bw * bw + bh * bh) / R(2.));
+                z *= sqrt((bw * bw + bh * bh) / real(2.));
             }
 
             return Vector3{x, y, z};
         };
-        Vector3 lightPosition{R(0.), R(0.), R(0.)};
-        Vector3 direction{R(0.), R(0.), R(0.)};
-        Vector3 spotDirection{R(0.), R(0.), R(0.)};
-        R spotExponent = R(1.);
+        Vector3 lightPosition{real(0.), real(0.), real(0.)};
+        Vector3 direction{real(0.), real(0.), real(0.)};
+        Vector3 spotDirection{real(0.), real(0.), real(0.)};
+        R spotExponent = real(1.);
         R outer = pi;
         bool limited = false;
 
@@ -35997,8 +38380,8 @@ namespace {
             R elevationSin;
             R elevationCos;
 
-            sinCosDegrees(Render<ParseMode>::numberOf(doc, light, AtomAzimuth, 0.), azimuthSin, azimuthCos);
-            sinCosDegrees(Render<ParseMode>::numberOf(doc, light, AtomElevation, 0.), elevationSin, elevationCos);
+            sinCosDegrees(num(reader().numberOf(doc, light, AtomAzimuth, 0.)), azimuthSin, azimuthCos);
+            sinCosDegrees(num(reader().numberOf(doc, light, AtomElevation, 0.)), elevationSin, elevationCos);
             direction = Vector3{azimuthCos * elevationCos, azimuthSin * elevationCos, elevationSin};
         } else {
             lightPosition = position(AtomX, AtomY, AtomZ);
@@ -36007,12 +38390,12 @@ namespace {
                 Vector3 target = position(AtomPointsAtX, AtomPointsAtY, AtomPointsAtZ);
 
                 spotDirection = normalize3(Vector3{target.x - lightPosition.x, target.y - lightPosition.y, target.z - lightPosition.z});
-                spotExponent = numberOf(doc, light, AtomSpecularExponent, R(1.));
+                spotExponent = numberOf(doc, light, AtomSpecularExponent, real(1.));
 
                 // A cone given, of any angle, leaves no light past it; one
                 // of half a turn or more leaves out nothing.
                 if (attribute(light, AtomLimitingConeAngle)) {
-                    Wide angle = fabs(Render<ParseMode>::numberOf(doc, light, AtomLimitingConeAngle, 90.));
+                    Wide angle = num(fabs(reader().numberOf(doc, light, AtomLimitingConeAngle, 90.)));
 
                     limited = angle < 180.;
                     outer = limited ? radians(angle) : pi;
@@ -36026,9 +38409,9 @@ namespace {
         int columns = box.x1 - box.x0;
         int rows = box.y1 - box.y0;
         size_t across = (size_t)columns + 2;
-        Vector<u16> alpha;
-        Vector<u16> row;
-        Vector<R> colors;
+        Vector<u16> alpha(ctx);
+        Vector<u16> row(ctx);
+        Vector<R> colors(ctx);
 
         alpha.zero(across * (size_t)(rows + 2));
         row.zero((size_t)columns * 4);
@@ -36054,12 +38437,12 @@ namespace {
         // kernelUnitLength, in primitive units and above zero, they take
         // the alpha that far, between pixels, the nearest in the box past
         // it. Sobel differences are divided by that sample distance.
-        R kernelX = R(1.);
-        R kernelY = R(1.);
-        R spanX = R(1.);
-        R spanY = R(1.);
+        R kernelX = real(1.);
+        R kernelY = real(1.);
+        R spanX = real(1.);
+        R spanY = real(1.);
 
-        if (attribute(p.node, AtomKernelUnitLength) && numberPair(doc, p.node, AtomKernelUnitLength, kernelX, kernelY) && kernelX > R(0.) && kernelY > R(0.)) {
+        if (attribute(p.node, AtomKernelUnitLength) && numberPair(doc, p.node, AtomKernelUnitLength, kernelX, kernelY) && kernelX > real(0.) && kernelY > real(0.)) {
             kernelX = userX(f, kernelX);
             kernelY = userY(f, kernelY);
             spanX = kernelX * run.scaleX;
@@ -36067,22 +38450,22 @@ namespace {
         }
 
         // A unit within the sampling tolerance of a pixel is one (D61).
-        bool spaced = !within(fabs(spanX - R(1.)), samplingTolerance, slack * spanX) || !within(fabs(spanY - R(1.)), samplingTolerance, slack * spanY);
+        bool spaced = !within(fabs(spanX - real(1.)), samplingTolerance, slack * spanX) || !within(fabs(spanY - real(1.)), samplingTolerance, slack * spanY);
         auto between = [&](R bx, R by) {
-            bx = bx < R(1.0) ? R(1.0) : (bx > (R)columns ? (R)columns : bx);
-            by = by < R(1.0) ? R(1.0) : (by > (R)rows ? (R)rows : by);
+            bx = bx < real(1.0) ? real(1.0) : (bx > real(columns) ? real(columns) : bx);
+            by = by < real(1.0) ? real(1.0) : (by > real(rows) ? real(rows) : by);
 
             int x0 = (int)bx;
             int y0 = (int)by;
             int x1 = x0 + (x0 < columns);
             int y1 = y0 + (y0 < rows);
-            R wx = bx - (R)x0;
-            R wy = by - (R)y0;
+            R wx = bx - real(x0);
+            R wy = by - real(y0);
             const u16* a = alpha.data();
-            R top = (R)a[(size_t)y0 * across + (size_t)x0] * (R(1.0) - wx) + (R)a[(size_t)y0 * across + (size_t)x1] * wx;
-            R bottom = (R)a[(size_t)y1 * across + (size_t)x0] * (R(1.0) - wx) + (R)a[(size_t)y1 * across + (size_t)x1] * wx;
+            R top = real(a[(size_t)y0 * across + (size_t)x0]) * (real(1.0) - wx) + real(a[(size_t)y0 * across + (size_t)x1]) * wx;
+            R bottom = real(a[(size_t)y1 * across + (size_t)x0]) * (real(1.0) - wx) + real(a[(size_t)y1 * across + (size_t)x1]) * wx;
 
-            return top * (R(1.0) - wy) + bottom * wy;
+            return top * (real(1.0) - wy) + bottom * wy;
         };
         auto difference = [&](R cx, R cy, bool horizontal) {
             R span = horizontal ? spanX : spanY;
@@ -36092,33 +38475,33 @@ namespace {
             // by span is exactly the difference of the neighbouring knots.
             // Cancel span algebraically: rounded taps or nearly equal
             // coordinates would lose a sufficiently small positive step.
-            R distance = span <= R(1.0) ? R(1.0) : span;
-            R dx = horizontal ? distance : R(0.0);
-            R dy = horizontal ? R(0.0) : distance;
+            R distance = span <= real(1.0) ? real(1.0) : span;
+            R dx = horizontal ? distance : real(0.0);
+            R dy = horizontal ? real(0.0) : distance;
             R delta = between(cx + dx, cy + dy) - between(cx - dx, cy - dy);
 
-            return span <= R(1.0) ? delta : delta / span;
+            return span <= real(1.0) ? delta : delta / span;
         };
 
         // The share of a square of the plane, of the side of a pixel or
         // less, its centre at the origin, below the line n.p = d.
-        auto halfPlaneShare = [](R nx, R ny, R d) {
+        auto halfPlaneShare = [&](R nx, R ny, R d) {
             R wide = maxf(fabs(nx), fabs(ny));
             R narrow = minf(fabs(nx), fabs(ny));
             R m = fabs(d);
             R part;
 
-            if (m >= (wide + narrow) * R(0.5)) {
-                part = R(1.);
-            } else if (m <= (wide - narrow) * R(0.5)) {
-                part = R(0.5) + m / wide;
+            if (m >= (wide + narrow) * real(0.5)) {
+                part = real(1.);
+            } else if (m <= (wide - narrow) * real(0.5)) {
+                part = real(0.5) + m / wide;
             } else {
-                R short_ = (wide + narrow) * R(0.5) - m;
+                R short_ = (wide + narrow) * real(0.5) - m;
 
-                part = R(1.) - short_ * short_ / (R(2.) * wide * narrow);
+                part = real(1.) - short_ * short_ / (real(2.) * wide * narrow);
             }
 
-            return d >= R(0.) ? part : R(1.) - part;
+            return d >= real(0.) ? part : real(1.) - part;
         };
         // The share of the pixel with its corner at (x, y), its surface at
         // height z, that the cone lights: its edge is smoothed, as the spec
@@ -36139,14 +38522,14 @@ namespace {
             };
             Square stack[32];
             int count = 0;
-            R share = R(0.);
+            R share = real(0.);
             const Vector3& d = spotDirection;
 
-            stack[count++] = Square{x, y, R(1.)};
+            stack[count++] = Square{x, y, real(1.)};
 
             while (count > 0) {
                 Square q = stack[--count];
-                R half = q.side * R(0.5);
+                R half = q.side * real(0.5);
                 Point at = apply(inverse, Point{q.x + half, q.y + half});
                 Vector3 w{at.x - lightPosition.x, at.y - lightPosition.y, z - lightPosition.z};
                 Vector3 off{w.y * d.z - w.z * d.y, w.z * d.x - w.x * d.z, w.x * d.y - w.y * d.x};
@@ -36167,7 +38550,7 @@ namespace {
                     continue;
                 }
 
-                if (q.side > R(1. / 64.)) {
+                if (q.side > real(1. / 64.)) {
                     stack[count++] = Square{q.x, q.y, half};
                     stack[count++] = Square{q.x + half, q.y, half};
                     stack[count++] = Square{q.x, q.y + half, half};
@@ -36176,7 +38559,7 @@ namespace {
                 }
 
                 if (across <= radius) {
-                    share += angle <= outer ? area : R(0.);
+                    share += angle <= outer ? area : real(0.);
                     continue;
                 }
 
@@ -36187,8 +38570,8 @@ namespace {
                 R dv = (along * (w.x * inverse.c + w.y * inverse.d) - square * (d.x * inverse.c + d.y * inverse.d)) / (across * square) * q.side;
                 R slope = hypot(du, dv);
 
-                share += area * (slope > R(0.) ? halfPlaneShare(du, dv, outer - angle) : (angle <= outer ? R(1.) : R(0.)));
-                shift = maxf(shift, slope > R(0.) ? wrong * q.side / slope : R(1.));
+                share += area * (slope > real(0.) ? halfPlaneShare(du, dv, outer - angle) : (angle <= outer ? real(1.) : real(0.)));
+                shift = maxf(shift, slope > real(0.) ? wrong * q.side / slope : real(1.));
             }
 
             return share;
@@ -36207,8 +38590,8 @@ namespace {
                 bool top = y == box.y0 && !spaced;
                 bool bottom = y == box.y1 - 1 && !spaced;
                 int i = x - box.x0;
-                R cx = (R)(i + 1);
-                R cy = (R)(y - box.y0 + 1);
+                R cx = real((i + 1));
+                R cy = real((y - box.y0 + 1));
                 R nx;
                 R ny;
                 R factorX;
@@ -36224,66 +38607,66 @@ namespace {
                 i32 a22 = below[i + 2];
 
                 if (box.x1 - box.x0 == 1 || box.y1 - box.y0 == 1) {
-                    nx = 0;
-                    ny = 0;
-                    factorX = R(0.);
-                    factorY = R(0.);
+                    nx = num(0);
+                    ny = num(0);
+                    factorX = real(0.);
+                    factorY = real(0.);
                 } else if (spaced) {
-                    factorX = R(1.) / R(4.);
-                    factorY = R(1.) / R(4.);
-                    nx = difference(cx, cy - spanY, true) + R(2.0) * difference(cx, cy, true) + difference(cx, cy + spanY, true);
-                    ny = difference(cx - spanX, cy, false) + R(2.0) * difference(cx, cy, false) + difference(cx + spanX, cy, false);
+                    factorX = real(1.) / real(4.);
+                    factorY = real(1.) / real(4.);
+                    nx = difference(cx, cy - spanY, true) + real(2.0) * difference(cx, cy, true) + difference(cx, cy + spanY, true);
+                    ny = difference(cx - spanX, cy, false) + real(2.0) * difference(cx, cy, false) + difference(cx + spanX, cy, false);
                 } else if (top && left) {
-                    factorX = R(2.) / R(3.);
-                    factorY = R(2.) / R(3.);
-                    nx = -2 * a11 + 2 * a12 - a21 + a22;
-                    ny = -2 * a11 - a12 + 2 * a21 + a22;
+                    factorX = real(2.) / real(3.);
+                    factorY = real(2.) / real(3.);
+                    nx = num(-2 * a11 + 2 * a12 - a21 + a22);
+                    ny = num(-2 * a11 - a12 + 2 * a21 + a22);
                 } else if (top && right) {
-                    factorX = R(2.) / R(3.);
-                    factorY = R(2.) / R(3.);
-                    nx = -2 * a10 + 2 * a11 - a20 + a21;
-                    ny = -a10 - 2 * a11 + a20 + 2 * a21;
+                    factorX = real(2.) / real(3.);
+                    factorY = real(2.) / real(3.);
+                    nx = num(-2 * a10 + 2 * a11 - a20 + a21);
+                    ny = num(-a10 - 2 * a11 + a20 + 2 * a21);
                 } else if (bottom && left) {
-                    factorX = R(2.) / R(3.);
-                    factorY = R(2.) / R(3.);
-                    nx = -a01 + a02 - 2 * a11 + 2 * a12;
-                    ny = -2 * a01 - a02 + 2 * a11 + a12;
+                    factorX = real(2.) / real(3.);
+                    factorY = real(2.) / real(3.);
+                    nx = num(-a01 + a02 - 2 * a11 + 2 * a12);
+                    ny = num(-2 * a01 - a02 + 2 * a11 + a12);
                 } else if (bottom && right) {
-                    factorX = R(2.) / R(3.);
-                    factorY = R(2.) / R(3.);
-                    nx = -a00 + a01 - 2 * a10 + 2 * a11;
-                    ny = -a00 - 2 * a01 + a10 + 2 * a11;
+                    factorX = real(2.) / real(3.);
+                    factorY = real(2.) / real(3.);
+                    nx = num(-a00 + a01 - 2 * a10 + 2 * a11);
+                    ny = num(-a00 - 2 * a01 + a10 + 2 * a11);
                 } else if (top) {
-                    factorX = R(1.) / R(3.);
-                    factorY = R(1.) / R(2.);
-                    nx = -2 * a10 + 2 * a12 - a20 + a22;
-                    ny = -a10 - 2 * a11 - a12 + a20 + 2 * a21 + a22;
+                    factorX = real(1.) / real(3.);
+                    factorY = real(1.) / real(2.);
+                    nx = num(-2 * a10 + 2 * a12 - a20 + a22);
+                    ny = num(-a10 - 2 * a11 - a12 + a20 + 2 * a21 + a22);
                 } else if (bottom) {
-                    factorX = R(1.) / R(3.);
-                    factorY = R(1.) / R(2.);
-                    nx = -a00 + a02 - 2 * a10 + 2 * a12;
-                    ny = -a00 - 2 * a01 - a02 + a10 + 2 * a11 + a12;
+                    factorX = real(1.) / real(3.);
+                    factorY = real(1.) / real(2.);
+                    nx = num(-a00 + a02 - 2 * a10 + 2 * a12);
+                    ny = num(-a00 - 2 * a01 - a02 + a10 + 2 * a11 + a12);
                 } else if (left) {
-                    factorX = R(1.) / R(2.);
-                    factorY = R(1.) / R(3.);
-                    nx = -a01 + a02 - 2 * a11 + 2 * a12 - a21 + a22;
-                    ny = -2 * a01 - a02 + 2 * a21 + a22;
+                    factorX = real(1.) / real(2.);
+                    factorY = real(1.) / real(3.);
+                    nx = num(-a01 + a02 - 2 * a11 + 2 * a12 - a21 + a22);
+                    ny = num(-2 * a01 - a02 + 2 * a21 + a22);
                 } else if (right) {
-                    factorX = R(1.) / R(2.);
-                    factorY = R(1.) / R(3.);
-                    nx = -a00 + a01 - 2 * a10 + 2 * a11 - a20 + a21;
-                    ny = -a00 - 2 * a01 + a20 + 2 * a21;
+                    factorX = real(1.) / real(2.);
+                    factorY = real(1.) / real(3.);
+                    nx = num(-a00 + a01 - 2 * a10 + 2 * a11 - a20 + a21);
+                    ny = num(-a00 - 2 * a01 + a20 + 2 * a21);
                 } else {
-                    factorX = R(1.) / R(4.);
-                    factorY = R(1.) / R(4.);
-                    nx = -a00 + a02 - 2 * a10 + 2 * a12 - a20 + a22;
-                    ny = -a00 - 2 * a01 - a02 + a20 + 2 * a21 + a22;
+                    factorX = real(1.) / real(4.);
+                    factorY = real(1.) / real(4.);
+                    nx = num(-a00 + a02 - 2 * a10 + 2 * a12 - a20 + a22);
+                    ny = num(-a00 - 2 * a01 - a02 + a20 + 2 * a21 + a22);
                 }
 
                 // The slopes in alpha units: a stored alpha is 65535 for 1.
-                const R unit = R(1.) / R(65535.);
-                R dx = factorX * (R)nx * unit;
-                R dy = factorY * (R)ny * unit;
+                const R unit = real(1.) / real(65535.);
+                R dx = factorX * real(nx) * unit;
+                R dy = factorY * real(ny) * unit;
                 // The sample distance has already been divided out. Map
                 // the slope to primitive units once: the light's values are
                 // of that frame, a distant light's azimuth as a point or
@@ -36291,20 +38674,20 @@ namespace {
                 R gx = f.ctm.a * dx + f.ctm.b * dy;
                 R gy = f.ctm.c * dx + f.ctm.d * dy;
 
-                Vector3 normal = normalize3(Vector3{-surfaceScale * gx, -surfaceScale * gy, R(1.)});
+                Vector3 normal = normalize3(Vector3{-surfaceScale * gx, -surfaceScale * gy, real(1.)});
                 Vector3 toLight = direction;
                 Color color = lightColor;
 
                 // How far the light's direction is off, from its position's
                 // magnitude over its distance.
-                R swing = R(0.);
+                R swing = real(0.);
 
                 if (light->name != AtomFeDistantLight) {
-                    Point surface = apply(inverse, Point{(R)x + R(0.5), (R)y + R(0.5)});
-                    Vector3 apart{(R)(lightPosition.x - surface.x), (R)(lightPosition.y - surface.y), lightPosition.z - surfaceScale * (R)a11 * unit};
+                    Point surface = apply(inverse, Point{real(x) + real(0.5), real(y) + real(0.5)});
+                    Vector3 apart{real((lightPosition.x - surface.x)), real((lightPosition.y - surface.y)), lightPosition.z - surfaceScale * real(a11) * unit};
                     R distance = sqrt(apart.x * apart.x + apart.y * apart.y + apart.z * apart.z);
 
-                    swing = (fabs(lightPosition.x) + fabs(lightPosition.y) + fabs(lightPosition.z) + fabs(surface.x) + fabs(surface.y)) / maxf(distance, M::smallest);
+                    swing = (fabs(lightPosition.x) + fabs(lightPosition.y) + fabs(lightPosition.z) + fabs(surface.x) + fabs(surface.y)) / maxf(distance, real(M::smallest));
                     toLight = normalize3(apart);
                 }
 
@@ -36312,31 +38695,31 @@ namespace {
                     R cosAngle = -dot3(toLight, spotDirection);
                     // The focus is any exponent; past a float the light is
                     // as bright as it can be.
-                    R s = cosAngle > R(0.) ? minf(pow(cosAngle, spotExponent), R(3e38)) : R(0.);
+                    R s = cosAngle > real(0.) ? minf(pow(cosAngle, spotExponent), real(3e38)) : real(0.);
 
                     // The cone's edge takes the share of the pixel inside
                     // it; where rounding could move the edge past the
                     // position tolerance, the precision is short.
-                    if (limited && s > R(0.)) {
-                        R shift = R(0.);
+                    if (limited && s > real(0.)) {
+                        R shift = real(0.);
 
-                        s *= coneShare((R)x, (R)y, surfaceScale * (R)a11 * unit, slack * (R(4.) + swing), shift);
+                        s *= coneShare(real(x), real(y), surfaceScale * real(a11) * unit, slack * (real(4.) + swing), shift);
 
                         if (!(shift <= positionTolerance)) {
                             imprecise = true;
                         }
                     }
 
-                    color = Color{color.r * s, color.g * s, color.b * s, R(1.)};
+                    color = Color{color.r * s, color.g * s, color.b * s, real(1.)};
                 }
 
                 R factor;
 
                 if (specular) {
-                    Vector3 half = normalize3(Vector3{toLight.x, toLight.y, toLight.z + R(1.)});
+                    Vector3 half = normalize3(Vector3{toLight.x, toLight.y, toLight.z + real(1.)});
                     // The power of the cosine comes from its table, between
                     // the two entries around it.
-                    R at = clampUnit(dot3(normal, half)) * (R)powerEntries;
+                    R at = clampUnit(dot3(normal, half)) * real(powerEntries);
                     R whole = floor(at);
                     int index = (int)whole;
 
@@ -36353,7 +38736,7 @@ namespace {
                 o[0] = r;
                 o[1] = g;
                 o[2] = b;
-                o[3] = specular ? maxf(r, maxf(g, b)) : R(1.);
+                o[3] = specular ? maxf(r, maxf(g, b)) : real(1.);
             }
 
             writeSpan(out, box.x0, box.x1, y, colors.data());
@@ -36362,7 +38745,7 @@ namespace {
 
     template <class M>
     void Render<M>::filterImage(FilterRun& run, const FilterPrimitive& p, const Plane& out) {
-        Plane content = makePlane(p.box);
+        Plane content = makePlane(ctx, p.box);
 
         runProgram(*run.raster, *run.lowering, run.lowering->programs.data() + p.programFirst, p.programCount, content);
 
@@ -36370,7 +38753,7 @@ namespace {
         // when they need linear light, like any other sRGB input.
         copyBox(content, out, p.box);
 
-        releasePlane(content);
+        releasePlane(ctx, content);
     }
 
     // Whether the primitive reads the result of the primitive at index: the
@@ -36424,18 +38807,18 @@ namespace {
             // whole input, which keeps its box.
             R scaleX = hypot(filter.ctm.a, filter.ctm.b);
             R scaleY = hypot(filter.ctm.c, filter.ctm.d);
-            Vector<IntBox> need;
+            Vector<IntBox> need(ctx);
 
             need.zero(lowered.count);
             need.mut(lowered.count - 1) = primitives[lowered.count - 1].box;
 
             for (u32 j = lowered.count; j-- > 0;) {
                 FilterPrimitive& p = primitives[j];
-                R reach = R(0.);
+                R reach = real(0.);
 
                 p.box = boxInside(p.box, need[j]);
 
-                bool bounded = primitiveReach(filter, p, scaleX, scaleY, reach) && reach < R(16777216.);
+                bool bounded = primitiveReach(filter, p, scaleX, scaleY, reach) && reach < real(16777216.);
                 IntBox wide = p.box;
 
                 if (bounded && wide.x1 > wide.x0) {
@@ -36462,7 +38845,7 @@ namespace {
             return emptyBox();
         }
 
-        FilterRun run;
+        FilterRun run(ctx);
 
         run.raster = &r;
         run.lowering = &l;
@@ -36518,9 +38901,9 @@ namespace {
         // of all, so that a result lives from just before its first reader
         // to just after its last; a primitive the final one does not reach
         // is not computed, and the readers are counted among those reached.
-        Vector<u8> reached;
-        Vector<u8> done;
-        Vector<u32> stack;
+        Vector<u8> reached(ctx);
+        Vector<u8> done(ctx);
+        Vector<u32> stack(ctx);
 
         reached.zero(filter.count);
         done.zero(filter.count);
@@ -36586,14 +38969,14 @@ namespace {
                 continue;
             }
 
-            Plane out = makePlane(p.box);
+            Plane out = makePlane(ctx, p.box);
             // Where the result reaches and the hard edges of what it holds,
             // before its subregion cuts them: everywhere for a primitive that
             // makes its pixels anew; its inputs' where it keeps transparent
             // what they leave so. An image is cut by nothing past its own.
             Box reach = allBox();
             Box hard = allBox();
-            Point shift{R(0.), R(0.)};
+            Point shift{real(0.), real(0.)};
             u8 keeps = 0;
 
             switch (p.kind) {
@@ -36704,22 +39087,22 @@ namespace {
             // The results and inputs this primitive was the last to read go.
             for (u32 i = 0; i < k; i++) {
                 if (readsResult(p, (int)i) && --run.readers.mut(i) == 0) {
-                    releasePlane(run.results.mut(i).plane);
-                    releasePlane(run.linearCache.mut(i));
-                    releasePlane(run.srgbCache.mut(i));
+                    releasePlane(ctx, run.results.mut(i).plane);
+                    releasePlane(ctx, run.linearCache.mut(i));
+                    releasePlane(ctx, run.srgbCache.mut(i));
                 }
             }
 
             if (readsResult(p, InputSourceAlpha) && --run.sourceAlphaReaders == 0) {
-                releasePlane(run.sourceAlpha);
+                releasePlane(ctx, run.sourceAlpha);
             }
 
             if (readsResult(p, InputSourceGraphic) && --run.sourceReaders == 0 && run.sourceLinear.data != run.source.data) {
-                releasePlane(run.sourceLinear);
+                releasePlane(ctx, run.sourceLinear);
             }
 
             if (readsResult(p, InputBackgroundAlpha) && --run.backgroundAlphaReaders == 0) {
-                releasePlane(run.backgroundAlpha);
+                releasePlane(ctx, run.backgroundAlpha);
             }
 
             if (readsResult(p, InputBackgroundImage)) {
@@ -36728,10 +39111,10 @@ namespace {
 
             if ((readsResult(p, InputBackgroundImage) || readsResult(p, InputBackgroundAlpha)) && run.backgroundReaders == 0 && run.backgroundAlphaReaders == 0) {
                 if (run.backgroundLinear.data != run.background.data) {
-                    releasePlane(run.backgroundLinear);
+                    releasePlane(ctx, run.backgroundLinear);
                 }
 
-                releasePlane(run.background);
+                releasePlane(ctx, run.background);
                 run.backgroundLinear = run.empty;
             }
         }
@@ -36751,24 +39134,24 @@ namespace {
         }
 
         for (u32 k = 0; k < filter.count; k++) {
-            releasePlane(run.results.mut(k).plane);
-            releasePlane(run.linearCache.mut(k));
-            releasePlane(run.srgbCache.mut(k));
+            releasePlane(ctx, run.results.mut(k).plane);
+            releasePlane(ctx, run.linearCache.mut(k));
+            releasePlane(ctx, run.srgbCache.mut(k));
         }
 
         if (run.sourceLinear.data != run.source.data) {
-            releasePlane(run.sourceLinear);
+            releasePlane(ctx, run.sourceLinear);
         }
 
-        releasePlane(run.sourceAlpha);
+        releasePlane(ctx, run.sourceAlpha);
 
         // The last reader of the background released it.
-        releasePlane(run.background);
-        releasePlane(run.backgroundAlpha);
+        releasePlane(ctx, run.background);
+        releasePlane(ctx, run.backgroundAlpha);
 
         for (int kind = 0; kind < 2; kind++) {
             for (int space = 0; space < 2; space++) {
-                releasePlane(run.paint[kind][space]);
+                releasePlane(ctx, run.paint[kind][space]);
             }
         }
 
@@ -36777,8 +39160,8 @@ namespace {
 
     template <class M>
     auto Render<M>::compositeLayer(Raster& r, const Lowering& l, const Op& op) -> Box {
-        Raster sub;
-        ObjPool pool;
+        Raster sub(ctx);
+        ObjPool pool(ctx);
         int lw = (int)op.layerWidth;
         int lh = (int)op.layerHeight;
         size_t size = (size_t)op.layerWidth * op.layerHeight;
@@ -36788,8 +39171,8 @@ namespace {
         // A layer's frame inverts. Seen in perspective, a layer takes the
         // maps both ways, and a point behind the eye is nothing.
         const Projective* maps = op.perspective;
-        Box canvasBox{R(0.), R(0.), (R)r.width, (R)r.height};
-        Box layerBox{R(0.), R(0.), (R)lw, (R)lh};
+        Box canvasBox{real(0.), real(0.), real(r.width), real(r.height)};
+        Box layerBox{real(0.), real(0.), real(lw), real(lh)};
         auto mapped = [&](int way, Point in, Point& out) {
             if (maps) {
                 return projectPoint(maps[way], in, out);
@@ -36813,7 +39196,7 @@ namespace {
             // from the pixels around it.
             IntBox canvas{0, 0, (int)r.width, (int)r.height};
             Box footprint = mappedBox(1, layerBox);
-            Plane background = backgroundBuffer(r, pixelBox(Box{footprint.x0 - R(2.), footprint.y0 - R(2.), footprint.x1 + R(2.), footprint.y1 + R(2.)}, canvas));
+            Plane background = backgroundBuffer(r, pixelBox(Box{footprint.x0 - real(2.), footprint.y0 - real(2.), footprint.x1 + real(2.), footprint.y1 + real(2.)}, canvas));
 
             if (background.data) {
                 Plane inherited{(u16*)pool.allocate(sizeof(u16) * size * 4), content.box};
@@ -36822,16 +39205,16 @@ namespace {
                     for (u32 x = 0; x < sub.width; x++) {
                         Point point;
 
-                        if (!mapped(1, Point{(R)x + R(.5), (R)y + R(.5)}, point)) {
+                        if (!mapped(1, Point{real(x) + real(.5), real(y) + real(.5)}, point)) {
                             continue;
                         }
 
-                        R fx = point.x - R(.5);
-                        R fy = point.y - R(.5);
+                        R fx = point.x - real(.5);
+                        R fy = point.y - real(.5);
                         int ix = (int)floor(fx);
                         int iy = (int)floor(fy);
-                        R tx = fx - ix;
-                        R ty = fy - iy;
+                        R tx = fx - real(ix);
+                        R ty = fy - real(iy);
 
                         bilinear(planeRead(background, ix, iy), planeRead(background, ix + 1, iy), planeRead(background, ix, iy + 1), planeRead(background, ix + 1, iy + 1), tx, ty, planeAt(inherited, (int)x, (int)y));
                     }
@@ -36840,7 +39223,7 @@ namespace {
                 sub.backdrop = inherited;
             }
 
-            releasePlane(background);
+            releasePlane(ctx, background);
         }
 
         memset(content.data, 0, sizeof(u16) * size * 4);
@@ -36850,9 +39233,9 @@ namespace {
         // pixels, can read the last result. Earlier primitives retain the
         // input reach propagated by applyFilter.
         const IntBox& destination = r.layers.back().box;
-        Box destinationBox{(R)destination.x0, (R)destination.y0, (R)destination.x1, (R)destination.y1};
+        Box destinationBox{real(destination.x0), real(destination.y0), real(destination.x1), real(destination.y1)};
         Box footprint = mappedBox(0, destinationBox);
-        IntBox visible = pixelBox(Box{footprint.x0 - R(2.), footprint.y0 - R(2.), footprint.x1 + R(2.), footprint.y1 + R(2.)}, content.box);
+        IntBox visible = pixelBox(Box{footprint.x0 - real(2.), footprint.y0 - real(2.), footprint.x1 + real(2.), footprint.y1 + real(2.)}, content.box);
         IntBox region{0, 0, lw, lh};
 
         for (const Filter* filter = op.filter; filter; filter = filter->next) {
@@ -36866,20 +39249,20 @@ namespace {
 
         // A filter's result is zero outside its region, so only the device
         // pixels whose bilinear taps reach the region of the last one can draw.
-        Box reach = mappedBox(1, Box{(R)region.x0 - R(1.), (R)region.y0 - R(1.), (R)region.x1 + R(1.), (R)region.y1 + R(1.)});
-        IntBox drawn{reach.x0 - R(2.) > R(0.) ? (int)(reach.x0 - R(2.)) : 0, reach.y0 - R(2.) > R(0.) ? (int)(reach.y0 - R(2.)) : 0, reach.x1 + R(3.) < (R)r.width ? (int)(reach.x1 + R(3.)) : (int)r.width, reach.y1 + R(3.) < (R)r.height ? (int)(reach.y1 + R(3.)) : (int)r.height};
+        Box reach = mappedBox(1, Box{real(region.x0) - real(1.), real(region.y0) - real(1.), real(region.x1) + real(1.), real(region.y1) + real(1.)});
+        IntBox drawn{reach.x0 - real(2.) > real(0.) ? (int)(reach.x0 - real(2.)) : 0, reach.y0 - real(2.) > real(0.) ? (int)(reach.y0 - real(2.)) : 0, reach.x1 + real(3.) < real(r.width) ? (int)(reach.x1 + real(3.)) : (int)r.width, reach.y1 + real(3.) < real(r.height) ? (int)(reach.y1 + real(3.)) : (int)r.height};
 
         // A layer shifted by whole pixels is drawn row by row as it is: not
         // in perspective, its matrix passes all eight tests of a whole
         // shift. Else each device pixel blends the four layer pixels around
         // its centre.
         const Matrix& lm = op.layerMatrix;
-        bool shifted = !maps && fabs(lm.e) < R(16777216.) && fabs(lm.f) < R(16777216.) && wholePlacement(lm, (R)lw, (R)lh, coverageTolerance);
+        bool shifted = !maps && fabs(lm.e) < real(16777216.) && fabs(lm.f) < real(16777216.) && wholePlacement(lm, real(lw), real(lh), coverageTolerance);
         // An empty box is all zero, as boxInside makes it.
         drawn = boxInside(drawn, IntBox{0, 0, (int)r.width, (int)r.height});
 
         int count = drawn.x1 - drawn.x0;
-        Vector<u16> sample;
+        Vector<u16> sample(ctx);
 
         if (shifted) {
             int shiftX = (int)round(lm.e);
@@ -36915,10 +39298,10 @@ namespace {
             u16* out = sample.mutData();
 
             for (int x = drawn.x0; x < drawn.x1; x++, out += 4) {
-                Point p{R(0.), R(0.)};
-                bool front = mapped(0, Point{(R)x + R(0.5), (R)y + R(0.5)}, p);
-                R fx = p.x - R(0.5);
-                R fy = p.y - R(0.5);
+                Point p{real(0.), real(0.)};
+                bool front = mapped(0, Point{real(x) + real(0.5), real(y) + real(0.5)}, p);
+                R fx = p.x - real(0.5);
+                R fy = p.y - real(0.5);
                 R bx = floor(fx);
                 R by = floor(fy);
 
@@ -36926,8 +39309,8 @@ namespace {
                 // pixel's centre telling: pieces meet with no seam.
                 for (u32 c = 0; c < op.cutCount; c++) {
                     const R* cut = op.cuts + c * 4;
-                    R side = cut[0] * ((R)x + R(0.5)) + cut[1] * ((R)y + R(0.5)) + cut[2];
-                    R reach = R(4.) * slack * (fabs(cut[0] * ((R)x + R(0.5))) + fabs(cut[1] * ((R)y + R(0.5))) + fabs(cut[2]));
+                    R side = cut[0] * (real(x) + real(0.5)) + cut[1] * (real(y) + real(0.5)) + cut[2];
+                    R reach = real(4.) * slack * (fabs(cut[0] * (real(x) + real(0.5))) + fabs(cut[1] * (real(y) + real(0.5))) + fabs(cut[2]));
                     bool onCut = fabs(side) <= reach;
 
                     unsure |= onCut;
@@ -36936,13 +39319,13 @@ namespace {
                     // is on it, which the cut gives the piece it owns to,
                     // where that rounding is within the position tolerance.
                     if constexpr (!M::fallible) {
-                        side = onCut && reach <= positionTolerance * hypot(cut[0], cut[1]) ? R(0.) : side;
+                        side = onCut && reach <= positionTolerance * hypot(cut[0], cut[1]) ? real(0.) : side;
                     }
 
-                    front &= cut[3] != R(0.) ? side > R(0.) : side >= R(0.);
+                    front &= cut[3] != real(0.) ? side > real(0.) : side >= real(0.);
                 }
 
-                if (!front || bx < -R(1.) || by < -R(1.) || bx >= (R)lw || by >= (R)lh) {
+                if (!front || bx < -real(1.) || by < -real(1.) || bx >= real(lw) || by >= real(lh)) {
                     memset(out, 0, sizeof(u16) * 4);
                     continue;
                 }
@@ -37011,7 +39394,7 @@ namespace {
                 } break;
                 case OpKind::Begin: {
                     // The layer holds the pixels its group was lowered to draw.
-                    ObjPool* pool = new ObjPool();
+                    ObjPool* pool = newPool(ctx);
                     IntBox box = layerBox(op.bounds, canvas);
                     size_t area = (size_t)(box.x1 - box.x0) * (size_t)(box.y1 - box.y0);
                     Plane layer{area ? (u16*)pool->allocate(sizeof(u16) * area * 4) : nullptr, box};
@@ -37032,7 +39415,7 @@ namespace {
 
                     // A group of no pixels draws nothing.
                     if (!layer.data) {
-                        delete pool;
+                        deletePool(pool);
                         break;
                     }
 
@@ -37064,9 +39447,9 @@ namespace {
                     }
                     // The layer is scaled by its opacity, clip and mask, a factor a pixel.
                     bool scaled = opacity < 65535 || clip || mask;
-                    Vector<u16> factor;
-                    Vector<u16> scaledRow;
-                    Vector<u16> blended;
+                    Vector<u16> factor(ctx);
+                    Vector<u16> scaledRow(ctx);
+                    Vector<u16> blended(ctx);
 
                     factor.zero((size_t)width);
                     scaledRow.zero((size_t)width * 4);
@@ -37099,7 +39482,7 @@ namespace {
                         }
                     }
 
-                    delete pool;
+                    deletePool(pool);
                     break;
                 }
             }
@@ -37149,7 +39532,7 @@ namespace {
 
     static void loadDocument(Document& doc, ObjPool& pool, StringView source, SvgDecompress decompress, SvgFail fail, void* context) {
         if (source.length() >= 2 && source[0] == 0x1f && source[1] == 0x8b) {
-            Buffer output;
+            Buffer output(*doc.ctx);
 
             // SvgDecompress supplies byte spans and propagates a rejected
             // write by stopping and returning zero, as its contract requires.
@@ -37179,7 +39562,7 @@ namespace {
         p.fail = fail;
         p.context = context;
         p.imageDepth = 0;
-        p.rootFontSize = R(16.);
+        p.rootFontSize = real(16.);
         p.hasContext = false;
         p.instance = nullptr;
         doc.substitutionBudget = 1 << 19;
@@ -37187,8 +39570,8 @@ namespace {
         p.documentStyles.zero(doc.nodeCount);
         p.draws = false;
         p.sized = nullptr;
-        p.sizedWidth = -R(1.);
-        p.sizedHeight = -R(1.);
+        p.sizedWidth = -real(1.);
+        p.sizedHeight = -real(1.);
         p.marker = nullptr;
     }
 
@@ -37201,14 +39584,14 @@ namespace {
     template <class M>
     void Render<M>::measureRoot(Pass& p, R& width, R& height) {
         Node* root = p.doc->root;
-        Viewport vp{width, height, width, height, R(16.)};
+        Viewport vp{width, height, width, height, real(16.)};
         ComputedStyle style = computeStyle(p, root, initialStyle(), vp);
         Box box = emptyBox();
 
         p.rootFontSize = style.fontSize;
         vp.rootFontSize = style.fontSize;
 
-        R zoom = width <= R(0.) && height <= R(0.) ? style.zoom : R(1.);
+        R zoom = width <= real(0.) && height <= real(0.) ? style.zoom : real(1.);
         Matrix m = multiply(boxTransform(p, root, initialStyle(), vp), scaling(zoom, zoom));
 
         for (Node* child = root->first; child; child = child->next) {
@@ -37219,17 +39602,14 @@ namespace {
             return;
         }
 
-        if (width <= R(0.)) {
-            width = maxf(box.x1, R(0.));
+        if (width <= real(0.)) {
+            width = maxf(box.x1, real(0.));
         }
 
-        if (height <= R(0.)) {
-            height = maxf(box.y1, R(0.));
+        if (height <= real(0.)) {
+            height = maxf(box.y1, real(0.));
         }
     }
-
-    template <class M>
-    thread_local bool Render<M>::imprecise = false;
 
     // Whether value is above bound, its error at most error. Where the error
     // could carry it across, the drawing's precision cannot tell: the value
@@ -37277,7 +39657,7 @@ namespace {
     // value only nears. A value too large to have a fraction in R is whole.
     template <class M>
     bool Render<M>::whole(R value, R tolerance) {
-        if (!(fabs(value) < R(0.5) / M::roundoff)) {
+        if (!(fabs(value) < real(0.5) / real(M::roundoff))) {
             return true;
         }
 
@@ -37288,15 +39668,15 @@ namespace {
     // could round either way, and the count it makes needs more (D61).
     template <class M>
     auto Render<M>::nearest(R value) -> R {
-        if (fabs(value - floor(value) - R(0.5)) <= slack * fabs(value)) {
+        if (fabs(value - floor(value) - real(0.5)) <= slack * fabs(value)) {
             imprecise = true;
 
             // The best mode's half, to its rounding, is a half: away from
             // zero, as round takes one.
             if constexpr (!M::fallible) {
-                R half = floor(value) + R(0.5);
+                R half = floor(value) + real(0.5);
 
-                return half < R(0.) ? half - R(0.5) : half + R(0.5);
+                return half < real(0.) ? half - real(0.5) : half + real(0.5);
             }
         }
 
@@ -37318,8 +39698,8 @@ namespace {
     // the tolerance of the device pixels over the extent (D61).
     template <class M>
     bool Render<M>::wholePlacement(const Matrix& m, R width, R height, R tolerance) {
-        R strayX = fabs(m.a - R(1.)) * width + fabs(m.c) * height + fabs(m.e - round(m.e));
-        R strayY = fabs(m.b) * width + fabs(m.d - R(1.)) * height + fabs(m.f - round(m.f));
+        R strayX = fabs(m.a - real(1.)) * width + fabs(m.c) * height + fabs(m.e - round(m.e));
+        R strayY = fabs(m.b) * width + fabs(m.d - real(1.)) * height + fabs(m.f - round(m.f));
         R magnitude = (fabs(m.a) + fabs(m.b)) * width + (fabs(m.c) + fabs(m.d)) * height + fabs(m.e) + fabs(m.f);
 
         return within(maxf(strayX, strayY), tolerance, slack * magnitude);
@@ -37333,7 +39713,7 @@ namespace {
 
         imprecise = false;
 
-        Lowering l;
+        Lowering l(ctx);
 
         beginPass(l, doc, scratch, document.decode, document.decompress, document.fail, document.context);
         // 64 MiB for a drawing 256 pixels across, more as the side grows,
@@ -37343,11 +39723,11 @@ namespace {
         // 110 MB at twice that. Vector capacity may round up, but repeated
         // use, clips, pattern programs and dashes cannot multiply edge
         // storage without a bound.
-        l.edgeBytes = doc.edgeBudget + (size_t)((Wide)((size_t)1 << 26) * fmax(sqrt((Wide)width * height) / 256.0, 1.0));
+        l.edgeBytes = doc.edgeBudget + (size_t)(widen(((size_t)1 << 26)) * fmax(sqrt(widen(width) * widen(height)) / 256.0, widen(1.0)));
         l.width = width;
         l.height = height;
-        l.docWidth = document.width;
-        l.docHeight = document.height;
+        l.docWidth = real(real(document.width));
+        l.docHeight = real(real(document.height));
         l.depth = 0;
         l.patternDepth = 0;
         l.draws = true;
@@ -37362,23 +39742,23 @@ namespace {
         l.contextTarget = nullptr;
         l.contextStyle = nullptr;
         l.contextViewport = Viewport{};
-        l.contextWidth = R(-1.);
-        l.contextHeight = R(-1.);
+        l.contextWidth = real(-1.);
+        l.contextHeight = real(-1.);
         l.screen = identity();
         l.host = identity();
         // The viewport units are of the document's size, which a drawing at
         // another scale stretches (D10).
-        lowerElement(l, doc.root, initialStyle(), identity(), Viewport{(R)width, (R)height, l.docWidth, l.docHeight, R(16.)});
+        lowerElement(l, doc.root, initialStyle(), identity(), Viewport{real(real(width)), real(real(height)), l.docWidth, l.docHeight, real(real(16.))});
 
         // A decision lowering could not make in this precision fails the
         // drawing before any pixel is drawn; one rasterizing could not, once
         // it has finished, all its buffers released.
-        if (M::fallible && M::margin > R(0.) && imprecise) {
+        if (M::fallible && M::margin > real(0.) && imprecise) {
             fail(document.fail, SVG_RENDER_PRECISION);
         }
 
         {
-            Raster raster;
+            Raster raster(ctx);
 
             raster.width = width;
             raster.height = height;
@@ -37386,7 +39766,7 @@ namespace {
             runProgram(raster, l, l.ops.data(), (u32)l.ops.length(), Plane{base, IntBox{0, 0, (int)width, (int)height}});
         }
 
-        if (M::fallible && M::margin > R(0.) && imprecise) {
+        if (M::fallible && M::margin > real(0.) && imprecise) {
             fail(document.fail, SVG_RENDER_PRECISION);
         }
     }
@@ -37394,13 +39774,16 @@ namespace {
     // Holds the pool of an object not made yet: a fail that throws on the
     // way to making it deletes the pool.
     struct PoolGuard {
+        Context* ctx;
         ObjPool* pool;
 
         ~PoolGuard();
     };
 
+    // The pool first: its memory is the context's.
     PoolGuard::~PoolGuard() {
-        delete pool;
+        deletePool(pool);
+        delete ctx;
     }
 }
 
@@ -37412,9 +39795,16 @@ DecodedImage::DecodedImage(SvgImage* image_)
 template <class M>
 Render<M>::HeldPaints::~HeldPaints() {
     for (DevicePaint* paint : paints) {
-        delete[] paint->tile;
+        if (paint->tile) {
+            paints.context().release(paint->tile);
+        }
+
         paint->tile = nullptr;
-        delete[] paint->shrunk;
+
+        if (paint->shrunk) {
+            paints.context().release(paint->shrunk);
+        }
+
         paint->shrunk = nullptr;
     }
 }
@@ -37425,8 +39815,9 @@ DecodedImage::~DecodedImage() {
     }
 }
 
-RenderedImage::RenderedImage(ObjPool* pool_, const u8* pixels_, u32 width_, u32 height_)
+RenderedImage::RenderedImage(Context* ctx_, ObjPool* pool_, const u8* pixels_, u32 width_, u32 height_)
     : image{&renderedVtable}
+    , ctx(ctx_)
     , pool(pool_)
     , pixels(pixels_)
     , width(width_)
@@ -37455,17 +39846,30 @@ uint32_t svg_image_height(const SvgImage* image) {
 }
 
 SvgLibrary* svg_library_create(SvgDecode decode, SvgDecompress decompress, SvgFail fail, void* context) {
-    ObjPool* pool = new ObjPool();
+    PoolGuard guard{new Context(), nullptr};
 
-    return pool->make<SvgLibrary>(pool, decode, decompress, fail, context);
+    guard.pool = newPool(*guard.ctx);
+
+    SvgLibrary* library = guard.pool->make<SvgLibrary>(guard.ctx, guard.pool, decode, decompress, fail, context);
+
+    guard.pool = nullptr;
+    guard.ctx = nullptr;
+
+    return library;
 }
 
 void svg_library_destroy(SvgLibrary* library) {
-    delete library->pool;
+    Context* ctx = library->ctx;
+
+    deletePool(library->pool);
+    delete ctx;
 }
 
 void svg_document_destroy(SvgDocument* document) {
-    delete document->pool;
+    Context* ctx = document->ctx;
+
+    deletePool(document->pool);
+    delete ctx;
 }
 
 float svg_document_width(const SvgDocument* document) {
@@ -37478,37 +39882,23 @@ float svg_document_height(const SvgDocument* document) {
 
 namespace {
     // The precise mode's drawing (D62): drawn with its functions' values at
-    // 64 bits, then twice as many and on, each drawing's numbers in an arena
-    // of its own, until a drawing comes out as the one before; one that
-    // does not by 4096 bits has no stable drawing.
-    struct ExactArenaScope {
-        ObjPool pool;
-
-        ExactArenaScope(u64 bits) {
-            exactArena = &pool;
-            exactBits = bits;
-            exactPiValue = exactEValue = nullptr;
-        }
-
-        ~ExactArenaScope() {
-            exactScratchRelease(nullptr, 0);
-            exactDepth = 0;
-            exactArena = nullptr;
-            exactPiValue = exactEValue = nullptr;
-        }
-    };
-
-    void drawPrecise(SvgDocument& document, ObjPool& scratch, u16* base, u32 width, u32 height) {
+    // 64 bits, then twice as many and on, each drawing's numbers held by a
+    // state of its own in the context, until a drawing comes out as the one
+    // before; one that does not by 4096 bits has no stable drawing.
+    void drawPrecise(Context& context, SvgDocument& document, ObjPool& scratch, u16* base, u32 width, u32 height) {
         size_t count = (size_t)width * height * 4;
         u16* previous = (u16*)scratch.allocate(sizeof(u16) * count);
 
         for (u64 bits = 64; bits <= 4096; bits *= 2) {
-            {
-                ObjPool pool;
-                ExactArenaScope scope(bits);
+            try {
+                // The stack below this frame holds the drawing's numbers.
+                ExactState state(context, bits, __builtin_frame_address(0));
+                ObjPool pool(context);
 
                 memset(base, 0, sizeof(u16) * count);
-                Render<Precise>::draw(document, pool, base, width, height);
+                Render<Precise>(context).draw(document, pool, base, width, height);
+            } catch (const ExactWithoutContext&) {
+                fail(document.fail, SVG_RENDER_UNSTABLE);
             }
 
             if (bits > 64 && memcmp(base, previous, sizeof(u16) * count) == 0) {
@@ -37527,7 +39917,8 @@ SvgImage* svg_document_render(SvgDocument* document, uint32_t width, uint32_t he
         fail(document->fail, SVG_RENDER_SIZE);
     }
 
-    ObjPool scratch;
+    Context context;
+    ObjPool scratch(context);
     size_t size = (size_t)width * height;
     u16* base = (u16*)scratch.allocate(sizeof(u16) * size * 4);
 
@@ -37535,20 +39926,24 @@ SvgImage* svg_document_render(SvgDocument* document, uint32_t width, uint32_t he
 
     switch (precision) {
         case SVG_PRECISION_FLOAT:
-            Render<Float32>::draw(*document, scratch, base, width, height);
+            Render<Float32>(context).draw(*document, scratch, base, width, height);
             break;
         case SVG_PRECISION_DOUBLE:
-            Render<Float64>::draw(*document, scratch, base, width, height);
+            Render<Float64>(context).draw(*document, scratch, base, width, height);
             break;
         case SVG_PRECISION_PRECISE:
-            drawPrecise(*document, scratch, base, width, height);
+            drawPrecise(context, *document, scratch, base, width, height);
             break;
         default:
-            Render<Best106>::draw(*document, scratch, base, width, height);
+            Render<Best106>(context).draw(*document, scratch, base, width, height);
             break;
     }
 
-    ObjPool* pool = new ObjPool();
+    PoolGuard guard{new Context(), nullptr};
+
+    guard.pool = newPool(*guard.ctx);
+
+    ObjPool* pool = guard.pool;
     u8* pixels = (u8*)pool->allocate(size * 4);
 
     // Bytes not premultiplied, by runs over the rows end to end: a run of
@@ -37603,13 +39998,21 @@ SvgImage* svg_document_render(SvgDocument* document, uint32_t width, uint32_t he
         p++;
     }
 
-    return &pool->make<RenderedImage>(pool, pixels, width, height)->image;
+    SvgImage* image = &pool->make<RenderedImage>(guard.ctx, pool, pixels, width, height)->image;
+
+    guard.pool = nullptr;
+    guard.ctx = nullptr;
+
+    return image;
 }
 
 SvgDocument* svg_library_parse(SvgLibrary* library, const void* file, size_t length) {
-    PoolGuard guard{new ObjPool()};
+    PoolGuard guard{new Context(), nullptr};
+
+    guard.pool = newPool(*guard.ctx);
+
     ObjPool& pool = *guard.pool;
-    Document* doc = pool.make<Document>();
+    Document* doc = pool.make<Document>(*guard.ctx);
 
     // The file, kept with the document that refers into it.
     loadDocument(*doc, pool, keep(pool, file, length), library->decompress, library->fail, library->context);
@@ -37618,27 +40021,30 @@ SvgDocument* svg_library_parse(SvgLibrary* library, const void* file, size_t len
         fail(library->fail, SVG_NOT_SVG);
     }
 
-    Render<ParseMode>::cascade(*doc);
+    Render<ParseMode> reader(*guard.ctx);
+
+    reader.cascade(*doc);
 
     Render<ParseMode>::R width;
     Render<ParseMode>::R height;
     Render<ParseMode>::Box viewBox;
 
-    Render<ParseMode>::givenSize(*doc, doc->root, width, height);
+    reader.givenSize(*doc, doc->root, width, height);
 
     // A root without a viewBox that gives no width or height is as large
     // as what it draws.
-    if ((width <= 0.f || height <= 0.f) && !Render<ParseMode>::parseViewBox(*doc, doc->root, viewBox)) {
-        ObjPool scratch;
-        Render<ParseMode>::Pass pass;
+    if ((width <= 0.f || height <= 0.f) && !reader.parseViewBox(*doc, doc->root, viewBox)) {
+        ObjPool scratch(*guard.ctx);
+        Render<ParseMode>::Pass pass(*guard.ctx);
 
-        Render<ParseMode>::beginPass(pass, *doc, scratch, library->decode, library->decompress, library->fail, library->context);
-        Render<ParseMode>::measureRoot(pass, width, height);
+        reader.beginPass(pass, *doc, scratch, library->decode, library->decompress, library->fail, library->context);
+        reader.measureRoot(pass, width, height);
     }
 
-    SvgDocument* document = pool.make<SvgDocument>(&pool, library->decode, library->decompress, library->fail, library->context, doc, width, height);
+    SvgDocument* document = pool.make<SvgDocument>(guard.ctx, &pool, library->decode, library->decompress, library->fail, library->context, doc, width, height);
 
     guard.pool = nullptr;
+    guard.ctx = nullptr;
 
     return document;
 }
