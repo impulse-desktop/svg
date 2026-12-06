@@ -2227,6 +2227,2104 @@ namespace {
         return DecimalConstant<text...>::value;
     }
 
+    // Exact numbers of the precise mode (D62): integers of any size and
+    // their fractions. A drawing at that precision holds them in an arena of
+    // its own, freed when it is done; none is made outside of one.
+    thread_local ObjPool* exactArena = nullptr;
+
+    // Where an operation's own numbers go, the parts of its sums, products,
+    // series and divisions: chunks taken back when the outermost operation
+    // returns, its result copied into the drawing's arena first. A drawing
+    // keeps its results alone.
+    struct ExactChunk {
+        ExactChunk* previous;
+        size_t size;
+        size_t used;
+    };
+
+    thread_local ExactChunk* exactScratch = nullptr;
+    thread_local u32 exactDepth = 0;
+
+    void* exactScratchAllocate(size_t bytes) {
+        bytes = (bytes + 15) & ~(size_t)15;
+
+        if (!exactScratch || exactScratch->used + bytes > exactScratch->size) {
+            size_t size = bytes > ((size_t)1 << 20) ? bytes : ((size_t)1 << 20);
+            ExactChunk* chunk = (ExactChunk*)allocateMemory(sizeof(ExactChunk) + 16 + size);
+
+            chunk->previous = exactScratch;
+            chunk->size = size;
+            chunk->used = 0;
+            exactScratch = chunk;
+        }
+
+        u8* data = (u8*)(((uintptr_t)(exactScratch + 1) + 15) & ~(uintptr_t)15);
+        void* out = data + exactScratch->used;
+
+        exactScratch->used += bytes;
+
+        return out;
+    }
+
+    // Back to a chunk and its use; all of them past a null one.
+    void exactScratchRelease(ExactChunk* chunk, size_t used) {
+        while (exactScratch != chunk) {
+            ExactChunk* previous = exactScratch->previous;
+
+            freeMemory(exactScratch);
+            exactScratch = previous;
+        }
+
+        if (chunk) {
+            chunk->used = used;
+        }
+    }
+
+    void* exactAllocate(size_t bytes) {
+        return exactDepth ? exactScratchAllocate(bytes) : exactArena->allocate(bytes);
+    }
+
+    // An integer: its magnitude's limbs, least significant first, none high
+    // of zero, and its sign; zero has no limbs and is not negative.
+    struct BigInt {
+        const u64* limbs;
+        u32 count;
+        bool negative;
+    };
+
+    u64* exactLimbs(u64 count) {
+        return (u64*)exactAllocate(sizeof(u64) * (count ? count : 1));
+    }
+
+    u32 trimmed(const u64* a, u32 n) {
+        while (n && !a[n - 1]) {
+            n--;
+        }
+
+        return n;
+    }
+
+    int magnitudeCompare(const u64* a, u32 an, const u64* b, u32 bn) {
+        if (an != bn) {
+            return an < bn ? -1 : 1;
+        }
+
+        for (u32 i = an; i-- > 0;) {
+            if (a[i] != b[i]) {
+                return a[i] < b[i] ? -1 : 1;
+            }
+        }
+
+        return 0;
+    }
+
+    // r = a + b, r of the longer's count and one more.
+    u32 magnitudeAdd(u64* r, const u64* a, u32 an, const u64* b, u32 bn) {
+        if (an < bn) {
+            const u64* t = a;
+            u32 tn = an;
+
+            a = b;
+            an = bn;
+            b = t;
+            bn = tn;
+        }
+
+        u64 carry = 0;
+
+        for (u32 i = 0; i < an; i++) {
+            unsigned __int128 s = (unsigned __int128)a[i] + (i < bn ? b[i] : 0) + carry;
+
+            r[i] = (u64)s;
+            carry = (u64)(s >> 64);
+        }
+
+        r[an] = carry;
+
+        return an + (carry ? 1 : 0);
+    }
+
+    // r = a - b, a no less than b; r may be a.
+    u32 magnitudeSubtract(u64* r, const u64* a, u32 an, const u64* b, u32 bn) {
+        u64 borrow = 0;
+
+        for (u32 i = 0; i < an; i++) {
+            unsigned __int128 d = (unsigned __int128)a[i] - (i < bn ? b[i] : 0) - borrow;
+
+            r[i] = (u64)d;
+            borrow = (u64)(d >> 64) & 1;
+        }
+
+        return trimmed(r, an);
+    }
+
+    // r = a b, r of an + bn limbs, not a or b.
+    u32 magnitudeMultiply(u64* r, const u64* a, u32 an, const u64* b, u32 bn) {
+        for (u32 i = 0; i < an + bn; i++) {
+            r[i] = 0;
+        }
+
+        for (u32 i = 0; i < an; i++) {
+            u64 carry = 0;
+
+            for (u32 j = 0; j < bn; j++) {
+                unsigned __int128 t = (unsigned __int128)a[i] * b[j] + r[i + j] + carry;
+
+                r[i + j] = (u64)t;
+                carry = (u64)(t >> 64);
+            }
+
+            r[i + bn] = carry;
+        }
+
+        return trimmed(r, an + bn);
+    }
+
+    // r = a 2^bits, r of an + bits / 64 + 1 limbs, not a.
+    u32 magnitudeShiftLeft(u64* r, const u64* a, u32 an, u64 bits) {
+        if (!an) {
+            return 0;
+        }
+
+        u32 whole = (u32)(bits / 64);
+        u32 part = (u32)(bits % 64);
+
+        for (u32 i = 0; i < whole; i++) {
+            r[i] = 0;
+        }
+
+        u64 carry = 0;
+
+        for (u32 i = 0; i < an; i++) {
+            r[whole + i] = part ? (a[i] << part) | carry : a[i];
+            carry = part ? a[i] >> (64 - part) : 0;
+        }
+
+        r[whole + an] = carry;
+
+        return trimmed(r, whole + an + 1);
+    }
+
+    // r = floor(a / 2^bits), r of an limbs; r may be a.
+    u32 magnitudeShiftRight(u64* r, const u64* a, u32 an, u64 bits) {
+        u64 whole = bits / 64;
+        u32 part = (u32)(bits % 64);
+
+        if (whole >= an) {
+            return 0;
+        }
+
+        u32 n = an - (u32)whole;
+
+        for (u32 i = 0; i < n; i++) {
+            u64 low = a[i + whole] >> part;
+            u64 high = part && i + whole + 1 < an ? a[i + whole + 1] << (64 - part) : 0;
+
+            r[i] = low | high;
+        }
+
+        return trimmed(r, n);
+    }
+
+    u64 bitLength(const u64* a, u32 an) {
+        return an ? (u64)an * 64 - (u64)__builtin_clzll(a[an - 1]) : 0;
+    }
+
+    u64 trailingZeros(const u64* a, u32 an) {
+        for (u32 i = 0; i < an; i++) {
+            if (a[i]) {
+                return (u64)i * 64 + (u64)__builtin_ctzll(a[i]);
+            }
+        }
+
+        return 0;
+    }
+
+    // q = a / b and r = a % b, of b not zero, by Knuth's algorithm D: q of
+    // an - bn + 1 limbs, r of bn.
+    void magnitudeDivide(u64* q, u32& qn, u64* r, u32& rn, const u64* a, u32 an, const u64* b, u32 bn) {
+        if (magnitudeCompare(a, an, b, bn) < 0) {
+            for (u32 i = 0; i < an; i++) {
+                r[i] = a[i];
+            }
+
+            qn = 0;
+            rn = an;
+
+            return;
+        }
+
+        if (bn == 1) {
+            unsigned __int128 rest = 0;
+
+            for (u32 i = an; i-- > 0;) {
+                unsigned __int128 at = (rest << 64) | a[i];
+
+                q[i] = (u64)(at / b[0]);
+                rest = at % b[0];
+            }
+
+            qn = trimmed(q, an);
+            r[0] = (u64)rest;
+            rn = rest ? 1 : 0;
+
+            return;
+        }
+
+        // Both shifted for the divisor's top bit to be set, which keeps each
+        // estimated digit within two of the true one.
+        u32 s = (u32)__builtin_clzll(b[bn - 1]);
+        u64* v = exactLimbs(bn);
+        u64* u = exactLimbs((u64)an + 1);
+
+        for (u32 i = bn - 1; i > 0; i--) {
+            v[i] = s ? (b[i] << s) | (b[i - 1] >> (64 - s)) : b[i];
+        }
+
+        v[0] = b[0] << s;
+        u[an] = s ? a[an - 1] >> (64 - s) : 0;
+
+        for (u32 i = an - 1; i > 0; i--) {
+            u[i] = s ? (a[i] << s) | (a[i - 1] >> (64 - s)) : a[i];
+        }
+
+        u[0] = a[0] << s;
+
+        for (u32 j = an - bn + 1; j-- > 0;) {
+            unsigned __int128 top = ((unsigned __int128)u[j + bn] << 64) | u[j + bn - 1];
+            unsigned __int128 digit = top / v[bn - 1];
+            unsigned __int128 rest = top % v[bn - 1];
+
+            while ((digit >> 64) || digit * v[bn - 2] > ((rest << 64) | u[j + bn - 2])) {
+                digit--;
+                rest += v[bn - 1];
+
+                if (rest >> 64) {
+                    break;
+                }
+            }
+
+            __int128 k = 0;
+
+            for (u32 i = 0; i < bn; i++) {
+                unsigned __int128 p = digit * v[i];
+                __int128 t = (__int128)u[i + j] - k - (__int128)(u64)p;
+
+                u[i + j] = (u64)t;
+                k = (__int128)(u64)(p >> 64) - (t >> 64);
+            }
+
+            __int128 t = (__int128)u[j + bn] - k;
+
+            u[j + bn] = (u64)t;
+            q[j] = (u64)digit;
+
+            // One too many: added back.
+            if (t < 0) {
+                u64 carry = 0;
+
+                q[j]--;
+
+                for (u32 i = 0; i < bn; i++) {
+                    unsigned __int128 sum = (unsigned __int128)u[i + j] + v[i] + carry;
+
+                    u[i + j] = (u64)sum;
+                    carry = (u64)(sum >> 64);
+                }
+
+                u[j + bn] += carry;
+            }
+        }
+
+        for (u32 i = 0; i < bn; i++) {
+            r[i] = s ? (u[i] >> s) | (u[i + 1] << (64 - s)) : u[i];
+        }
+
+        qn = trimmed(q, an - bn + 1);
+        rn = trimmed(r, bn);
+    }
+
+    BigInt bigOf(const u64* limbs, u32 count, bool negative) {
+        return BigInt{limbs, count, count ? negative : false};
+    }
+
+    BigInt bigFromU64(u64 v, bool negative) {
+        if (!v) {
+            return BigInt{nullptr, 0, false};
+        }
+
+        u64* limbs = exactLimbs(1);
+
+        limbs[0] = v;
+
+        return BigInt{limbs, 1, negative};
+    }
+
+    BigInt bigNegate(BigInt a) {
+        a.negative = a.count ? !a.negative : false;
+
+        return a;
+    }
+
+    BigInt bigAbs(BigInt a) {
+        a.negative = false;
+
+        return a;
+    }
+
+    int bigSign(const BigInt& a) {
+        return a.count ? (a.negative ? -1 : 1) : 0;
+    }
+
+    int bigCompare(const BigInt& a, const BigInt& b) {
+        if (a.negative != b.negative) {
+            return a.negative ? -1 : 1;
+        }
+
+        int c = magnitudeCompare(a.limbs, a.count, b.limbs, b.count);
+
+        return a.negative ? -c : c;
+    }
+
+    // a + b, or a - b where subtract.
+    BigInt bigAdd(const BigInt& a, const BigInt& b, bool subtract) {
+        bool bNegative = b.count && (subtract ? !b.negative : b.negative);
+
+        if (!b.count) {
+            return a;
+        }
+
+        if (!a.count) {
+            return bigOf(b.limbs, b.count, bNegative);
+        }
+
+        if (a.negative == bNegative) {
+            u64* r = exactLimbs((u64)(a.count > b.count ? a.count : b.count) + 1);
+            u32 n = magnitudeAdd(r, a.limbs, a.count, b.limbs, b.count);
+
+            return bigOf(r, n, a.negative);
+        }
+
+        int c = magnitudeCompare(a.limbs, a.count, b.limbs, b.count);
+
+        if (c == 0) {
+            return BigInt{nullptr, 0, false};
+        }
+
+        u64* r = exactLimbs(c > 0 ? a.count : b.count);
+        u32 n = c > 0 ? magnitudeSubtract(r, a.limbs, a.count, b.limbs, b.count) : magnitudeSubtract(r, b.limbs, b.count, a.limbs, a.count);
+
+        return bigOf(r, n, c > 0 ? a.negative : bNegative);
+    }
+
+    BigInt bigMultiply(const BigInt& a, const BigInt& b) {
+        if (!a.count || !b.count) {
+            return BigInt{nullptr, 0, false};
+        }
+
+        u64* r = exactLimbs((u64)a.count + b.count);
+        u32 n = magnitudeMultiply(r, a.limbs, a.count, b.limbs, b.count);
+
+        return bigOf(r, n, a.negative != b.negative);
+    }
+
+    BigInt bigShiftLeft(const BigInt& a, u64 bits) {
+        if (!a.count || !bits) {
+            return a;
+        }
+
+        u64* r = exactLimbs((u64)a.count + bits / 64 + 1);
+        u32 n = magnitudeShiftLeft(r, a.limbs, a.count, bits);
+
+        return bigOf(r, n, a.negative);
+    }
+
+    // The magnitude shifted down, toward zero, with the sign.
+    BigInt bigShiftRight(const BigInt& a, u64 bits) {
+        if (!a.count || !bits) {
+            return a;
+        }
+
+        u64* r = exactLimbs(a.count);
+        u32 n = magnitudeShiftRight(r, a.limbs, a.count, bits);
+
+        return bigOf(r, n, a.negative);
+    }
+
+    // The quotient toward zero and the remainder of a's sign, of b not zero.
+    void bigDivide(const BigInt& a, const BigInt& b, BigInt& quotient, BigInt& remainder) {
+        u64* q = exactLimbs(a.count >= b.count ? (u64)a.count - b.count + 1 : 1);
+        u64* r = exactLimbs(a.count > b.count ? a.count : b.count);
+        u32 qn = 0;
+        u32 rn = 0;
+
+        magnitudeDivide(q, qn, r, rn, a.limbs, a.count, b.limbs, b.count);
+        quotient = bigOf(q, qn, a.negative != b.negative);
+        remainder = bigOf(r, rn, a.negative);
+    }
+
+    // floor(a / b), of b not zero.
+    BigInt bigFloorDivide(const BigInt& a, const BigInt& b) {
+        BigInt q;
+        BigInt r;
+
+        bigDivide(a, b, q, r);
+
+        if (r.count && (a.negative != b.negative)) {
+            q = bigAdd(q, bigFromU64(1, false), true);
+        }
+
+        return q;
+    }
+
+    u64 bigTrailingZeros(const BigInt& a) {
+        return trailingZeros(a.limbs, a.count);
+    }
+
+    u64 bigBitLength(const BigInt& a) {
+        return bitLength(a.limbs, a.count);
+    }
+
+    bool bigIsOne(const BigInt& a) {
+        return a.count == 1 && a.limbs[0] == 1 && !a.negative;
+    }
+
+    u64 gcdOf(u64 a, u64 b) {
+        if (!a || !b) {
+            return a | b;
+        }
+
+        int shift = __builtin_ctzll(a | b);
+
+        a >>= __builtin_ctzll(a);
+
+        while (b) {
+            b >>= __builtin_ctzll(b);
+
+            if (a > b) {
+                u64 t = a;
+
+                a = b;
+                b = t;
+            }
+
+            b -= a;
+        }
+
+        return a << shift;
+    }
+
+    // The greatest common divisor of the magnitudes: Euclid's remainders
+    // while the numbers are far apart, Stein's algorithm once they are of
+    // one limb or near in size.
+    BigInt bigGcd(const BigInt& a, const BigInt& b) {
+        if (!a.count) {
+            return bigAbs(b);
+        }
+
+        if (!b.count) {
+            return bigAbs(a);
+        }
+
+        if (a.count == 1 && b.count == 1) {
+            return bigFromU64(gcdOf(a.limbs[0], b.limbs[0]), false);
+        }
+
+        // A one-limb number's divisor with the other is within that limb.
+        if (a.count == 1 || b.count == 1) {
+            const BigInt& big = a.count == 1 ? b : a;
+            u64 small = a.count == 1 ? a.limbs[0] : b.limbs[0];
+            unsigned __int128 rest = 0;
+
+            for (u32 i = big.count; i-- > 0;) {
+                rest = ((rest << 64) | big.limbs[i]) % small;
+            }
+
+            return bigFromU64(gcdOf(small, (u64)rest), false);
+        }
+
+        // Remainders while one is many limbs longer than the other.
+        if (a.count > b.count + 1 || b.count > a.count + 1) {
+            BigInt q;
+            BigInt r;
+            const BigInt& big = a.count > b.count ? a : b;
+            const BigInt& small = a.count > b.count ? b : a;
+
+            bigDivide(bigAbs(big), bigAbs(small), q, r);
+
+            return bigGcd(bigAbs(small), r);
+        }
+
+        u64 za = trailingZeros(a.limbs, a.count);
+        u64 zb = trailingZeros(b.limbs, b.count);
+        u64* x = exactLimbs(a.count);
+        u64* y = exactLimbs(b.count);
+        u32 xn = magnitudeShiftRight(x, a.limbs, a.count, za);
+        u32 yn = magnitudeShiftRight(y, b.limbs, b.count, zb);
+
+        for (;;) {
+            int c = magnitudeCompare(x, xn, y, yn);
+
+            if (c == 0) {
+                break;
+            }
+
+            if (c < 0) {
+                u64* t = x;
+                u32 tn = xn;
+
+                x = y;
+                xn = yn;
+                y = t;
+                yn = tn;
+            }
+
+            xn = magnitudeSubtract(x, x, xn, y, yn);
+            xn = magnitudeShiftRight(x, x, xn, trailingZeros(x, xn));
+        }
+
+        return bigShiftLeft(bigOf(x, xn, false), za < zb ? za : zb);
+    }
+
+    BigInt bigPower(BigInt base, u64 exponent) {
+        BigInt result = bigFromU64(1, false);
+
+        while (exponent) {
+            if (exponent & 1) {
+                result = bigMultiply(result, base);
+            }
+
+            exponent >>= 1;
+
+            if (exponent) {
+                base = bigMultiply(base, base);
+            }
+        }
+
+        return result;
+    }
+
+    // floor(a^(1/k)) of a not negative, by Newton's method from above.
+    BigInt bigRoot(const BigInt& a, u64 k) {
+        if (!a.count || k == 1) {
+            return a;
+        }
+
+        BigInt x = bigShiftLeft(bigFromU64(1, false), (bigBitLength(a) + k - 1) / k);
+        BigInt kBig = bigFromU64(k, false);
+        BigInt kLess = bigFromU64(k - 1, false);
+
+        for (;;) {
+            BigInt q;
+            BigInt r;
+
+            bigDivide(a, bigPower(x, k - 1), q, r);
+
+            BigInt next;
+
+            bigDivide(bigAdd(bigMultiply(kLess, x), q, false), kBig, next, r);
+
+            if (bigCompare(next, x) >= 0) {
+                return x;
+            }
+
+            x = next;
+        }
+    }
+
+    // The nearest double, halves to even; past the doubles' range an
+    // infinity.
+    double bigToDouble(const BigInt& a) {
+        u64 bits = bigBitLength(a);
+
+        if (!bits) {
+            return 0.;
+        }
+
+        if (bits <= 64) {
+            double v = (double)a.limbs[0];
+
+            return a.negative ? -v : v;
+        }
+
+        // The top 64 bits, and whether any below them is set.
+        u64* top = exactLimbs(a.count);
+        u32 n = magnitudeShiftRight(top, a.limbs, a.count, bits - 64);
+        u64 head = n ? top[0] : 0;
+        bool sticky = trailingZeros(a.limbs, a.count) < bits - 64;
+        u64 kept = head >> 11;
+        u64 dropped = head & 0x7ff;
+
+        if (dropped > 0x400 || (dropped == 0x400 && (sticky || (kept & 1)))) {
+            kept++;
+        }
+
+        double v = __builtin_ldexp((double)kept, (int)(bits - 53 > 2000 ? 2000 : bits - 53));
+
+        return a.negative ? -v : v;
+    }
+
+    // A fraction in lowest terms, its denominator above zero; an integer's
+    // denominator is one.
+    struct Rational {
+        BigInt num;
+        BigInt den;
+    };
+
+    const Rational* rationalOf(BigInt num, BigInt den) {
+        if (den.negative) {
+            num = bigNegate(num);
+            den = bigNegate(den);
+        }
+
+        if (!num.count) {
+            den = bigFromU64(1, false);
+        } else {
+            // The twos first, which are all a power of two's common factor.
+            u64 twos = bigTrailingZeros(num);
+            u64 denTwos = bigTrailingZeros(den);
+            u64 common = twos < denTwos ? twos : denTwos;
+
+            num = bigShiftRight(num, common);
+            den = bigShiftRight(den, common);
+
+            if (!bigIsOne(den) && bigBitLength(den) - 1 != bigTrailingZeros(den)) {
+                BigInt g = bigGcd(num, den);
+
+                if (!bigIsOne(g)) {
+                    BigInt r;
+
+                    bigDivide(num, g, num, r);
+                    bigDivide(den, g, den, r);
+                }
+            }
+        }
+
+        Rational* out = (Rational*)exactAllocate(sizeof(Rational));
+
+        out->num = num;
+        out->den = den;
+
+        return out;
+    }
+
+    // A finite double's value exactly.
+    const Rational* rationalOfDouble(double v) {
+        if (v == 0.) {
+            return rationalOf(BigInt{nullptr, 0, false}, bigFromU64(1, false));
+        }
+
+        int exponent = 0;
+        double fraction = __builtin_frexp(__builtin_fabs(v), &exponent);
+        u64 mantissa = (u64)__builtin_ldexp(fraction, 53);
+        int shift = exponent - 53;
+        BigInt num = bigFromU64(mantissa, v < 0.);
+
+        if (shift >= 0) {
+            return rationalOf(bigShiftLeft(num, (u64)shift), bigFromU64(1, false));
+        }
+
+        return rationalOf(num, bigShiftLeft(bigFromU64(1, false), (u64)-shift));
+    }
+
+    const Rational* rationalOfInteger(BigInt v) {
+        return rationalOf(v, bigFromU64(1, false));
+    }
+
+    int rationalSign(const Rational& a) {
+        return bigSign(a.num);
+    }
+
+    bool rationalIsZero(const Rational& a) {
+        return !a.num.count;
+    }
+
+    bool rationalIsInteger(const Rational& a) {
+        return bigIsOne(a.den);
+    }
+
+    const Rational* rationalNegate(const Rational& a) {
+        Rational* out = (Rational*)exactAllocate(sizeof(Rational));
+
+        out->num = bigNegate(a.num);
+        out->den = a.den;
+
+        return out;
+    }
+
+    // A fraction already in lowest terms, its denominator above zero.
+    const Rational* rationalReduced(BigInt num, BigInt den) {
+        Rational* out = (Rational*)exactAllocate(sizeof(Rational));
+
+        out->num = num;
+        out->den = num.count ? den : bigFromU64(1, false);
+
+        return out;
+    }
+
+    BigInt bigExactDivide(const BigInt& a, const BigInt& b) {
+        if (bigIsOne(b)) {
+            return a;
+        }
+
+        BigInt q;
+        BigInt r;
+
+        bigDivide(a, b, q, r);
+
+        return q;
+    }
+
+    // a + b, or a - b where subtract, by Henrici's algorithm: of
+    // denominators b and d with g their greatest common divisor, the sum's
+    // denominator divides b d / g, and only g's part of it can be common
+    // with the numerator.
+    const Rational* rationalAdd(const Rational& a, const Rational& b, bool subtract) {
+        if (!b.num.count) {
+            return &a;
+        }
+
+        if (!a.num.count) {
+            return subtract ? rationalNegate(b) : &b;
+        }
+
+        if (bigCompare(a.den, b.den) == 0) {
+            return rationalOf(bigAdd(a.num, b.num, subtract), a.den);
+        }
+
+        BigInt g = bigGcd(a.den, b.den);
+
+        if (bigIsOne(g)) {
+            return rationalReduced(bigAdd(bigMultiply(a.num, b.den), bigMultiply(b.num, a.den), subtract), bigMultiply(a.den, b.den));
+        }
+
+        BigInt bg = bigExactDivide(a.den, g);
+        BigInt dg = bigExactDivide(b.den, g);
+        BigInt t = bigAdd(bigMultiply(a.num, dg), bigMultiply(b.num, bg), subtract);
+
+        if (!t.count) {
+            return rationalReduced(t, bigFromU64(1, false));
+        }
+
+        BigInt g2 = bigGcd(t, g);
+
+        return rationalReduced(bigExactDivide(t, g2), bigMultiply(bg, bigExactDivide(b.den, g2)));
+    }
+
+    // a b with the factors in lowest terms each: only a's numerator and b's
+    // denominator, and b's numerator and a's denominator, can have one.
+    const Rational* rationalMultiply(const Rational& a, const Rational& b) {
+        if (!a.num.count || !b.num.count) {
+            return rationalReduced(BigInt{nullptr, 0, false}, bigFromU64(1, false));
+        }
+
+        BigInt g1 = bigGcd(a.num, b.den);
+        BigInt g2 = bigGcd(b.num, a.den);
+        BigInt num = bigMultiply(bigExactDivide(a.num, g1), bigExactDivide(b.num, g2));
+        BigInt den = bigMultiply(bigExactDivide(a.den, g2), bigExactDivide(b.den, g1));
+
+        return rationalReduced(num, den);
+    }
+
+    // a / b, of b not zero: a times b turned over.
+    const Rational* rationalDivide(const Rational& a, const Rational& b) {
+        Rational inverse = b.num.negative ? Rational{bigNegate(b.den), bigAbs(b.num)} : Rational{b.den, b.num};
+
+        return rationalMultiply(a, inverse);
+    }
+
+    int rationalCompare(const Rational& a, const Rational& b) {
+        int sa = rationalSign(a);
+        int sb = rationalSign(b);
+
+        if (sa != sb) {
+            return sa < sb ? -1 : 1;
+        }
+
+        if (bigCompare(a.den, b.den) == 0) {
+            return bigCompare(a.num, b.num);
+        }
+
+        return bigCompare(bigMultiply(a.num, b.den), bigMultiply(b.num, a.den));
+    }
+
+    // a 2^e.
+    const Rational* rationalScale(const Rational& a, i64 e) {
+        if (e >= 0) {
+            return rationalOf(bigShiftLeft(a.num, (u64)e), a.den);
+        }
+
+        return rationalOf(a.num, bigShiftLeft(a.den, (u64)-e));
+    }
+
+    BigInt rationalFloor(const Rational& a) {
+        return bigFloorDivide(a.num, a.den);
+    }
+
+    BigInt rationalCeil(const Rational& a) {
+        return bigNegate(bigFloorDivide(bigNegate(a.num), a.den));
+    }
+
+    BigInt rationalTrunc(const Rational& a) {
+        BigInt q;
+        BigInt r;
+
+        bigDivide(a.num, a.den, q, r);
+
+        return q;
+    }
+
+    // floor(log2 |a|), of a not zero.
+    i64 rationalExponent(const Rational& a) {
+        i64 e = (i64)bigBitLength(a.num) - (i64)bigBitLength(a.den);
+
+        // |num| / den within [2^(e-1), 2^(e+1)): the one below it or at it.
+        if (magnitudeCompare(a.num.limbs, a.num.count, a.den.limbs, a.den.count) == 0) {
+            return 0;
+        }
+
+        const Rational* scaled = rationalScale(Rational{bigAbs(a.num), a.den}, -e);
+
+        return rationalCompare(*scaled, *rationalOfInteger(bigFromU64(1, false))) >= 0 ? e : e - 1;
+    }
+
+    // The nearest double, halves to even, of a finite fraction; past the
+    // doubles an infinity, below them a zero or a subnormal.
+    double rationalToDouble(const Rational& a) {
+        if (!a.num.count) {
+            return 0.;
+        }
+
+        if (bigIsOne(a.den)) {
+            return bigToDouble(a.num);
+        }
+
+        // 66 bits of the quotient and whether any is left, which round it.
+        i64 shift = 66 - ((i64)bigBitLength(a.num) - (i64)bigBitLength(a.den));
+        BigInt num = shift >= 0 ? bigShiftLeft(bigAbs(a.num), (u64)shift) : bigAbs(a.num);
+        BigInt den = shift >= 0 ? a.den : bigShiftLeft(a.den, (u64)-shift);
+        BigInt q;
+        BigInt r;
+
+        bigDivide(num, den, q, r);
+
+        u64 bits = bigBitLength(q);
+        u64* top = exactLimbs(q.count);
+        u32 n = magnitudeShiftRight(top, q.limbs, q.count, bits - 64);
+        u64 head = n ? top[0] : 0;
+        bool sticky = r.count || bigTrailingZeros(q) < bits - 64;
+        i64 exponent = (i64)bits - 64 - shift;
+        // Below the normal numbers the double has fewer bits to round to.
+        i64 lowest = -1074 - exponent;
+        u32 keep = lowest > 11 ? (lowest >= 64 ? 0u : (u32)(64 - lowest)) : 53u;
+        u32 drop = 64 - keep;
+        u64 kept = keep ? head >> drop : 0;
+        u64 half = drop >= 64 ? 0 : (u64)1 << (drop - 1);
+        u64 dropped = drop >= 64 ? head : head & ((half << 1) - 1);
+
+        if (drop >= 64) {
+            sticky = sticky || head != 0;
+            kept = 0;
+        } else if (dropped > half || (dropped == half && (sticky || (kept & 1)))) {
+            kept++;
+        }
+
+        double v = __builtin_ldexp((double)kept, (int)(exponent + drop > 4000 ? 4000 : (exponent + drop < -4000 ? -4000 : exponent + drop)));
+
+        return a.num.negative ? -v : v;
+    }
+
+    // Whether a fraction is a double, and which.
+    bool rationalAsDouble(const Rational& a, double& out) {
+        if (!a.num.count) {
+            out = 0.;
+
+            return true;
+        }
+
+        u64 denBits = bigBitLength(a.den);
+
+        if (denBits - 1 != bigTrailingZeros(a.den)) {
+            return false;
+        }
+
+        u64 numBits = bigBitLength(a.num);
+        u64 numTwos = bigTrailingZeros(a.num);
+
+        if (numBits - numTwos > 53) {
+            return false;
+        }
+
+        // Its value is an odd number of so many bits times 2^e.
+        i64 e = (i64)numTwos - (i64)(denBits - 1);
+        i64 top = e + (i64)(numBits - numTwos) - 1;
+
+        if (top > 1023 || e < -1074) {
+            return false;
+        }
+
+        out = rationalToDouble(a);
+
+        return true;
+    }
+
+    // A fraction copied into the drawing's arena, out of an operation's.
+    const Rational* rationalPersist(const Rational* q) {
+        u64* num = (u64*)exactArena->allocate(sizeof(u64) * (q->num.count ? q->num.count : 1));
+        u64* den = (u64*)exactArena->allocate(sizeof(u64) * (q->den.count ? q->den.count : 1));
+        Rational* out = (Rational*)exactArena->allocate(sizeof(Rational));
+
+        for (u32 i = 0; i < q->num.count; i++) {
+            num[i] = q->num.limbs[i];
+        }
+
+        for (u32 i = 0; i < q->den.count; i++) {
+            den[i] = q->den.limbs[i];
+        }
+
+        out->num = BigInt{num, q->num.count, q->num.negative};
+        out->den = BigInt{den, q->den.count, q->den.negative};
+
+        return out;
+    }
+
+    // The constants that are not fractions, as the precise mode takes them:
+    // their mark, which an exact number carries until it is computed with.
+    constexpr Rational piMark = {};
+    constexpr Rational eMark = {};
+
+    struct Exact;
+
+    const Rational* exactRational(const Exact& x);
+    Exact exactOfRational(const Rational* q);
+    Exact exactAdd(const Exact& a, const Exact& b, bool subtract);
+    Exact exactMultiply(const Exact& a, const Exact& b);
+    Exact exactDivide(const Exact& a, const Exact& b);
+    int exactCompare(const Exact& a, const Exact& b);
+    Exact exactOfInteger(BigInt v);
+
+    // s + e = a + b exactly, and p + e = a b, of finite doubles whose
+    // products stay within the double's range.
+    constexpr void exactTwoSum(double a, double b, double& s, double& e) {
+        s = a + b;
+
+        double bb = s - a;
+
+        e = (a - (s - bb)) + (b - bb);
+    }
+
+    constexpr void exactSplit(double a, double& hi, double& lo) {
+        double t = 134217729. * a;
+
+        hi = t - (t - a);
+        lo = a - hi;
+    }
+
+    constexpr void exactTwoProduct(double a, double b, double& p, double& e) {
+        double ah = 0.;
+        double al = 0.;
+        double bh = 0.;
+        double bl = 0.;
+
+        p = a * b;
+        exactSplit(a, ah, al);
+        exactSplit(b, bh, bl);
+        e = ((ah * bh - p) + ah * bl + al * bh) + al * bl;
+    }
+
+    // Whether a finite double's magnitude keeps Dekker's split and product
+    // exact: none of their parts over- or underflows.
+    constexpr bool exactSafe(double v) {
+        return v == 0. || ((v < 0x1p500 && v > -0x1p500) && (v > 0x1p-500 || v < -0x1p-500));
+    }
+
+    // A number of the precise mode: a double where it is one exactly, its
+    // zeros, infinities and not-a-number as double's are; else a fraction in
+    // the drawing's arena, with its nearest double; or pi or e, marked,
+    // which take their value where they are computed with (D62).
+    struct Exact {
+        double value;
+        const Rational* exact;
+
+        constexpr Exact()
+            : value(0.)
+            , exact(nullptr)
+        {
+        }
+
+        constexpr Exact(double v)
+            : value(v)
+            , exact(nullptr)
+        {
+        }
+
+        constexpr Exact(float v)
+            : value(v)
+            , exact(nullptr)
+        {
+        }
+
+        constexpr Exact(int v)
+            : value(v)
+            , exact(nullptr)
+        {
+        }
+
+        constexpr Exact(unsigned v)
+            : value(v)
+            , exact(nullptr)
+        {
+        }
+
+        constexpr Exact(long v)
+            : value((double)v)
+            , exact(nullptr)
+        {
+            if (value >= 0x1p63 || value < -0x1p63 || (long)value != v) {
+                *this = exactOfInteger(bigFromU64(v < 0 ? 0ull - (u64)v : (u64)v, v < 0));
+            }
+        }
+
+        constexpr Exact(unsigned long v)
+            : value((double)v)
+            , exact(nullptr)
+        {
+            if (value >= 0x1p64 || (unsigned long)value != v) {
+                *this = exactOfInteger(bigFromU64(v, false));
+            }
+        }
+
+        constexpr Exact(long long v)
+            : Exact((long)v)
+        {
+        }
+
+        constexpr Exact(unsigned long long v)
+            : Exact((unsigned long)v)
+        {
+        }
+
+        Exact(const Decimal& d);
+
+        static constexpr Exact raw(double v, const Rational* q) {
+            Exact out;
+
+            out.value = v;
+            out.exact = q;
+
+            return out;
+        }
+
+        explicit constexpr operator double() const {
+            return value;
+        }
+
+        explicit constexpr operator float() const {
+            return (float)value;
+        }
+
+        explicit constexpr operator bool() const {
+            return value != 0. || exact != nullptr;
+        }
+
+        long long truncated() const;
+
+        explicit operator int() const {
+            return (int)truncated();
+        }
+
+        explicit operator unsigned() const {
+            return (unsigned)truncated();
+        }
+
+        explicit operator long() const {
+            return (long)truncated();
+        }
+
+        explicit operator unsigned long() const {
+            return (unsigned long)truncated();
+        }
+
+        explicit operator long long() const {
+            return truncated();
+        }
+
+        explicit operator unsigned long long() const {
+            return (unsigned long long)truncated();
+        }
+
+        explicit operator unsigned char() const {
+            return (unsigned char)truncated();
+        }
+
+        explicit operator unsigned short() const {
+            return (unsigned short)truncated();
+        }
+
+        constexpr Exact operator-() const;
+
+        constexpr Exact operator+() const {
+            return *this;
+        }
+
+        constexpr Exact& operator+=(const Exact& b);
+        constexpr Exact& operator-=(const Exact& b);
+        constexpr Exact& operator*=(const Exact& b);
+        constexpr Exact& operator/=(const Exact& b);
+    };
+
+    // The precision of the precise mode's functions: so many bits past their
+    // value's leading one, and some more (D62).
+    thread_local u64 exactBits = 64;
+
+    bool exactSpecial(const Exact& x) {
+        return !x.exact && !__builtin_isfinite(x.value);
+    }
+
+    Exact exactOfRational(const Rational* q) {
+        double d = 0.;
+
+        if (rationalAsDouble(*q, d)) {
+            return Exact::raw(d, nullptr);
+        }
+
+        return Exact::raw(rationalToDouble(*q), q);
+    }
+
+    Exact exactOfInteger(BigInt v) {
+        return exactOfRational(rationalOfInteger(v));
+    }
+
+    // An operation on exact numbers: its own numbers taken back when the
+    // outermost returns, its result kept.
+    struct ExactOperation {
+        ExactChunk* chunk;
+        size_t used;
+
+        ExactOperation()
+            : chunk(exactScratch)
+            , used(exactScratch ? exactScratch->used : 0)
+        {
+            exactDepth++;
+        }
+
+        ~ExactOperation() {
+            if (--exactDepth == 0) {
+                exactScratchRelease(chunk, used);
+            }
+        }
+
+        Exact keep(Exact x) const {
+            if (exactDepth == 1 && x.exact && x.exact != &piMark && x.exact != &eMark) {
+                x.exact = rationalPersist(x.exact);
+            }
+
+            return x;
+        }
+    };
+
+    template <typename F>
+    Exact exactKept(F f) {
+        ExactOperation operation;
+
+        return operation.keep(f());
+    }
+
+    template <typename F>
+    auto exactScoped(F f) -> decltype(f()) {
+        ExactOperation operation;
+
+        return f();
+    }
+
+    // A decimal constant exactly: its digits over its power of ten.
+    Exact::Exact(const Decimal& d)
+        : Exact(exactOfRational(rationalOf(bigFromU64(d.digits, false), bigPower(bigFromU64(10, false), (u64)d.scale))))
+    {
+    }
+
+    constexpr Exact Exact::operator-() const {
+        if (!exact) {
+            return Exact::raw(-value, nullptr);
+        }
+
+        return exactMultiply(*this, Exact(-1.));
+    }
+
+    constexpr Exact operator+(const Exact& a, const Exact& b) {
+        if (!a.exact && !b.exact) {
+            double s = 0.;
+            double e = 0.;
+
+            exactTwoSum(a.value, b.value, s, e);
+
+            // Within the range, a sum that rounds nothing, or past the
+            // finite numbers double's own.
+            if (!(a.value - a.value == 0.) || !(b.value - b.value == 0.) || (e == 0. && s - s == 0.)) {
+                return Exact::raw(a.value + b.value, nullptr);
+            }
+        }
+
+        return exactAdd(a, b, false);
+    }
+
+    constexpr Exact operator-(const Exact& a, const Exact& b) {
+        if (!a.exact && !b.exact) {
+            double s = 0.;
+            double e = 0.;
+
+            exactTwoSum(a.value, -b.value, s, e);
+
+            if (!(a.value - a.value == 0.) || !(b.value - b.value == 0.) || (e == 0. && s - s == 0.)) {
+                return Exact::raw(a.value - b.value, nullptr);
+            }
+        }
+
+        return exactAdd(a, b, true);
+    }
+
+    constexpr Exact operator*(const Exact& a, const Exact& b) {
+        if (!a.exact && !b.exact) {
+            if (!(a.value - a.value == 0.) || !(b.value - b.value == 0.) || a.value == 0. || b.value == 0.) {
+                return Exact::raw(a.value * b.value, nullptr);
+            }
+
+            if (exactSafe(a.value) && exactSafe(b.value)) {
+                double p = 0.;
+                double e = 0.;
+
+                exactTwoProduct(a.value, b.value, p, e);
+
+                if (e == 0. && exactSafe(p)) {
+                    return Exact::raw(p, nullptr);
+                }
+            }
+        }
+
+        return exactMultiply(a, b);
+    }
+
+    constexpr Exact operator/(const Exact& a, const Exact& b) {
+        if (!a.exact && !b.exact) {
+            if (!(a.value - a.value == 0.) || !(b.value - b.value == 0.) || a.value == 0. || b.value == 0.) {
+                return Exact::raw(a.value / b.value, nullptr);
+            }
+
+            double q = a.value / b.value;
+
+            // Exact where the quotient times the divisor gives the dividend
+            // back with nothing over.
+            if (exactSafe(a.value) && exactSafe(b.value) && exactSafe(q)) {
+                double p = 0.;
+                double e = 0.;
+
+                exactTwoProduct(q, b.value, p, e);
+
+                if (p == a.value && e == 0.) {
+                    return Exact::raw(q, nullptr);
+                }
+            }
+        }
+
+        return exactDivide(a, b);
+    }
+
+    constexpr Exact& Exact::operator+=(const Exact& b) {
+        return *this = *this + b;
+    }
+
+    constexpr Exact& Exact::operator-=(const Exact& b) {
+        return *this = *this - b;
+    }
+
+    constexpr Exact& Exact::operator*=(const Exact& b) {
+        return *this = *this * b;
+    }
+
+    constexpr Exact& Exact::operator/=(const Exact& b) {
+        return *this = *this / b;
+    }
+
+    constexpr bool operator==(const Exact& a, const Exact& b) {
+        if (!a.exact && !b.exact) {
+            return a.value == b.value;
+        }
+
+        return exactCompare(a, b) == 0;
+    }
+
+    constexpr bool operator!=(const Exact& a, const Exact& b) {
+        if (!a.exact && !b.exact) {
+            return a.value != b.value;
+        }
+
+        return exactCompare(a, b) != 0;
+    }
+
+    constexpr bool operator<(const Exact& a, const Exact& b) {
+        if (!a.exact && !b.exact) {
+            return a.value < b.value;
+        }
+
+        return exactCompare(a, b) == -1;
+    }
+
+    constexpr bool operator>(const Exact& a, const Exact& b) {
+        return b < a;
+    }
+
+    constexpr bool operator<=(const Exact& a, const Exact& b) {
+        if (!a.exact && !b.exact) {
+            return a.value <= b.value;
+        }
+
+        int c = exactCompare(a, b);
+
+        return c == -1 || c == 0;
+    }
+
+    constexpr bool operator>=(const Exact& a, const Exact& b) {
+        return b <= a;
+    }
+
+    // A finite number's sign, -1, 0 or 1; a zero's is 0 whatever its sign.
+    int exactSign(const Exact& x) {
+        if (!x.exact) {
+            return x.value > 0. ? 1 : (x.value < 0. ? -1 : 0);
+        }
+
+        if (x.exact == &piMark || x.exact == &eMark) {
+            return 1;
+        }
+
+        return rationalSign(*x.exact);
+    }
+
+    Exact exactAdd(const Exact& a, const Exact& b, bool subtract) {
+        return exactKept([&]() -> Exact {
+            if (exactSpecial(a) || exactSpecial(b)) {
+                double av = exactSpecial(a) ? a.value : 0.;
+                double bv = exactSpecial(b) ? b.value : 0.;
+
+                return Exact::raw(subtract ? av - bv : av + bv, nullptr);
+            }
+
+            const Rational* sum = rationalAdd(*exactRational(a), *exactRational(b), subtract);
+
+            // A sum of none is +0, as double's x - x is.
+            return rationalIsZero(*sum) ? Exact::raw(0., nullptr) : exactOfRational(sum);
+        });
+    }
+
+    // A number's stand-in where a product or quotient's other factor is not
+    // finite: its sign and whether it is zero.
+    double exactStandIn(const Exact& x) {
+        if (exactSpecial(x) || !x.exact) {
+            return x.value;
+        }
+
+        return exactSign(x) < 0 ? -1. : 1.;
+    }
+
+    Exact exactMultiply(const Exact& a, const Exact& b) {
+        return exactKept([&]() -> Exact {
+            if (exactSpecial(a) || exactSpecial(b) || (!a.exact && a.value == 0.) || (!b.exact && b.value == 0.)) {
+                double av = exactStandIn(a);
+                double bv = exactStandIn(b);
+
+                return Exact::raw(av * bv, nullptr);
+            }
+
+            return exactOfRational(rationalMultiply(*exactRational(a), *exactRational(b)));
+        });
+    }
+
+    Exact exactDivide(const Exact& a, const Exact& b) {
+        return exactKept([&]() -> Exact {
+            if (exactSpecial(a) || exactSpecial(b) || (!a.exact && a.value == 0.) || (!b.exact && b.value == 0.)) {
+                double av = exactStandIn(a);
+                double bv = exactStandIn(b);
+
+                return Exact::raw(av / bv, nullptr);
+            }
+
+            return exactOfRational(rationalDivide(*exactRational(a), *exactRational(b)));
+        });
+    }
+
+    // -1, 0 or 1 as a is below, at or above b; 2 where either is not a
+    // number.
+    int exactCompare(const Exact& a, const Exact& b) {
+        return exactScoped([&]() -> int {
+            if ((!a.exact && a.value != a.value) || (!b.exact && b.value != b.value)) {
+                return 2;
+            }
+
+            if (exactSpecial(a) || exactSpecial(b)) {
+                double av = exactSpecial(a) ? a.value : 0.;
+                double bv = exactSpecial(b) ? b.value : 0.;
+
+                return av < bv ? -1 : (av > bv ? 1 : 0);
+            }
+
+            if (!a.exact && !b.exact) {
+                return a.value < b.value ? -1 : (a.value > b.value ? 1 : 0);
+            }
+
+            // The doubles' order where it is clear, else the fractions'.
+            if (a.value < b.value && !(a.exact == &piMark || a.exact == &eMark || b.exact == &piMark || b.exact == &eMark)) {
+                double gap = b.value - a.value;
+
+                if (gap > 0x1p-40 * (__builtin_fabs(a.value) + __builtin_fabs(b.value))) {
+                    return -1;
+                }
+            }
+
+            if (a.value > b.value && !(a.exact == &piMark || a.exact == &eMark || b.exact == &piMark || b.exact == &eMark)) {
+                double gap = a.value - b.value;
+
+                if (gap > 0x1p-40 * (__builtin_fabs(a.value) + __builtin_fabs(b.value))) {
+                    return 1;
+                }
+            }
+
+            return rationalCompare(*exactRational(a), *exactRational(b));
+        });
+    }
+
+    long long Exact::truncated() const {
+        return exactScoped([&]() -> long long {
+            if (!exact) {
+                if (!(value - value == 0.)) {
+                    return value != value ? 0 : (value > 0. ? 0x7fffffffffffffffll : -0x7fffffffffffffffll - 1);
+                }
+
+                double t = __builtin_trunc(value);
+
+                return t >= 0x1p63 ? 0x7fffffffffffffffll : (t <= -0x1p63 ? -0x7fffffffffffffffll - 1 : (long long)t);
+            }
+
+            BigInt q = rationalTrunc(*exactRational(*this));
+
+            if (bigBitLength(q) > 63) {
+                return q.negative ? -0x7fffffffffffffffll - 1 : 0x7fffffffffffffffll;
+            }
+
+            long long v = q.count ? (long long)q.limbs[0] : 0;
+
+            return q.negative ? -v : v;
+        });
+    }
+
+    // The functions of the precise mode (D62): each by its plain series, or
+    // by an integer's root, in fixed point at exactBits bits past its
+    // value's leading one and 32 more, from the fraction it is given. A
+    // value v in fixed point at p bits is the integer near v 2^p; the value
+    // a function gives is that over 2^p, as near as those bits make it.
+    BigInt bigOne() {
+        return bigFromU64(1, false);
+    }
+
+    // floor(q 2^s), of s of either sign.
+    BigInt fixedOf(const Rational& q, i64 s) {
+        if (s >= 0) {
+            return bigFloorDivide(bigShiftLeft(q.num, (u64)s), q.den);
+        }
+
+        return bigFloorDivide(q.num, bigShiftLeft(q.den, (u64)-s));
+    }
+
+    // a b 2^-p.
+    BigInt fixedMultiply(const BigInt& a, const BigInt& b, u64 p) {
+        return bigShiftRight(bigMultiply(a, b), p);
+    }
+
+    BigInt fixedDivideSmall(const BigInt& a, u64 d) {
+        BigInt q;
+        BigInt r;
+
+        bigDivide(a, bigFromU64(d, false), q, r);
+
+        return q;
+    }
+
+    // v 2^-s, of s of either sign.
+    const Rational* rationalOfFixed(const BigInt& v, i64 s) {
+        return rationalScale(*rationalOfInteger(v), -s);
+    }
+
+    // atan x, or atanh x where hyperbolic, of x in fixed point: their series
+    // to the last term that is not zero.
+    BigInt atanSeries(const BigInt& x, u64 p, bool hyperbolic) {
+        BigInt square = fixedMultiply(x, x, p);
+        BigInt power = x;
+        BigInt sum = BigInt{nullptr, 0, false};
+
+        for (u64 i = 0; power.count; i++) {
+            sum = bigAdd(sum, fixedDivideSmall(power, 2 * i + 1), !hyperbolic && (i & 1));
+            power = fixedMultiply(power, square, p);
+        }
+
+        return sum;
+    }
+
+    // pi by Machin's formula, 16 atan(1/5) - 4 atan(1/239).
+    BigInt piFixed(u64 p) {
+        BigInt one = bigShiftLeft(bigOne(), p);
+
+        return bigAdd(bigShiftLeft(atanSeries(fixedDivideSmall(one, 5), p, false), 4), bigShiftLeft(atanSeries(fixedDivideSmall(one, 239), p, false), 2), true);
+    }
+
+    // ln 2 as 2 atanh(1/3).
+    BigInt log2Fixed(u64 p) {
+        return bigShiftLeft(atanSeries(fixedDivideSmall(bigShiftLeft(bigOne(), p), 3), p, true), 1);
+    }
+
+    BigInt halfPiFixed(u64 p) {
+        return piFixed(p - 1);
+    }
+
+    BigInt quarterPiFixed(u64 p) {
+        return piFixed(p - 2);
+    }
+
+    // q less n c, of n the whole number nearest q / c, c a constant: the
+    // rest of q after its whole multiples of c.
+    BigInt reducedBy(const Rational& q, BigInt (*constant)(u64), u64 p, BigInt& n) {
+        i64 e = rationalSign(q) ? rationalExponent(q) : 0;
+        u64 g = 64 + (e > 0 ? (u64)e : 0);
+        BigInt c = constant(g);
+
+        n = bigFloorDivide(bigAdd(bigShiftLeft(fixedOf(q, (i64)g), 1), c, false), bigShiftLeft(c, 1));
+
+        BigInt x = fixedOf(q, (i64)p);
+
+        if (!n.count) {
+            return x;
+        }
+
+        u64 more = bigBitLength(n) + 8;
+
+        return bigAdd(x, bigShiftRight(bigMultiply(constant(p + more), n), more), true);
+    }
+
+    // sin or cos of q: the quarter turns taken off, the series of the rest.
+    const Rational* sinCosOf(const Rational& q, bool cosine) {
+        i64 e = rationalSign(q) ? rationalExponent(q) : 0;
+        u64 p = exactBits + 32 + (e < 0 ? (u64)-e : 0);
+        BigInt n;
+        BigInt r = reducedBy(q, halfPiFixed, p, n);
+        BigInt square = fixedMultiply(r, r, p);
+        BigInt term = r;
+        BigInt s = r;
+
+        for (u64 i = 1; term.count; i++) {
+            term = bigNegate(fixedDivideSmall(fixedMultiply(term, square, p), (2 * i) * (2 * i + 1)));
+            s = bigAdd(s, term, false);
+        }
+
+        term = bigShiftLeft(bigOne(), p);
+
+        BigInt c = term;
+
+        for (u64 i = 1; term.count; i++) {
+            term = bigNegate(fixedDivideSmall(fixedMultiply(term, square, p), (2 * i - 1) * (2 * i)));
+            c = bigAdd(c, term, false);
+        }
+
+        BigInt four = bigFromU64(4, false);
+        BigInt m = bigAdd(n, bigMultiply(bigFloorDivide(n, four), four), true);
+        u64 quarter = m.count ? m.limbs[0] : 0;
+        BigInt sine = quarter == 0 ? s : (quarter == 1 ? c : (quarter == 2 ? bigNegate(s) : bigNegate(c)));
+        BigInt co = quarter == 0 ? c : (quarter == 1 ? bigNegate(s) : (quarter == 2 ? bigNegate(c) : s));
+
+        return rationalOfFixed(cosine ? co : sine, (i64)p);
+    }
+
+    // exp q: 2^n exp r, r what is left of q after its whole multiples n of
+    // ln 2, by its series.
+    const Rational* expOf(const Rational& q) {
+        u64 p = exactBits + 32;
+        BigInt n;
+        BigInt r = reducedBy(q, log2Fixed, p, n);
+        BigInt term = bigShiftLeft(bigOne(), p);
+        BigInt sum = term;
+
+        for (u64 i = 1; term.count; i++) {
+            term = fixedDivideSmall(fixedMultiply(term, r, p), i);
+            sum = bigAdd(sum, term, false);
+        }
+
+        i64 shift = n.count && bigBitLength(n) <= 62 ? (i64)n.limbs[0] : (n.count ? ((i64)1 << 62) : 0);
+
+        return rationalOfFixed(sum, (i64)p - (n.negative ? -shift : shift));
+    }
+
+    // log q of q above zero: n ln 2 + 2 atanh z, q = 2^n m, m from 2/3 up to
+    // 4/3, z = (m - 1) / (m + 1).
+    const Rational* logOf(const Rational& q) {
+        i64 n = rationalExponent(q);
+        const Rational* m = rationalScale(q, -n);
+
+        if (rationalCompare(*rationalMultiply(*m, *rationalOfInteger(bigFromU64(3, false))), *rationalOfInteger(bigFromU64(4, false))) == 1) {
+            n++;
+            m = rationalScale(q, -n);
+        }
+
+        const Rational* one = rationalOfInteger(bigOne());
+        const Rational* z = rationalDivide(*rationalAdd(*m, *one, true), *rationalAdd(*m, *one, false));
+        i64 ez = rationalSign(*z) ? rationalExponent(*z) : 0;
+        u64 p = exactBits + 32 + (!n && ez < 0 ? (u64)-ez : 0);
+        BigInt sum = bigShiftLeft(atanSeries(fixedOf(*z, (i64)p), p, true), 1);
+
+        if (n) {
+            BigInt k = bigFromU64(n < 0 ? (u64)-n : (u64)n, n < 0);
+            u64 more = bigBitLength(k) + 8;
+
+            sum = bigAdd(sum, bigShiftRight(bigMultiply(log2Fixed(p + more), k), more), false);
+        }
+
+        return rationalOfFixed(sum, (i64)p);
+    }
+
+    // atan q: of |q| to 1/2 its series, to 2 pi/4 and the series of
+    // (q - 1) / (q + 1), past it pi/2 less the series of 1/q.
+    const Rational* atanOf(const Rational& q) {
+        bool negative = rationalSign(q) < 0;
+        const Rational* x = negative ? rationalNegate(q) : &q;
+        const Rational* one = rationalOfInteger(bigOne());
+        i64 e = rationalSign(*x) ? rationalExponent(*x) : 0;
+        u64 p = exactBits + 32 + (e < 0 ? (u64)-e : 0);
+        BigInt v;
+
+        if (rationalCompare(*rationalScale(*x, 1), *one) <= 0) {
+            v = atanSeries(fixedOf(*x, (i64)p), p, false);
+        } else if (rationalCompare(*x, *rationalOfInteger(bigFromU64(2, false))) <= 0) {
+            const Rational* y = rationalDivide(*rationalAdd(*x, *one, true), *rationalAdd(*x, *one, false));
+
+            v = bigAdd(quarterPiFixed(p), atanSeries(fixedOf(*y, (i64)p), p, false), false);
+        } else {
+            v = bigAdd(halfPiFixed(p), atanSeries(fixedOf(*rationalDivide(*one, *x), (i64)p), p, false), true);
+        }
+
+        return rationalOfFixed(negative ? bigNegate(v) : v, (i64)p);
+    }
+
+    // The nth root of q, q at least zero: the integer root of q 2^(n s) over
+    // 2^s.
+    const Rational* rootOf(const Rational& q, u64 n) {
+        bool negative = rationalSign(q) < 0;
+        Rational m = Rational{bigAbs(q.num), q.den};
+        i64 e = rationalSign(m) ? rationalExponent(m) / (i64)n : 0;
+        i64 s = (i64)exactBits + 32 - e;
+        BigInt r = bigRoot(fixedOf(m, s * (i64)n), n);
+
+        return rationalOfFixed(negative ? bigNegate(r) : r, s);
+    }
+
+    // pi and e as the mode takes them at its bits, kept for the drawing.
+    thread_local const Rational* exactPiValue = nullptr;
+    thread_local const Rational* exactEValue = nullptr;
+
+    const Rational* exactRational(const Exact& x) {
+        if (x.exact == &piMark || x.exact == &eMark) {
+            const Rational*& slot = x.exact == &piMark ? exactPiValue : exactEValue;
+
+            if (!slot) {
+                ExactOperation operation;
+                u64 p = exactBits + 32;
+
+                slot = rationalPersist(x.exact == &piMark ? rationalOfFixed(piFixed(p), (i64)p) : expOf(*rationalOfInteger(bigOne())));
+            }
+
+            return slot;
+        }
+
+        if (x.exact) {
+            return x.exact;
+        }
+
+        return rationalOfDouble(x.value);
+    }
+
+    // The functions of the C library on the precise mode's numbers: the
+    // simple ones exact; the others by their series at its bits, their
+    // arguments not finite as the C library takes them.
+    constexpr Exact exactPi() {
+        return Exact::raw(3.141592653589793, &piMark);
+    }
+
+    inline Exact fabs(const Exact& a) {
+        return exactSign(a) < 0 || (!a.exact && __builtin_signbit(a.value)) ? -a : a;
+    }
+
+    inline bool isfinite(const Exact& a) {
+        return a.exact || __builtin_isfinite(a.value);
+    }
+
+    inline bool isnan(const Exact& a) {
+        return !a.exact && __builtin_isnan(a.value);
+    }
+
+    inline bool isinf(const Exact& a) {
+        return !a.exact && __builtin_isinf(a.value);
+    }
+
+    // Every finite number but zero: no exact one leaves the range.
+    inline bool isnormal(const Exact& a) {
+        return a.exact || (__builtin_isfinite(a.value) && a.value != 0.);
+    }
+
+    [[maybe_unused]] inline bool signbit(const Exact& a) {
+        return a.exact ? exactSign(a) < 0 : __builtin_signbit(a.value);
+    }
+
+    inline Exact copysign(const Exact& a, const Exact& b) {
+        return signbit(a) == signbit(b) ? a : -a;
+    }
+
+    inline Exact floor(const Exact& a) {
+        return exactKept([&]() -> Exact {
+            if (!a.exact) {
+                return Exact(__builtin_floor(a.value));
+            }
+
+            return exactOfInteger(rationalFloor(*exactRational(a)));
+        });
+    }
+
+    inline Exact ceil(const Exact& a) {
+        return exactKept([&]() -> Exact {
+            if (!a.exact) {
+                return Exact(__builtin_ceil(a.value));
+            }
+
+            return exactOfInteger(rationalCeil(*exactRational(a)));
+        });
+    }
+
+    inline Exact trunc(const Exact& a) {
+        return exactKept([&]() -> Exact {
+            if (!a.exact) {
+                return Exact(__builtin_trunc(a.value));
+            }
+
+            return exactOfInteger(rationalTrunc(*exactRational(a)));
+        });
+    }
+
+    // Halves away from zero, as round does.
+    inline Exact round(const Exact& a) {
+        return exactKept([&]() -> Exact {
+            if (!a.exact) {
+                return Exact(__builtin_round(a.value));
+            }
+
+            Exact half = Exact(0.5);
+
+            return exactSign(a) < 0 ? -floor(-a + half) : floor(a + half);
+        });
+    }
+
+    inline Exact fmod(const Exact& a, const Exact& b) {
+        return exactKept([&]() -> Exact {
+            if (!a.exact && !b.exact) {
+                return Exact(__builtin_fmod(a.value, b.value));
+            }
+
+            if (exactSpecial(a) || isnan(b) || (!b.exact && b.value == 0.)) {
+                return Exact(__builtin_nan(""));
+            }
+
+            if (isinf(b) || (!a.exact && a.value == 0.)) {
+                return a;
+            }
+
+            Exact r = a - b * trunc(a / b);
+
+            // A remainder of zero keeps the dividend's sign, as C's does.
+            return r == Exact(0.) ? Exact(signbit(a) ? -0. : 0.) : r;
+        });
+    }
+
+    // Halves to even.
+    inline Exact rint(const Exact& a) {
+        return exactKept([&]() -> Exact {
+            if (!a.exact) {
+                return Exact(__builtin_rint(a.value));
+            }
+
+            Exact f = floor(a);
+            Exact rest = a - f;
+
+            if (rest == Exact(0.5)) {
+                return fmod(f, Exact(2.)) == Exact(0.) ? f : f + Exact(1.);
+            }
+
+            return rest < Exact(0.5) ? f : f + Exact(1.);
+        });
+    }
+
+    inline Exact fma(const Exact& a, const Exact& b, const Exact& c) {
+        return a * b + c;
+    }
+
+    inline Exact fmin(const Exact& a, const Exact& b) {
+        return isnan(a) ? b : (isnan(b) ? a : (b < a ? b : a));
+    }
+
+    inline Exact fmax(const Exact& a, const Exact& b) {
+        return isnan(a) ? b : (isnan(b) ? a : (a < b ? b : a));
+    }
+
+    inline Exact ldexp(const Exact& a, int e) {
+        return exactKept([&]() -> Exact {
+            if (!a.exact) {
+                double v = __builtin_ldexp(a.value, e);
+
+                // Exact where it scales back.
+                if (!__builtin_isfinite(a.value) || a.value == 0. || (__builtin_isfinite(v) && v != 0. && __builtin_ldexp(v, -e) == a.value)) {
+                    return Exact(v);
+                }
+            }
+
+            return exactOfRational(rationalScale(*exactRational(a), e));
+        });
+    }
+
+    inline int ilogb(const Exact& a) {
+        return exactScoped([&]() -> int {
+            if (!a.exact) {
+                return __builtin_ilogb(a.value);
+            }
+
+            return (int)rationalExponent(*exactRational(a));
+        });
+    }
+
+    inline Exact sqrt(const Exact& a) {
+        return exactKept([&]() -> Exact {
+            if (!a.exact && (!__builtin_isfinite(a.value) || a.value <= 0.)) {
+                return Exact(__builtin_sqrt(a.value));
+            }
+
+            if (exactSign(a) < 0) {
+                return Exact(__builtin_nan(""));
+            }
+
+            return exactOfRational(rootOf(*exactRational(a), 2));
+        });
+    }
+
+    inline Exact cbrt(const Exact& a) {
+        return exactKept([&]() -> Exact {
+            if (!a.exact && (!__builtin_isfinite(a.value) || a.value == 0.)) {
+                return a;
+            }
+
+            return exactOfRational(rootOf(*exactRational(a), 3));
+        });
+    }
+
+    inline Exact hypot(const Exact& a, const Exact& b) {
+        if (isinf(a) || isinf(b)) {
+            return Exact(__builtin_inf());
+        }
+
+        if (isnan(a) || isnan(b)) {
+            return Exact(__builtin_nan(""));
+        }
+
+        return sqrt(a * a + b * b);
+    }
+
+    inline Exact sin(const Exact& a) {
+        return exactKept([&]() -> Exact {
+            if (!a.exact && (!__builtin_isfinite(a.value) || a.value == 0.)) {
+                return Exact(__builtin_isfinite(a.value) ? a.value : __builtin_nan(""));
+            }
+
+            return exactOfRational(sinCosOf(*exactRational(a), false));
+        });
+    }
+
+    inline Exact cos(const Exact& a) {
+        return exactKept([&]() -> Exact {
+            if (!a.exact && !__builtin_isfinite(a.value)) {
+                return Exact(__builtin_nan(""));
+            }
+
+            return exactOfRational(sinCosOf(*exactRational(a), true));
+        });
+    }
+
+    inline Exact tan(const Exact& a) {
+        return exactKept([&]() -> Exact {
+            if (!a.exact && (!__builtin_isfinite(a.value) || a.value == 0.)) {
+                return Exact(__builtin_isfinite(a.value) ? a.value : __builtin_nan(""));
+            }
+
+            const Rational* q = exactRational(a);
+
+            return exactOfRational(rationalDivide(*sinCosOf(*q, false), *sinCosOf(*q, true)));
+        });
+    }
+
+    inline Exact atan(const Exact& a) {
+        return exactKept([&]() -> Exact {
+            if (!a.exact && (!__builtin_isfinite(a.value) || a.value == 0.)) {
+                if (__builtin_isinf(a.value)) {
+                    return exactPi() * Exact(a.value > 0. ? 0.5 : -0.5);
+                }
+
+                return a;
+            }
+
+            return exactOfRational(atanOf(*exactRational(a)));
+        });
+    }
+
+    // atan of the quotient, a half turn past it where x is below zero;
+    // along the axes and past the finite numbers the turns C's gives.
+    inline Exact atan2(const Exact& y, const Exact& x) {
+        return exactKept([&]() -> Exact {
+            if (isnan(y) || isnan(x)) {
+                return Exact(__builtin_nan(""));
+            }
+
+            if (exactSpecial(y) || exactSpecial(x) || (!y.exact && y.value == 0.) || (!x.exact && x.value == 0.)) {
+                double d = __builtin_atan2(y.exact ? (exactSign(y) < 0 ? -1. : 1.) : y.value, x.exact ? (exactSign(x) < 0 ? -1. : 1.) : x.value);
+
+                // Zero, or a multiple of a quarter of a half turn: pi's.
+                return d == 0. ? Exact(d) : exactPi() * Exact(d / 3.141592653589793);
+            }
+
+            Exact t = atan(y / x);
+
+            if (exactSign(x) > 0) {
+                return t;
+            }
+
+            return exactSign(y) < 0 ? t - exactPi() : t + exactPi();
+        });
+    }
+
+    inline Exact asin(const Exact& a) {
+        return exactKept([&]() -> Exact {
+            if (isnan(a) || exactSpecial(a) || fabs(a) > Exact(1.)) {
+                return Exact(__builtin_nan(""));
+            }
+
+            if (!a.exact && a.value == 0.) {
+                return a;
+            }
+
+            if (fabs(a) == Exact(1.)) {
+                return exactPi() * Exact(exactSign(a) < 0 ? -0.5 : 0.5);
+            }
+
+            return atan(a / sqrt((Exact(1.) - a) * (Exact(1.) + a)));
+        });
+    }
+
+    inline Exact acos(const Exact& a) {
+        return exactKept([&]() -> Exact {
+            if (isnan(a) || exactSpecial(a) || fabs(a) > Exact(1.)) {
+                return Exact(__builtin_nan(""));
+            }
+
+            return exactPi() * Exact(0.5) - asin(a);
+        });
+    }
+
+    inline Exact exp(const Exact& a) {
+        return exactKept([&]() -> Exact {
+            if (!a.exact && !__builtin_isfinite(a.value)) {
+                return Exact(__builtin_exp(a.value));
+            }
+
+            return exactOfRational(expOf(*exactRational(a)));
+        });
+    }
+
+    inline Exact log(const Exact& a) {
+        return exactKept([&]() -> Exact {
+            if (!a.exact && (!__builtin_isfinite(a.value) || a.value <= 0.)) {
+                return Exact(__builtin_log(a.value));
+            }
+
+            if (exactSign(a) < 0) {
+                return Exact(__builtin_nan(""));
+            }
+
+            return exactOfRational(logOf(*exactRational(a)));
+        });
+    }
+
+    inline Exact log2(const Exact& a) {
+        return exactKept([&]() -> Exact {
+            if (!a.exact && (!__builtin_isfinite(a.value) || a.value <= 0.)) {
+                return Exact(__builtin_log2(a.value));
+            }
+
+            if (exactSign(a) < 0) {
+                return Exact(__builtin_nan(""));
+            }
+
+            u64 p = exactBits + 32;
+
+            return exactOfRational(rationalDivide(*logOf(*exactRational(a)), *rationalOfFixed(log2Fixed(p), (i64)p)));
+        });
+    }
+
+    // pow: a whole exponent of bounded size by its products, else
+    // exp(y log x).
+    inline Exact pow(const Exact& x, const Exact& y) {
+        return exactKept([&]() -> Exact {
+            if (exactSpecial(x) || exactSpecial(y) || (!x.exact && x.value == 0.) || (!y.exact && y.value == 0.)) {
+                return Exact(__builtin_pow(x.value, y.value));
+            }
+
+            const Rational* b = exactRational(x);
+            const Rational* e = exactRational(y);
+
+            if (rationalIsInteger(*e) && bigBitLength(e->num) <= 20 && (bigBitLength(b->num) + bigBitLength(b->den)) * e->num.limbs[0] < ((u64)1 << 16)) {
+                u64 n = e->num.limbs[0];
+                BigInt num = bigPower(b->num, n);
+                BigInt den = bigPower(b->den, n);
+
+                return e->num.negative ? exactOfRational(rationalOf(den, num)) : exactOfRational(rationalOf(num, den));
+            }
+
+            if (rationalSign(*b) < 0) {
+                if (!rationalIsInteger(*e)) {
+                    return Exact(__builtin_nan(""));
+                }
+
+                Exact magnitude = exp(y * log(-x));
+
+                return bigTrailingZeros(e->num) ? magnitude : -magnitude;
+            }
+
+            return exp(y * log(x));
+        });
+    }
+
+    template <>
+    struct BitsOf<Exact> {
+        using Type = unsigned __int128;
+    };
+
+    template <>
+    constexpr Exact piOf<Exact>() {
+        return exactPi();
+    }
+
+    template <>
+    constexpr Exact eOf<Exact>() {
+        return Exact::raw(2.718281828459045, &eMark);
+    }
+
     // The modes a drawing computes in, each in one real type throughout:
     // float, double and double-double, with the same algorithms. Their index
     // keeps what a document caches for each apart. A fallible mode fails a
@@ -2261,6 +4359,19 @@ namespace {
         static constexpr Real roundoff = 0x1p-106;
         static constexpr Real margin = 0.;
         static constexpr Real smallest = 0x1p-969;
+    };
+
+    // The precise mode, the reference the others are measured against: its
+    // numbers exact fractions, its functions' values at exactBits bits. It
+    // never fails for want of precision; it draws at more bits until the
+    // drawing comes out alike (D62).
+    struct Precise {
+        using Real = Exact;
+        static constexpr u32 index = 3;
+        static constexpr bool fallible = false;
+        static constexpr Real roundoff = 0.;
+        static constexpr Real margin = 0.;
+        static constexpr Real smallest = 0x1p-1074;
     };
 
     // The mode the parser computes the values it validates in.
@@ -2590,9 +4701,14 @@ namespace {
         static R lengthOr(const Document& doc, const Node* node, u32 name, Axis axis, Viewport vp, R fontSize, R fallback);
         static R computedFontSize(const Document& doc, u32 value, R parent, Viewport vp);
         static bool referenceOf(const Document& doc, const Node* node, u32 name, Axis axis, Viewport vp, R fontSize, R size, R& out);
-        static const Wide xyzToLinearSrgb[9];
-        static const Wide linearSrgbToXyz[9];
-        static const Wide d50ToD65[9];
+
+        struct ColorMatrix {
+            Wide m[9];
+        };
+
+        static ColorMatrix xyzToLinearSrgb();
+        static ColorMatrix linearSrgbToXyz();
+        static ColorMatrix d50ToD65();
         static void colorMatrix(const Wide (&m)[9], Wide (&v)[3]);
         static Wide signedSrgbToLinear(Wide c);
         static Wide signedLinearToSrgb(Wide c);
@@ -3293,7 +5409,7 @@ namespace {
         // The path data of each atom a shape has read, parsed, by the atom:
         // a document that instances its paths many times parses each once.
         // Each mode parses its own, in its own numbers, by the mode's index.
-        mutable Vector<void*> paths[3];
+        mutable Vector<void*> paths[4];
     };
 
     struct Entity {
@@ -4470,7 +6586,7 @@ namespace {
     // Pixels read into floats: 65535 is 1 exactly.
     template <class M>
     void Render<M>::loadSpan(const u16* s, R* d, size_t count) {
-        constexpr R unit = R(1.) / R(65535.);
+        const R unit = R(1.) / R(65535.);
 
         for (size_t i = 0; i < count * 4; i++) {
             d[i] = (R)s[i] * unit;
@@ -11801,7 +13917,7 @@ namespace {
     bool Render<M>::mathTerm(const Token*& p, const Token* end, MathContext& c, u32 depth, MathValue& out) {
         // The units of the dimensions other than lengths: the base type and
         // the size in its canonical unit, deg, s, Hz or dppx.
-        static const struct {
+        const struct {
             const char* name;
             u8 base;
             Wide scale;
@@ -11820,7 +13936,7 @@ namespace {
             {"x", MathResolution, 1.0},
         };
 
-        static const struct {
+        const struct {
             const char* name;
             Wide value;
         } constants[] = {
@@ -12602,16 +14718,24 @@ namespace {
     // XYZ (D65) and linear sRGB, and Oklab, by the matrices CSS Color 4's
     // sample code gives.
     template <class M>
-    const typename Render<M>::Wide Render<M>::xyzToLinearSrgb[9] = {Wide(12831.0) / 3959.0, -Wide(329.0) / 214.0, -Wide(1974.0) / 3959.0, -Wide(851781.0) / 878810.0, Wide(1648619.0) / 878810.0, Wide(36519.0) / 878810.0, Wide(705.0) / 12673.0, -Wide(2585.0) / 12673.0, Wide(705.0) / 667.0};
+    auto Render<M>::xyzToLinearSrgb() -> ColorMatrix {
+        return ColorMatrix{{Wide(12831.0) / 3959.0, -Wide(329.0) / 214.0, -Wide(1974.0) / 3959.0, -Wide(851781.0) / 878810.0, Wide(1648619.0) / 878810.0, Wide(36519.0) / 878810.0, Wide(705.0) / 12673.0, -Wide(2585.0) / 12673.0, Wide(705.0) / 667.0}};
+    }
+
     template <class M>
-    const typename Render<M>::Wide Render<M>::linearSrgbToXyz[9] = {Wide(506752.0) / 1228815.0, Wide(87881.0) / 245763.0, Wide(12673.0) / 70218.0, Wide(87098.0) / 409605.0, Wide(175762.0) / 245763.0, Wide(12673.0) / 175545.0, Wide(7918.0) / 409605.0, Wide(87881.0) / 737289.0, Wide(1001167.0) / 1053270.0};
+    auto Render<M>::linearSrgbToXyz() -> ColorMatrix {
+        return ColorMatrix{{Wide(506752.0) / 1228815.0, Wide(87881.0) / 245763.0, Wide(12673.0) / 70218.0, Wide(87098.0) / 409605.0, Wide(175762.0) / 245763.0, Wide(12673.0) / 175545.0, Wide(7918.0) / 409605.0, Wide(87881.0) / 737289.0, Wide(1001167.0) / 1053270.0}};
+    }
+
     template <class M>
-    const typename Render<M>::Wide Render<M>::d50ToD65[9] = {Wide(0.955473421488075_d), -Wide(0.02309845494876471_d), Wide(0.06325924320057072_d), -Wide(0.0283697093338637_d), Wide(1.0099953980813041_d), Wide(0.021041441191917323_d), Wide(0.012314014864481998_d), -Wide(0.020507649298898964_d), Wide(1.330365926242124_d)};
+    auto Render<M>::d50ToD65() -> ColorMatrix {
+        return ColorMatrix{{Wide(0.955473421488075_d), -Wide(0.02309845494876471_d), Wide(0.06325924320057072_d), -Wide(0.0283697093338637_d), Wide(1.0099953980813041_d), Wide(0.021041441191917323_d), Wide(0.012314014864481998_d), -Wide(0.020507649298898964_d), Wide(1.330365926242124_d)}};
+    }
 
     template <class M>
     void Render<M>::xyzToOklab(Wide (&v)[3]) {
-        static const Wide toLms[9] = {Wide(0.8190224379967030_d), Wide(0.3619062600528904_d), -Wide(0.1288737815209879_d), Wide(0.0329836539323885_d), Wide(0.9292868615863434_d), Wide(0.0361446663506424_d), Wide(0.0481771893596242_d), Wide(0.2642395317527308_d), Wide(0.6335478284694309_d)};
-        static const Wide toLab[9] = {Wide(0.2104542683093140_d), Wide(0.7936177747023054_d), -Wide(0.0040720430116193_d), Wide(1.9779985324311684_d), -Wide(2.4285922420485799_d), Wide(0.4505937096174110_d), Wide(0.0259040424655478_d), Wide(0.7827717124575296_d), -Wide(0.8086757549230774_d)};
+        const Wide toLms[9] = {Wide(0.8190224379967030_d), Wide(0.3619062600528904_d), -Wide(0.1288737815209879_d), Wide(0.0329836539323885_d), Wide(0.9292868615863434_d), Wide(0.0361446663506424_d), Wide(0.0481771893596242_d), Wide(0.2642395317527308_d), Wide(0.6335478284694309_d)};
+        const Wide toLab[9] = {Wide(0.2104542683093140_d), Wide(0.7936177747023054_d), -Wide(0.0040720430116193_d), Wide(1.9779985324311684_d), -Wide(2.4285922420485799_d), Wide(0.4505937096174110_d), Wide(0.0259040424655478_d), Wide(0.7827717124575296_d), -Wide(0.8086757549230774_d)};
 
         colorMatrix(toLms, v);
 
@@ -12624,8 +14748,8 @@ namespace {
 
     template <class M>
     void Render<M>::oklabToXyz(Wide (&v)[3]) {
-        static const Wide toLms[9] = {1.0, Wide(0.3963377773761749_d), Wide(0.2158037573099136_d), 1.0, -Wide(0.1055613458156586_d), -Wide(0.0638541728258133_d), 1.0, -Wide(0.0894841775298119_d), -Wide(1.2914855480194092_d)};
-        static const Wide toXyz[9] = {Wide(1.2268798758459243_d), -Wide(0.5578149944602171_d), Wide(0.2813910456659647_d), -Wide(0.0405757452148008_d), Wide(1.1122868032803170_d), -Wide(0.0717110580655164_d), -Wide(0.0763729366746601_d), -Wide(0.4214933324022432_d), Wide(1.5869240198367816_d)};
+        const Wide toLms[9] = {1.0, Wide(0.3963377773761749_d), Wide(0.2158037573099136_d), 1.0, -Wide(0.1055613458156586_d), -Wide(0.0638541728258133_d), 1.0, -Wide(0.0894841775298119_d), -Wide(1.2914855480194092_d)};
+        const Wide toXyz[9] = {Wide(1.2268798758459243_d), -Wide(0.5578149944602171_d), Wide(0.2813910456659647_d), -Wide(0.0405757452148008_d), Wide(1.1122868032803170_d), -Wide(0.0717110580655164_d), -Wide(0.0763729366746601_d), -Wide(0.4214933324022432_d), Wide(1.5869240198367816_d)};
 
         colorMatrix(toLms, v);
 
@@ -12655,7 +14779,7 @@ namespace {
     // sRGB, unclamped, from XYZ D65.
     template <class M>
     void Render<M>::xyzToSrgb(Wide (&v)[3]) {
-        colorMatrix(xyzToLinearSrgb, v);
+        colorMatrix(xyzToLinearSrgb().m, v);
 
         for (Wide& c : v) {
             c = signedLinearToSrgb(c);
@@ -12669,7 +14793,7 @@ namespace {
             c = signedSrgbToLinear(c);
         }
 
-        colorMatrix(linearSrgbToXyz, v);
+        colorMatrix(linearSrgbToXyz().m, v);
         xyzToOklab(v);
     }
 
@@ -12989,14 +15113,14 @@ namespace {
                 oklabToXyz(c);
             } else {
                 labToXyz(c);
-                colorMatrix(d50ToD65, c);
+                colorMatrix(d50ToD65().m, c);
             }
 
             xyzToSrgb(c);
         } else {
             // color(): a predefined space, by its curve and its matrix to
             // XYZ, adapted to D65 where its white is D50.
-            static const struct {
+            const struct {
                 const char* name;
                 int curve;
                 bool d50;
@@ -13039,7 +15163,7 @@ namespace {
             colorMatrix(spaces[found].toXyz, c);
 
             if (spaces[found].d50) {
-                colorMatrix(d50ToD65, c);
+                colorMatrix(d50ToD65().m, c);
             }
 
             xyzToSrgb(c);
@@ -13638,7 +15762,7 @@ namespace {
         Wide quarters = turn / 90.;
         Wide nearest = round(quarters);
 
-        if (fabs(quarters - nearest) <= 0x1p-48) {
+        if (M::index == Precise::index ? quarters == nearest : fabs(quarters - nearest) <= 0x1p-48) {
             static const R turns[4][2] = {{R(0.), R(1.)}, {R(1.), R(0.)}, {R(0.), -R(1.)}, {-R(1.), R(0.)}};
             int k = ((int)nearest % 4 + 4) % 4;
 
@@ -13658,7 +15782,7 @@ namespace {
     // and in the mode's own precision for a wider one.
     template <class M>
     auto Render<M>::radians(Wide degrees) -> R {
-        if constexpr (sizeof(R) > sizeof(Wide)) {
+        if constexpr (sizeof(R) > sizeof(double)) {
             return R(degrees) * pi / R(180.);
         } else {
             return (R)(degrees * (3.14159265358979323846 / 180.));
@@ -14938,7 +17062,15 @@ namespace {
                     d = at ? attribute(at, AtomD) : 0;
                 }
 
-                if (d) {
+                if (d && M::index == Precise::index) {
+                    // The precise mode's numbers live in its drawing's
+                    // arena: its paths are parsed for each drawing.
+                    Path fresh;
+
+                    parsePathData(textOf(doc, d), fresh);
+                    path.verbs.append(fresh.verbs.data(), fresh.verbs.length());
+                    path.points.append(fresh.points.data(), fresh.points.length());
+                } else if (d) {
                     Vector<void*>& parsed = doc.paths[M::index];
 
                     while (parsed.length() <= d) {
@@ -28251,7 +30383,7 @@ namespace {
 
         // A double-double sorts by x and then by direction, as the passes of
         // the others' bytes come out.
-        if constexpr (M::index == Best106::index) {
+        if constexpr (sizeof(R) > sizeof(double)) {
             if (count > 1) {
                 stableSort(data, other, count, [](const Crossing& a, const Crossing& b) {
                     return a.x < b.x || (a.x == b.x && (a.dir > 0) < (b.dir > 0));
@@ -28261,7 +30393,7 @@ namespace {
             return;
         }
 
-        for (int pass = -1; pass < (M::index == Best106::index ? -1 : (int)sizeof(R)); pass++) {
+        for (int pass = -1; pass < (sizeof(R) > sizeof(double) ? -1 : (int)sizeof(R)); pass++) {
             auto key = [&](const Crossing& c) {
                 if (pass < 0) {
                     return (size_t)(c.dir > 0);
@@ -28601,7 +30733,7 @@ namespace {
         scratch.zero(n);
 
         // A double-double sorts by y comparing, its parts apart.
-        if constexpr (M::index == Best106::index) {
+        if constexpr (sizeof(R) > sizeof(double)) {
             stableSort(v, scratch.mutData(), n, [](const SweepEvent& a, const SweepEvent& b) {
                 return a.y < b.y;
             });
@@ -34149,7 +36281,7 @@ namespace {
                 }
 
                 // The slopes in alpha units: a stored alpha is 65535 for 1.
-                constexpr R unit = R(1.) / R(65535.);
+                const R unit = R(1.) / R(65535.);
                 R dx = factorX * (R)nx * unit;
                 R dy = factorY * (R)ny * unit;
                 // The sample distance has already been divided out. Map
@@ -35344,6 +37476,52 @@ float svg_document_height(const SvgDocument* document) {
     return document->height;
 }
 
+namespace {
+    // The precise mode's drawing (D62): drawn with its functions' values at
+    // 64 bits, then twice as many and on, each drawing's numbers in an arena
+    // of its own, until a drawing comes out as the one before; one that
+    // does not by 4096 bits has no stable drawing.
+    struct ExactArenaScope {
+        ObjPool pool;
+
+        ExactArenaScope(u64 bits) {
+            exactArena = &pool;
+            exactBits = bits;
+            exactPiValue = exactEValue = nullptr;
+        }
+
+        ~ExactArenaScope() {
+            exactScratchRelease(nullptr, 0);
+            exactDepth = 0;
+            exactArena = nullptr;
+            exactPiValue = exactEValue = nullptr;
+        }
+    };
+
+    void drawPrecise(SvgDocument& document, ObjPool& scratch, u16* base, u32 width, u32 height) {
+        size_t count = (size_t)width * height * 4;
+        u16* previous = (u16*)scratch.allocate(sizeof(u16) * count);
+
+        for (u64 bits = 64; bits <= 4096; bits *= 2) {
+            {
+                ObjPool pool;
+                ExactArenaScope scope(bits);
+
+                memset(base, 0, sizeof(u16) * count);
+                Render<Precise>::draw(document, pool, base, width, height);
+            }
+
+            if (bits > 64 && memcmp(base, previous, sizeof(u16) * count) == 0) {
+                return;
+            }
+
+            memcpy(previous, base, sizeof(u16) * count);
+        }
+
+        fail(document.fail, SVG_RENDER_UNSTABLE);
+    }
+}
+
 SvgImage* svg_document_render(SvgDocument* document, uint32_t width, uint32_t height, SvgPrecision precision) {
     if (width == 0 || height == 0 || (u64)width * height > (1u << 26)) {
         fail(document->fail, SVG_RENDER_SIZE);
@@ -35361,6 +37539,9 @@ SvgImage* svg_document_render(SvgDocument* document, uint32_t width, uint32_t he
             break;
         case SVG_PRECISION_DOUBLE:
             Render<Float64>::draw(*document, scratch, base, width, height);
+            break;
+        case SVG_PRECISION_PRECISE:
+            drawPrecise(*document, scratch, base, width, height);
             break;
         default:
             Render<Best106>::draw(*document, scratch, base, width, height);

@@ -65,6 +65,7 @@ namespace {
             {"float", SVG_PRECISION_FLOAT},
             {"double", SVG_PRECISION_DOUBLE},
             {"best", SVG_PRECISION_BEST},
+            {"precise", SVG_PRECISION_PRECISE},
         };
 
         for (const auto& known : names) {
@@ -83,8 +84,11 @@ namespace {
     // command then exits with 3 after its usual work.
     static bool precisionLacking = false;
 
+    // Set when PRECISE found no stable drawing: the command exits with 4.
+    static bool precisionUnstable = false;
+
     static const char* precisionName(int precision) {
-        return precision == SVG_PRECISION_FLOAT ? "float" : (precision == SVG_PRECISION_DOUBLE ? "double" : "best");
+        return precision == SVG_PRECISION_FLOAT ? "float" : (precision == SVG_PRECISION_DOUBLE ? "double" : (precision == SVG_PRECISION_PRECISE ? "precise" : "best"));
     }
 
     // With SVG_REPORT_PRECISION set, auto reports the precision a drawing
@@ -102,6 +106,10 @@ namespace {
             } catch (const SvgFailure& failure) {
                 if (failure.error == SVG_RENDER_PRECISION) {
                     precisionLacking = true;
+                }
+
+                if (failure.error == SVG_RENDER_UNSTABLE) {
+                    precisionUnstable = true;
                 }
 
                 throw;
@@ -1862,7 +1870,7 @@ int main(int argc, char** argv) {
     // --precision=auto, float, double or best before the command.
     if (argc >= 2 && strncmp(argv[1], "--precision=", 12) == 0) {
         if (!choosePrecision(argv[1] + 12)) {
-            fprintf(stderr, "svg: --precision is auto, float, double or best\n");
+            fprintf(stderr, "svg: --precision is auto, float, double, best or precise\n");
 
             return 2;
         }
@@ -1886,7 +1894,7 @@ int main(int argc, char** argv) {
         } else if (argc >= 2 && strcmp(argv[1], "size") == 0) {
             result = size(argc, argv);
         } else {
-            fprintf(stderr, "usage: svg [--precision=auto|float|double|best] render|test|unit|shrink|scale|size ...\n");
+            fprintf(stderr, "usage: svg [--precision=auto|float|double|best|precise] render|test|unit|shrink|scale|size ...\n");
         }
     } catch (const std::exception& error) {
         fprintf(stderr, "svg: %s\n", error.what());
@@ -1902,6 +1910,12 @@ int main(int argc, char** argv) {
         fprintf(stderr, "svg: the drawing needs more precision than %s\n", precisionName(precisionChoice));
 
         return 3;
+    }
+
+    if (precisionUnstable) {
+        fprintf(stderr, "svg: the drawing has no stable drawing at precise\n");
+
+        return 4;
     }
 
     return result;

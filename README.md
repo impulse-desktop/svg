@@ -113,6 +113,10 @@ that is not precise enough for the drawing, the render fails with
 same algorithms, and never fails for want of precision. A C++ program
 draws at float and catches what it throws from `fail` to go on; a C
 program, whose `fail` cannot return, draws at `SVG_PRECISION_BEST`.
+`SVG_PRECISION_PRECISE`, the reference the others are measured against,
+computes in exact fractions, its square roots, sines and the like at a
+precision it raises until the drawing stops changing, and fails with
+`SVG_RENDER_UNSTABLE` where it does not; it is slow.
 
 To draw raster images, pass `svg_library_create` a function that turns their
 bytes into an `SvgImage` of your own, a struct that starts with an `SvgImage`

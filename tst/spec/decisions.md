@@ -1077,3 +1077,30 @@ pass about 2^100, as a base frequency of 1e30 makes them, has noise whose
 fraction no double-double holds: best draws it as its numbers give it, as
 double drew none; only exact numbers would draw it as the reference code
 defines it.
+
+## D62. The precise mode is the reference the others are measured against
+
+`SVG_PRECISION_PRECISE` draws with the same algorithms in a class of its
+own numbers: fractions of integers of any size, exact under addition,
+subtraction, multiplication, division and comparison. Square roots, sines,
+cosines, arc tangents, exponentials, logarithms and powers, pi and e, are
+computed by their plain series, or square and cube roots by integer
+roots, at a precision taken from a context: so many bits past the value's
+leading one, and 32 more. Nothing transcendental is taken as exact; a
+value comes out as the series gives it.
+
+The drawing is made with that precision at 64 bits, then at twice as
+many and on: the drawing that comes out as the one before it is the
+mode's, a stable drawing. One that does not by 4096 bits fails with
+`SVG_RENDER_UNSTABLE`. The mode takes no tolerance of a precision: an
+angle is a quarter turn only exactly, and its guards find nothing to
+note, their error zero. Its numbers live in an arena of each drawing,
+each operation's own in one taken back when it returns, so it parses a
+path for each drawing and its tables of numbers are made where they are
+used.
+
+It is slow, and slower the longer a computation carries fractions made
+from the series' values: a stroke's outline, divided by lengths that are
+square roots, and the sums over it take denominators of thousands of
+bits.
+
