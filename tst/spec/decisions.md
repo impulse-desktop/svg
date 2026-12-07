@@ -955,11 +955,10 @@ tolerance its precision is short, and the value decides. The exact cases
 the renderer recognizes in computed geometry take a tolerance, by what a
 wrong outcome costs:
 
-- Coverage, 2^-10 px: a clip or a fill that is the axis-aligned rectangle
-  of the raster or of its box; whole tile and repeat counts, layer and
-  pixel boxes, a layer placed on whole pixels; a dash that ends at a
-  vertex; tiles that fill a background or border image area, and one that
-  passes it. Taking the case wrongly moves coverage by under 2^-10 px.
+- Coverage, 2^-10 px: whole tile and repeat counts, layer and pixel
+  boxes, a layer placed on whole pixels; a dash that ends at a vertex;
+  tiles that fill a background or border image area, and one that passes
+  it. Taking the case wrongly moves coverage by under 2^-10 px.
 - Sampling, 2^-20 px: an image on its native grid or placed on whole
   pixels, a pixelated image at a whole multiple, a nearest texel on a
   boundary, a kernel unit of one pixel. These change the filter, and an
@@ -1118,3 +1117,39 @@ It is slow where the answers need the values: a stroke's outline, divided
 by lengths that are square roots, and the sums over it take denominators
 of thousands of bits.
 
+## D63. A clip cuts the pixels its edge crosses exactly
+
+`css-masking-1.md#clipping-paths`: a clipping path "is a region (in the
+absence of anti-aliasing)"; a clipPath's children "conceptually define a
+1-bit mask (with the possible exception of anti-aliasing along the edge of
+the geometry)", OR'd together. The renderer drew a clipped group, then
+scaled each pixel of it by the share of the pixel the clip covers. Where a
+pixel holds the group's colour unchanged across it, that is its exact
+area; where an edge of the group's content crosses the pixel too, it is a
+product of two coverages that knows nothing of where they lie: a shape on
+the clip's edge kept a quarter of a pixel for a half, a shape under
+another showed through along the edge, and clip children meeting inside a
+pixel left a seam. A rectangle recogniser covered the most common case, a
+clip that is an axis-aligned rectangle, within 2^-10 px; past it the
+product came back, a tilt of the sides by a rounding switching the result.
+
+The renderer now draws the group as before, and recomputes each pixel the
+clip's edge crosses, where the clip covers a fraction of it: the pixel is
+cut by the edges of every fill of the group and of the clip into
+trapezoids, between the levels where an edge ends or crosses another or a
+side of the pixel; each piece takes the colour the group's program lays
+there, its fills by their paints at the pixel, its groups by their
+opacity, blending and clips, where the piece is in the clip; the pixel is
+the sum of the pieces by their areas. A pixel wholly inside the clip keeps
+the group's colour, and the group's shapes are laid over each other by
+their coverages there, as everywhere. The clip of a group with a filter
+scales the filter's raster, whose pixels are what they are across them,
+and a mask scales its group as the specification has it; a group that
+holds a group with a filter, a mask or perspective, or a layer drawn
+apart, is clipped as before. The rectangle recogniser is gone.
+
+`clip-edges-exact` checks a shape on its clip's edge, level and sloping,
+shapes under it, translucent and opaque, crossing edges, children meeting
+inside a pixel, a nested clip, an even-odd hole and group opacity against
+exact rational areas of literal rectangles and a triangle.
+`marker-viewport-fractional` checks a marker's viewport so.

@@ -6864,6 +6864,11 @@ namespace {
         struct SweepEvent;
         struct RowSweep;
         struct PaintRows;
+        struct ExactRegion;
+        struct ExactStep;
+        struct ExactPlan;
+        struct ExactScratch;
+        struct ExactEvent;
         struct FilterResult;
         struct FilterRun;
         struct Shift;
@@ -7171,9 +7176,6 @@ namespace {
         bool clipChild(Lowering& l, Node* child, const Matrix& space, Viewport vp, ClipChild& out);
         bool clipNeedsProgram(Lowering& l, Node* clip, Viewport vp);
         bool effectBox(Lowering& l, Node* element, const ComputedStyle& parent, Viewport vp, Box& out);
-        bool rectangleEdges(const Lowering& l, u32 first, u32 count, const Box& box);
-        bool rectangleClip(const Lowering& l, const Op& op, Box& box);
-        bool rectangularClipProgram(Lowering& l, const Vector<Op>& program, Op& op);
         bool resolveClip(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp, Op& op);
         void roundedRectPath(Path& path, R x0, R y0, R x1, R y1, const Length* radii, R w, R h, Viewport vp, R fs);
         void roundedRectPath(Path& path, R x0, R y0, R x1, R y1, R* rx, R* ry);
@@ -7322,8 +7324,20 @@ namespace {
         void finishPaint(DevicePaint& paint);
         Box fillOp(Raster& r, const Lowering& l, const Op& op);
         void accumulateShape(Raster& r, const Lowering& l, const ClipShape& shape, u16* target, const IntBox& box);
-        bool clipContainsBox(const Lowering& l, const Op& op, const Box& box);
         u16* clipBuffer(Raster& r, const Lowering& l, const Op& op, ObjPool& pool, const IntBox& box, Box& bounds);
+        bool exactSupported(const Lowering& l, const Op* ops, u32 count);
+        u32 exactRegion(ExactPlan& plan, const Lowering& l, u32 first, u32 count, u8 rule, bool aliased, u32 bands, const Op* fill);
+        bool exactClip(ExactPlan& plan, const Lowering& l, const Op& op, ExactStep& step);
+        bool exactSteps(ExactPlan& plan, const Lowering& l, const Op* ops, u32 count, Vector<ExactStep>& steps);
+        bool exactInside(const ExactPlan& plan, const ExactScratch& s, u32 region);
+        bool exactInClip(Raster& r, ExactPlan& plan, ExactScratch& s, const ExactStep& clip, int px, int py);
+        const u16* exactPaint(ExactPlan& plan, ExactScratch& s, u32 region, int px, int py);
+        void exactColor(Raster& r, ExactPlan& plan, ExactScratch& s, const ExactStep* steps, u32 count, int px, int py, u16* out);
+        void exactPiece(Raster& r, ExactPlan& plan, ExactScratch& s, R area, int px, int py, Wide* sum);
+        bool exactSlotInside(const ExactPlan& plan, const ExactScratch& s, size_t slot);
+        void exactSlotSet(ExactScratch& s, size_t slot, bool inside);
+        void exactPixel(Raster& r, ExactPlan& plan, ExactScratch& s, int px, int py, u16* out);
+        void exactEdges(Raster& r, const Lowering& l, const Op* ops, u32 begin, u32 end, const Plane& layer, const IntBox& box, u16* clip);
         Curve curveOf(Raster& r, bool toLinear);
         u32 curveValue(const Curve& curve, u32 v);
         u16* maskBuffer(Raster& r, const Lowering& l, const Op& op, ObjPool& pool, const IntBox& box, Box& bounds);
@@ -8910,7 +8924,14 @@ namespace {
         // The area its fills may still paint, in pixels: 2^11 times its
         // own, over six times the most any file of the corpus paints (D59).
         Wide paintLeft = Wide();
-        bool fullCoverage = false;
+        // The fills that budget left undrawn, which a group's exact pixels
+        // leave out too; the paints of the groups cut exactly, which stay
+        // till the outermost of them ends, how deep in them the program
+        // is, and for each group begun whether it is cut so (D63).
+        Vector<const Op*> skipped;
+        Vector<DevicePaint*> deferred;
+        u32 deferDepth = 0;
+        Vector<u8> exacting;
         // The backdrop a layer drawn apart inherits, which its own filters
         // read as their background.
         Plane backdrop{nullptr, IntBox{0, 0, 0, 0}};
@@ -8932,6 +8953,9 @@ Render<M>::Raster::Raster(Context& ctx)
     , begins(ctx)
     , accumulation(ctx)
     , reach(ctx)
+    , skipped(ctx)
+    , deferred(ctx)
+    , exacting(ctx)
     , curves{Vector<u16>(ctx), Vector<u16>(ctx)}
     , curvesKnown{Vector<u8>(ctx), Vector<u8>(ctx)} {
 }
@@ -26534,115 +26558,6 @@ bool Render<M>::effectBox(Lowering& l, Node* element, const ComputedStyle& paren
     return true;
 }
 
-// Two opposed vertical edges describe one axis-aligned filled rectangle.
-// Holes, sloping sides and disconnected shapes do not have this form.
-// The others are level by the coverage tolerance, as the two are
-// vertical by it (D61): an outline's side its points' rounding tilts
-// takes that much coverage, so the precise mode's rounding of the values
-// it takes in double tilts none out of a rectangle.
-template <class M>
-bool Render<M>::rectangleEdges(const Lowering& l, u32 first, u32 count, const Box& box) {
-    const Edge* sides[2];
-    u32 found = 0;
-
-    for (u32 k = 0; k < count; k++) {
-        const Edge& e = l.edges[first + k];
-
-        if (coincident(e.y0, e.y1)) {
-            continue;
-        }
-
-        if (found == 2) {
-            return false;
-        }
-
-        sides[found++] = &e;
-    }
-
-    if (found != 2) {
-        return false;
-    }
-
-    const Edge& a = *sides[0];
-    const Edge& b = *sides[1];
-
-    // An edge is vertical, and two are apart, by the coverage
-    // tolerance (D61): taking an edge so moves no more coverage.
-    if (!coincident(a.x0, a.x1) || !coincident(b.x0, b.x1) || coincident(a.x0, b.x0)) {
-        return false;
-    }
-
-    // emitEdges closes every contour and omits only horizontal edges.
-    // With just two vertical edges at distinct x, the intervening
-    // horizontal chains necessarily connect their opposite y ends.
-    // Matching the bounds also rejects a horizontal retrace extending
-    // them past the filled rectangle.
-    return coincident(minf(a.x0, b.x0), box.x0) && coincident(minf(a.y0, a.y1), box.y0) && coincident(maxf(a.x0, b.x0), box.x1) && coincident(maxf(a.y0, a.y1), box.y1);
-}
-
-template <class M>
-bool Render<M>::rectangleClip(const Lowering& l, const Op& op, Box& box) {
-    if (op.clipProgram || op.clipCount != 1) {
-        return false;
-    }
-
-    const ClipShape& shape = l.clips[op.clipFirst];
-
-    box = shape.bounds;
-    return rectangleEdges(l, shape.first, shape.count, box);
-}
-
-// A single rectangular child under rectangular resource/child clips
-// is their geometric intersection. Keep it as one silhouette: rendering
-// nested masks would multiply the same fractional coverage repeatedly.
-template <class M>
-bool Render<M>::rectangularClipProgram(Lowering& l, const Vector<Op>& program, Op& op) {
-    Box cut = emptyBox();
-    Box box = emptyBox();
-    bool clipped = false;
-    bool filled = false;
-
-    for (const Op& item : program) {
-        if (item.kind == OpKind::Begin) {
-            Box rect;
-
-            // resolveClip emits a Begin only for a clipped group.
-            if (filled || !rectangleClip(l, item, rect)) {
-                return false;
-            }
-
-            cut = clipped ? meetBoxes(cut, rect) : rect;
-            clipped = true;
-        } else if (item.kind == OpKind::Fill) {
-            box = item.bounds;
-
-            if (filled || !rectangleEdges(l, item.first, item.count, box)) {
-                return false;
-            }
-
-            box = clipped ? meetBoxes(box, cut) : box;
-            filled = true;
-        } else if (!filled) {
-            // resolveClip emits only Begin, Fill and matching End ops.
-            return false;
-        }
-    }
-
-    if (!filled) {
-        return false;
-    }
-
-    op.clipFirst = (u32)l.clips.length();
-    op.clipCount = 0;
-
-    if (box.x1 > box.x0 && box.y1 > box.y0) {
-        addRectClip(l, identity(), box.x0, box.y0, box.x1 - box.x0, box.y1 - box.y0);
-        op.clipCount = 1;
-    }
-
-    return true;
-}
-
 template <class M>
 bool Render<M>::resolveClip(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp, Op& op) {
     const Document& doc = *l.doc;
@@ -26755,10 +26670,6 @@ bool Render<M>::resolveClip(Lowering& l, Node* element, const ComputedStyle& par
 
     l.out = saved;
     l.active.popBack();
-
-    if (rectangularClipProgram(l, program, op)) {
-        return true;
-    }
 
     op.clipProgram = true;
     op.clipFirst = (u32)l.programs.length();
@@ -34665,8 +34576,6 @@ void Render<M>::rasterizeUnion(u64* acc, u32* reach, u32 stride, u32 w, u32 h, c
 // Rasterizes the edges within the clip, the pixels the fill can reach.
 template <class M>
 bool Render<M>::rasterize(Raster& r, const Lowering& l, u32 first, u32 count, Box bounds, bool aliased, const IntBox& clip, u32& ix0, u32& iy0, u32& w, u32& h, u8 rule, u32 bands) {
-    r.fullCoverage = false;
-
     R bx0 = floor(maxf(bounds.x0, real(clip.x0)));
     R by0 = floor(maxf(bounds.y0, real(clip.y0)));
     R bx1 = ceil(minf(bounds.x1, real(clip.x1)));
@@ -34692,23 +34601,6 @@ bool Render<M>::rasterize(Raster& r, const Lowering& l, u32 first, u32 count, Bo
 
     u64* acc = r.accumulation.mutData();
     u32* reach = r.reach.mutData();
-
-    // Two opposed vertical edges enclose a rectangle. If it covers
-    // every pixel of this clipped raster wholly, no edge sampling or
-    // band integration is needed, for either antialiasing mode.
-    if (!bands && rectangleEdges(l, first, count, bounds) && atMost(bounds.x0, bx0) && atMost(bounds.y0, by0) && atMost(bx1, bounds.x1) && atMost(by1, bounds.y1)) {
-        r.fullCoverage = true;
-
-        for (u32 y = 0; y < h; y++) {
-            u64* line = acc + (size_t)y * stride;
-
-            line[0] = 0x100000000ull;
-            line[w] = 0ull - 0x100000000ull;
-            reach[y * 2 + 1] = w + 1;
-        }
-
-        return true;
-    }
 
     if (!aliased || bands) {
         rasterizeUnion(acc, reach, stride, w, h, l, first, count, real(ix0), real(iy0), rule, bands, aliased);
@@ -35255,6 +35147,7 @@ auto Render<M>::fillOp(Raster& r, const Lowering& l, const Op& op) -> Box {
 
     if (width * height > r.paintLeft) {
         r.paintLeft = num(0.0);
+        r.skipped.pushBack(&op);
 
         return emptyBox();
     }
@@ -35289,29 +35182,6 @@ auto Render<M>::fillOp(Raster& r, const Lowering& l, const Op& op) -> Box {
     ensure(r.layers.back(), r.dirty.mut(r.dirty.length() - 1), fill);
 
     source.zero((size_t)w * 4);
-
-    // With full coverage a solid paint has the same source row at
-    // every y. Keep the ordinary compositing for opacity and linear RGB.
-    if (r.fullCoverage && solid) {
-        for (u32 x = 0; x < w; x++) {
-            memcpy(source.mutData() + (size_t)x * 4, paint.color16, sizeof(paint.color16));
-        }
-
-        for (u32 y = 0; y < h; y++) {
-            u64* line = acc + (size_t)y * stride;
-
-            if (op.linear) {
-                overLayer(r, (int)ix0, (int)(iy0 + y), source.data(), (int)w, true);
-            } else {
-                colorLayer(r, (int)ix0, (int)(iy0 + y), paint.color16, (int)w);
-            }
-
-            line[0] = 0;
-            line[w] = 0;
-        }
-
-        return op.bounds;
-    }
 
     cover.zero(w);
     colors.zero((size_t)w * 4);
@@ -35479,33 +35349,6 @@ void Render<M>::accumulateShape(Raster& r, const Lowering& l, const ClipShape& s
     }
 }
 
-// A rectangular clip containing the complete drawing changes no area.
-// Do not multiply its fractional edge coverage into the same already
-// covered edge. Two opposed vertical edges describe an axis-aligned
-// rectangle; holes and sloping boundaries cannot pass this test.
-template <class M>
-bool Render<M>::clipContainsBox(const Lowering& l, const Op& op, const Box& box) {
-    if (op.clipProgram || !(box.x1 > box.x0 && box.y1 > box.y0)) {
-        return false;
-    }
-
-    for (u32 s = op.clipFirst; s < op.clipFirst + op.clipCount; s++) {
-        const ClipShape& shape = l.clips[s];
-
-        const Box& rect = shape.bounds;
-
-        // Image fitting and clip placement can compute the same edge by
-        // different operations; within the coverage tolerance it is one
-        // edge (D61), so roundoff alone does not apply its coverage a
-        // second time.
-        if (rectangleEdges(l, shape.first, shape.count, rect) && atMost(rect.x0, box.x0) && atMost(box.x1, rect.x1) && atMost(rect.y0, box.y0) && atMost(box.y1, rect.y1)) {
-            return true;
-        }
-    }
-
-    return false;
-}
-
 // The clip of a group, one stored unit a pixel over the box of its layer.
 template <class M>
 u16* Render<M>::clipBuffer(Raster& r, const Lowering& l, const Op& op, ObjPool& pool, const IntBox& box, Box& bounds) {
@@ -35534,6 +35377,944 @@ u16* Render<M>::clipBuffer(Raster& r, const Lowering& l, const Op& op, ObjPool& 
     }
 
     return mask;
+}
+
+namespace {
+    template <bool composite>
+    static void blendSpan(int mode, u16* __restrict o, const u16* __restrict s, const u16* __restrict d, size_t count);
+
+    // A region of the exact pixels that is in no slot.
+    constexpr u32 noRegion = ~0u;
+
+    // How a step of a clipped group's program goes: a fill, or a group
+    // begun or ended (D63).
+    enum class ExactKind : u8 {
+        Fill,
+        Begin,
+        End,
+    };
+
+    // A fill of a clipped group or a shape of a clip, as its exact pixels
+    // take it: its edges among the plan's, the rule they are taken by,
+    // whether it takes a pixel by its centre, its bounds, and a fill's op.
+    template <class M>
+    struct Render<M>::ExactRegion {
+        u32 first;
+        u32 count;
+        u8 rule;
+        bool aliased;
+        Box bounds;
+        const Op* fill;
+    };
+
+    // A step of the program the exact pixels walk. A fill has its region.
+    // A group begun has its op and its clip: shapes, the regions from
+    // clipFirst, or a program, the steps of the plan's clips from it.
+    template <class M>
+    struct Render<M>::ExactStep {
+        ExactKind kind;
+        u32 region;
+        const Op* op;
+        bool clipped;
+        bool clipProgram;
+        u32 clipFirst;
+        u32 clipCount;
+    };
+
+    // A clipped group cut exactly: its regions, their edges in device
+    // pixels with the region of each, the steps of its content and of the
+    // programs of the clips within it, and its own clip.
+    template <class M>
+    struct Render<M>::ExactPlan {
+        Vector<ExactRegion> regions;
+        Vector<BandEdge> edges;
+        Vector<u32> owners;
+        Vector<ExactStep> steps;
+        Vector<ExactStep> clips;
+        ExactStep clip;
+
+        explicit ExactPlan(Context& ctx);
+    };
+
+    // Where an edge left of a pixel starts or stops winding a slot.
+    template <class M>
+    struct Render<M>::ExactEvent {
+        R y;
+        u32 slot;
+        i64 dir;
+    };
+
+    // What cutting a pixel reuses: each region's slot among those that
+    // reach the pixel, or none; the slots' regions, windings, windings left
+    // of the pixel, whether a centre is in them, their paints and whether
+    // those are taken; the edges that meet the pixel's columns, by their
+    // tops, and where those left of it wind; the levels between which none
+    // of them ends or crosses another or a side; the edges spanning a
+    // level, and those within the pixel by x; whether the piece is in each
+    // slot, as bits and their hash; the pieces' colours by the slots they
+    // are in, in a table open from the slot of the hash, its entries this
+    // pixel's where they bear its stamp; the steps of the fills that reach
+    // the pixel; the colours of the groups the program walks; and the
+    // row's regions, with each one's edges in it.
+    template <class M>
+    struct Render<M>::ExactScratch {
+        Vector<u32> slot;
+        Vector<u32> active;
+        Vector<i64> winding;
+        Vector<i64> left;
+        Vector<u8> centre;
+        Vector<u8> painted;
+        Vector<u16> paints;
+        Vector<u32> near;
+        Vector<ExactEvent> events;
+        Vector<ExactEvent> eventScratch;
+        Vector<R> levels;
+        Vector<R> levelScratch;
+        Vector<SweepKey> inside;
+        Vector<SweepKey> insideScratch;
+        Vector<u32> spanning;
+        Vector<u8> in;
+        Vector<u64> bits;
+        u64 hash = 0;
+        Vector<u32> table;
+        Vector<u32> stamps;
+        u32 stamp = 0;
+        Vector<u64> keyHashes;
+        Vector<u64> keyBits;
+        Vector<u16> colors;
+        Vector<ExactStep> compact;
+        Vector<u16> groups;
+        Vector<const ExactStep*> opened;
+        Vector<u32> owners;
+        Vector<u32> count;
+        Vector<u32> first;
+        Vector<u32> byOwner;
+        PaintRows rows;
+
+        explicit ExactScratch(Context& ctx);
+    };
+}
+
+template <class M>
+Render<M>::ExactPlan::ExactPlan(Context& ctx)
+    : regions(ctx)
+    , edges(ctx)
+    , owners(ctx)
+    , steps(ctx)
+    , clips(ctx)
+    , clip{ExactKind::Begin, 0, nullptr, false, false, 0, 0} {
+}
+
+template <class M>
+Render<M>::ExactScratch::ExactScratch(Context& ctx)
+    : slot(ctx)
+    , active(ctx)
+    , winding(ctx)
+    , left(ctx)
+    , centre(ctx)
+    , painted(ctx)
+    , paints(ctx)
+    , near(ctx)
+    , events(ctx)
+    , eventScratch(ctx)
+    , levels(ctx)
+    , levelScratch(ctx)
+    , inside(ctx)
+    , insideScratch(ctx)
+    , spanning(ctx)
+    , in(ctx)
+    , bits(ctx)
+    , table(ctx)
+    , stamps(ctx)
+    , keyHashes(ctx)
+    , keyBits(ctx)
+    , colors(ctx)
+    , compact(ctx)
+    , groups(ctx)
+    , opened(ctx)
+    , owners(ctx)
+    , count(ctx)
+    , first(ctx)
+    , byOwner(ctx)
+    , rows(ctx)
+{
+}
+
+// Whether the exact pixels take a program: fills, and groups with no
+// filter, mask or perspective, the programs of whose clips they take
+// too; not a layer (D63).
+template <class M>
+bool Render<M>::exactSupported(const Lowering& l, const Op* ops, u32 count) {
+    for (u32 k = 0; k < count; k++) {
+        const Op& op = ops[k];
+
+        if (op.kind == OpKind::Layer) {
+            return false;
+        }
+
+        if (op.kind == OpKind::Begin && (op.filter || op.masked || op.perspective || op.cutCount || (op.clipped && op.clipProgram && !exactSupported(l, l.programs.data() + op.clipFirst, op.clipCount)))) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// The region of a fill or a clip shape: its edges in device pixels added
+// to the plan's, a fill's straight stroke bands weighted past the windings
+// of its outline as the raster takes them.
+template <class M>
+u32 Render<M>::exactRegion(ExactPlan& plan, const Lowering& l, u32 first, u32 count, u8 rule, bool aliased, u32 bands, const Op* fill) {
+    ExactRegion region;
+
+    region.first = (u32)plan.edges.length();
+    region.rule = rule;
+    region.aliased = aliased;
+    region.fill = fill;
+    region.bounds = emptyBox();
+
+    for (u32 i = first; i < first + count; i++) {
+        const Edge& e = l.edges[i];
+
+        if (spansRows(e)) {
+            bandEdges(e, real(0.), real(0.), bands && i - first >= bands ? (i64)bands + 1 : 1, plan.edges);
+        }
+    }
+
+    region.count = (u32)plan.edges.length() - region.first;
+
+    for (u32 k = region.first; k < region.first + region.count; k++) {
+        const BandEdge& e = plan.edges[k];
+
+        extend(region.bounds, Point{e.x0, e.y0});
+        extend(region.bounds, Point{e.x1, e.y1});
+        plan.owners.pushBack((u32)plan.regions.length());
+    }
+
+    plan.regions.pushBack(region);
+
+    return (u32)plan.regions.length() - 1;
+}
+
+// The step of a group begun and its clip: its shapes' regions, or its
+// program's steps among the plan's clips.
+template <class M>
+bool Render<M>::exactClip(ExactPlan& plan, const Lowering& l, const Op& op, ExactStep& step) {
+    step = ExactStep{ExactKind::Begin, 0, &op, op.clipped, op.clipped && op.clipProgram, 0, 0};
+
+    if (!op.clipped) {
+        return true;
+    }
+
+    if (op.clipProgram) {
+        Vector<ExactStep> steps(ctx);
+
+        if (!exactSteps(plan, l, l.programs.data() + op.clipFirst, op.clipCount, steps)) {
+            return false;
+        }
+
+        step.clipFirst = (u32)plan.clips.length();
+        step.clipCount = (u32)steps.length();
+        plan.clips.append(steps.data(), steps.length());
+
+        return true;
+    }
+
+    step.clipFirst = (u32)plan.regions.length();
+    step.clipCount = op.clipCount;
+
+    for (u32 s = op.clipFirst; s < op.clipFirst + op.clipCount; s++) {
+        const ClipShape& shape = l.clips[s];
+
+        exactRegion(plan, l, shape.first, shape.count, shape.rule, false, 0, nullptr);
+    }
+
+    return true;
+}
+
+// The steps of a program, its groups' clips planned with them; false
+// where it holds what exactSupported does not take.
+template <class M>
+bool Render<M>::exactSteps(ExactPlan& plan, const Lowering& l, const Op* ops, u32 count, Vector<ExactStep>& steps) {
+    for (u32 k = 0; k < count; k++) {
+        const Op& op = ops[k];
+        ExactStep step{ExactKind::End, 0, &op, false, false, 0, 0};
+
+        if (op.kind == OpKind::Fill) {
+            step.kind = ExactKind::Fill;
+            step.region = exactRegion(plan, l, op.first, op.count, op.rule, op.aliased, op.bandStart, &op);
+        } else if (op.kind == OpKind::Begin) {
+            if (op.filter || op.masked || op.perspective || op.cutCount || !exactClip(plan, l, op, step)) {
+                return false;
+            }
+        } else if (op.kind != OpKind::End) {
+            return false;
+        }
+
+        steps.pushBack(step);
+    }
+
+    return true;
+}
+
+// Whether the piece of the pixel the windings stand for is in a region:
+// one that does not reach the pixel holds none of it, and one taken by
+// centres holds all of it or none.
+template <class M>
+bool Render<M>::exactInside(const ExactPlan& plan, const ExactScratch& s, u32 region) {
+    u32 slot = s.slot[region];
+
+    if (slot == noRegion) {
+        return false;
+    }
+
+    const ExactRegion& g = plan.regions[region];
+
+    return g.aliased ? s.centre[slot] != 0 : insideWinding(s.winding[slot], g.rule);
+}
+
+// Whether the piece is in a group's clip: in any of its shapes, or where
+// its program draws.
+template <class M>
+bool Render<M>::exactInClip(Raster& r, ExactPlan& plan, ExactScratch& s, const ExactStep& clip, int px, int py) {
+    if (!clip.clipped) {
+        return true;
+    }
+
+    if (clip.clipProgram) {
+        u16 drawn[4];
+
+        exactColor(r, plan, s, plan.clips.data() + clip.clipFirst, clip.clipCount, px, py, drawn);
+
+        return drawn[3] != 0;
+    }
+
+    for (u32 k = clip.clipFirst; k < clip.clipFirst + clip.clipCount; k++) {
+        if (exactInside(plan, s, k)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+// A fill's paint at the pixel, premultiplied, taken once a pixel; none
+// where the paint leaves the pixel out.
+template <class M>
+const u16* Render<M>::exactPaint(ExactPlan& plan, ExactScratch& s, u32 region, int px, int py) {
+    u32 slot = s.slot[region];
+
+    if (!s.painted[slot]) {
+        u16 cover = 65535;
+
+        paintSpan(*plan.regions[region].fill->paint, px, py, 1, &cover, s.paints.mutData() + (size_t)slot * 4, s.rows);
+        s.painted.mut(slot) = cover ? 1 : 2;
+    }
+
+    return s.painted[slot] == 1 ? s.paints.data() + (size_t)slot * 4 : nullptr;
+}
+
+// The colour the steps composite on a piece of the pixel: each fill's
+// paint where the piece is in its region, as its fill lays it; each
+// group's content, where the piece is in its clip, scaled by its opacity
+// and laid over or blended as the group is.
+template <class M>
+void Render<M>::exactColor(Raster& r, ExactPlan& plan, ExactScratch& s, const ExactStep* steps, u32 count, int px, int py, u16* out) {
+    size_t base = s.groups.length();
+    size_t opened = s.opened.length();
+
+    for (int c = 0; c < 4; c++) {
+        s.groups.pushBack(0);
+    }
+
+    for (u32 k = 0; k < count; k++) {
+        const ExactStep& step = steps[k];
+
+        if (step.kind == ExactKind::Fill) {
+            bool skipped = false;
+
+            for (const Op* op : r.skipped) {
+                skipped = skipped || op == step.op;
+            }
+
+            if (skipped || !exactInside(plan, s, step.region)) {
+                continue;
+            }
+
+            const u16* paint = exactPaint(plan, s, step.region, px, py);
+
+            if (!paint) {
+                continue;
+            }
+
+            u16* top = s.groups.mutData() + s.groups.length() - 4;
+
+            if (step.op->linear) {
+                blendLinear(r, 0, top, paint, 1);
+            } else {
+                overSpan(top, paint, 1);
+            }
+        } else if (step.kind == ExactKind::Begin) {
+            for (int c = 0; c < 4; c++) {
+                s.groups.pushBack(0);
+            }
+
+            s.opened.pushBack(&step);
+        } else {
+            const ExactStep& group = *s.opened.popBack();
+            // The clip's program composites past the group's colours,
+            // which it leaves as they were.
+            bool inside = exactInClip(r, plan, s, group, px, py);
+            u16 content[4];
+
+            memcpy(content, s.groups.data() + s.groups.length() - 4, sizeof(content));
+
+            for (int c = 0; c < 4; c++) {
+                s.groups.popBack();
+            }
+
+            if (!inside) {
+                continue;
+            }
+
+            u16 factor = (u16)toUnit16(group.op->opacity);
+            u16 scaled[4];
+            u16* top = s.groups.mutData() + s.groups.length() - 4;
+
+            scaleSpan(scaled, content, &factor, 1);
+
+            if (group.op->linear) {
+                blendLinear(r, group.op->blend, top, scaled, 1);
+            } else if (!group.op->blend) {
+                overSpan(top, scaled, 1);
+            } else {
+                u16 blended[4];
+
+                blendSpan<true>(group.op->blend, blended, scaled, top, 1);
+                memcpy(top, blended, sizeof(blended));
+            }
+        }
+    }
+
+    memcpy(out, s.groups.data() + base, sizeof(u16) * 4);
+
+    while (s.groups.length() > base) {
+        s.groups.popBack();
+    }
+
+    while (s.opened.length() > opened) {
+        s.opened.popBack();
+    }
+}
+
+// Whether the piece is in a slot's region: by the slot's winding, or for a
+// region taken by centres by its centre.
+template <class M>
+bool Render<M>::exactSlotInside(const ExactPlan& plan, const ExactScratch& s, size_t slot) {
+    const ExactRegion& g = plan.regions[s.active[slot]];
+
+    return g.aliased ? s.centre[slot] != 0 : insideWinding(s.winding[slot], g.rule);
+}
+
+// The piece in a slot's region or not, its bits and their hash with it.
+template <class M>
+void Render<M>::exactSlotSet(ExactScratch& s, size_t slot, bool inside) {
+    if ((s.in[slot] != 0) == inside) {
+        return;
+    }
+
+    s.in.mut(slot) = inside ? 1 : 0;
+    s.bits.mut(slot / 64) ^= (u64)1 << (slot % 64);
+    s.hash ^= splitMix64((u64)slot + 1);
+}
+
+// A piece of the pixel of the area, its colour the group's where it is in
+// the group's clip, added to the sum. The colour is a function of the
+// slots the piece is in: found once for each set of them, in the table.
+template <class M>
+void Render<M>::exactPiece(Raster& r, ExactPlan& plan, ExactScratch& s, R area, int px, int py, Wide* sum) {
+    if (!(area > real(0.))) {
+        return;
+    }
+
+    size_t words = s.bits.length();
+    size_t entries = s.keyHashes.length();
+
+    if (s.table.length() < entries * 2 + 2) {
+        size_t size = s.table.length() ? s.table.length() * 2 : 64;
+
+        while (size < entries * 2 + 2) {
+            size *= 2;
+        }
+
+        s.table.zero(size);
+        s.stamps.zero(size);
+
+        for (size_t e = 0; e < entries; e++) {
+            size_t at = s.keyHashes[e] & (size - 1);
+
+            while (s.stamps[at] == s.stamp) {
+                at = (at + 1) & (size - 1);
+            }
+
+            s.stamps.mut(at) = s.stamp;
+            s.table.mut(at) = (u32)e;
+        }
+    }
+
+    size_t mask = s.table.length() - 1;
+    size_t at = s.hash & mask;
+    const u16* found = nullptr;
+
+    for (; s.stamps[at] == s.stamp; at = (at + 1) & mask) {
+        u32 e = s.table[at];
+
+        if (s.keyHashes[e] == s.hash && memcmp(s.keyBits.data() + (size_t)e * words, s.bits.data(), sizeof(u64) * words) == 0) {
+            found = s.colors.data() + (size_t)e * 4;
+            break;
+        }
+    }
+
+    u16 color[4];
+
+    if (found) {
+        memcpy(color, found, sizeof(color));
+    } else {
+        if (exactInClip(r, plan, s, plan.clip, px, py)) {
+            exactColor(r, plan, s, s.compact.data(), (u32)s.compact.length(), px, py, color);
+        } else {
+            memset(color, 0, sizeof(color));
+        }
+
+        s.stamps.mut(at) = s.stamp;
+        s.table.mut(at) = (u32)entries;
+        s.keyHashes.pushBack(s.hash);
+        s.keyBits.append(s.bits.data(), words);
+
+        for (int c = 0; c < 4; c++) {
+            s.colors.pushBack(color[c]);
+        }
+    }
+
+    for (int c = 0; c < 4; c++) {
+        sum[c] += widen(area) * widen((double)color[c]);
+    }
+}
+
+// The pixel at px, py of a clipped group cut exactly (D63). The regions
+// of the row whose bounds reach into it are its slots. An edge of theirs
+// left of it all along the row winds what is right of it over its span;
+// one that meets its columns somewhere is near. Between the levels where
+// one of those ends, starts or stops winding, crosses a side of the pixel
+// or crosses another within it, each near edge is left of the pixel,
+// within it or right of it the whole level, and those within keep their
+// order: the pieces between them, from the left side to the right, are
+// trapezoids, each in the regions its windings say. The pixel is the sum
+// of the pieces' colours by their areas, the colours of the steps of the
+// fills that reach it.
+template <class M>
+void Render<M>::exactPixel(Raster& r, ExactPlan& plan, ExactScratch& s, int px, int py, u16* out) {
+    R x0 = real(px);
+    R x1 = real(px + 1);
+    R y0 = real(py);
+    R y1 = real(py + 1);
+
+    s.active.clear();
+
+    for (u32 g : s.owners) {
+        const Box& b = plan.regions[g].bounds;
+
+        if (b.x1 > x0 && b.x0 < x1 && b.y1 > y0 && b.y0 < y1) {
+            s.slot.mut(g) = (u32)s.active.length();
+            s.active.pushBack(g);
+        }
+    }
+
+    size_t slots = s.active.length();
+
+    s.winding.zero(slots);
+    s.left.zero(slots);
+    s.centre.zero(slots);
+    s.painted.zero(slots);
+    s.paints.zero(slots * 4);
+    s.keyHashes.clear();
+    s.keyBits.clear();
+    s.colors.clear();
+    s.near.clear();
+    s.events.clear();
+    s.levels.clear();
+    s.levels.pushBack(y0);
+    s.levels.pushBack(y1);
+
+    // A region taken by centres is in or out of the whole pixel.
+    R cy = y0 + real(0.5);
+    R cx = x0 + real(0.5);
+
+    for (size_t slot = 0; slot < slots; slot++) {
+        u32 g = s.active[slot];
+        const ExactRegion& region = plan.regions[g];
+        i64 centre = 0;
+
+        for (u32 i = s.first[g]; i < s.first[g] + s.count[g]; i++) {
+            u32 k = s.byOwner[i];
+            const BandEdge& e = plan.edges[k];
+            R lo = maxf(e.y0, y0);
+            R hi = minf(e.y1, y1);
+            R xa = bandX(e, lo);
+            R xb = bandX(e, hi);
+
+            if (region.aliased && e.y0 < cy && e.y1 > cy && bandX(e, cy) < cx) {
+                centre += e.dir;
+            }
+
+            if (minf(xa, xb) > x1) {
+                continue;
+            }
+
+            if (maxf(xa, xb) < x0) {
+                s.events.pushBack(ExactEvent{lo, (u32)slot, e.dir});
+                s.events.pushBack(ExactEvent{hi, (u32)slot, -e.dir});
+
+                if (lo > y0) {
+                    s.levels.pushBack(lo);
+                }
+
+                if (hi < y1) {
+                    s.levels.pushBack(hi);
+                }
+
+                continue;
+            }
+
+            s.near.pushBack(k);
+
+            if (e.y0 > y0 && e.y0 < y1) {
+                s.levels.pushBack(e.y0);
+            }
+
+            if (e.y1 > y0 && e.y1 < y1) {
+                s.levels.pushBack(e.y1);
+            }
+
+            if (e.x0 != e.x1) {
+                R sides[2] = {x0, x1};
+
+                for (R c : sides) {
+                    R y = e.y0 + (c - e.x0) * ((e.y1 - e.y0) / (e.x1 - e.x0));
+
+                    if (y > lo && y < hi) {
+                        s.levels.pushBack(y);
+                    }
+                }
+            }
+        }
+
+        s.centre.mut(slot) = region.aliased && insideWinding(centre, region.rule) ? 1 : 0;
+    }
+
+    // The near edges by their tops; an edge crosses only those whose
+    // heights it shares, which begin above its bottom.
+    {
+        Vector<SweepEvent> order(ctx);
+        Vector<SweepEvent> scratch(ctx);
+
+        for (u32 k : s.near) {
+            order.pushBack(SweepEvent{plan.edges[k].y0, k});
+        }
+
+        sortEvents(order, scratch);
+
+        for (size_t n = 0; n < order.length(); n++) {
+            s.near.mut(n) = order[n].edge;
+        }
+    }
+
+    for (size_t i = 0; i < s.near.length(); i++) {
+        const BandEdge& a = plan.edges[s.near[i]];
+
+        for (size_t j = i + 1; j < s.near.length() && plan.edges[s.near[j]].y0 < a.y1; j++) {
+            const BandEdge& b = plan.edges[s.near[j]];
+            R lo = maxf(maxf(a.y0, b.y0), y0);
+            R hi = minf(minf(a.y1, b.y1), y1);
+
+            if (!(hi > lo)) {
+                continue;
+            }
+
+            R fa = bandX(a, lo) - bandX(b, lo);
+            R fb = bandX(a, hi) - bandX(b, hi);
+
+            if ((fa < real(0.) && fb > real(0.)) || (fa > real(0.) && fb < real(0.))) {
+                R y = lo + (hi - lo) * (fa / (fa - fb));
+
+                if (y > lo && y < hi) {
+                    R x = bandX(a, y);
+
+                    if (x >= x0 && x <= x1) {
+                        s.levels.pushBack(y);
+                    }
+                }
+            }
+        }
+    }
+
+    s.levelScratch.zero(s.levels.length());
+    stableSort(s.levels.mutData(), s.levelScratch.mutData(), s.levels.length(), [](const R& a, const R& b) {
+        return a < b;
+    });
+    s.eventScratch.zero(s.events.length());
+    stableSort(s.events.mutData(), s.eventScratch.mutData(), s.events.length(), [](const ExactEvent& a, const ExactEvent& b) {
+        return a.y < b.y;
+    });
+
+    // The steps of the fills that reach the pixel, and of the groups that
+    // hold them.
+    s.compact.clear();
+
+    for (const ExactStep& step : plan.steps) {
+        if (step.kind == ExactKind::Fill) {
+            if (s.slot[step.region] != noRegion) {
+                s.compact.pushBack(step);
+            }
+        } else if (step.kind == ExactKind::End && !s.compact.empty() && s.compact.back().kind == ExactKind::Begin) {
+            s.compact.popBack();
+        } else {
+            s.compact.pushBack(step);
+        }
+    }
+
+    Wide sum[4] = {widen(0.), widen(0.), widen(0.), widen(0.)};
+    size_t event = 0;
+    size_t nextNear = 0;
+    const R* levels = s.levels.data();
+
+    s.spanning.clear();
+    s.in.zero(slots);
+    s.bits.zero((slots + 63) / 64);
+    s.hash = 0;
+    s.stamp++;
+
+    // The table's stamps go round: past the last, all are cleared.
+    if (s.stamp == 0) {
+        for (size_t at = 0; at < s.stamps.length(); at++) {
+            s.stamps.mut(at) = 0;
+        }
+
+        s.stamp = 1;
+    }
+
+    for (size_t i = 0; i + 1 < s.levels.length(); i++) {
+        R ya = levels[i];
+        R yb = levels[i + 1];
+
+        if (!(yb > ya)) {
+            continue;
+        }
+
+        for (; event < s.events.length() && !(s.events[event].y > ya); event++) {
+            s.left.mut(s.events[event].slot) += s.events[event].dir;
+        }
+
+        R ym = (ya + yb) / real(2.);
+
+        // The near edges that span the level: those begun above it that
+        // have not ended.
+        for (; nextNear < s.near.length() && plan.edges[s.near[nextNear]].y0 < ym; nextNear++) {
+            s.spanning.pushBack(s.near[nextNear]);
+        }
+
+        size_t kept = 0;
+
+        for (size_t n = 0; n < s.spanning.length(); n++) {
+            if (plan.edges[s.spanning[n]].y1 > ym) {
+                s.spanning.mut(kept++) = s.spanning[n];
+            }
+        }
+
+        while (s.spanning.length() > kept) {
+            s.spanning.popBack();
+        }
+
+        for (size_t slot = 0; slot < slots; slot++) {
+            s.winding.mut(slot) = s.left[slot];
+        }
+
+        s.inside.clear();
+
+        for (u32 k : s.spanning) {
+            const BandEdge& e = plan.edges[k];
+
+            R x = bandX(e, ym);
+
+            if (x < x0) {
+                s.winding.mut(s.slot[plan.owners[k]]) += e.dir;
+            } else if (!(x > x1)) {
+                s.inside.pushBack(SweepKey{x, k});
+            }
+        }
+
+        s.insideScratch.zero(s.inside.length());
+        stableSort(s.inside.mutData(), s.insideScratch.mutData(), s.inside.length(), [](const SweepKey& a, const SweepKey& b) {
+            return a.x < b.x;
+        });
+
+        for (size_t slot = 0; slot < slots; slot++) {
+            exactSlotSet(s, slot, exactSlotInside(plan, s, slot));
+        }
+
+        R height = yb - ya;
+        R pa = x0;
+        R pb = x0;
+
+        for (const SweepKey& key : s.inside) {
+            const BandEdge& e = plan.edges[key.edge];
+            R xa = minf(maxf(bandX(e, ya), x0), x1);
+            R xb = minf(maxf(bandX(e, yb), x0), x1);
+            u32 slot = s.slot[plan.owners[key.edge]];
+
+            exactPiece(r, plan, s, height * ((xa - pa) + (xb - pb)) / real(2.), px, py, sum);
+            s.winding.mut(slot) += e.dir;
+            exactSlotSet(s, slot, exactSlotInside(plan, s, slot));
+            pa = xa;
+            pb = xb;
+        }
+
+        exactPiece(r, plan, s, height * ((x1 - pa) + (x1 - pb)) / real(2.), px, py, sum);
+    }
+
+    for (int c = 0; c < 4; c++) {
+        double v = (double)floor(sum[c] + widen(0.5));
+
+        out[c] = (u16)(v < 0. ? 0. : (v > 65535. ? 65535. : v));
+    }
+
+    for (u32 g : s.active) {
+        s.slot.mut(g) = noRegion;
+    }
+}
+
+// The pixels of a clipped group its clip's edge crosses, cut exactly
+// (D63): those of the group's box whose clip is a fraction and that the
+// group drew, each set to its exact value and its clip made whole.
+template <class M>
+void Render<M>::exactEdges(Raster& r, const Lowering& l, const Op* ops, u32 begin, u32 end, const Plane& layer, const IntBox& box, u16* clip) {
+    ExactPlan plan(ctx);
+
+    if (!exactClip(plan, l, ops[begin], plan.clip) || !exactSteps(plan, l, ops + begin + 1, end - begin - 1, plan.steps)) {
+        return;
+    }
+
+    // The edges in order of their tops, each with its region.
+    {
+        Vector<SweepEvent> order(ctx);
+        Vector<SweepEvent> scratch(ctx);
+        Vector<BandEdge> edges(ctx);
+        Vector<u32> owners(ctx);
+
+        for (size_t k = 0; k < plan.edges.length(); k++) {
+            order.pushBack(SweepEvent{plan.edges[k].y0, (u32)k});
+        }
+
+        sortEvents(order, scratch);
+
+        for (const SweepEvent& e : order) {
+            edges.pushBack(plan.edges[e.edge]);
+            owners.pushBack(plan.owners[e.edge]);
+        }
+
+        plan.edges.xchg(edges);
+        plan.owners.xchg(owners);
+    }
+
+    ExactScratch s(ctx);
+
+    for (size_t g = 0; g < plan.regions.length(); g++) {
+        s.slot.pushBack(noRegion);
+    }
+
+    s.count.zero(plan.regions.length());
+    s.first.zero(plan.regions.length());
+
+    Vector<u32> row(ctx);
+    size_t next = 0;
+    int width = planeWidth(layer);
+
+    for (int y = box.y0; y < box.y1; y++) {
+        R top = real(y);
+        R bottom = real(y + 1);
+        size_t kept = 0;
+
+        for (size_t k = 0; k < row.length(); k++) {
+            if (plan.edges[row[k]].y1 > top) {
+                row.mut(kept++) = row[k];
+            }
+        }
+
+        while (row.length() > kept) {
+            row.popBack();
+        }
+
+        for (; next < plan.edges.length() && plan.edges[next].y0 < bottom; next++) {
+            if (plan.edges[next].y1 > top) {
+                row.pushBack((u32)next);
+            }
+        }
+
+        bool grouped = false;
+
+        for (int x = box.x0; x < box.x1; x++) {
+            size_t i = (size_t)(y - layer.box.y0) * (size_t)width + (size_t)(x - layer.box.x0);
+            u16 c = clip[i];
+
+            if (c == 0 || c == 65535) {
+                continue;
+            }
+
+            u16* pixel = planeAt(layer, x, y);
+
+            if (!(pixel[0] | pixel[1] | pixel[2] | pixel[3])) {
+                continue;
+            }
+
+            // The row's regions, each with its edges in it.
+            if (!grouped) {
+                grouped = true;
+
+                for (u32 g : s.owners) {
+                    s.count.mut(g) = 0;
+                }
+
+                s.owners.clear();
+
+                for (u32 k : row) {
+                    u32 g = plan.owners[k];
+
+                    if (s.count.mut(g)++ == 0) {
+                        s.owners.pushBack(g);
+                    }
+                }
+
+                u32 at = 0;
+
+                for (u32 g : s.owners) {
+                    s.first.mut(g) = at;
+                    at += s.count[g];
+                    s.count.mut(g) = 0;
+                }
+
+                s.byOwner.zero(row.length());
+
+                for (u32 k : row) {
+                    u32 g = plan.owners[k];
+
+                    s.byOwner.mut(s.first[g] + s.count.mut(g)++) = k;
+                }
+            }
+
+            exactPixel(r, plan, s, x, y, pixel);
+            clip[i] = 65535;
+        }
+    }
 }
 
 namespace {
@@ -39951,6 +40732,7 @@ auto Render<M>::runProgram(Raster& r, const Lowering& l, const Op* ops, u32 coun
     r.dirty.pushBack(base.box);
     r.painted.pushBack(emptyBox());
     r.begins.pushBack(nullptr);
+    r.exacting.pushBack(0);
 
     for (u32 k = 0; k < count; k++) {
         const Op& op = ops[k];
@@ -39960,7 +40742,14 @@ auto Render<M>::runProgram(Raster& r, const Lowering& l, const Op* ops, u32 coun
                 Box bounds = fillOp(r, l, op);
 
                 r.painted.mut(r.painted.length() - 1) = joinBoxes(r.painted.back(), bounds);
-                finishPaint(*op.paint);
+
+                // A group cut exactly samples its fills' paints at its
+                // clip's edge when it ends.
+                if (r.deferDepth) {
+                    r.deferred.pushBack(op.paint);
+                } else {
+                    finishPaint(*op.paint);
+                }
             } break;
             case OpKind::Layer: {
                 ensure(r.layers.back(), r.dirty.mut(r.dirty.length() - 1), layerBox(op.bounds, canvas));
@@ -39981,6 +40770,24 @@ auto Render<M>::runProgram(Raster& r, const Lowering& l, const Op* ops, u32 coun
                 r.painted.pushBack(emptyBox());
                 r.pools.pushBack(pool);
                 r.begins.pushBack(&op);
+
+                // A clip of a group with no filter cuts the pixels its edge
+                // crosses exactly, where the exact pixels take what the
+                // group holds; one of a filter's raster scales it (D63).
+                u32 end = k + 1;
+
+                for (u32 depth = 1; end < count; end++) {
+                    depth += ops[end].kind == OpKind::Begin ? 1 : (ops[end].kind == OpKind::End ? (u32)-1 : 0);
+
+                    if (depth == 0) {
+                        break;
+                    }
+                }
+
+                bool exact = op.clipped && !op.filter && exactSupported(l, ops + k + 1, end - k - 1) && (!op.clipProgram || exactSupported(l, l.programs.data() + op.clipFirst, op.clipCount));
+
+                r.exacting.pushBack(exact ? 1 : 0);
+                r.deferDepth += exact ? 1 : 0;
             } break;
             default: {
                 // OpKind::End.
@@ -39989,10 +40796,23 @@ auto Render<M>::runProgram(Raster& r, const Lowering& l, const Op* ops, u32 coun
                 const Op* begin = r.begins.popBack();
                 IntBox box = r.dirty.popBack();
                 Box painted = r.painted.popBack();
+                bool exact = r.exacting.popBack() != 0;
+                // The paints kept for groups cut exactly go when the
+                // outermost of them has ended.
+                auto release = [&]() {
+                    if (exact && --r.deferDepth == 0) {
+                        for (DevicePaint* paint : r.deferred) {
+                            finishPaint(*paint);
+                        }
+
+                        r.deferred.clear();
+                    }
+                };
 
                 // A group of no pixels draws nothing.
                 if (!layer.data) {
                     deletePool(pool);
+                    release();
                     break;
                 }
 
@@ -40006,7 +40826,12 @@ auto Render<M>::runProgram(Raster& r, const Lowering& l, const Op* ops, u32 coun
 
                 Box clipBounds;
                 Box maskBounds;
-                const u16* clip = begin->clipped && !clipContainsBox(l, *begin, painted) ? clipBuffer(r, l, *begin, *pool, layer.box, clipBounds) : nullptr;
+                u16* clip = begin->clipped ? clipBuffer(r, l, *begin, *pool, layer.box, clipBounds) : nullptr;
+
+                if (clip && exact) {
+                    exactEdges(r, l, ops, (u32)(begin - ops), k, layer, boxInside(box, layer.box), clip);
+                }
+
                 const u16* mask = begin->masked ? maskBuffer(r, l, *begin, *pool, layer.box, maskBounds) : nullptr;
                 int width = planeWidth(layer);
                 u32 opacity = toUnit16(begin->opacity);
@@ -40060,6 +40885,7 @@ auto Render<M>::runProgram(Raster& r, const Lowering& l, const Op* ops, u32 coun
                 }
 
                 deletePool(pool);
+                release();
                 break;
             }
         }
@@ -40069,6 +40895,7 @@ auto Render<M>::runProgram(Raster& r, const Lowering& l, const Op* ops, u32 coun
     r.layers.popBack();
     r.dirty.popBack();
     r.begins.popBack();
+    r.exacting.popBack();
 
     return r.painted.popBack();
 }

@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="96" height="72">
+<!-- A clip cuts the pixels its edge crosses exactly: a content edge on
+the clip edge keeps its coverage once, a shape under another shows
+nowhere the other covers, crossing edges take the area they cross, clip
+children that meet inside a pixel cover it whole, and nested clips,
+even-odd holes and group opacity cut the same way, a sloping edge as a
+level one. -->
+<svg x="0" y="0" width="24" height="24"><defs><clipPath id="coincident-edge-c"><rect x="3.25" y="4.5" width="15.5" height="15.25" /></clipPath></defs><rect x="3.25" y="4.5" width="15.5" height="15.25" fill="lime" clip-path="url(#coincident-edge-c)"/></svg>
+<svg x="24" y="0" width="24" height="24"><defs><clipPath id="background-under-edge-c"><rect x="3.25" y="4.5" width="15.5" height="15.25" /></clipPath></defs><g clip-path="url(#background-under-edge-c)"><rect x="0" y="0" width="24" height="24" fill="red"/><rect x="0" y="0" width="24" height="24" fill="lime"/></g></svg>
+<svg x="48" y="0" width="24" height="24"><defs><clipPath id="translucent-under-edge-c"><rect x="3.25" y="4.5" width="15.5" height="15.25" /></clipPath></defs><g clip-path="url(#translucent-under-edge-c)"><rect x="0" y="0" width="24" height="24" fill="red" fill-opacity=".5"/><rect x="3.25" y="4.5" width="11.25" height="10.75" fill="blue" fill-opacity=".5"/></g></svg>
+<svg x="72" y="0" width="24" height="24"><defs><clipPath id="crossing-edges-c"><rect x="4.25" y="0" width="15.5" height="24" /></clipPath></defs><rect x="0" y="6.5" width="24" height="11" fill="lime" clip-path="url(#crossing-edges-c)"/></svg>
+<svg x="0" y="24" width="24" height="24"><defs><clipPath id="children-meeting-c"><rect x="2" y="3" width="7.5" height="17.5" /><rect x="9.5" y="3" width="11.75" height="17.5" /></clipPath></defs><rect x="0" y="0" width="24" height="24" fill="lime" clip-path="url(#children-meeting-c)"/></svg>
+<svg x="24" y="24" width="24" height="24"><defs><clipPath id="nested-clip-o"><rect x="3.25" y="4.5" width="15.5" height="15" /></clipPath><clipPath id="nested-clip-c" clip-path="url(#nested-clip-o)"><rect x="3.25" y="2" width="16.75" height="15.25" /></clipPath></defs><rect x="3.25" y="2" width="13.25" height="20" fill="lime" clip-path="url(#nested-clip-c)"/></svg>
+<svg x="48" y="24" width="24" height="24"><defs><clipPath id="evenodd-hole-c"><path d="M3.25 3.5H20.75V20.5H3.25ZM8.25 8.5H15.75V15.5H8.25Z" clip-rule="evenodd"/></clipPath></defs><rect x="3.25" y="3.5" width="17.5" height="17" fill="lime" clip-path="url(#evenodd-hole-c)"/></svg>
+<svg x="72" y="24" width="24" height="24"><defs><clipPath id="group-opacity-c"><rect x="3.25" y="4.5" width="15.5" height="15.25" /></clipPath></defs><g clip-path="url(#group-opacity-c)" opacity=".5"><rect x="0" y="0" width="24" height="24" fill="red"/><rect x="3.25" y="4.5" width="15.5" height="15.25" fill="lime"/></g></svg>
+<svg x="0" y="48" width="24" height="24"><defs><clipPath id="sloping-coincident-c"><polygon points="2.5,20.75 12.25,2.5 21.5,17.25"/></clipPath></defs><polygon points="2.5,20.75 12.25,2.5 21.5,17.25" fill="lime" clip-path="url(#sloping-coincident-c)"/></svg>
+</svg>

@@ -3,6 +3,7 @@
 ## Clipping region: clipping-region
 
 - [x] css-masking-1.md#clipping-paths: the clipping region restricts where paint can land; content outside it is not drawn, for the element and its descendants [clipping-region#group clip-contained-raster-edges#clip-far clip-contained-raster-edges#clip-inside clip-contained-raster-edges#clip-far-inside]
+- [x] css-masking-1.md#clipping-paths: the clipping path is a region, anti-aliased along its edge alone: a pixel its edge crosses shows the clipped content's exact area within it, so a content edge on the clip edge keeps its coverage once, level or sloping, a shape under another shows nowhere the other covers, crossing edges take the area they cross, children that meet inside a pixel cover it whole, and nested clips, even-odd holes and group opacity cut the same way (D63) [clip-edges-exact#coincident-edge clip-edges-exact#background-under-edge clip-edges-exact#translucent-under-edge clip-edges-exact#crossing-edges clip-edges-exact#children-meeting clip-edges-exact#nested-clip clip-edges-exact#evenodd-hole clip-edges-exact#group-opacity clip-edges-exact#sloping-coincident]
 - [x] css-masking-1.md#clipping-paths: the rendered result is the cumulative intersection of an element's own clip with every ancestor's clip [clipping-region#nested clip-path-element#nested]
 - [x] css-masking-1.md#clipping-paths: a clipping path changes only rendering, never the element's geometry (bounding box, use of it, etc. stay as if unclipped) [clipping-region#geometry clipping-region#gradient-geometry]
 
