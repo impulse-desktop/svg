@@ -1218,7 +1218,7 @@ A pixel's pieces are found part by part. Down a part, each of its edges
 is left of it, within it or right of it, by where it crosses the part's
 sides. Left of it, an edge changes the windings there where it begins and
 where it ends, and the two changes cancel where two edges of a contour
-meet; right of it, an edge changes nothing. A part with no more than 32
+meet; right of it, an edge changes nothing. A part with no more than 16
 edges within it is cut at the levels where one of them begins, ends or
 crosses another. One with more, of no more than 64 slots, is swept: its
 edges go in order across it, and a gap between two closes and opens again
@@ -1234,9 +1234,9 @@ unless more than 2048 of its parts are taken so. Over the corpus at
 256 px, 2 of the 15.8 million pixels cut take any part so, 4 at most.
 
 The cut is past the speed budget (`tst/spec/README.md`: 1-2% in all, 10%
-on a file). Over the corpus at 256 px the drawing takes 1.40 times as
-long in all, 1.32 times as long per file at the median and 2.55 at the
-90th percentile; 1782 files take more than twice as long. The time goes
+on a file). Over the corpus at 256 px the drawing takes 1.37 times as
+long in all, 1.32 times as long per file at the median and 2.53 at the
+90th percentile; 1768 files take more than twice as long. The time goes
 to the pixels that two or more edges cross, about 12 thousand cycles each
 where the whole drawing before took about 900 a pixel, everything
 included: finding the edges that reach the pixel and the windings left of
@@ -1246,5 +1246,5 @@ and not only on how much of it each covers, and the seams the shares
 leave are visible in common drawings: shapes that meet, strokes on their
 fills, outlines over clipped content. The pixels to cut lie along edges,
 so their share of a drawing falls as it grows: forty files near the
-median take 1.31 times as long at 256 px and 1.19 at 1024 px, forty of
-those that take two to five times as long 2.36 and 1.78.
+median take 1.30 times as long at 256 px and 1.18 at 1024 px, forty of
+those that take two to five times as long 2.24 and 1.76.
