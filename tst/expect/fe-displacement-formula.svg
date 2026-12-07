@@ -10,11 +10,11 @@ each cell's id is what the statement ledgers link to. -->
 <filter id="d4" x="-1" y="-1" width="3" height="3"><feFlood flood-color="#e1e1e1" result="m"/><feDisplacementMap in="SourceGraphic" in2="m" scale="8" xChannelSelector="R" yChannelSelector="B" color-interpolation-filters="linearRGB"/></filter>
 <filter id="d5" x="-1" y="-1" width="3" height="3"><feFlood flood-color="#bfbfbf" result="m"/><feDisplacementMap in="SourceGraphic" in2="m" scale="8" xChannelSelector="G" yChannelSelector="B" color-interpolation-filters="sRGB"/></filter>
 </defs>
-<g id="channels" data-box="1 1 12 18"><rect x="2.0000" y="10.0000" width="5" height="8" fill="lime"/></g>
-<g id="alpha-default" data-box="14 1 12 18"><rect x="15.0000" y="2.0000" width="5" height="8" fill="lime"/></g>
-<g id="zero-scale" data-box="27 1 12 18"><rect x="32.0000" y="6.0000" width="5" height="8" fill="lime"/></g>
-<g id="unpremultiplied" data-box="40 1 12 18"><rect x="41.0000" y="6.0000" width="5" height="8" fill="lime"/></g>
-<g id="linear-map" data-box="53 1 12 18"><rect x="55.9765" y="3.9765" width="5" height="8" fill="lime"/></g>
-<g id="srgb-map" data-box="66 1 13 18"><rect x="69.0078" y="4.0078" width="5" height="8" fill="lime"/></g>
+<g id="channels" data-box="1 1 12 18"><filter id="apart-200" filterUnits="userSpaceOnUse" x="0" y="0" width="80" height="20" color-interpolation-filters="sRGB"><feOffset/></filter><rect x="2.0000" y="10.0000" width="5" height="8" fill="lime" filter="url(#apart-200)"/></g>
+<g id="alpha-default" data-box="14 1 12 18"><filter id="apart-1500" filterUnits="userSpaceOnUse" x="0" y="0" width="80" height="20" color-interpolation-filters="sRGB"><feOffset/></filter><rect x="15.0000" y="2.0000" width="5" height="8" fill="lime" filter="url(#apart-1500)"/></g>
+<g id="zero-scale" data-box="27 1 12 18"><filter id="apart-3200" filterUnits="userSpaceOnUse" x="0" y="0" width="80" height="20" color-interpolation-filters="sRGB"><feOffset/></filter><rect x="32.0000" y="6.0000" width="5" height="8" fill="lime" filter="url(#apart-3200)"/></g>
+<g id="unpremultiplied" data-box="40 1 12 18"><filter id="apart-4100" filterUnits="userSpaceOnUse" x="0" y="0" width="80" height="20" color-interpolation-filters="sRGB"><feOffset/></filter><rect x="41.0000" y="6.0000" width="5" height="8" fill="lime" filter="url(#apart-4100)"/></g>
+<g id="linear-map" data-box="53 1 12 18"><filter id="apart-5598" filterUnits="userSpaceOnUse" x="0" y="0" width="80" height="20" color-interpolation-filters="sRGB"><feOffset/></filter><rect x="55.9765" y="3.9765" width="5" height="8" fill="lime" filter="url(#apart-5598)"/></g>
+<g id="srgb-map" data-box="66 1 13 18"><filter id="apart-6901" filterUnits="userSpaceOnUse" x="0" y="0" width="80" height="20" color-interpolation-filters="sRGB"><feOffset/></filter><rect x="69.0078" y="4.0078" width="5" height="8" fill="lime" filter="url(#apart-6901)"/></g>
 <g fill="none" stroke="black" stroke-width=".25"><rect x="2" y="10" width="5" height="8"/><rect x="15" y="2" width="5" height="8"/><rect x="32" y="6" width="5" height="8"/><rect x="41" y="6" width="5" height="8"/><rect x="56" y="4" width="5" height="8"/><rect x="69" y="4" width="5" height="8"/></g>
 </svg>

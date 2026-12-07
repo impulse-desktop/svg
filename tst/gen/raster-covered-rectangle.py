@@ -24,7 +24,9 @@ def cell(name, content, boxes, opacity=1, repeats=1):
         pixels.append([])
         for col in range(SIDE):
             covered = sum(sign * area(box, col, row) for sign, box in boxes)
-            alpha = 1 - (1 - covered * F(str(opacity))) ** repeats
+            # Repeats lie exactly over each other: the part of the pixel
+            # they cover takes them all, the rest none (D64).
+            alpha = covered * (1 - (1 - F(str(opacity))) ** repeats)
             pixels[-1].append((0, 1, 0, float(alpha)))
     unit.cell(name, (x, y, SIDE, SIDE),
               f'<svg x="{x}" y="{y}" width="{SIDE}" height="{SIDE}">{content}</svg>',
@@ -68,8 +70,9 @@ cell('hole', '<path d="M2 3H13V12H2Z M5 5V9H10V5Z" fill="lime"/>', [(1, box), (-
 cell('clip', '<defs><clipPath id="c">' + rect(box) + '</clipPath></defs><rect width="16" height="16" fill="lime" clip-path="url(#c)"/>', [(1, box)])
 cell('mask', '<defs><mask id="m" mask-type="alpha">' + rect(box) + '</mask></defs><rect width="16" height="16" fill="lime" mask="url(#m)"/>', [(1, box)])
 
-# Repeated integer rectangles retain exactly the same image. Fractional
-# boundaries must still be composited on each repetition, not rounded away.
+# Repeated integer rectangles retain exactly the same image. Repeated
+# fractional rectangles cover their boundary pixels by their area once:
+# each repetition lies over the last exactly, not over a pixel's share.
 definitions = '<rect id="r0" x="2" y="3" width="11" height="9" fill="lime"/>'
 for i in range(1, 15):
     definitions += f'<g id="r{i}"><use href="#r{i-1}"/><use href="#r{i-1}"/></g>'

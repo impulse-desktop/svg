@@ -235,15 +235,12 @@ for i, (name, kind, primitive) in enumerate(cases):
                 cover = fill
                 # The clip program's rectangle is clipped by the identical
                 # rectangle: a geometric identity, not another alpha mask.
-                # Intersecting real masks still multiplies their alpha.
-                if kind == 'nested-mask-intersect':
-                    cover *= fill
-                elif kind == 'nested-mask-add':
-                    cover = 2 * fill - fill * fill
-                elif kind == 'nested-mask-exclude':
-                    cover = 2 * fill * (1 - fill)
-                elif kind == 'nested-mask-subtract':
-                    cover = fill * (1 - fill)
+                # Two identical masks composite piece by piece too: each
+                # piece is wholly in both or in neither, so adding or
+                # intersecting keeps the rectangle and excluding or
+                # subtracting leaves nothing (D64).
+                if kind in ['nested-mask-exclude', 'nested-mask-subtract']:
+                    cover = F(0)
                 alpha *= cover
             if primitive.startswith('flood') or primitive.startswith('fill-paint'):
                 alpha = area(ix, iy, frame)

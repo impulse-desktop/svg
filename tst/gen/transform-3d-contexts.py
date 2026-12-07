@@ -43,6 +43,12 @@ def path(m, fill, x=0, y=0, w=20, h=12):
     return f'<path fill="{fill}" d="{corners(m, x, y, w, h)}"/>'
 
 
+def apart(plain, name):
+    """plain drawn on a layer apart, through a filter that changes nothing."""
+    return (f'<filter id="{name}" filterUnits="userSpaceOnUse" x="-5" y="-5" width="30" height="22">'
+            f'<feOffset/></filter><g filter="url(#{name})">{plain}</g>')
+
+
 def about(m, ox=10, oy=6, oz=0):
     return chain(T(ox, oy, oz), m, T(-ox, -oy, -oz))
 
@@ -89,7 +95,9 @@ cells = [
     # vertical line: each is in front on the side it turns towards the eye.
     ("intersect", f'<g style="{CTX}">{rect(LIME, turned(45))}{narrow(NAVY, turned(-45))}</g>', path(A45, LIME) + side(B45, 1, NAVY, x=3, w=14)),
     ("order-by-z", f'<g style="{CTX}">{rect(LIME, "transform: translateZ(10px)")}{rect(RED, "transform: translateZ(-10px)")}</g>', rect(LIME, "")),
-    ("coplanar-order", f'<g style="{CTX}">{rect(NAVY, turned(45))}{rect(LIME, turned(45))}</g>', path(A45, NAVY) + path(A45, LIME)),
+    # Each plane is drawn on its layer apart, its pixels each one colour
+    # across them (D64): so is each path standing for one.
+    ("coplanar-order", f'<g style="{CTX}">{rect(NAVY, turned(45))}{rect(LIME, turned(45))}</g>', apart(path(A45, NAVY), "coplanar-navy") + apart(path(A45, LIME), "coplanar-lime")),
     # Turned 45 degrees, the plane's z passes 4 where it shows at x = 6: left
     # of that it stands before the one moved 4 towards the eye.
     ("extends", f'<g style="{CTX}"><g style="{CTX}">{rect(LIME, turned(45))}</g>{rect(NAVY, "transform: translateZ(4px)")}</g>',

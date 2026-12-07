@@ -154,8 +154,9 @@ def diagram_shadow(linear_rgb, fill_opacity=1, stroke_opacity=1,
 
     The six authored vertices have only convex miter joins. Offsetting
     adjacent lines and intersecting them constructs its outer/inner stroke
-    polygons. Clipping each polygon to a pixel gives the source coverage.
-    Neither the renderer's stroker nor its blur kernel is used here.
+    polygons. Clipping each polygon to a pixel gives the areas of the
+    pieces the fill and the stroke cover. Neither the renderer's stroker
+    nor its blur kernel is used here.
     """
     points = [(6,73),(16,63),(126,63),(126,99.2969),(116,109.2969),(6,109.2969)]
     sx, sy = 256/1828, 16/114
@@ -198,11 +199,16 @@ def diagram_shadow(linear_rgb, fill_opacity=1, stroke_opacity=1,
     for y in range(h):
         ar, cr = [], []
         for x in range(w):
+            # The black stroke's band holds the fill's edge: within the
+            # inner outline the fill alone, between it and the fill's edge
+            # the stroke over the fill, past that the stroke alone (D64).
             fill, outer, inner = [area(p,x,y) for p in polygons]
-            f, s = fill*fill_opacity, (outer-inner)*stroke_opacity
-            a = s+f*(1-s)
+            both = fill-inner
+            a = (inner*fill_opacity+both*(stroke_opacity+fill_opacity*(1-stroke_opacity))
+                 +(outer-fill)*stroke_opacity)
+            painted = (inner+both*(1-stroke_opacity))*fill_opacity
             ar.append(a)
-            cr.append(tuple(c*f*(1-s)/a if a else 0 for c in (254/255,254/255,206/255)))
+            cr.append(tuple(c*painted/a if a else 0 for c in (254/255,254/255,206/255)))
         alpha.append(ar)
         straight.append(cr)
 

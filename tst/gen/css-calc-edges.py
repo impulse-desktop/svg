@@ -115,8 +115,10 @@ y = y0
 for k, o in enumerate(["calc(1em / 32px)", "calc(1deg)", "calc(50% + 1px)", "calc(1px)"]):
     covered(f"opacity-{['font', 'angle', 'percent-length', 'length'][k]}", at(k), y, f'<rect x="{at(k)}" y="{y}" width="7" height="7" fill="lime" style="opacity: {o}"/>')
 x = at(4)
+# The filtered rectangle is drawn apart, its pixels each one colour across
+# it (D64); so is the plain one standing for it, by a slope of one.
 small("slope-percent", x, y, f'<filter id="s"><feComponentTransfer><feFuncG type="linear" slope="calc(50%)"/></feComponentTransfer></filter><rect x="{x}" y="{y}" width="7" height="3.5" fill="lime" filter="url(#s)"/><rect x="{x}" y="{y + 3.5}" width="7" height="3.5" fill="lime"/>',
-      f'<rect x="{x}" y="{y}" width="7" height="3.5" fill="lime"/><rect x="{x}" y="{y + 3.5}" width="7" height="3.5" fill="lime"/>', "")
+      f'<filter id="slope-percent-one"><feComponentTransfer><feFuncG type="linear" slope="1"/></feComponentTransfer></filter><rect x="{x}" y="{y}" width="7" height="3.5" fill="lime" filter="url(#slope-percent-one)"/><rect x="{x}" y="{y + 3.5}" width="7" height="3.5" fill="lime"/>', "")
 turbulence = '<filter id="{0}" filterUnits="userSpaceOnUse" x="{1}" y="{2}" width="7" height="3.5"><feTurbulence baseFrequency=".3" numOctaves="{3}" seed="5"/></filter><rect x="{1}" y="{2}" width="7" height="3.5" filter="url(#{0})"/>'
 for k, (name, octaves) in enumerate([("integer-trailing", "calc(2)x"), ("integer-percent", "calc(50%)")]):
     x = at(5 + k)

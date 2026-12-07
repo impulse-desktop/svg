@@ -17,5 +17,9 @@ for p, primitive in enumerate(PRIMITIVES):
         rect = f'<rect x="{x}" y="{y}" width="{w}" height="{h}"'
         name = ("convolve" if p == 0 else "blur") + f"-{k + 1}"
         test = f'<filter id="d{n}" x="0" y="0" width="1" height="1">{primitive}</filter>' + rect + f' fill="yellow" filter="url(#d{n})"/>'
-        unit.cell(name, (int(x) - 1, 1, 19, 12), test, rect + ' fill="yellow"/>', rect + "/>")
+        # The flat result stands for the filtered one, drawn apart as it is
+        # over the same region: its pixels are each one colour across them,
+        # which the outline over them meets (D64).
+        plain = f'<filter id="{name}-apart" x="0" y="0" width="1" height="1"><feOffset/></filter>' + rect + f' fill="yellow" filter="url(#{name}-apart)"/>'
+        unit.cell(name, (int(x) - 1, 1, 19, 12), test, plain, rect + "/>")
 unit.write()

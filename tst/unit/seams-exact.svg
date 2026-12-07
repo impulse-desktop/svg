@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="96" height="72">
+<!-- Elements that meet inside a pixel are cut exactly: abutting shapes
+leave no seam, a shape over its twin hides it whole, translucent
+neighbours keep their own alpha, a group's opacity, clip, mask and
+blending apply to the pieces, and a stroke hides the edge of its fill.
+-->
+<svg x="0" y="0" width="24" height="24"><rect x="3.25" y="4.5" width="8.25" height="15.25" fill="lime"/><rect x="11.5" y="4.5" width="9.25" height="15.25" fill="lime"/></svg>
+<svg x="24" y="0" width="24" height="24"><rect x="0" y="0" width="24" height="24" fill="blue"/><rect x="3.25" y="4.5" width="8.25" height="15.25" fill="red"/><rect x="11.5" y="4.5" width="9.25" height="15.25" fill="lime"/></svg>
+<svg x="48" y="0" width="24" height="24"><rect x="3.25" y="4.5" width="15.5" height="15.25" fill="red"/><rect x="3.25" y="4.5" width="15.5" height="15.25" fill="lime"/></svg>
+<svg x="72" y="0" width="24" height="24"><rect x="0" y="0" width="24" height="24" fill="white"/><rect x="3.25" y="4.5" width="8.25" height="15.25" fill="blue" fill-opacity=".5"/><rect x="11.5" y="4.5" width="9.25" height="15.25" fill="blue" fill-opacity=".5"/></svg>
+<svg x="0" y="24" width="24" height="24"><g opacity=".5"><rect x="3.25" y="4.5" width="8.25" height="15.25" fill="lime"/><rect x="11.5" y="4.5" width="9.25" height="15.25" fill="lime"/></g></svg>
+<svg x="24" y="24" width="24" height="24"><defs><clipPath id="outline-over-clip-c"><rect x="3.25" y="4.5" width="15.5" height="15.25" /></clipPath></defs><g clip-path="url(#outline-over-clip-c)"><rect x="0" y="0" width="24" height="24" fill="red"/></g><rect x="3.25" y="4.5" width="15.5" height="15.25" fill="lime"/></svg>
+<svg x="48" y="24" width="24" height="24"><rect x="4.25" y="5.75" width="14" height="12" fill="lime" stroke="red" stroke-width="1"/></svg>
+<svg x="72" y="24" width="24" height="24"><defs><mask id="mask-abutting-m" maskUnits="userSpaceOnUse" x="0" y="0" width="24" height="24"><rect width="24" height="24" fill="white"/></mask></defs><g mask="url(#mask-abutting-m)"><rect x="3.25" y="4.5" width="8.25" height="15.25" fill="lime"/></g><rect x="11.5" y="4.5" width="9.25" height="15.25" fill="lime"/></svg>
+<svg x="0" y="48" width="24" height="24"><rect x="0" y="0" width="24" height="24" fill="yellow"/><g style="mix-blend-mode: multiply"><rect x="3.25" y="4.5" width="8.25" height="15.25" fill="cyan"/><rect x="11.5" y="4.5" width="9.25" height="15.25" fill="cyan"/></g></svg>
+</svg>

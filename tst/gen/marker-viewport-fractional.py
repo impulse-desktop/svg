@@ -1,14 +1,13 @@
 """A marker's implicit viewport clip cuts its composed group exactly.
 
-In a pixel the viewport's edge crosses, the pieces between the rectangles'
-and the viewport's edges take the group's colour, its rectangles laid over
-in order, where they are inside the viewport, each by its exact rational
-area (D63). The lime rectangle's top edge lies on the viewport's, so those
+Every pixel is cut into the pieces between the rectangles' and the
+viewport's edges; each piece takes the group's colour, its rectangles laid
+over in order, where it is inside the viewport, by its exact rational area
+(D63, D64). The lime rectangle's top edge lies on the viewport's, so those
 pixels keep the lime's coverage once: half a pixel of lime over red, not a
-quarter. A pixel wholly inside the viewport, and every pixel of the
-unclipped marker, lays the rectangles over by their exact coverages, as
-any drawing does. The unit is handwritten; this writes its expected
-drawing.
+quarter; and where the rectangles' own edges meet in a pixel, inside the
+viewport or with no clip, each piece is the colour the rectangles over it
+lay. The unit is handwritten; this writes its expected drawing.
 """
 from fractions import Fraction as F
 
@@ -23,16 +22,6 @@ def area(box, x, y):
     return max(F(0), min(box[2], F(x + 1)) - max(box[0], F(x))) * max(F(0), min(box[3], F(y + 1)) - max(box[1], F(y)))
 
 
-def covered(rects, x, y):
-    """The pixel at x, y with each rectangle laid over by its coverage."""
-    color = [F(0)] * 4
-    for r in rects:
-        c = area(r, x, y) * r[5]
-        source = [r[4][0] * c, r[4][1] * c, r[4][2] * c, c]
-        color = [s + v * (1 - c) for s, v in zip(source, color)]
-    return color
-
-
 def drawing(rects, clip, opacity=F(1)):
     """The 12 by 12 pixels of a cell: rects (x0, y0, x1, y1, colour,
     alpha) laid over in order, clipped to clip (x0, y0, x1, y1) or not,
@@ -42,12 +31,6 @@ def drawing(rects, clip, opacity=F(1)):
     for y in range(12):
         row = []
         for x in range(12):
-            inside = area(clip, x, y) if clip else F(1)
-            if inside == 1 or inside == 0:
-                sum_ = [v * inside * opacity for v in covered(rects, x, y)]
-                alpha = sum_[3]
-                row.append(tuple(float(v / alpha) for v in sum_[:3]) + (float(alpha),) if alpha else (0, 0, 0, 0))
-                continue
             xs = sorted({F(x), F(x + 1)} | {min(max(v, F(x)), F(x + 1)) for e in edges for v in (e[0], e[2])})
             ys = sorted({F(y), F(y + 1)} | {min(max(v, F(y)), F(y + 1)) for e in edges for v in (e[1], e[3])})
             sum_ = [F(0)] * 4

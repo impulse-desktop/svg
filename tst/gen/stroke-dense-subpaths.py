@@ -3,12 +3,22 @@
 Butt-capped straight segments are rectangles. Their union is integrated
 with an exact rational sweep: split at every vertical side, merge the
 active vertical intervals, then intersect each slab with whole pixels.
-Different path elements retain separate source-over operations.
+Different path elements are laid over each other in order, each pixel cut
+into the pieces between all their sides (D64).
 """
 from fractions import Fraction as F
 from math import ceil, floor
 
+from pieces import Region, pixels, rectangle
 from unitgen import Unit, png
+
+
+def elements_alpha(elements, opacity, width, height):
+    """The alpha of separate elements of lime, each the union of its
+    rectangles at opacity, laid over in order piece by piece."""
+    items = [('shape', Region([rectangle(*r) for r in rects], 'union'), [0, opacity, 0, opacity])
+             for rects in elements]
+    return [[p[3] for p in row] for row in pixels(items, width, height)]
 
 
 def rectangle_union_areas(rectangles, width, height):
@@ -50,8 +60,8 @@ def main():
                 'and disjoint thin butt-capped segments, varying heights, '
                 'reversal, both axes, opacity, move-only subpaths and zero '
                 'width. Collinear round-capped subpaths also paint once. '
-                'Separate path elements keep separate source-over '
-                'operations; group opacity applies after those operations. '
+                'Separate path elements are laid over each other piece by '
+                'piece; group opacity applies after them. '
                 'Dense short square-capped subpaths include both cap '
                 'extensions before their union, also under nonuniform '
                 'scale, reversal and stroke opacity.',
@@ -86,6 +96,7 @@ def main():
         groups = [segments[i:i + 8] for i in range(0, 40, 8)] if split else [segments]
         test = []
         alpha = [[F(0) for _ in range(16)] for _ in range(16)]
+        elements = []
         for group in groups:
             data, rectangles = [], []
             for a, b in group:
@@ -101,11 +112,11 @@ def main():
             test.append(f'<path d="{" ".join(data)}" fill="none" stroke="lime" '
                         f'stroke-width="{float(stroke)}" stroke-linecap="butt" '
                         f'stroke-opacity="{float(opacity)}"/>')
-            coverage = rectangle_union_areas(rectangles, 16, 16)
-            for y in range(16):
-                for x in range(16):
-                    a = coverage[y][x] * opacity
-                    alpha[y][x] = a + alpha[y][x] * (1 - a)
+            elements.append(rectangles)
+        if split:
+            alpha = elements_alpha(elements, opacity, 16, 16)
+        else:
+            alpha = [[value * opacity for value in row] for row in rectangle_union_areas(elements[0], 16, 16)]
         expected = png([[(0, 1, 0, value * group_alpha) for value in row] for row in alpha])
         x, y = index % 3 * 16, index // 3 * 16
         unit.cell(name, (x, y, 16, 16),
@@ -141,13 +152,12 @@ def main():
         style = (f'fill="none" stroke="lime" stroke-width=".5" '
                  f'stroke-linecap="round" stroke-opacity="{alpha}"')
         if name == 'round-separate-elements':
+            # The second separate stroke lies exactly over the first: its
+            # band shows once.
             drawing = f'<path d="M-2 8H18" {style}/>' * 2
-            # Each separate stroke covers a quarter of each of these two
-            # rows: source-over gives .25 + .25 * (1 - .25).
-            expected = '<rect y="7" width="16" height="2" fill="lime" fill-opacity=".4375"/>'
         else:
             drawing = f'<path d="{data}" {style}/>'
-            expected = f'<rect y="7.75" width="16" height=".5" fill="lime" fill-opacity="{alpha}"/>'
+        expected = f'<rect y="7.75" width="16" height=".5" fill="lime" fill-opacity="{alpha}"/>'
         unit.cell(name, (x, y, 16, 16),
                   f'<svg x="{x}" y="{y}" width="16" height="16">{drawing}</svg>',
                   f'<g transform="translate({x} {y})">{expected}</g>')
@@ -174,16 +184,14 @@ def main():
         split = name == 'square-separate-elements'
         groups = [[j] for j in range(count)] if split else [list(range(count))]
         drawing = []
-        opacity = [[F(0) for _ in range(16)] for _ in range(16)]
         for group in groups:
             drawing.append(f'<path d="{" ".join(data[j] for j in group)}" fill="none" '
                            f'stroke="lime" stroke-width="{float(stroke)}" '
                            f'stroke-linecap="square" stroke-opacity="{float(alpha)}"/>')
-            area = rectangle_union_areas([rectangles[j] for j in group], 16, 16)
-            for py in range(16):
-                for px in range(16):
-                    a = area[py][px] * alpha
-                    opacity[py][px] = a + opacity[py][px] * (1 - a)
+        if split:
+            opacity = elements_alpha([[rectangles[j] for j in group] for group in groups], alpha, 16, 16)
+        else:
+            opacity = [[a * alpha for a in row] for row in rectangle_union_areas(rectangles, 16, 16)]
         expected = png([[(0, 1, 0, a) for a in row] for row in opacity])
         x, y = i % 3 * 16, 96 + i // 3 * 16
         unit.cell(name, (x, y, 16, 16),

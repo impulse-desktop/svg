@@ -23,8 +23,17 @@ def around(m):
     return chain(T(10, 10), m, T(-10, -10))
 
 
+def apart(x, y, plain):
+    """A plane in perspective is drawn on its layer apart, its pixels each
+    one colour across them, which the outline over them meets (D64): its
+    path stands for it drawn apart so."""
+    return (f'<filter id="apart-{x}-{y}" filterUnits="userSpaceOnUse" x="-5" y="-5" width="30" height="30">'
+            f'<feOffset/></filter><g filter="url(#apart-{x}-{y})">{plain}</g>')
+
+
 def item(x, y, value):
-    style, m = value
+    style, m = value[:2]
+    drawn = apart if len(value) > 2 else lambda x, y, plain: plain
 
     if m is None:
         test = f'<rect x="5" y="5" width="10" height="10" fill="red" style="{CENTRE}{style}"/>'
@@ -32,12 +41,12 @@ def item(x, y, value):
 
     if isinstance(m, tuple):
         test, plain = m
-        return f'<g transform="translate({x} {y})">{test}</g>', f'<g fill="lime" transform="translate({x} {y})">{plain}</g>', f'<g transform="translate({x} {y})">{plain}</g>'
+        return f'<g transform="translate({x} {y})">{test}</g>', f'<g fill="lime" transform="translate({x} {y})">{drawn(x, y, plain)}</g>', f'<g transform="translate({x} {y})">{plain}</g>'
 
     d = corners(around(m), 5, 5, 10, 10)
     test = f'<rect x="5" y="5" width="10" height="10" fill="lime" style="{CENTRE}{style}"/>'
 
-    return f'<g transform="translate({x} {y})">{test}</g>', f'<path fill="lime" transform="translate({x} {y})" d="{d}"/>', f'<path transform="translate({x} {y})" d="{d}"/>'
+    return f'<g transform="translate({x} {y})">{test}</g>', f'<g transform="translate({x} {y})">{drawn(x, y, f'<path fill="lime" d="{d}"/>')}</g>', f'<path transform="translate({x} {y})" d="{d}"/>'
 
 
 weight = identity()
@@ -56,10 +65,10 @@ y = rows(unit, 2, [
                             '<rect x="5" y="5" width="10" height="10"/>'))]),
     ("arity", [(f"transform: {f}", identity()) for f in ["translateZ(1px, 2px)", "scale3d(1, 2)", "scaleZ(1, 2)", "rotate3d(1, 0, 0)", "rotateX(10deg, 2deg)", "perspective(1px, 2px)",
                                                          "translate3d(1px, 2px, 3px, 4px)", "matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1,0)", "rotateY()", "matrix3d(1,0,0,0)"]]),
-    ("projection", [("transform: perspective(40px) rotateY(40deg)", chain(P(40), R3(0, 1, 0, 40))), ("transform: perspective(30px) rotate3d(1, -1, 0, 40deg)", chain(P(30), R3(1, -1, 0, 40)))]),
+    ("projection", [("transform: perspective(40px) rotateY(40deg)", chain(P(40), R3(0, 1, 0, 40)), True), ("transform: perspective(30px) rotate3d(1, -1, 0, 40deg)", chain(P(30), R3(1, -1, 0, 40)), True)]),
     ("behind", [("transform: perspective(10px) translateZ(20px)", None)]),
     ("horizon", [("", ('<svg width="20" height="20"><rect x="4" y="2" width="12" height="16" fill="lime" style="transform-origin: 10px 18px; transform: perspective(12px) rotateX(70deg)"/></svg>',
-                       f'<svg width="20" height="20"><path d="{visible(horizon, 4, 2, 12, 16)}"/></svg>'))]),
+                       f'<svg width="20" height="20"><path d="{visible(horizon, 4, 2, 12, 16)}"/></svg>'), True)]),
 ], 6, 20, 20, item, tolerances={"projection": 64, "horizon": 64})
 unit.height = y + 1
 unit.write()

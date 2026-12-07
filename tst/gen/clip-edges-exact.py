@@ -1,12 +1,10 @@
 """A clip cuts the pixels its edge crosses exactly (D63).
 
-In a pixel the clip's edge crosses, the pieces between the edges of the
-clipped content and of the clip take the content's colour, its shapes laid
-over in order, where they are inside the clip, each by its exact rational
-area. A pixel wholly inside the clip lays the content's shapes over by
-their exact coverages, as any drawing does. The expected PNG cells are
-computed from literal rectangles alone: no clipPath, renderer or browser
-pixels.
+Every pixel is cut into the pieces between the edges of the clipped
+content and of the clip; each piece takes the content's colour, its shapes
+laid over in order, where it is inside the clip, by its exact rational
+area (D63, D64). The expected PNG cells are computed from literal
+rectangles alone: no clipPath, renderer or browser pixels.
 """
 from fractions import Fraction as F
 import re
@@ -35,10 +33,6 @@ def inside(b, x, y):
     return b[0] < x < b[2] and b[1] < y < b[3]
 
 
-def area(b, x, y):
-    return max(F(0), min(b[2], F(x + 1)) - max(b[0], F(x))) * max(F(0), min(b[3], F(y + 1)) - max(b[1], F(y)))
-
-
 def drawing(shapes, clip, edges, opacity=F(1)):
     """24 by 24 pixels: shapes (box, colour, alpha) laid over in order,
     clip a test of points, edges the clip's boxes, the group scaled by
@@ -52,26 +46,18 @@ def drawing(shapes, clip, edges, opacity=F(1)):
             xs = sorted({F(x), F(x + 1)} | {min(max(v, F(x)), F(x + 1)) for v in xs_all})
             ys = sorted({F(y), F(y + 1)} | {min(max(v, F(y)), F(y + 1)) for v in ys_all})
             pieces = [(a, b, c, d) for a, b in zip(xs, xs[1:]) for c, d in zip(ys, ys[1:])]
-            covered = sum((b - a) * (d - c) for a, b, c, d in pieces if clip((a + b) / 2, (c + d) / 2))
             sum_ = [F(0)] * 4
-            if covered == 1:
-                # wholly inside the clip: each shape by its coverage
-                for b, rgb, alpha in shapes:
-                    k = area(b, x, y) * alpha
-                    source = [rgb[0] * k, rgb[1] * k, rgb[2] * k, k]
-                    sum_ = [s + v * (1 - k) for s, v in zip(source, sum_)]
-            elif covered:
-                for a, b, c, d in pieces:
-                    mx, my = (a + b) / 2, (c + d) / 2
-                    if not clip(mx, my):
-                        continue
-                    color = [F(0)] * 4
-                    for s, rgb, alpha in shapes:
-                        if inside(s, mx, my):
-                            source = [rgb[0] * alpha, rgb[1] * alpha, rgb[2] * alpha, alpha]
-                            color = [p + v * (1 - alpha) for p, v in zip(source, color)]
-                    piece = (b - a) * (d - c)
-                    sum_ = [p + piece * v for p, v in zip(sum_, color)]
+            for a, b, c, d in pieces:
+                mx, my = (a + b) / 2, (c + d) / 2
+                if not clip(mx, my):
+                    continue
+                color = [F(0)] * 4
+                for s, rgb, alpha in shapes:
+                    if inside(s, mx, my):
+                        source = [rgb[0] * alpha, rgb[1] * alpha, rgb[2] * alpha, alpha]
+                        color = [p + v * (1 - alpha) for p, v in zip(source, color)]
+                piece = (b - a) * (d - c)
+                sum_ = [p + piece * v for p, v in zip(sum_, color)]
             sum_ = [v * opacity for v in sum_]
             alpha = sum_[3]
             row.append(tuple(float(v / alpha) for v in sum_[:3]) + (float(alpha),) if alpha else (0, 0, 0, 0))

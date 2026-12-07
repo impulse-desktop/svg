@@ -1,7 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="64" height="8">
 <!-- The region clips the rendered mask content once, after its children
-compose. Exact rectangle coverages and source-over give the independent
-PNG expectations. Numeric objectBoundingBox widths multiply the object
+compose. Exact areas of the pieces between the masked shape's, the
+content's and the region's edges give the independent PNG expectations
+(D64). Numeric objectBoundingBox widths multiply the object
 box; the mask inherits from its own ancestors. A dash ending at a corner
 retains that join (TermStrokeShape), as stroke-dash-corner already checks.
 Butt caps add no area. No curve allowance. -->

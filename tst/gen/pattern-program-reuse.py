@@ -6,6 +6,9 @@ compiling it as a tree exhausts the work budget before that last square.
 The preceding cells distinguish opacity, reflection, tile size, viewBox,
 bbox content units, use/marker context paints and invalid references.
 """
+from fractions import Fraction as F
+
+from pieces import Region, pixels, rectangle
 from unitgen import Unit
 
 
@@ -28,27 +31,23 @@ definitions = [
     '<pattern id="empty" patternUnits="userSpaceOnUse" width="0" height="4"><rect width="4" height="4" fill="red"/></pattern>',
     '<pattern id="cycle" patternUnits="userSpaceOnUse" width="4" height="4"><rect width="4" height="4" fill="url(#cycle) lime"/></pattern>',
 ]
-# At the minimum tile size each rectangular stroke covers a known fraction
-# of the only pixel. Its mitered outline is an outer rectangle minus an
-# inner rectangle. Source-over of these exact areas defines its color.
+# At the minimum tile size the whole tile is the only pixel. Each
+# rectangular stroke's mitered outline is an outer rectangle minus an inner
+# one; the pixel is cut into the pieces between all their sides, each
+# taking the strokes over it laid over in order, by its area (D64).
 palette = [(0, 128, 0), (165, 42, 42), (255, 192, 203), (128, 128, 128), (0, 255, 255)] * 2
 leaf = []
-pixel = [0., 0., 0., 0.]
-
-
-def clipped_area(x0, y0, x1, y1):
-    return max(0, min(20, x1) - max(0, x0)) * max(0, min(20, y1) - max(0, y0))
-
+frames = []
 
 for x, color in enumerate(palette):
     y = min(x, 3)
-    alpha = (clipped_area(x - .5, y - .5, x + 20.5, y + 20.5)
-             - clipped_area(x + .5, y + .5, x + 19.5, y + 19.5)) / 400
-    for c in range(3):
-        pixel[c] = color[c] / 255 * alpha + pixel[c] * (1 - alpha)
-    pixel[3] = alpha + pixel[3] * (1 - alpha)
+    # In pixels, the tile's 20 units one pixel.
+    outer = rectangle(F(2 * x - 1, 40), F(2 * y - 1, 40), F(2 * x + 41, 40), F(2 * y + 41, 40))
+    inner = rectangle(F(2 * x + 1, 40), F(2 * y + 1, 40), F(2 * x + 39, 40), F(2 * y + 39, 40))
+    frames.append(('shape', Region([outer, inner], 'evenodd'), [F(c, 255) for c in color] + [F(1)]))
     leaf.append(f'<rect x="{x}" y="{y}" width="20" height="20" fill="none" '
                 f'stroke="rgb({color[0]},{color[1]},{color[2]})"/>')
+pixel = [float(v) for v in pixels([('group', frames, F(1), Region([rectangle(F(0), F(0), F(1), F(1))]))], 1, 1)[0][0]]
 definitions.append('<pattern id="leaf" patternUnits="userSpaceOnUse" width="20" height="20">'
                    + ''.join(leaf) + '</pattern>')
 leaf_color = 'rgb(%d,%d,%d)' % tuple(round(c / pixel[3] * 255) for c in pixel[:3])

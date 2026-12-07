@@ -1153,3 +1153,98 @@ shapes under it, translucent and opaque, crossing edges, children meeting
 inside a pixel, a nested clip, an even-odd hole and group opacity against
 exact rational areas of literal rectangles and a triangle.
 `marker-viewport-fractional` checks a marker's viewport so.
+
+## D64. Elements that meet inside a pixel are cut exactly
+
+`compositing-1.md#simplealphacompositing` composites the colours at a
+point; how a pixel holding several elements' edges is shaded the specs
+leave to the renderer, and exact mathematics answers it: the pixel is the
+mean of the colours the drawing lays over it. The renderer laid each
+element over the pixels by the share of each it covers, as if the parts
+of the pixel the elements cover were unrelated. Where one element's edge
+alone crosses a pixel, that is its exact area, as the rest of the drawing
+is the same across the pixel (D63); where two or more cross it, the
+product of their shares knows nothing of where they lie: two shapes that
+meet in a pixel left a seam of the colour under them, a shape over its
+twin showed the twin along its edge, a stroke on its fill's edge let the
+fill's edge through, and an outline over a clipped marker showed the
+marker under it. D63 cut the pixels a clip's edge crosses; everything
+else stayed a product.
+
+The renderer now counts, for each program it draws and for each group it
+draws apart, the fills, clips' shapes, clips' programs and masks' regions
+and contents that cover each pixel of it in part. When the program ends,
+each pixel two or more of them cover in part is recomputed as D63 does
+for a clip's edge: cut by every edge of the program's fills, clips and
+masks into trapezoids, each piece taking the colour the program lays
+there, its fills by their paints at the pixel, its groups by their
+opacity, blending, clips and masks; the pixel is the sum of the pieces by
+their areas. A clip of several shapes counts each shape, as shapes that
+meet may cover the pixel whole. A mask's region clips its content
+(`css-masking-1.md#MaskElement`), and a mask whose content is a program
+of fills is taken piece by piece as a clip's program is, its value on a
+piece its content's luminance or alpha there.
+
+Pixels drawn apart are images, each pixel one colour across it: a
+filter's result, which its primitives compute on pixels, and a plane of a
+3D rendering context or a drawing in perspective, drawn on its layer and
+resampled. A group with a filter is a program of its own, cut before its
+filters read it; the program it is in lays its result as it is, taking
+its clip and mask piece by piece, and so lays a layer's pixels. Where a
+clip's program holds such pixels, the clip scales its group's as it did.
+The paints a fill lets go after it, an image's or a pattern's, are kept
+until the program that may cut its pixels ends.
+
+`seams-exact` checks shapes that meet, of one colour and of two over a
+third, a shape over its twin, translucent neighbours, group opacity, a
+shape on a clip's edge, a stroke on its fill's edge, a masked group's
+content meeting a shape outside it and a multiplying group, against the
+exact rational areas of literal rectangles. The expectations that laid
+separate elements over by their shares are now cut so too: repeated
+fractional rectangles (`raster-covered-rectangle`), the strokes of a
+pattern's tile within its one pixel (`pattern-program-reuse`), separate
+stroked paths (`stroke-dense-subpaths`), dense bevel strokes over their
+fills (`stroke-dense-bevel-areas`, by a polygon cut in `tst/gen/pieces.py`),
+a diagram node's stroke over its fill as a filter's source
+(`filter-subpixel-shadow`), identical masks composited
+(`filter-source-paint-edges`) and masks' regions and contents
+(`mask-rendered-region`). Where a unit's expectation drew a plain shape
+for pixels the unit draws apart, and an outline or another shape meets
+its edge, the shape is drawn apart as well, by a filter or a primitive
+that changes nothing (`css-calc-edges`, `fe-displacement-formula`,
+`fe-duplicate-edges`, `transform-3d-contexts`, `transform-3d-functions`).
+
+A pixel's pieces are found part by part. Down a part, each of its edges
+is left of it, within it or right of it, by where it crosses the part's
+sides. Left of it, an edge changes the windings there where it begins and
+where it ends, and the two changes cancel where two edges of a contour
+meet; right of it, an edge changes nothing. A part with no more than 32
+edges within it is cut at the levels where one of them begins, ends or
+crosses another. One with more, of no more than 64 slots, is swept: its
+edges go in order across it, and a gap between two closes and opens again
+only where an edge comes, goes or changes places with its neighbour, so
+that the work grows with the edges and their crossings rather than with
+their product. A part whose cut or sweep would take more than a share of
+work for its edges, as one of many crossing edges does, is cut as four,
+each with the windings of the edges left of it, down to parts a 16384th
+of the pixel across; such a part takes the colour at its centre. It is at
+most 2^-28 of the pixel, so its colour is off by at most a 4096th of a
+stored unit, and a pixel's value is within half a stored unit of exact
+unless more than 2048 of its parts are taken so. Over the corpus at
+256 px, 2 of the 15.8 million pixels cut take any part so, 4 at most.
+
+The cut is past the speed budget (`tst/spec/README.md`: 1-2% in all, 10%
+on a file). Over the corpus at 256 px the drawing takes 1.40 times as
+long in all, 1.32 times as long per file at the median and 2.55 at the
+90th percentile; 1782 files take more than twice as long. The time goes
+to the pixels that two or more edges cross, about 12 thousand cycles each
+where the whole drawing before took about 900 a pixel, everything
+included: finding the edges that reach the pixel and the windings left of
+it, cutting it, and compositing each piece. No cheaper way gives the
+exact areas, as the pieces depend on where the elements lie in the pixel
+and not only on how much of it each covers, and the seams the shares
+leave are visible in common drawings: shapes that meet, strokes on their
+fills, outlines over clipped content. The pixels to cut lie along edges,
+so their share of a drawing falls as it grows: forty files near the
+median take 1.31 times as long at 256 px and 1.19 at 1024 px, forty of
+those that take two to five times as long 2.36 and 1.78.
