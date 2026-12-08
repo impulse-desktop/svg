@@ -4,8 +4,11 @@
 usage: precision_probes.py SVG
 
 Each tst/precision/X.svg is drawn at its own size at float, double and
-best. Double and float each draw what best does, within 2 of 255
-premultiplied, or fail for want of precision; never anything else. Where
+best. Double and float each draw what best does, or fail for want of
+precision; never anything else. What best does is within the positions
+the modes keep to, the flattening tolerance of 0.025 px (D1, D61): a
+coverage of 6.4 of 255, and a level for the rounding, 8 of 255
+premultiplied. Where
 tst/precision/X.expect.svg is there, best draws X as it draws that, a
 plain drawing of the same thing. A dash along a long random walk is made
 here rather than kept: its rounding gathers over sixty thousand segments.
@@ -46,12 +49,12 @@ def size(path):
     return [str(int(float(f.group(1)))) if f else '256' for f in found]
 
 
-def differ(a, b):
+def differ(a, b, levels=8):
     _, _, x = canon.decode(a)
     _, _, y = canon.decode(b)
 
     for k in range(0, len(x), 4):
-        if abs(x[k + 3] - y[k + 3]) > 2 or any(abs(x[k + c] * x[k + 3] - y[k + c] * y[k + 3]) > 2 * 255 for c in range(3)):
+        if abs(x[k + 3] - y[k + 3]) > levels or any(abs(x[k + c] * x[k + 3] - y[k + c] * y[k + 3]) > levels * 255 for c in range(3)):
             return True
 
     return False
@@ -95,7 +98,7 @@ def main():
             if expect.exists():
                 plain = root / 'expect.png'
 
-                if draw('best', expect, plain).returncode or differ(plain, best):
+                if draw('best', expect, plain).returncode or differ(plain, best, 2):
                     failures.append(probe.stem + ' (expected)')
 
             count += 1

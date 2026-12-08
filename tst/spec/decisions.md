@@ -1003,15 +1003,29 @@ number, point or matrix entry that is finite and not zero but that the
 mode holds no normal number for is noted.
 
 Positions, which the mode computes in its own precision, maps included,
-are noted where their rounding can move them by over 2^-8 px, under a
-level of coverage. A map keeps the magnitudes of the terms it was
+are noted where their rounding can move them by over the flattening
+tolerance of 0.025 px: the curves already keep to the shapes they stand
+for only so closely (D1), and two precisions that flatten a curve each
+its own way within it draw it up to 8/255 apart, so a mode that kept its
+positions closer than that would fail for differences of its own
+approximations. Over the corpus at 256 px, best draws what precise does
+within 4/255 wherever double does not, so double never needs it there. A map keeps the magnitudes of the terms it was
 multiplied from, which a cancellation leaves larger than its entries, and
 a viewBox's scale the magnitudes of the sides its size is the difference
 of; a fill's points, a stroke's reach, an image's texels and a gradient's
 or pattern's paint are weighed by them against their reach from their
-origin. A stroke's direction along a line segment turns by its points'
-rounding over the segment's length, which moves the outline by as many
-half widths: a bevel's ends as far, a miter's tip by as much over one and
+origin. A path's points come with their steps, the vectors to them from
+the points before them, made where and in the precision the points were
+and rounded once: path data's from its numbers as read, in double in
+every precision, so the next precision makes the same step from the same
+numbers. A stroke takes its segments' directions and its cubics' arms and
+powers from them; a direction turns by its step's own rounding, not by
+its points' over its length, which in float, past a few hundred units
+from the origin, turned a segment of a twentieth of a unit by a
+thousandth of a radian. Where a step is its points' difference, as a
+shape's and a mapped path's are, a stroke's direction along a line
+segment turns by its points' rounding over the segment's length, which
+moves the outline by as many half widths: a bevel's ends as far, a miter's tip by as much over one and
 the cosine of the turn, a round join or cap not at all; a curve's tangents
 turn so over its extent. A cubic of a stroke is straight only where its
 controls are exactly on its chord; one whose controls are off it by no
