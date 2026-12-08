@@ -35852,6 +35852,7 @@ namespace {
         Vector<ExactEvent> cutEventScratch;
         Vector<R> cutLevels;
         Vector<R> cutLevelScratch;
+        Vector<R> cutBottoms;
         Vector<ExactWithin> cutWithin;
         Vector<ExactWithin> cutWithinScratch;
         Vector<ExactEvent> cutChanges;
@@ -35989,6 +35990,7 @@ Render<M>::ExactScratch::ExactScratch(Context& ctx)
     , cutEventScratch(ctx)
     , cutLevels(ctx)
     , cutLevelScratch(ctx)
+    , cutBottoms(ctx)
     , cutWithin(ctx)
     , cutWithinScratch(ctx)
     , cutChanges(ctx)
@@ -37015,34 +37017,60 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
     }
 
     // The levels where an edge comes into the part or leaves it, or the
-    // windings left of it change.
+    // windings left of it change, in order: the parts' tops come so, as do
+    // the changes; their bottoms are put so, and the three go together.
     exactRoom(s.cutLevels, levelFirst + 2 + 2 * withinCount + changeCount, ctx);
+    exactRoom(s.cutBottoms, withinCount, ctx);
 
     R* levels = s.cutLevels.mutData() + levelFirst;
+    R* bottoms = s.cutBottoms.mutData();
     size_t levelCount = 0;
-
-    levels[levelCount++] = y0;
-    levels[levelCount++] = y1;
+    size_t bottomCount = 0;
 
     for (size_t n = 0; n < withinCount; n++) {
-        if (within[n].top > y0) {
-            levels[levelCount++] = within[n].top;
-        }
-
         if (within[n].bottom < y1) {
-            levels[levelCount++] = within[n].bottom;
+            bottoms[bottomCount++] = within[n].bottom;
         }
     }
 
-    for (size_t v = 0; v < changeCount; v++) {
-        if (changes[v].y < y1) {
-            levels[levelCount++] = changes[v].y;
-        }
-    }
-
-    exactSortRange(levels, levelCount, s.cutLevelScratch, [](const R& a, const R& b) {
+    exactSortRange(bottoms, bottomCount, s.cutLevelScratch, [](const R& a, const R& b) {
         return a < b;
     });
+
+    size_t fromTop = 0;
+    size_t fromBottom = 0;
+    size_t fromChange = 0;
+
+    levels[levelCount++] = y0;
+
+    for (;;) {
+        for (; fromTop < withinCount && !(within[fromTop].top > y0); fromTop++) {
+        }
+
+        for (; fromChange < changeCount && !(changes[fromChange].y < y1); fromChange++) {
+        }
+
+        R a = fromTop < withinCount ? within[fromTop].top : y1;
+        R b = fromBottom < bottomCount ? bottoms[fromBottom] : y1;
+        R c = fromChange < changeCount ? changes[fromChange].y : y1;
+
+        if (!(a < y1) && !(b < y1) && !(c < y1)) {
+            break;
+        }
+
+        if (!(b < a) && !(c < a)) {
+            levels[levelCount++] = a;
+            fromTop++;
+        } else if (!(c < b)) {
+            levels[levelCount++] = b;
+            fromBottom++;
+        } else {
+            levels[levelCount++] = c;
+            fromChange++;
+        }
+    }
+
+    levels[levelCount++] = y1;
     s.levelTop = levelFirst + levelCount;
     s.withinTop = withinFirst + withinCount;
     s.changeTop = changeFirst + changeCount;
@@ -38143,15 +38171,18 @@ void Render<M>::exactPixel(Raster& r, ExactPlan& plan, ExactScratch& s, int px, 
     size_t slots = s.active.length();
     size_t words = (slots + 63) / 64;
 
-    s.winding.zero(slots);
-    s.left.zero(slots);
-    s.centre.zero(slots);
-    s.in.zero(slots);
+    // Room for the slots, each written before it is read: the windings and
+    // whether a piece is in a slot by the cut, a centre's only for a slot
+    // taken by centres. The words of a set are as many as they say.
+    exactRoom(s.winding, slots, ctx);
+    exactRoom(s.left, slots, ctx);
+    exactRoom(s.centre, slots, ctx);
+    exactRoom(s.in, slots, ctx);
+    exactRoom(s.slotRule, slots, ctx);
+    exactRoom(s.slotAliased, slots, ctx);
+    exactRoom(s.baseIn, slots, ctx);
+    exactRoom(s.baseBits, words, ctx);
     s.bits.zero(words);
-    s.slotRule.zero(slots);
-    s.slotAliased.zero(slots);
-    s.baseIn.zero(slots);
-    s.baseBits.zero(words);
     s.keyHashes.clear();
     s.keyBits.clear();
     s.keyAreas.clear();
@@ -38450,8 +38481,6 @@ void Render<M>::exactPixel(Raster& r, ExactPlan& plan, ExactScratch& s, int px, 
 
     // The pixel cut, from its near edges, its slots' windings left of it at
     // its top and where those change down it.
-    s.in.zero(slots);
-    s.bits.zero(words);
     s.hash = 0;
     exactRoom(s.cutEdges, s.near.length(), ctx);
     exactRoom(s.cutBase, slots, ctx);
