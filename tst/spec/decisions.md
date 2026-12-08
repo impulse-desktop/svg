@@ -1038,7 +1038,18 @@ precision. It is taken as the values say, and taken as curved its ends'
 tangents run along its arms, as far from the chord's direction as their
 controls are from the chord over the arms' lengths: the corners there
 weigh that turn with their points' rounding, as the straight cubic's
-would be weighed. The miter limit is decided past the turn's wobble. A dash's cuts carry the
+would be weighed. Where the mode's points round coarser than the steps,
+as float's do, the controls are measured from the start by the steps,
+their rounding that of the cubic's own size. Whether a cubic of path
+data lies along a line, which decides whether a stroke turns back on
+it with a cusp or sweeps round, is decided where the data is read, on
+its numbers as read: its points' differences from its start, exact in
+double where they are near, and their cross products, exact by
+Kahan's product, none exactly where the product is none; every
+precision takes that answer, precise's own. Where the differences are
+not exact, a cubic within the rounding of its powers of a line that
+turns back on it is noted, a float's powers of its rounded steps. The
+miter limit is decided past the turn's wobble. A dash's cuts carry the
 rounding of the distances that advance them. An extent above
 zero that its place's rounding takes away, two points of path data apart
 that the mode puts together, a stroke past the finite numbers and a fill

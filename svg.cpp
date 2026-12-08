@@ -1732,6 +1732,56 @@ namespace {
         e = (a - (s - bb)) + (b - bb);
     }
 
+    // Whether a cubic's points, as path data read them, lie on one line:
+    // 1 where they do, 2 where they do not, 0 where the differences from
+    // its start are not exact in double and the test cannot tell. Each
+    // cross product a d - b c is Kahan's, the product's rounding error
+    // taken back by fma: none exactly where the product is none (D61).
+    static u8 collinearPoints(const double* x, const double* y) {
+        double dx[3];
+        double dy[3];
+
+        for (int k = 0; k < 3; k++) {
+            double e;
+
+            twoSum(x[k + 1], -x[0], dx[k], e);
+
+            if (e != 0.0) {
+                return 0;
+            }
+
+            twoSum(y[k + 1], -y[0], dy[k], e);
+
+            if (e != 0.0) {
+                return 0;
+            }
+        }
+
+        int along = -1;
+
+        for (int k = 0; k < 3 && along < 0; k++) {
+            if (dx[k] != 0.0 || dy[k] != 0.0) {
+                along = k;
+            }
+        }
+
+        if (along < 0) {
+            return 1;
+        }
+
+        for (int k = 0; k < 3; k++) {
+            double w = dy[along] * dx[k];
+            double e = ::fma(-dy[along], dx[k], w);
+            double f = ::fma(dx[along], dy[k], -w);
+
+            if (k != along && f + e != 0.0) {
+                return 2;
+            }
+        }
+
+        return 1;
+    }
+
     // The same where |a| >= |b|.
     static constexpr void quickTwoSum(double a, double b, double& s, double& e) {
         s = a + b;
@@ -7053,7 +7103,7 @@ namespace {
         void lineTo(Path& path, Point p);
         void lineTo(Path& path, Point p, Point step, R reach);
         void cubicTo(Path& path, Point c1, Point c2, Point p);
-        void cubicTo(Path& path, Point c1, Point c2, Point p, const Point* steps, R reach);
+        void cubicTo(Path& path, Point c1, Point c2, Point p, const Point* steps, R reach, u8 lined = 0);
         void closePath(Path& path);
         void closePath(Path& path, Point step, R reach);
         void arcTo(Path& path, Point p0, R rxIn, R ryIn, Wide angle, bool large, bool sweep, Point p1);
@@ -7068,7 +7118,7 @@ namespace {
         R shapeLengthOr(const Pass& l, const Node* node, u32 property, Axis axis, Viewport vp, R fontSize, R fallback);
         bool buildShape(const Pass& l, const Node* node, const ComputedStyle& style, Viewport vp, Path& path);
         Point cubicAt(Point p0, Point p1, Point p2, Point p3, R t);
-        bool straightCubic(Point p0, Point p1, Point p2, Point p3, R scale, R* leans);
+        bool straightCubic(Point p0, Point p1, Point p2, Point p3, R scale, R* leans, const Point* steps = nullptr, R reach = R());
         void flattenCubic(Point p0, Point p1, Point p2, Point p3, R tol, Vector<Point>& points);
         Powers powers(Point p0, Point p1, Point p2, Point p3);
         Powers powers(Point p0, Point p3, const Point* steps);
@@ -7087,13 +7137,13 @@ namespace {
         int refinements(const Powers& q, R t, R step, R side, bool cusp, R turn, R tol);
         void bendParameters(const Powers& q, R t0, R t1, R bend, const PieceEnds& ends, int depth, Vector<R>& out);
         void signChanges(R a, R b, R c, R* roots);
-        int turnPoints(const Powers& q, R* out, u8& kind, bool& line);
+        int turnPoints(const Powers& q, R* out, u8& kind, bool& line, u8 lined = 0);
         void addCurvePoint(Flat& out, Point p0, Point p3, const Powers& q, R from, R t);
         R openness(const Powers& q, R t, R half);
         void strokePiece(Flat& out, Point p0, Point p3, const Powers& q, R ta, R tb, bool cuspA, bool cuspB, R rate, R half, R tol, bool tangentA, bool tangentB, bool capA, bool capB);
         R curveRate(const Point* p, R tol);
-        void strokeRange(Flat& out, const Point* p, const Point* steps, R ta, R tb, R tol, R half, bool capA, bool capB, bool conic);
-        void strokeCurve(Flat& out, const Point* p, const Point* steps, R tol, R half, bool capA, bool capB, bool conic);
+        void strokeRange(Flat& out, const Point* p, const Point* steps, R ta, R tb, R tol, R half, bool capA, bool capB, bool conic, u8 lined = 0);
+        void strokeCurve(Flat& out, const Point* p, const Point* steps, R tol, R half, bool capA, bool capB, bool conic, u8 lined = 0);
         void flatten(const Path& path, const Matrix& m, R tol, R half, Flat& out);
         void flatten(const Path& path, const Matrix& m, R tol, Flat& out);
         void cubicExtremes(R p0, R p1, R p2, R p3, R& lo, R& hi);
@@ -8212,6 +8262,10 @@ namespace {
         // bent marks the points that have one.
         Vector<R> bends;
         Vector<u8> bent;
+        // Per point that ends a cubic, whether its points lie on one line,
+        // decided on its numbers as read: 1 where they do, 2 where they do
+        // not, none where the test could not tell (D61).
+        Vector<u8> lined;
         // Its data needs more precision than this one (D61).
         bool imprecise = false;
 
@@ -8227,6 +8281,7 @@ Render<M>::Path::Path(Context& ctx)
     , reaches(ctx)
     , bends(ctx)
     , bent(ctx)
+    , lined(ctx)
 {
 }
 
@@ -8248,6 +8303,8 @@ namespace {
         // The steps to its controls and end, as its path has them.
         Point s[3];
         bool conic;
+        // Whether it lies on a line, as its path has it.
+        u8 lined;
     };
 
     template <class M>
@@ -19099,7 +19156,7 @@ void Render<M>::cubicTo(Path& path, Point c1, Point c2, Point p) {
 }
 
 template <class M>
-void Render<M>::cubicTo(Path& path, Point c1, Point c2, Point p, const Point* steps, R reach) {
+void Render<M>::cubicTo(Path& path, Point c1, Point c2, Point p, const Point* steps, R reach, u8 lined) {
     path.verbs.pushBack(VerbCubic);
     path.points.pushBack(c1);
     path.points.pushBack(c2);
@@ -19108,6 +19165,14 @@ void Render<M>::cubicTo(Path& path, Point c1, Point c2, Point p, const Point* st
     for (int k = 0; k < 3; k++) {
         path.steps.pushBack(steps[k]);
         path.reaches.pushBack(reach);
+    }
+
+    if (lined) {
+        while (path.lined.length() < path.points.length()) {
+            path.lined.pushBack(0);
+        }
+
+        path.lined.mut(path.points.length() - 1) = lined;
     }
 }
 
@@ -19580,6 +19645,8 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
             lineTo(path, at, storedStep, real(0.));
         };
         auto cubicToStored = [&](Spot c1, Spot c2, Spot to) {
+            double xs[4] = {(double)storedSpot.x, (double)c1.x, (double)c2.x, (double)to.x};
+            double ys[4] = {(double)storedSpot.y, (double)c1.y, (double)c2.y, (double)to.y};
             Point a = stored(c1);
             Point sa = storedStep;
             Point b = stored(c2);
@@ -19587,7 +19654,7 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
             Point c = stored(to);
             Point steps[3] = {sa, sb, storedStep};
 
-            cubicTo(path, a, b, c, steps, real(0.));
+            cubicTo(path, a, b, c, steps, real(0.), collinearPoints(xs, ys));
         };
 
         // A closepath takes no comma after it (paths.md, PathDataBNF):
@@ -19928,6 +19995,7 @@ bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle&
                 path.points.append(fresh.points.data(), fresh.points.length());
                 path.steps.append(fresh.steps.data(), fresh.steps.length());
                 path.reaches.append(fresh.reaches.data(), fresh.reaches.length());
+                path.lined.append(fresh.lined.data(), fresh.lined.length());
             } else if (d) {
                 Vector<void*>& parsed = doc.paths[M::index];
 
@@ -19956,6 +20024,7 @@ bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle&
                 path.points.append(cached.points.data(), cached.points.length());
                 path.steps.append(cached.steps.data(), cached.steps.length());
                 path.reaches.append(cached.reaches.data(), cached.reaches.length());
+                path.lined.append(cached.lined.data(), cached.lined.length());
             }
         } break;
         case AtomRect: {
@@ -20105,19 +20174,42 @@ auto Render<M>::cubicAt(Point p0, Point p1, Point p2, Point p3, R t) -> Point {
 }
 
 template <class M>
-bool Render<M>::straightCubic(Point p0, Point p1, Point p2, Point p3, R scale, R* leans) {
+bool Render<M>::straightCubic(Point p0, Point p1, Point p2, Point p3, R scale, R* leans, const Point* steps, R reach) {
     R dx = real(p3.x) - p0.x;
     R dy = real(p3.y) - p0.y;
-    R length = dx * dx + dy * dy;
-
-    if (length == real(0.0)) {
-        return p1.x == p0.x && p1.y == p0.y && p2.x == p0.x && p2.y == p0.y;
-    }
-
     R x1 = real(p1.x) - p0.x;
     R y1 = real(p1.y) - p0.y;
     R x2 = real(p2.x) - p0.x;
     R y2 = real(p2.y) - p0.y;
+    // The magnitude the controls' places round with: the largest of the
+    // points' coordinates, or where the mode's points round coarser than
+    // the path's steps, as float's do, the controls' own from the start,
+    // summed from the steps once each, and the steps' reach (D61).
+    R magnitude = maxf(maxf(maxf(fabs(p0.x), fabs(p0.y)), maxf(fabs(p1.x), fabs(p1.y))), maxf(maxf(fabs(p2.x), fabs(p2.y)), maxf(fabs(p3.x), fabs(p3.y))));
+
+    if constexpr (sizeof(R) < sizeof(Wide)) {
+        if (steps) {
+            Wide ax = widen(steps[0].x);
+            Wide ay = widen(steps[0].y);
+            Wide bx = ax + widen(steps[1].x);
+            Wide by = ay + widen(steps[1].y);
+
+            x1 = steps[0].x;
+            y1 = steps[0].y;
+            x2 = real(bx);
+            y2 = real(by);
+            dx = real(bx + widen(steps[2].x));
+            dy = real(by + widen(steps[2].y));
+            magnitude = reach + maxf(maxf(maxf(fabs(x1), fabs(y1)), maxf(fabs(x2), fabs(y2))), maxf(fabs(dx), fabs(dy)));
+        }
+    }
+
+    R length = dx * dx + dy * dy;
+
+    if (length == real(0.0)) {
+        return x1 == real(0.) && y1 == real(0.) && x2 == real(0.) && y2 == real(0.);
+    }
+
     R along1 = dx * x1 + dy * y1;
     R along2 = dx * x2 + dy * y2;
     R off1 = dx * y1 - dy * x1;
@@ -20134,7 +20226,6 @@ bool Render<M>::straightCubic(Point p0, Point p1, Point p2, Point p3, R scale, R
     // length L, as the chord's and those of controls between its ends
     // are, are off by under 20 roundings of M L, and those along the
     // chord round as those off it do.
-    R magnitude = maxf(maxf(maxf(fabs(p0.x), fabs(p0.y)), maxf(fabs(p1.x), fabs(p1.y))), maxf(maxf(fabs(p2.x), fabs(p2.y)), maxf(fabs(p3.x), fabs(p3.y))));
     R error = slack * real(3.) * magnitude * sqrt(length);
     bool near = fabs(off1) <= error && fabs(off2) <= error;
     bool between = along1 >= -error && along2 >= along1 - real(2.) * error && along2 <= length + real(2.) * error;
@@ -20159,8 +20250,8 @@ bool Render<M>::straightCubic(Point p0, Point p1, Point p2, Point p3, R scale, R
             R chord = sqrt(length);
             R start0 = hypot(x1, y1);
             R start1 = hypot(x2, y2);
-            R end0 = hypot(real(p3.x) - p2.x, real(p3.y) - p2.y);
-            R end1 = hypot(real(p3.x) - p1.x, real(p3.y) - p1.y);
+            R end0 = hypot(dx - x2, dy - y2);
+            R end1 = hypot(dx - x1, dy - y1);
 
             leans[0] = (start0 > real(0.) ? fabs(off1) / start0 : (start1 > real(0.) ? fabs(off2) / start1 : real(0.))) / chord;
             leans[1] = (end0 > real(0.) ? fabs(off2) / end0 : (end1 > real(0.) ? fabs(off1) / end1 : real(0.))) / chord;
@@ -20432,14 +20523,61 @@ void Render<M>::signChanges(R a, R b, R c, R* roots) {
 // cubic along a line turns back where its speed along it changes sign,
 // each a cusp.
 template <class M>
-int Render<M>::turnPoints(const Powers& q, R* out, u8& kind, bool& line) {
+int Render<M>::turnPoints(const Powers& q, R* out, u8& kind, bool& line, u8 lined) {
     R qa = q.b.x * q.c.y - q.b.y * q.c.x;
     R qb = q.a.x * q.c.y - q.a.y * q.c.x;
     R qc = q.a.x * q.b.y - q.a.y * q.b.x;
     R roots[2] = {-real(1.0), -real(1.0)};
 
-    line = qa == real(0.0) && qb == real(0.0) && qc == real(0.0);
+    // Along a line where its points as read are on one exactly, else as
+    // its powers have it.
+    line = lined ? lined == 1 : qa == real(0.0) && qb == real(0.0) && qc == real(0.0);
     kind = PointCusp;
+
+    // Along a line or not, as the powers have it to their rounding: a
+    // cubic whose products are within that rounding of none could be on
+    // a line in another precision, or off one, and turn back there or
+    // sweep round (D61). Its powers are of its steps. Where the mode
+    // rounds the steps, as float does the data's, each is within a
+    // rounding of the largest S, a's within one of S, b's within two
+    // and c's within four, and the products within slack times S by the
+    // magnitudes beside; where the next precision makes the same steps,
+    // as double's are of the numbers best reads, the products round
+    // alone. One along an axis is along it in every precision.
+    if constexpr (M::fallible) {
+        if (!lined) {
+            R la = hypot(q.a.x, q.a.y);
+            R lb = hypot(q.b.x, q.b.y);
+            R lc = hypot(q.c.x, q.c.y);
+            R steps = maxf(maxf(la, hypot(q.middle.x, q.middle.y)), hypot(q.last.x, q.last.y));
+            R ea = slack * lb * lc;
+            R eb = slack * la * lc;
+            R ec = slack * la * lb;
+
+            if constexpr (sizeof(R) < sizeof(Wide)) {
+                ea = slack * steps * (lb + lc);
+                eb = slack * steps * (la + lc);
+                ec = slack * steps * (la + lb);
+            }
+
+            bool near = fabs(qa) <= ea && fabs(qb) <= eb && fabs(qc) <= ec;
+            bool axis = (q.a.y == real(0.) && q.b.y == real(0.) && q.c.y == real(0.)) || (q.a.x == real(0.) && q.b.x == real(0.) && q.c.x == real(0.));
+
+            // Taken along the line or round it, a cubic that keeps going one
+            // way draws the same band; one that turns back on the line does
+            // not.
+            if (near && !axis && steps > real(0.)) {
+                DPoint u = la > real(0.) ? q.a : q.b;
+                R back[2] = {-real(1.0), -real(1.0)};
+
+                signChanges(q.c.x * u.x + q.c.y * u.y, q.b.x * u.x + q.b.y * u.y, q.a.x * u.x + q.a.y * u.y, back);
+
+                if ((back[0] > real(0.0) && back[0] < real(1.0)) || (back[1] > real(0.0) && back[1] < real(1.0))) {
+                    imprecise = true;
+                }
+            }
+        }
+    }
 
     if (line) {
         // Along a, or b where the first control is at the start: a cubic
@@ -20585,7 +20723,7 @@ auto Render<M>::curveRate(const Point* p, R tol) -> R {
 // there. A cubic along a line is straight between its cusps. capA and
 // capB tell whether the stroke ends at ta and at tb, in a cap.
 template <class M>
-void Render<M>::strokeRange(Flat& out, const Point* p, const Point* steps, R ta, R tb, R tol, R half, bool capA, bool capB, bool conic) {
+void Render<M>::strokeRange(Flat& out, const Point* p, const Point* steps, R ta, R tb, R tol, R half, bool capA, bool capB, bool conic, u8 lined) {
     // Converted conics already use part of the approximation budget;
     // reserve half for the cubic's flattening. An authored cubic has
     // no conversion error and keeps the whole flattening tolerance.
@@ -20594,7 +20732,7 @@ void Render<M>::strokeRange(Flat& out, const Point* p, const Point* steps, R ta,
     R at[2];
     u8 kind;
     bool line;
-    int count = turnPoints(q, at, kind, line);
+    int count = turnPoints(q, at, kind, line, lined);
     R rate = curveRate(p, tol);
     R cuts[4] = {ta, real(0.0), real(0.0), real(0.0)};
     int n = 1;
@@ -20622,12 +20760,12 @@ void Render<M>::strokeRange(Flat& out, const Point* p, const Point* steps, R ta,
 }
 
 template <class M>
-void Render<M>::strokeCurve(Flat& out, const Point* p, const Point* steps, R tol, R half, bool capA, bool capB, bool conic) {
+void Render<M>::strokeCurve(Flat& out, const Point* p, const Point* steps, R tol, R half, bool capA, bool capB, bool conic, u8 lined) {
     if (out.measured) {
-        out.curves.pushBack(FlatCurve{{p[0], p[1], p[2], p[3]}, {steps[0], steps[1], steps[2]}, conic});
+        out.curves.pushBack(FlatCurve{{p[0], p[1], p[2], p[3]}, {steps[0], steps[1], steps[2]}, conic, lined});
     }
 
-    strokeRange(out, p, steps, real(0.0), real(1.0), tol, half, capA, capB, conic);
+    strokeRange(out, p, steps, real(0.0), real(1.0), tol, half, capA, capB, conic, lined);
 }
 
 // A path's points to the tolerance; for a stroke of the half width,
@@ -20779,7 +20917,17 @@ void Render<M>::flatten(const Path& path, const Matrix& m, R tol, R half, Flat& 
                 // can round its final chord into a false stroke-join tangent.
                 R leans[2] = {real(0.), real(0.)};
 
-                if (straightCubic(p0, p1, p2, p3, tolerance / tol, half > real(0.) ? leans : nullptr)) {
+                if (straightCubic(p0, p1, p2, p3, tolerance / tol, half > real(0.) ? leans : nullptr, stepped ? steps : nullptr, stepReach)) {
+                    // Its chord, the sum of its steps where the mode's
+                    // points round coarser than them.
+                    if constexpr (sizeof(R) < sizeof(Wide)) {
+                        if (stepped) {
+                            given = true;
+                            givenStep = Point{real(widen(steps[0].x) + widen(steps[1].x) + widen(steps[2].x)), real(widen(steps[0].y) + widen(steps[1].y) + widen(steps[2].y))};
+                            givenReach = stepReach;
+                        }
+                    }
+
                     out.points.pushBack(p3);
                     last = p3;
                     pi += 3;
@@ -20790,7 +20938,7 @@ void Render<M>::flatten(const Path& path, const Matrix& m, R tol, R half, Flat& 
                     size_t first = out.points.length();
                     Point controls[4] = {p0, p1, p2, p3};
 
-                    strokeCurve(out, controls, steps, tol, half, capped && path.verbs[v - 1] == VerbMove, capped && (v + 1 == verbCount || path.verbs[v + 1] == VerbMove), verb != VerbCubic);
+                    strokeCurve(out, controls, steps, tol, half, capped && path.verbs[v - 1] == VerbMove, capped && (v + 1 == verbCount || path.verbs[v + 1] == VerbMove), verb != VerbCubic, pi + 2 < path.lined.length() ? path.lined[pi + 2] : 0);
 
                     // Its curvature where it leaves its start and comes
                     // to its end, an arc's its own.
@@ -22272,7 +22420,7 @@ void Render<M>::dashPolyline(Flat& out, const StrokeParams& s, const Point* poin
         auto leave = [&](u32 cubic, R ta, R tb, u8 last, bool capA, bool capB, R lastIn, R lastOut) {
             Flat span(ctx);
 
-            strokeRange(span, curves[cubic].p, curves[cubic].s, ta, tb, s.tol, s.half, capA, capB, curves[cubic].conic);
+            strokeRange(span, curves[cubic].p, curves[cubic].s, ta, tb, s.tol, s.half, capA, capB, curves[cubic].conic, curves[cubic].lined);
             piece.append(span.points.data(), span.points.length());
             flags.append(span.kinds.data(), span.kinds.length());
             ways.append(span.dirs.data(), span.dirs.length());
