@@ -7064,7 +7064,7 @@ namespace {
         R shapeLengthOr(const Pass& l, const Node* node, u32 property, Axis axis, Viewport vp, R fontSize, R fallback);
         bool buildShape(const Pass& l, const Node* node, const ComputedStyle& style, Viewport vp, Path& path);
         Point cubicAt(Point p0, Point p1, Point p2, Point p3, R t);
-        bool straightCubic(Point p0, Point p1, Point p2, Point p3, bool stroked, R scale);
+        bool straightCubic(Point p0, Point p1, Point p2, Point p3, R scale, R* leans);
         void flattenCubic(Point p0, Point p1, Point p2, Point p3, R tol, Vector<Point>& points);
         Powers powers(Point p0, Point p1, Point p2, Point p3);
         DPoint powerAt(const Powers& q, R t);
@@ -7074,6 +7074,7 @@ namespace {
         Point unitOf(DPoint d);
         R lengthOf(R dx, R dy);
         R armAt(const Flat& flat, size_t k);
+        R leanAt(const Flat& flat, size_t k);
         R deviation(DPoint a, DPoint b);
         DPoint leaving(const Powers& q, R t, R side, bool cusp);
         int refinements(const Powers& q, R t, R step, R side, bool cusp, R turn, R tol);
@@ -7105,7 +7106,7 @@ namespace {
         void addOutline(Flat& out, const Vector<Point>& points);
         bool nonZero(Point d);
         Point direction(Point from, Point to);
-        void strokePolyline(Flat& out, const StrokeParams& s, const Point* points, const u8* kinds, const Point* into, size_t count, bool closed, const R* arms = nullptr, const R* bendIn = nullptr, const R* bendOut = nullptr);
+        void strokePolyline(Flat& out, const StrokeParams& s, const Point* points, const u8* kinds, const Point* into, size_t count, bool closed, const R* arms = nullptr, const R* bendIn = nullptr, const R* bendOut = nullptr, const R* leans = nullptr);
         bool strokeOutside(const StrokeParams& s, const Point* points, size_t count, const Box* cull);
         R arcLength(const Powers& q, R t0, R t1);
         R lengthParameter(const Powers& q, R t0, R t1, R length, R whole);
@@ -7420,6 +7421,7 @@ namespace {
         bool keepsInvalidColor(const Filter& f, const FilterPrimitive& p);
         u8 filterComposite(FilterRun& run, const FilterPrimitive& p, const Plane& out);
         void blendLinear(Raster& r, int mode, u16* d, const u16* s, size_t count);
+        void lightOf(Raster& r, bool toLinear, const u16* from, u16* to);
         void filterBlend(FilterRun& run, const FilterPrimitive& p, const Plane& out);
         void filterMerge(FilterRun& run, const FilterPrimitive& p, const Plane& out);
         Point filterMorphology(FilterRun& run, const FilterPrimitive& p, const Plane& out);
@@ -8243,6 +8245,11 @@ namespace {
         // a cubic's at an end, the length of the control arm it is taken
         // along, which its points' rounding turns it over (D61); else none.
         Vector<R> arms;
+        // For a stroke, per point, where that cubic is straight but for
+        // the rounding of its points, how far its arm's direction is from
+        // its chord's, in radians, which it would take were it straight
+        // (D61); else none.
+        Vector<R> leans;
         // For a dashed stroke, per point: the cubic it lies on, an index into
         // curves or none, and its parameter there, so that dashes are
         // measured and cut on the cubic, not on its chords.
@@ -8266,6 +8273,7 @@ Render<M>::Flat::Flat(Context& ctx)
     , bendIn(ctx)
     , bendOut(ctx)
     , arms(ctx)
+    , leans(ctx)
     , curveOf(ctx)
     , paramOf(ctx)
     , curves(ctx)
@@ -19978,7 +19986,7 @@ auto Render<M>::cubicAt(Point p0, Point p1, Point p2, Point p3, R t) -> Point {
 }
 
 template <class M>
-bool Render<M>::straightCubic(Point p0, Point p1, Point p2, Point p3, bool stroked, R scale) {
+bool Render<M>::straightCubic(Point p0, Point p1, Point p2, Point p3, R scale, R* leans) {
     R dx = real(p3.x) - p0.x;
     R dy = real(p3.y) - p0.y;
     R length = dx * dx + dy * dy;
@@ -20001,15 +20009,18 @@ bool Render<M>::straightCubic(Point p0, Point p1, Point p2, Point p3, bool strok
     // of the points could be on it in another precision (D61). That
     // decides only where both could be on the chord between its ends:
     // one off it past the rounding, or past an end, leaves the cubic
-    // curved in every precision. The products along the chord round as
-    // those off it do.
-    R error = slack * real(4.) * (fabs(p0.x) + fabs(p0.y) + fabs(p1.x) + fabs(p1.y) + fabs(p2.x) + fabs(p2.y) + fabs(p3.x) + fabs(p3.y)) * sqrt(length);
+    // curved in every precision. Each coordinate is within a rounding
+    // of the largest of them, M, and each difference from the start
+    // within two more; the products of differences within the chord's
+    // length L, as the chord's and those of controls between its ends
+    // are, are off by under 20 roundings of M L, and those along the
+    // chord round as those off it do.
+    R magnitude = maxf(maxf(maxf(fabs(p0.x), fabs(p0.y)), maxf(fabs(p1.x), fabs(p1.y))), maxf(maxf(fabs(p2.x), fabs(p2.y)), maxf(fabs(p3.x), fabs(p3.y))));
+    R error = slack * real(3.) * magnitude * sqrt(length);
     bool near = fabs(off1) <= error && fabs(off2) <= error;
     bool between = along1 >= -error && along2 >= along1 - real(2.) * error && along2 <= length + real(2.) * error;
 
-    if (stroked && near && between && (off1 != real(0.) || off2 != real(0.))) {
-        imprecise = true;
-
+    if (leans && near && between && (off1 != real(0.) || off2 != real(0.))) {
         // The best mode's control points within its rounding of the
         // chord are on it, where that rounding, scaled to device pixels,
         // is within the position tolerance.
@@ -20018,6 +20029,22 @@ bool Render<M>::straightCubic(Point p0, Point p1, Point p2, Point p3, bool strok
                 off1 = real(0.);
                 off2 = real(0.);
             }
+        }
+
+        // Taken as curved, its ends' tangents run along their arms, each
+        // as far from the chord's direction as the control it runs to is
+        // from the chord, over the arm's length: as far as the stroke's
+        // corners there turn if it is straight, which they weigh as they
+        // do their points' rounding (strokePath).
+        if (off1 != real(0.) || off2 != real(0.)) {
+            R chord = sqrt(length);
+            R start0 = hypot(x1, y1);
+            R start1 = hypot(x2, y2);
+            R end0 = hypot(real(p3.x) - p2.x, real(p3.y) - p2.y);
+            R end1 = hypot(real(p3.x) - p1.x, real(p3.y) - p1.y);
+
+            leans[0] = (start0 > real(0.) ? fabs(off1) / start0 : (start1 > real(0.) ? fabs(off2) / start1 : real(0.))) / chord;
+            leans[1] = (end0 > real(0.) ? fabs(off2) / end0 : (end1 > real(0.) ? fabs(off1) / end1 : real(0.))) / chord;
         }
     }
 
@@ -20119,6 +20146,13 @@ auto Render<M>::lengthOf(R dx, R dy) -> R {
 template <class M>
 auto Render<M>::armAt(const Flat& flat, size_t k) -> R {
     return k < flat.arms.length() ? flat.arms[k] : real(0.);
+}
+
+// How far the direction a stroke takes to point k, a cubic's at an end,
+// is from the one it would take were the cubic straight; none elsewhere.
+template <class M>
+auto Render<M>::leanAt(const Flat& flat, size_t k) -> R {
+    return k < flat.leans.length() ? flat.leans[k] : real(0.);
 }
 
 template <class M>
@@ -20548,7 +20582,9 @@ void Render<M>::flatten(const Path& path, const Matrix& m, R tol, R half, Flat& 
 
                 // Subdividing a straight cubic with a stationary endpoint
                 // can round its final chord into a false stroke-join tangent.
-                if (straightCubic(p0, p1, p2, p3, half > real(0.), tolerance / tol)) {
+                R leans[2] = {real(0.), real(0.)};
+
+                if (straightCubic(p0, p1, p2, p3, tolerance / tol, half > real(0.) ? leans : nullptr)) {
                     out.points.pushBack(p3);
                     last = p3;
                     pi += 3;
@@ -20586,6 +20622,15 @@ void Render<M>::flatten(const Path& path, const Matrix& m, R tol, R half, Flat& 
                     if (out.points.length() > first) {
                         out.arms.mut(first) = start0 > real(0.) ? start0 : (start1 > real(0.) ? start1 : hypot(p3.x - p0.x, p3.y - p0.y));
                         out.arms.mut(out.points.length() - 1) = end0 > real(0.) ? end0 : (end1 > real(0.) ? end1 : hypot(p3.x - p0.x, p3.y - p0.y));
+                    }
+
+                    while (out.leans.length() < out.points.length()) {
+                        out.leans.pushBack(real(0.));
+                    }
+
+                    if (out.points.length() > first) {
+                        out.leans.mut(first) = leans[0];
+                        out.leans.mut(out.points.length() - 1) = leans[1];
                     }
                 } else {
                     flattenCubic(p0, p1, p2, p3, verb == VerbCubic ? tol : tol * real(0.5), out.points);
@@ -21334,11 +21379,12 @@ auto Render<M>::direction(Point from, Point to) -> Point {
 // the inner offset edges do not cross, the inner side runs along the
 // points and the normals' sweep there goes in polygons of its own.
 template <class M>
-void Render<M>::strokePolyline(Flat& out, const StrokeParams& s, const Point* points, const u8* kinds, const Point* into, size_t count, bool closed, const R* arms, const R* bendIn, const R* bendOut) {
+void Render<M>::strokePolyline(Flat& out, const StrokeParams& s, const Point* points, const u8* kinds, const Point* into, size_t count, bool closed, const R* arms, const R* bendIn, const R* bendOut, const R* leans) {
     Vector<Point> pts(ctx);
     Vector<u8> kind(ctx);
     Vector<Point> came(ctx);
     Vector<R> armOf(ctx);
+    Vector<R> leanOf(ctx);
     Vector<R> inOf(ctx);
     Vector<R> outOf(ctx);
 
@@ -21352,6 +21398,7 @@ void Render<M>::strokePolyline(Flat& out, const StrokeParams& s, const Point* po
             kind.pushBack(kinds[i]);
             came.pushBack(into[i]);
             armOf.pushBack(arms ? arms[i] : real(0.));
+            leanOf.pushBack(leans ? leans[i] : real(0.));
             inOf.pushBack(bendIn ? bendIn[i] : real(0.));
             outOf.pushBack(bendOut ? bendOut[i] : real(0.));
         } else if (bendOut) {
@@ -21364,6 +21411,7 @@ void Render<M>::strokePolyline(Flat& out, const StrokeParams& s, const Point* po
     bool returned = closed && pts.length() > 1 && pts.back().x == pts[0].x && pts.back().y == pts[0].y;
     Point closing{real(0.), real(0.)};
     R closingArm = real(0.);
+    R closingLean = real(0.);
     R closingBend = real(0.);
 
     if (returned) {
@@ -21371,6 +21419,7 @@ void Render<M>::strokePolyline(Flat& out, const StrokeParams& s, const Point* po
         kind.popBack();
         closing = came.popBack();
         closingArm = armOf.popBack();
+        closingLean = leanOf.popBack();
         closingBend = inOf.popBack();
         outOf.popBack();
     }
@@ -21715,8 +21764,9 @@ void Render<M>::strokePolyline(Flat& out, const StrokeParams& s, const Point* po
             // along, a line's over its length.
             R armIn = k == 0 ? closingArm : armOf[k];
             R armOut = armOf[after];
+            R lean = (kind[before] == PointSmooth ? (k == 0 ? closingLean : leanOf[k]) : real(0.)) + (kind[after] == PointSmooth ? leanOf[after] : real(0.));
 
-            addJoin(sides[outer], s, p, d0, d1, wobbleAt(p, kind[before] == PointSmooth ? armIn : lengths[k == 0 ? segments - 1 : k - 1], kind[after] == PointSmooth ? armOut : lengths[k == segments ? k - 1 : k]), k == 0 && returned ? closingBend : inOf[k], outOf[k]);
+            addJoin(sides[outer], s, p, d0, d1, wobbleAt(p, kind[before] == PointSmooth ? armIn : lengths[k == 0 ? segments - 1 : k - 1], kind[after] == PointSmooth ? armOut : lengths[k == segments ? k - 1 : k]) + lean, k == 0 && returned ? closingBend : inOf[k], outOf[k]);
         }
 
         sides[outer].pushBack(offset(p, d1, side));
@@ -22254,6 +22304,7 @@ void Render<M>::strokePath(const Path& path, const ComputedStyle& style, R scale
             bool last = k + 1 == end;
             R in = first ? real(0.) : (flat.kinds[k - 1] == PointSmooth ? armAt(flat, k) : hypot(p.x - flat.points[k - 1].x, p.y - flat.points[k - 1].y));
             R out = last ? real(0.) : (flat.kinds[k + 1] == PointSmooth ? armAt(flat, k + 1) : hypot(flat.points[k + 1].x - p.x, flat.points[k + 1].y - p.y));
+            R lean = (!first && flat.kinds[k - 1] == PointSmooth ? leanAt(flat, k) : real(0.)) + (!last && flat.kinds[k + 1] == PointSmooth ? leanAt(flat, k + 1) : real(0.));
             R amplify;
 
             if ((first || last) && !flat.closed[i]) {
@@ -22270,7 +22321,7 @@ void Render<M>::strokePath(const Path& path, const ComputedStyle& style, R scale
                 amplify = bend * s.miterLimit * s.miterLimit >= real(2.) ? maxf(real(1.), real(1.) / bend) : real(1.);
             }
 
-            turned(s.half, scale, amplify, wobbleAt(p, in, out));
+            turned(s.half, scale, amplify, wobbleAt(p, in, out) + lean);
         }
 
         from = end;
@@ -22331,12 +22382,17 @@ void Render<M>::strokePath(const Path& path, const ComputedStyle& style, R scale
             flat.arms.pushBack(real(0.));
         }
 
+        while (flat.leans.length() < flat.points.length()) {
+            flat.leans.pushBack(real(0.));
+        }
+
         while (flat.bendIn.length() < flat.points.length()) {
             flat.bendIn.pushBack(real(0.));
             flat.bendOut.pushBack(real(0.));
         }
 
         const R* arms = flat.arms.data() + begin;
+        const R* leans = flat.leans.data() + begin;
         const R* bendIn = flat.bendIn.data() + begin;
         const R* bendOut = flat.bendOut.data() + begin;
 
@@ -22356,14 +22412,14 @@ void Render<M>::strokePath(const Path& path, const ComputedStyle& style, R scale
                     Point p = points[k];
 
                     if (p.x < cull->x0 - reach || p.x > cull->x1 + reach || p.y < cull->y0 - reach || p.y > cull->y1 + reach) {
-                        strokePolyline(out, s, points + from, kinds + from, into + from, k - from + 1, false, arms + from, bendIn + from, bendOut + from);
+                        strokePolyline(out, s, points + from, kinds + from, into + from, k - from + 1, false, arms + from, bendIn + from, bendOut + from, leans + from);
                         from = k;
                     }
                 }
 
-                strokePolyline(out, s, points + from, kinds + from, into + from, count - from, false, arms + from, bendIn + from, bendOut + from);
+                strokePolyline(out, s, points + from, kinds + from, into + from, count - from, false, arms + from, bendIn + from, bendOut + from, leans + from);
             } else {
-                strokePolyline(out, s, points, kinds, into, count, flat.closed[i], arms, bendIn, bendOut);
+                strokePolyline(out, s, points, kinds, into, count, flat.closed[i], arms, bendIn, bendOut, leans);
             }
         }
 
@@ -29052,7 +29108,7 @@ auto Render<M>::pathLength(const Path& path) -> R {
             case VerbConicCubic: {
                 Point p[4] = {last, pts[pi], pts[pi + 1], pts[pi + 2]};
 
-                if (straightCubic(p[0], p[1], p[2], p[3], false, real(1.))) {
+                if (straightCubic(p[0], p[1], p[2], p[3], real(1.), nullptr)) {
                     total += hypot(real(p[3].x) - p[0].x, real(p[3].y) - p[0].y);
                 } else {
                     Powers q = powers(p[0], p[1], p[2], p[3]);
@@ -38499,6 +38555,23 @@ void Render<M>::exactPixel(Raster& r, ExactPlan& plan, ExactScratch& s, int px, 
     Wide sum[4] = {widen(0.), widen(0.), widen(0.), widen(0.)};
     u8* in = s.in.mutData();
 
+    // The pieces' colours add by their areas in the light the fills lay
+    // their paint in: where every fill of the pixel lays it in linear
+    // light, as color-interpolation asks, a fill's coverage of a pixel
+    // it alone covers in part weighs its colour there, and so do its
+    // pieces' areas.
+    bool linear = false;
+
+    for (const ExactStep& step : s.compact) {
+        if (step.kind == ExactKind::Fill) {
+            linear = step.op->linear;
+
+            if (!linear) {
+                break;
+            }
+        }
+    }
+
     // Each set of slots the pieces are in, its colour by its area.
     for (size_t key = 0; key < s.keyHashes.length(); key++) {
         const u64* set = s.keyBits.data() + key * words;
@@ -38510,6 +38583,13 @@ void Render<M>::exactPixel(Raster& r, ExactPlan& plan, ExactScratch& s, int px, 
 
         exactColor(r, plan, s, s.compact.data(), (u32)s.compact.length(), px, py, color);
 
+        if (linear) {
+            u16 light[4];
+
+            lightOf(r, true, color, light);
+            memcpy(color, light, sizeof(light));
+        }
+
         for (int c = 0; c < 4; c++) {
             sum[c] += s.keyAreas[key] * widen((double)color[c]);
         }
@@ -38519,6 +38599,13 @@ void Render<M>::exactPixel(Raster& r, ExactPlan& plan, ExactScratch& s, int px, 
         double v = (double)floor(sum[c] + widen(0.5));
 
         out[c] = (u16)(v < 0. ? 0. : (v > 65535. ? 65535. : v));
+    }
+
+    if (linear) {
+        u16 light[4];
+
+        memcpy(light, out, sizeof(light));
+        lightOf(r, false, light, out);
     }
 
     for (u32 g : s.active) {
@@ -41344,6 +41431,12 @@ namespace {
                 });
         }
     }
+}
+
+// A stored pixel in linear light, or back from it.
+template <class M>
+void Render<M>::lightOf(Raster& r, bool toLinear, const u16* from, u16* to) {
+    convertSpan(curveOf(r, toLinear), from, to, 1);
 }
 
 // The source pixels blended into the stored ones in linear light, by

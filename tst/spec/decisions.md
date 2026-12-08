@@ -1013,9 +1013,16 @@ origin. A stroke's direction along a line segment turns by its points'
 rounding over the segment's length, which moves the outline by as many
 half widths: a bevel's ends as far, a miter's tip by as much over one and
 the cosine of the turn, a round join or cap not at all; a curve's tangents
-turn so over its extent, and a cubic of a stroke is straight only where
-its controls are exactly on its chord, as far as the rounding tells. The
-miter limit is decided past the turn's wobble. A dash's cuts carry the
+turn so over its extent. A cubic of a stroke is straight only where its
+controls are exactly on its chord; one whose controls are off it by no
+more than the rounding of its points, each within a rounding of the
+largest of its coordinates and so the products off the chord within 20
+roundings of that by the chord's length, could be straight in another
+precision. It is taken as the values say, and taken as curved its ends'
+tangents run along its arms, as far from the chord's direction as their
+controls are from the chord over the arms' lengths: the corners there
+weigh that turn with their points' rounding, as the straight cubic's
+would be weighed. The miter limit is decided past the turn's wobble. A dash's cuts carry the
 rounding of the distances that advance them. An extent above
 zero that its place's rounding takes away, two points of path data apart
 that the mode puts together, a stroke past the finite numbers and a fill
@@ -1179,7 +1186,12 @@ for a clip's edge: cut by every edge of the program's fills, clips and
 masks into trapezoids, each piece taking the colour the program lays
 there, its fills by their paints at the pixel, its groups by their
 opacity, blending, clips and masks; the pixel is the sum of the pieces by
-their areas. A clip of several shapes counts each shape, as shapes that
+their areas. Where every fill the pixel holds lays its paint in linear
+light, as `color-interpolation: linearRGB` asks of its compositing
+(`svg2/painting.md`), the pieces add in linear light too: a fill alone
+over part of a pixel lays its paint by its share of it there, and so
+the pieces must, or the pixel would change as a rounding moves a second
+edge into it or out of it. A clip of several shapes counts each shape, as shapes that
 meet may cover the pixel whole. A mask's region clips its content
 (`css-masking-1.md#MaskElement`), and a mask whose content is a program
 of fills is taken piece by piece as a clip's program is, its value on a
