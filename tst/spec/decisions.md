@@ -1228,10 +1228,12 @@ the windings there, and an edge within one row that reaches no pixel to
 cut of it is not taken at all. A part with no more than 16
 edges within it is cut at the levels where one of them begins, ends or
 crosses another. One with more, of no more than 64 slots, is swept: its
-edges go in order across it, and a gap between two closes and opens again
-only where an edge comes, goes or changes places with its neighbour, so
-that the work grows with the edges and their crossings rather than with
-their product. A part whose cut or sweep would take more than a share of
+edges go in order across it, and as a gap's area is its right side's x
+integrated down it less its left side's, each edge's x is integrated down
+to where the slots of the gaps either side of it change, as an edge comes,
+goes or changes places with its neighbour, and laid on those slots; an
+edge that goes on in the next of its contour changes nothing. So the work
+grows with the edges and their crossings rather than with their product. A part whose cut or sweep would take more than a share of
 work for its edges, as one of many crossing edges does, is cut as four,
 each with the windings of the edges left of it, down to parts a 16384th
 of the pixel across; such a part takes the colour at its centre. It is at

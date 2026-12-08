@@ -6871,7 +6871,6 @@ namespace {
         struct ExactScope;
         struct ExactEvent;
         struct ExactFlat;
-        struct ExactEntry;
         struct ExactSpan;
         struct ExactWithin;
         struct ExactCross;
@@ -7344,7 +7343,7 @@ namespace {
         ExactMask* exactMask(Raster& r, const Op* op, const IntBox& box);
         void exactEnd(Raster& r, const Lowering& l, const Op* ops, u32 count, const Plane& plane, const IntBox& box, bool keep, u8* parts);
         u32 exactRegion(ExactPlan& plan, u32 first, u32 count, u32 bands, u32 flatFirst, u32 flatCount, u32 flatBands, u8 rule, bool aliased, const Box& bounds, const Op* fill);
-        void exactStrip(ExactPlan& plan, const Lowering& l, u32 index, int first, int last, u64 held, const u64* cut, size_t words, int left, int right, const ExactEntry* entries, size_t entryCount);
+        void exactStrip(ExactPlan& plan, const Lowering& l, u32 index, int first, int last, u64 held, const u64* cut, size_t words, int left, int right);
         void exactClip(Raster& r, ExactPlan& plan, const Lowering& l, const Op& op, ExactStep& step, const Vector<u64>& skipped);
         void exactSteps(Raster& r, ExactPlan& plan, const Lowering& l, const Op* ops, u32 count, Vector<ExactStep>& steps, bool content, const Vector<u64>& skipped);
         bool exactInside(const ExactPlan& plan, const ExactScratch& s, u32 region);
@@ -35711,17 +35710,6 @@ namespace {
         u32 owner;
     };
 
-    // An edge of a region put by a band of rows it crosses: its index in the
-    // lowering, the first and last of the band's rows it crosses, from the
-    // band's first, and whether it lies within a row, spanning no row's top.
-    template <class M>
-    struct Render<M>::ExactEntry {
-        u32 edge;
-        u8 from;
-        u8 to;
-        bool inRow;
-    };
-
     // A layer of a group's mask as the exact pixels take it: its region,
     // and its content's program piece by piece, its steps from first among
     // the plan's clips, or its values as the scope kept them.
@@ -35757,11 +35745,7 @@ namespace {
     // none; the stamp of the pixel it last reached, and there, where it does
     // not vary, whether the pixel is in it; the stamp of the last pixel a
     // level edge of it crosses the left side of and changes its winding
-    // there; whether its edges are put by the bands they cross, and so, the
-    // first of its bands' starts among the runs' and its first band, the
-    // entries of all such regions following each other by their bands, a
-    // region's and their bands as they are put; the rows of the band where
-    // its bounds hold pixels to cut, a
+    // there; the rows of the band where its bounds hold pixels to cut, a
     // bit each, the last row that took it and whether that row's bit is
     // set; the winding of its edges left of the pixel all along the row
     // that span the row's top; and its paint at the pixel it was last
@@ -35795,13 +35779,6 @@ namespace {
         Vector<u32> live;
         Vector<u8> fixed;
         Vector<u32> flatStamp;
-        Vector<u8> indexed;
-        Vector<u32> runFirst;
-        Vector<int> runBand;
-        Vector<u32> runStarts;
-        Vector<ExactEntry> runEntries;
-        Vector<ExactEntry> entries;
-        Vector<u32> entryBands;
         Vector<u64> bandRows;
         Vector<int> heldRow;
         Vector<u8> held;
@@ -35889,9 +35866,8 @@ namespace {
         Vector<R> sweepEnd;
         Vector<u32> sweepOrder;
         Vector<i64> sweepWindings;
-        Vector<R> sweepOpen;
-        Vector<R> sweepLeftX;
-        Vector<R> sweepRightX;
+        Vector<R> sweepFrom;
+        Vector<R> sweepFromX;
         Vector<u32> sweepKeys;
         Vector<u8> sweepDirty;
         Vector<ExactWithin> sweepEnds;
@@ -35946,13 +35922,6 @@ Render<M>::ExactScratch::ExactScratch(Context& ctx)
     , live(ctx)
     , fixed(ctx)
     , flatStamp(ctx)
-    , indexed(ctx)
-    , runFirst(ctx)
-    , runBand(ctx)
-    , runStarts(ctx)
-    , runEntries(ctx)
-    , entries(ctx)
-    , entryBands(ctx)
     , bandRows(ctx)
     , heldRow(ctx)
     , held(ctx)
@@ -36028,9 +35997,8 @@ Render<M>::ExactScratch::ExactScratch(Context& ctx)
     , sweepEnd(ctx)
     , sweepOrder(ctx)
     , sweepWindings(ctx)
-    , sweepOpen(ctx)
-    , sweepLeftX(ctx)
-    , sweepRightX(ctx)
+    , sweepFrom(ctx)
+    , sweepFromX(ctx)
     , sweepKeys(ctx)
     , sweepDirty(ctx)
     , sweepEnds(ctx)
@@ -36239,12 +36207,9 @@ u32 Render<M>::exactRegion(ExactPlan& plan, u32 first, u32 count, u32 bands, u32
 // within such a row, on no row's top, that cross the left side of a pixel
 // to cut of the row go to the plan's with the region, each the opposite
 // of the region's turn there. The pixels to cut of the rows are the bits
-// of cut, words of them a row, of the columns from left to right. The
-// region's edges that cross the rows are the count of entries, as the
-// lowering has them, where it puts its edges by bands; else they are found
-// among all its edges.
+// of cut, words of them a row, of the columns from left to right.
 template <class M>
-void Render<M>::exactStrip(ExactPlan& plan, const Lowering& l, u32 index, int first, int last, u64 held, const u64* cut, size_t words, int left, int right, const ExactEntry* entries, size_t entryCount) {
+void Render<M>::exactStrip(ExactPlan& plan, const Lowering& l, u32 index, int first, int last, u64 held, const u64* cut, size_t words, int left, int right) {
     const ExactRegion& region = plan.regions[index];
     R top = real(first);
     R bottom = real(last);
@@ -36303,14 +36268,6 @@ void Render<M>::exactStrip(ExactPlan& plan, const Lowering& l, u32 index, int fi
             plan.owners.pushBack(index);
         }
     };
-
-    if (entries) {
-        for (size_t m = 0; m < entryCount; m++) {
-            take(entries[m].edge, entries[m].from, entries[m].to, entries[m].inRow);
-        }
-
-        return;
-    }
 
     for (u32 i = region.first; i < region.first + region.count; i++) {
         const Edge& e = l.edges[i];
@@ -37314,16 +37271,19 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
 // down (D64): its edges within it, from where each comes into it to where
 // it leaves, and the changes of the windings left of it, which start from
 // the slots' lefts. Across the part at a height, its edges within it go in
-// order, and between two the windings say the slots the gap is in; a gap
-// keeps its edges and its slots from where it opens to where it closes,
-// its area a trapezoid's. The order changes where an edge comes or goes,
-// and where two next to each other change places, as the heights of their
-// x at the lower of their ends say; the gaps those touch close, and open
-// again with the windings the order and the changes left of the part give
-// them, as do the gaps past them whose windings change, which those of the
-// edges where two of a contour meet do not. Past a share of work for its
-// edges, it stops where it has come to, returned, for the rest to be cut
-// as four; else at y1.
+// order, and between two the windings say the slots the gap is in. A gap's
+// area is the integral of its right side's x down it less its left side's:
+// each edge's x is integrated down to where the slots of the gaps either
+// side of it change, or it leaves, and laid on those slots, as the part's
+// right side's is on the last gap's. The order changes where an edge comes
+// or goes, and where two next to each other change places, as the heights
+// of their x at the lower of their ends say; the gaps those touch take the
+// windings the order and the changes left of the part give them, as do the
+// gaps past them whose windings change, which those of the edges where two
+// of a contour meet do not. An edge that ends where the next of its contour
+// begins hands its place to it, and the gaps keep their slots. Past a share
+// of work for its edges, it stops where it has come to, returned, for the
+// rest to be cut as four; else at y1.
 template <class M>
 auto Render<M>::exactSweep(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y1, const ExactWithin* within, size_t withinCount, const ExactEvent* changes, size_t changeCount) -> R {
     size_t slots = s.active.length();
@@ -37349,15 +37309,12 @@ auto Render<M>::exactSweep(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R
     });
 
     // The edges in order across the part, each one's place in it, plus one,
-    // and where it leaves the part; and the gaps, gap g between the edge
-    // before it, or the left side, and the edge at g, or the right side:
-    // their windings, where they opened and their sides' x there, their
-    // slots, and whether those are yet to be found.
+    // where it leaves the part, and the height its x is integrated down to
+    // and its x there, from x0; and the gaps, gap g between the edge before
+    // it, or the left side, and the edge at g, or the right side: their
+    // windings, their slots, and whether those are yet to be found.
     exactRoom(s.sweepOrder, withinCount, ctx);
     exactRoom(s.sweepWindings, (withinCount + 1) * slots, ctx);
-    exactRoom(s.sweepOpen, withinCount + 1, ctx);
-    exactRoom(s.sweepLeftX, withinCount + 1, ctx);
-    exactRoom(s.sweepRightX, withinCount + 1, ctx);
     exactRoom(s.sweepKeys, withinCount + 1, ctx);
     exactRoom(s.sweepDirty, withinCount + 1, ctx);
     exactRoom(s.sweepBits, withinCount + 1, ctx);
@@ -37370,9 +37327,8 @@ auto Render<M>::exactSweep(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R
     u32* place = s.sweepPlace.mutData();
     R* partEnd = s.sweepEnd.mutData();
     i64* windings = s.sweepWindings.mutData();
-    R* open = s.sweepOpen.mutData();
-    R* leftX = s.sweepLeftX.mutData();
-    R* rightX = s.sweepRightX.mutData();
+    R* from = s.sweepFrom.mutData();
+    R* fromX = s.sweepFromX.mutData();
     u32* keys = s.sweepKeys.mutData();
     u8* dirty = s.sweepDirty.mutData();
     u64* gapBits = s.sweepBits.mutData();
@@ -37419,7 +37375,7 @@ auto Render<M>::exactSweep(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R
         return xNow[k];
     };
     auto xAt = [&](u32 k) {
-        return minf(maxf(here(k), x0), x1);
+        return minf(maxf(here(k), x0), x1) - x0;
     };
     // Whether edge a goes before edge b just below the height.
     auto before = [&](u32 a, u32 b) {
@@ -37467,29 +37423,45 @@ auto Render<M>::exactSweep(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R
 
         return (u32)exactKey(s);
     };
-    // A gap opened at the height, its sides' x there.
-    auto start = [&](size_t g) {
-        open[g] = y;
-        leftX[g] = g == 0 ? x0 : xAt(order[g - 1]);
-        rightX[g] = g == count ? x1 : xAt(order[g]);
+    // A gap's area is its right side's x integrated down it less its left
+    // side's. An edge's x integrated from where it was last taken down to
+    // the height goes to the slots of the gaps either side of it, to its
+    // left gap's and from its right gap's, as those slots change; the part's
+    // right side's to the last gap's, and its left side's is none.
+    auto flush = [&](u32 k) {
+        R x = xAt(k);
+        R part = (y - from[k]) * (fromX[k] + x) * real(0.5);
+        size_t p = place[k] - 1;
+
+        if (part != real(0.)) {
+            s.keyAreas.mut(keys[p]) += widen(part);
+            s.keyAreas.mut(keys[p + 1]) -= widen(part);
+        }
+
+        from[k] = y;
+        fromX[k] = x;
     };
-    // A gap closed at the height, its area to its slots, and open again.
-    auto finish = [&](size_t g) {
-        if (!(y > open[g])) {
-            return;
+    R rightFrom = y0;
+    auto flushRight = [&]() {
+        R part = (y - rightFrom) * (x1 - x0);
+
+        if (part != real(0.)) {
+            s.keyAreas.mut(keys[count]) += widen(part);
         }
 
-        R l = g == 0 ? x0 : xAt(order[g - 1]);
-        R r = g == count ? x1 : xAt(order[g]);
-        R area = (y - open[g]) * ((rightX[g] - leftX[g]) + (r - l)) * real(0.5);
-
-        if (area > real(0.)) {
-            s.keyAreas.mut(keys[g]) += widen(area);
+        rightFrom = y;
+    };
+    // The sides of gap g taken down to the height, before its slots change.
+    auto flushGap = [&](size_t g) {
+        if (g > 0) {
+            flush(order[g - 1]);
         }
 
-        open[g] = y;
-        leftX[g] = l;
-        rightX[g] = r;
+        if (g < count) {
+            flush(order[g]);
+        } else {
+            flushRight();
+        }
     };
     auto mark = [&](size_t g) {
         if (!dirty[g]) {
@@ -37498,28 +37470,32 @@ auto Render<M>::exactSweep(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R
         }
 
         firstDirty = g < firstDirty ? g : firstDirty;
-        start(g);
     };
     // The gaps from g on moved by one, up or down.
-    auto shift = [&](size_t from, size_t to, size_t n) {
-        memmove(windings + to * slots, windings + from * slots, sizeof(i64) * slots * n);
-        memmove((void*)(open + to), (const void*)(open + from), sizeof(R) * n);
-        memmove((void*)(leftX + to), (const void*)(leftX + from), sizeof(R) * n);
-        memmove((void*)(rightX + to), (const void*)(rightX + from), sizeof(R) * n);
-        memmove(keys + to, keys + from, sizeof(u32) * n);
-        memmove(dirty + to, dirty + from, n);
-        memmove(gapBits + to, gapBits + from, sizeof(u64) * n);
-        memmove(gapHashes + to, gapHashes + from, sizeof(u64) * n);
+    auto shift = [&](size_t first, size_t to, size_t n) {
+        memmove(windings + to * slots, windings + first * slots, sizeof(i64) * slots * n);
+        memmove(keys + to, keys + first, sizeof(u32) * n);
+        memmove(dirty + to, dirty + first, n);
+        memmove(gapBits + to, gapBits + first, sizeof(u64) * n);
+        memmove(gapHashes + to, gapHashes + first, sizeof(u64) * n);
     };
     auto renumber = [&](size_t from) {
         for (size_t m = from; m < count; m++) {
             place[order[m]] = (u32)m + 1;
         }
     };
-    // The edge at p leaves: the gaps either side of it become one.
+    // The edge at p leaves: the gaps either side of it become one, the left
+    // one's slots till they are found again.
     auto remove = [&](size_t p) {
-        finish(p);
-        finish(p + 1);
+        flush(order[p]);
+
+        if (keys[p + 1] != keys[p]) {
+            if (p + 1 < count) {
+                flush(order[p + 1]);
+            } else {
+                flushRight();
+            }
+        }
 
         if (dirty[p + 1]) {
             dirtyCount--;
@@ -37536,34 +37512,36 @@ auto Render<M>::exactSweep(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R
             touched[touchedCount++] = order[p - 1];
         }
     };
-    // Edge k comes in at p: the gap there becomes two.
+    // Edge k comes in at p: the gap there becomes two, the one right of k
+    // with the gap's windings and slots till they are found again.
     auto insert = [&](size_t p, u32 k) {
-        finish(p);
         memmove(order + p + 1, order + p, sizeof(u32) * (count - p));
         order[p] = k;
         shift(p + 1, p + 2, count - p);
+        memcpy(windings + (p + 1) * slots, windings + p * slots, sizeof(i64) * slots);
+        keys[p + 1] = keys[p];
+        gapBits[p + 1] = gapBits[p];
+        gapHashes[p + 1] = gapHashes[p];
         dirty[p + 1] = 0;
         count++;
         renumber(p);
-        mark(p);
+        from[k] = y;
+        fromX[k] = xAt(k);
         mark(p + 1);
         touched[touchedCount++] = k;
     };
-    // The edges at p and p + 1 change places.
+    // The edges at p and p + 1 change places: the gap between them changes.
     auto swap = [&](size_t p) {
-        finish(p);
-        finish(p + 1);
-        finish(p + 2);
+        u32 a = order[p];
+        u32 b = order[p + 1];
 
-        u32 k = order[p];
-
-        order[p] = order[p + 1];
-        order[p + 1] = k;
-        place[order[p]] = (u32)p + 1;
-        place[order[p + 1]] = (u32)p + 2;
-        mark(p);
+        flush(a);
+        flush(b);
+        order[p] = b;
+        order[p + 1] = a;
+        place[b] = (u32)p + 1;
+        place[a] = (u32)p + 2;
         mark(p + 1);
-        mark(p + 2);
     };
     // Where the edges at i and i + 1 change places below the height, if
     // they do before either leaves: at once where they meet or have passed
@@ -37652,9 +37630,17 @@ auto Render<M>::exactSweep(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R
 
             if (dirty[g]) {
                 memcpy(w, next, sizeof(i64) * slots);
-                keys[g] = g == 0 ? keyOf(g) : keyAfter(g, slotOf[owners[order[g - 1]]]);
+
+                u32 key = g == 0 ? keyOf(g) : keyAfter(g, slotOf[owners[order[g - 1]]]);
+
                 dirty[g] = 0;
                 dirtyCount--;
+
+                if (key != keys[g]) {
+                    flushGap(g);
+                    keys[g] = key;
+                }
+
                 continue;
             }
 
@@ -37671,7 +37657,7 @@ auto Render<M>::exactSweep(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R
             u32 key = keyOf(g);
 
             if (key != keys[g]) {
-                finish(g);
+                flushGap(g);
                 keys[g] = key;
             }
         }
@@ -37683,7 +37669,6 @@ auto Render<M>::exactSweep(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R
     memcpy(windings, left, sizeof(i64) * slots);
     keys[0] = keyOf(0);
     dirty[0] = 0;
-    start(0);
 
     size_t nextBegin = 0;
     size_t nextEnd = 0;
@@ -37754,14 +37739,13 @@ auto Render<M>::exactSweep(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R
 
                 size_t p = place[k] - 1;
 
-                finish(p);
-                finish(p + 1);
+                flush(k);
                 order[p] = c;
                 place[c] = (u32)p + 1;
                 place[k] = 0;
                 partEnd[c] = within[b].bottom;
-                start(p);
-                start(p + 1);
+                from[c] = y;
+                fromX[c] = xAt(c);
                 touched[touchedCount++] = c;
                 taken[b] = 1;
                 ends[e].edge = noExact;
@@ -37852,9 +37836,11 @@ auto Render<M>::exactSweep(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R
         height(y1);
     }
 
-    for (size_t g = 0; g <= count; g++) {
-        finish(g);
+    for (size_t m = 0; m < count; m++) {
+        flush(order[m]);
     }
+
+    flushRight();
 
     for (size_t m = 0; m < count; m++) {
         place[order[m]] = 0;
@@ -38865,9 +38851,6 @@ void Render<M>::exactPass(Raster& r, const Lowering& l, const Op* ops, u32 count
         s.heldRow.pushBack(within.y0 - 1);
     }
 
-    s.indexed.zero(regions);
-    s.runFirst.zero(regions);
-    s.runBand.zero(regions);
     s.flatStamp.zero(regions);
     s.bandRows.zero(regions);
     s.held.zero(regions);
@@ -38889,98 +38872,6 @@ void Render<M>::exactPass(Raster& r, const Lowering& l, const Op* ops, u32 count
     Vector<ExactFlat> flats(ctx);
     Vector<u32> flatStarts(ctx);
     size_t nextTop = 0;
-
-    // A region's edges put by the bands they cross, as the lowering has
-    // them, once a pass, where its bounds' rows span more than two bands:
-    // each band then takes its own, rather than finding them among all.
-    // Whether it does.
-    auto index = [&](u32 g) {
-        if (s.indexed[g]) {
-            return s.indexed[g] == 2;
-        }
-
-        const ExactRegion& region = plan.regions[g];
-        int r0 = (int)minf(maxf(floor(region.bounds.y0), real(within.y0)), real(within.y1 - 1));
-        int r1 = (int)minf(maxf(ceil(region.bounds.y1) - real(1.), real(within.y0)), real(within.y1 - 1));
-        int b0 = (r0 - within.y0) / exactRows;
-        int b1 = (r1 - within.y0) / exactRows;
-
-        s.indexed.mut(g) = 1;
-
-        if (b1 - b0 < 2) {
-            return false;
-        }
-
-        s.entries.clear();
-        s.entryBands.clear();
-
-        for (u32 i = region.first; i < region.first + region.count; i++) {
-            const Edge& e = l.edges[i];
-            R ya = minf(e.y0, e.y1);
-            R yb = maxf(e.y0, e.y1);
-
-            if (!spansRows(e) || !(yb > real(within.y0) && ya < real(within.y1))) {
-                continue;
-            }
-
-            int ra = (int)minf(maxf(floor(ya), real(within.y0)), real(within.y1 - 1));
-            int rb = (int)minf(maxf(ceil(yb) - real(1.), real(within.y0)), real(within.y1 - 1));
-            int ba = (ra - within.y0) / exactRows;
-            int bb = (rb - within.y0) / exactRows;
-            bool inRow = !(ceil(ya) < yb);
-
-            for (int b = ba > b0 ? ba : b0; b <= bb && b <= b1; b++) {
-                int top = within.y0 + b * exactRows;
-                int bottom = top + exactRows < within.y1 ? top + exactRows : within.y1;
-
-                s.entries.pushBack(ExactEntry{i, (u8)((ra > top ? ra : top) - top), (u8)((rb < bottom - 1 ? rb : bottom - 1) - top), inRow});
-                s.entryBands.pushBack((u32)(b - b0));
-            }
-        }
-
-        size_t bands = (size_t)(b1 - b0) + 1;
-        size_t base = s.runStarts.length();
-        size_t at = s.runEntries.length();
-
-        for (size_t b = 0; b <= bands; b++) {
-            s.runStarts.pushBack(0);
-        }
-
-        u32* starts = s.runStarts.mutData() + base;
-
-        for (u32 b : s.entryBands) {
-            starts[b + 1]++;
-        }
-
-        for (size_t b = 0; b < bands; b++) {
-            starts[b + 1] += starts[b];
-        }
-
-        for (size_t b = 0; b <= bands; b++) {
-            starts[b] += (u32)at;
-        }
-
-        // Each band's from its start, as they come.
-        size_t count = s.entries.length();
-
-        s.runEntries.append(s.entries.data(), count);
-
-        for (size_t b = 0; b < bands; b++) {
-            s.entryBands.pushBack(starts[b]);
-        }
-
-        u32* filled = s.entryBands.mutData() + count;
-
-        for (size_t m = 0; m < count; m++) {
-            s.runEntries.mut(filled[s.entryBands[m]]++) = s.entries[m];
-        }
-
-        s.runFirst.mut(g) = (u32)base;
-        s.runBand.mut(g) = b0;
-        s.indexed.mut(g) = 2;
-
-        return true;
-    };
 
     // The band's pixels to cut, a bit each, words of them a row.
     Vector<u64> cutBits(ctx);
@@ -39053,16 +38944,8 @@ void Render<M>::exactPass(Raster& r, const Lowering& l, const Op* ops, u32 count
 
             s.bandRows.mut(g) = rows;
 
-            if (!rows) {
-                continue;
-            }
-
-            if (index(g)) {
-                const u32* starts = s.runStarts.data() + s.runFirst[g] + ((y0 - within.y0) / exactRows - s.runBand[g]);
-
-                exactStrip(plan, l, g, y0, y1, rows, cutBits.data(), words, within.x0, within.x1, s.runEntries.data() + starts[0], starts[1] - starts[0]);
-            } else {
-                exactStrip(plan, l, g, y0, y1, rows, cutBits.data(), words, within.x0, within.x1, nullptr, 0);
+            if (rows) {
+                exactStrip(plan, l, g, y0, y1, rows, cutBits.data(), words, within.x0, within.x1);
             }
         }
 
@@ -39140,6 +39023,8 @@ void Render<M>::exactPass(Raster& r, const Lowering& l, const Op* ops, u32 count
         exactRoom(s.sweepEnd, n, ctx);
         exactRoom(s.sweepX, n, ctx);
         exactRoom(s.sweepXStamp, n, ctx);
+        exactRoom(s.sweepFrom, n, ctx);
+        exactRoom(s.sweepFromX, n, ctx);
 
         R* slopes = s.slope.mutData();
         const BandEdge* bandEdges = plan.edges.data();
