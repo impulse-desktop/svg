@@ -1018,8 +1018,10 @@ origin. A path's points come with their steps, the vectors to them from
 the points before them, made where and in the precision the points were
 and rounded once: path data's from its numbers as read, in double in
 every precision, so the next precision makes the same step from the same
-numbers. A stroke takes its segments' directions and its cubics' arms and
-powers from them; a direction turns by its step's own rounding, not by
+numbers. A subpath's close takes the step from its last point back to its start,
+which path data makes as it makes the others. A stroke takes its
+segments' directions, its close's and its cubics' arms and powers from
+them; a direction turns by its step's own rounding, not by
 its points' over its length, which in float, past a few hundred units
 from the origin, turned a segment of a twentieth of a unit by a
 thousandth of a radian. Where a step is its points' difference, as a

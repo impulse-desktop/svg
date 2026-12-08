@@ -7055,6 +7055,7 @@ namespace {
         void cubicTo(Path& path, Point c1, Point c2, Point p);
         void cubicTo(Path& path, Point c1, Point c2, Point p, const Point* steps, R reach);
         void closePath(Path& path);
+        void closePath(Path& path, Point step, R reach);
         void arcTo(Path& path, Point p0, R rxIn, R ryIn, Wide angle, bool large, bool sweep, Point p1);
         bool parsePathData(StringView text, Path& path);
         void parsePoints(ObjPool& pool, StringView text, Vector<Point>& out);
@@ -7112,7 +7113,7 @@ namespace {
         void addOutline(Flat& out, const Vector<Point>& points);
         bool nonZero(Point d);
         Point direction(Point from, Point to);
-        void strokePolyline(Flat& out, const StrokeParams& s, const Point* points, const u8* kinds, const Point* into, size_t count, bool closed, const R* arms = nullptr, const R* bendIn = nullptr, const R* bendOut = nullptr, const R* leans = nullptr, const R* reaches = nullptr);
+        void strokePolyline(Flat& out, const StrokeParams& s, const Point* points, const u8* kinds, const Point* into, size_t count, bool closed, const R* arms = nullptr, const R* bendIn = nullptr, const R* bendOut = nullptr, const R* leans = nullptr, const R* reaches = nullptr, const Point* closingStep = nullptr, R closingStepReach = R());
         bool strokeOutside(const StrokeParams& s, const Point* points, size_t count, const Box* cull);
         R arcLength(const Powers& q, R t0, R t1);
         R lengthParameter(const Powers& q, R t0, R t1, R length, R whole);
@@ -8202,6 +8203,9 @@ namespace {
         // points' own where the step is the difference of points it
         // computes otherwise.
         Vector<R> reaches;
+        // The point the subpath being built starts at, whose step its close
+        // takes: the vector from the subpath's last point back to it.
+        size_t subpath = 0;
         // An arc's own curvature where it starts and ends, at its first
         // cubic's first control point and its last cubic's end, which its
         // cubics only come near (svg2/painting.md, CurvatureCalculation);
@@ -8254,6 +8258,11 @@ namespace {
         Vector<Point> bands;
         Vector<u32> ends;
         Vector<u8> closed;
+        // For a stroke, per subpath, the vector its close comes back to its
+        // start along and the magnitude its rounding goes with, as its
+        // path's steps give them; none and below zero where they do not.
+        Vector<Point> closings;
+        Vector<R> closingReaches;
         // For a stroke, per point: its kind, and the direction of the
         // segment that comes to it, measured on the curve rather than from
         // the rounded points, none where it has no length.
@@ -8296,6 +8305,8 @@ Render<M>::Flat::Flat(Context& ctx)
     , bands(ctx)
     , ends(ctx)
     , closed(ctx)
+    , closings(ctx)
+    , closingReaches(ctx)
     , kinds(ctx)
     , dirs(ctx)
     , bendIn(ctx)
@@ -19052,6 +19063,7 @@ auto Render<M>::viewBoxTransform(const Document& doc, const Node* node, const Bo
 
 template <class M>
 void Render<M>::moveTo(Path& path, Point p) {
+    path.subpath = path.points.length();
     path.verbs.pushBack(VerbMove);
     path.points.pushBack(p);
     path.steps.pushBack(Point{real(0.), real(0.)});
@@ -19099,8 +19111,29 @@ void Render<M>::cubicTo(Path& path, Point c1, Point c2, Point p, const Point* st
     }
 }
 
+// A close, its step back to the subpath's start the difference of the
+// points as this precision computes it.
 template <class M>
 void Render<M>::closePath(Path& path) {
+    if (path.subpath < path.points.length()) {
+        Point to = path.points[path.subpath];
+        Point from = path.points.back();
+
+        closePath(path, Point{to.x - from.x, to.y - from.y}, fabs(to.x) + fabs(to.y) + fabs(from.x) + fabs(from.y));
+
+        return;
+    }
+
+    path.verbs.pushBack(VerbClose);
+}
+
+template <class M>
+void Render<M>::closePath(Path& path, Point step, R reach) {
+    if (path.subpath < path.steps.length()) {
+        path.steps.mut(path.subpath) = step;
+        path.reaches.mut(path.subpath) = reach;
+    }
+
     path.verbs.pushBack(VerbClose);
 }
 
@@ -19560,7 +19593,7 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
         // A closepath takes no comma after it (paths.md, PathDataBNF):
         // the comma is an error.
         if (upper == 'Z') {
-            closePath(path);
+            closePath(path, Point{narrowed(widen(start.x) - widen(storedSpot.x)), narrowed(widen(start.y) - widen(storedSpot.y))}, real(0.));
             current = start;
             x = startX;
             y = startY;
@@ -20634,10 +20667,20 @@ void Render<M>::flatten(const Path& path, const Matrix& m, R tol, R half, Flat& 
         positioned(m, x + y);
     }
 
+    // The point the subpath starts at, whose step a close takes.
+    size_t moveAt = 0;
     auto finish = [&](bool closed) {
         if (open) {
             out.ends.pushBack((u32)out.points.length());
             out.closed.pushBack(closed ? 1 : 0);
+
+            if (half > real(0.)) {
+                bool known = closed && stepped && moveAt < path.steps.length();
+
+                out.closings.pushBack(known ? stepAt(moveAt) : Point{real(0.), real(0.)});
+                out.closingReaches.pushBack(known ? linearReach(m) * path.reaches[moveAt] : -real(1.));
+            }
+
             open = false;
         }
     };
@@ -20681,6 +20724,7 @@ void Render<M>::flatten(const Path& path, const Matrix& m, R tol, R half, Flat& 
         switch (verb) {
             case VerbMove:
                 finish(false);
+                moveAt = pi;
                 start = apply(m, pts[pi++]);
                 last = start;
                 out.points.pushBack(start);
@@ -21540,7 +21584,7 @@ auto Render<M>::direction(Point from, Point to) -> Point {
 // the inner offset edges do not cross, the inner side runs along the
 // points and the normals' sweep there goes in polygons of its own.
 template <class M>
-void Render<M>::strokePolyline(Flat& out, const StrokeParams& s, const Point* points, const u8* kinds, const Point* into, size_t count, bool closed, const R* arms, const R* bendIn, const R* bendOut, const R* leans, const R* reaches) {
+void Render<M>::strokePolyline(Flat& out, const StrokeParams& s, const Point* points, const u8* kinds, const Point* into, size_t count, bool closed, const R* arms, const R* bendIn, const R* bendOut, const R* leans, const R* reaches, const Point* closingStep, R closingStepReach) {
     Vector<Point> pts(ctx);
     Vector<u8> kind(ctx);
     Vector<Point> came(ctx);
@@ -21620,7 +21664,17 @@ void Render<M>::strokePolyline(Flat& out, const StrokeParams& s, const Point* po
         R dy = b.y - a.y;
         R length = lengthOf(dx, dy);
 
-        dirs.pushBack(i + 1 < n ? came[i + 1] : (returned ? closing : Point{dx / length, dy / length}));
+        // A close not at its start comes back along its step where the
+        // path gives one, else along its points' difference.
+        Point back{dx / length, dy / length};
+
+        if (i + 1 == n && !returned && closingStep && (closingStep->x != real(0.) || closingStep->y != real(0.))) {
+            R along = lengthOf(closingStep->x, closingStep->y);
+
+            back = Point{closingStep->x / along, closingStep->y / along};
+        }
+
+        dirs.pushBack(i + 1 < n ? came[i + 1] : (returned ? closing : back));
         lengths.pushBack(length);
     }
 
@@ -21930,8 +21984,10 @@ void Render<M>::strokePolyline(Flat& out, const StrokeParams& s, const Point* po
             R armIn = k == 0 ? closingArm : armOf[k];
             R armOut = armOf[after];
             R lean = (kind[before] == PointSmooth ? (k == 0 ? closingLean : leanOf[k]) : real(0.)) + (kind[after] == PointSmooth ? leanOf[after] : real(0.));
-            R reachIn = k == 0 ? closingReach : reachOf[k];
-            R reachOut = reachOf[after];
+            bool closeIn = k == 0 && closed && !returned && closingStep;
+            bool closeOut = k + 1 == n && closed && !returned && closingStep;
+            R reachIn = closeIn ? closingStepReach : (k == 0 ? closingReach : reachOf[k]);
+            R reachOut = closeOut ? closingStepReach : reachOf[after];
             R legacy = real(2.) * (fabs(p.x) + fabs(p.y));
             R wobble = turnOver(reachIn >= real(0.) ? reachIn : legacy, kind[before] == PointSmooth ? armIn : lengths[k == 0 ? segments - 1 : k - 1]) + turnOver(reachOut >= real(0.) ? reachOut : legacy, kind[after] == PointSmooth ? armOut : lengths[k == segments ? k - 1 : k]);
 
@@ -22511,8 +22567,12 @@ void Render<M>::strokePath(const Path& path, const ComputedStyle& style, R scale
         u32 end = flat.ends[i];
         Point first{real(0.), real(0.)};
         Point last{real(0.), real(0.)};
-        Point back = direction(flat.points[end - 1], flat.points[begin]);
+        // The close's step where the path gives it, else the points'
+        // difference, which rounds as their magnitudes do.
+        bool stepped = i < flat.closingReaches.length() && flat.closingReaches[i] >= real(0.);
+        Point back = stepped ? flat.closings[i] : direction(flat.points[end - 1], flat.points[begin]);
         R length = lengthOf(back.x, back.y);
+        R error = stepped ? slack * (flat.closingReaches[i] + length) : slack * (fabs(flat.points[end - 1].x) + fabs(flat.points[end - 1].y) + fabs(flat.points[begin].x) + fabs(flat.points[begin].y));
 
         for (u32 k = begin + 1; k < end; k++) {
             if (nonZero(flat.dirs[k])) {
@@ -22523,7 +22583,7 @@ void Render<M>::strokePath(const Path& path, const ComputedStyle& style, R scale
 
         // A closing segment under the coverage tolerance turns the
         // stroke no way the segments before it do not (D61).
-        if (flat.closed[i] && above(length, coverageTolerance / maxf(scale, real(1e-6)), slack * (fabs(flat.points[end - 1].x) + fabs(flat.points[end - 1].y) + fabs(flat.points[begin].x) + fabs(flat.points[begin].y)))) {
+        if (flat.closed[i] && above(length, coverageTolerance / maxf(scale, real(1e-6)), error)) {
             last = Point{real((back.x / length)), real((back.y / length))};
         }
 
@@ -22596,7 +22656,9 @@ void Render<M>::strokePath(const Path& path, const ComputedStyle& style, R scale
 
                 strokePolyline(out, s, points + from, kinds + from, into + from, count - from, false, arms + from, bendIn + from, bendOut + from, leans + from, reaches + from);
             } else {
-                strokePolyline(out, s, points, kinds, into, count, flat.closed[i], arms, bendIn, bendOut, leans, reaches);
+                bool closing = i < flat.closingReaches.length() && flat.closingReaches[i] >= real(0.);
+
+                strokePolyline(out, s, points, kinds, into, count, flat.closed[i], arms, bendIn, bendOut, leans, reaches, closing ? &flat.closings[i] : nullptr, closing ? flat.closingReaches[i] : -real(1.));
             }
         }
 
