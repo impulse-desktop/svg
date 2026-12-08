@@ -7118,7 +7118,7 @@ namespace {
         R shapeLengthOr(const Pass& l, const Node* node, u32 property, Axis axis, Viewport vp, R fontSize, R fallback);
         bool buildShape(const Pass& l, const Node* node, const ComputedStyle& style, Viewport vp, Path& path);
         Point cubicAt(Point p0, Point p1, Point p2, Point p3, R t);
-        bool straightCubic(Point p0, Point p1, Point p2, Point p3, R scale, R* leans, const Point* steps = nullptr, R reach = R());
+        bool straightCubic(Point p0, Point p1, Point p2, Point p3, R scale, R* leans, const Point* steps = nullptr, R reach = R(), u8 lined = 0);
         void flattenCubic(Point p0, Point p1, Point p2, Point p3, R tol, Vector<Point>& points);
         Powers powers(Point p0, Point p1, Point p2, Point p3);
         Powers powers(Point p0, Point p3, const Point* steps);
@@ -19385,7 +19385,93 @@ namespace {
         static bool scale(i64& value, i64 power);
         void add(PathDecimal value);
         double value() const;
+        PathDecimal minus(PathDecimal value) const;
     };
+
+    // A point of path data as written, each coordinate a decimal.
+    struct PathSpot {
+        PathDecimal x;
+        PathDecimal y;
+    };
+}
+
+// This less value, exactly where it fits.
+PathDecimal PathDecimal::minus(PathDecimal value) const {
+    PathDecimal out = *this;
+
+    if (value.coefficient == (i64)(0ull - (1ull << 63))) {
+        out.known = false;
+
+        return out;
+    }
+
+    value.coefficient = -value.coefficient;
+    out.add(value);
+
+    return out;
+}
+
+namespace {
+    // Whether a d - b c of decimals is none, exactly: each product of two
+    // coefficients fits 128 bits, and a decimal with no trailing zeros
+    // in its coefficient is one way written.
+    static bool decimalCrossNone(const PathDecimal& a, const PathDecimal& d, const PathDecimal& b, const PathDecimal& c) {
+        __int128 p = (__int128)a.coefficient * d.coefficient;
+        __int128 q = (__int128)b.coefficient * c.coefficient;
+        i64 pe = a.exponent + d.exponent;
+        i64 qe = b.exponent + c.exponent;
+
+        if (p == 0 || q == 0) {
+            return p == q;
+        }
+
+        while (p % 10 == 0) {
+            p /= 10;
+            pe++;
+        }
+
+        while (q % 10 == 0) {
+            q /= 10;
+            qe++;
+        }
+
+        return p == q && pe == qe;
+    }
+
+    // Whether points of path data as written lie on one line: 1 where
+    // they do, 2 where they do not, 0 where a difference does not fit the
+    // decimals and the test cannot tell (D61).
+    static u8 collinearDecimals(const PathSpot* p, int count) {
+        PathSpot d[3];
+
+        for (int k = 1; k < count; k++) {
+            d[k - 1] = PathSpot{p[k].x.minus(p[0].x), p[k].y.minus(p[0].y)};
+
+            if (!p[0].x.known || !p[0].y.known || !p[k].x.known || !p[k].y.known || !d[k - 1].x.known || !d[k - 1].y.known) {
+                return 0;
+            }
+        }
+
+        int along = -1;
+
+        for (int k = 0; k + 1 < count && along < 0; k++) {
+            if (d[k].x.coefficient != 0 || d[k].y.coefficient != 0) {
+                along = k;
+            }
+        }
+
+        if (along < 0) {
+            return 1;
+        }
+
+        for (int k = 0; k + 1 < count; k++) {
+            if (k != along && !decimalCrossNone(d[along].x, d[k].y, d[along].y, d[k].x)) {
+                return 2;
+            }
+        }
+
+        return 1;
+    }
 }
 
 void PathDecimal::normalize() {
@@ -19577,6 +19663,13 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
     Spot storedSpot{0.0, 0.0};
     Point storedPoint{real(0.), real(0.)};
     Point storedStep{real(0.), real(0.)};
+    // The points as written, decimals beside the doubles read: the
+    // precise mode takes them exactly, and whether a cubic lies on a line
+    // is decided on them.
+    PathSpot storedDecimal;
+    PathSpot currentDecimal;
+    PathSpot startDecimal;
+    PathSpot controlDecimal;
     const u8* p = text.begin();
     const u8* end = text.end();
     Spot current{0.0, 0.0};
@@ -19622,11 +19715,25 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
         auto pointAt = [&](PathNumber vx, PathNumber vy) {
             return Spot{x.at(vx, relative), y.at(vy, relative)};
         };
+        auto decimalAt = [&](PathNumber vx, PathNumber vy) {
+            PathCoordinate ax = x;
+            PathCoordinate ay = y;
+
+            ax.update(vx, relative);
+            ay.update(vy, relative);
+
+            return PathSpot{ax.exact, ay.exact};
+        };
+        // A control reflected about the current point, twice it less the
+        // control.
+        auto reflected = [&](const PathSpot& about, const PathSpot& of) {
+            return PathSpot{about.x.minus(of.x.minus(about.x)), about.y.minus(of.y.minus(about.y))};
+        };
         // A point of the data as stored; one apart from the one before
         // it, which this precision puts on it, needs more (D61). Its step
         // from that one is the data's, made as the points are, rounded
         // once.
-        auto stored = [&](Spot q) {
+        auto stored = [&](Spot q, const PathSpot& written) {
             Point at{narrowed(num(q.x)), narrowed(num(q.y))};
 
             if ((q.x != storedSpot.x || q.y != storedSpot.y) && at.x == storedPoint.x && at.y == storedPoint.y) {
@@ -19634,34 +19741,43 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
             }
 
             storedStep = Point{narrowed(widen(q.x) - widen(storedSpot.x)), narrowed(widen(q.y) - widen(storedSpot.y))};
+
             storedSpot = q;
+            storedDecimal = written;
             storedPoint = at;
 
             return at;
         };
-        auto lineToStored = [&](Spot q) {
-            Point at = stored(q);
+        auto lineToStored = [&](Spot q, const PathSpot& written) {
+            Point at = stored(q, written);
 
             lineTo(path, at, storedStep, real(0.));
         };
-        auto cubicToStored = [&](Spot c1, Spot c2, Spot to) {
+        // A cubic, whether it lies on a line decided on the points of the
+        // data as written, or where they do not fit the decimals, as read.
+        auto cubicToStored = [&](Spot c1, Spot c2, Spot to, const PathSpot* written, int count) {
             double xs[4] = {(double)storedSpot.x, (double)c1.x, (double)c2.x, (double)to.x};
             double ys[4] = {(double)storedSpot.y, (double)c1.y, (double)c2.y, (double)to.y};
-            Point a = stored(c1);
+            PathSpot spots[4] = {storedDecimal, written[0], written[1], count == 4 ? written[2] : written[1]};
+            u8 lined = collinearDecimals(spots, count);
+            PathSpot none{PathDecimal{0, 0, false}, PathDecimal{0, 0, false}};
+            Point a = stored(c1, count == 4 ? written[0] : none);
             Point sa = storedStep;
-            Point b = stored(c2);
+            Point b = stored(c2, count == 4 ? written[1] : none);
             Point sb = storedStep;
-            Point c = stored(to);
+            Point c = stored(to, count == 4 ? written[2] : written[1]);
             Point steps[3] = {sa, sb, storedStep};
 
-            cubicTo(path, a, b, c, steps, real(0.), collinearPoints(xs, ys));
+            cubicTo(path, a, b, c, steps, real(0.), lined ? lined : collinearPoints(xs, ys));
         };
 
         // A closepath takes no comma after it (paths.md, PathDataBNF):
         // the comma is an error.
         if (upper == 'Z') {
             closePath(path, Point{narrowed(widen(start.x) - widen(storedSpot.x)), narrowed(widen(start.y) - widen(storedSpot.y))}, real(0.));
+
             current = start;
+            currentDecimal = startDecimal;
             x = startX;
             y = startY;
             needMove = true;
@@ -19670,7 +19786,7 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
         }
 
         if (needMove && upper != 'M') {
-            moveTo(path, stored(current));
+            moveTo(path, stored(current, currentDecimal));
         }
 
         needMove = false;
@@ -19743,52 +19859,76 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
         switch (upper) {
             case 'M':
                 current = next(v[0], v[1]);
+                currentDecimal = PathSpot{x.exact, y.exact};
                 start = current;
+                startDecimal = currentDecimal;
                 x.rebase(current.x);
                 y.rebase(current.y);
                 startX = x;
                 startY = y;
-                moveTo(path, stored(current));
+                moveTo(path, stored(current, currentDecimal));
                 break;
             case 'L':
                 current = next(v[0], v[1]);
-                lineToStored(current);
+                currentDecimal = PathSpot{x.exact, y.exact};
+                lineToStored(current, currentDecimal);
                 break;
             case 'H':
                 current.x = x.update(v[0], relative);
-                lineToStored(current);
+                currentDecimal.x = x.exact;
+                lineToStored(current, currentDecimal);
                 break;
             case 'V':
                 current.y = y.update(v[0], relative);
-                lineToStored(current);
+                currentDecimal.y = y.exact;
+                lineToStored(current, currentDecimal);
                 break;
             case 'C': {
                 Spot c1 = pointAt(v[0], v[1]);
                 Spot c2 = pointAt(v[2], v[3]);
+                PathSpot written[3] = {decimalAt(v[0], v[1]), decimalAt(v[2], v[3]), PathSpot{}};
                 Spot to = next(v[4], v[5]);
 
-                cubicToStored(c1, c2, to);
+                currentDecimal = PathSpot{x.exact, y.exact};
+                written[2] = currentDecimal;
+                cubicToStored(c1, c2, to, written, 4);
                 control = c2;
+                controlDecimal = written[1];
                 current = to;
             } break;
             case 'S': {
-                Spot c1 = previous == 'C' || previous == 'S' ? Spot{2.0 * current.x - control.x, 2.0 * current.y - control.y} : current;
+                bool after = previous == 'C' || previous == 'S';
+                Spot c1 = after ? Spot{2.0 * current.x - control.x, 2.0 * current.y - control.y} : current;
                 Spot c2 = pointAt(v[0], v[1]);
+                PathSpot written[3] = {after ? reflected(currentDecimal, controlDecimal) : currentDecimal, decimalAt(v[0], v[1]), PathSpot{}};
                 Spot to = next(v[2], v[3]);
 
-                cubicToStored(c1, c2, to);
+                currentDecimal = PathSpot{x.exact, y.exact};
+                written[2] = currentDecimal;
+                cubicToStored(c1, c2, to, written, 4);
                 control = c2;
+                controlDecimal = written[1];
                 current = to;
             } break;
             case 'Q':
             case 'T': {
-                Spot q = upper == 'Q' ? pointAt(v[0], v[1]) : (previous == 'Q' || previous == 'T' ? Spot{2.0 * current.x - control.x, 2.0 * current.y - control.y} : current);
+                bool after = previous == 'Q' || previous == 'T';
+                Spot q = upper == 'Q' ? pointAt(v[0], v[1]) : (after ? Spot{2.0 * current.x - control.x, 2.0 * current.y - control.y} : current);
+                PathSpot quadratic = upper == 'Q' ? decimalAt(v[0], v[1]) : (after ? reflected(currentDecimal, controlDecimal) : currentDecimal);
                 Spot to = upper == 'Q' ? next(v[2], v[3]) : next(v[0], v[1]);
                 Spot c1{current.x + 2.0 / 3.0 * (q.x - current.x), current.y + 2.0 / 3.0 * (q.y - current.y)};
                 Spot c2{to.x + 2.0 / 3.0 * (q.x - to.x), to.y + 2.0 / 3.0 * (q.y - to.y)};
 
-                cubicToStored(c1, c2, to);
+                currentDecimal = PathSpot{x.exact, y.exact};
+
+                // Whether it lies on a line, of its points as written: its
+                // cubic's controls are two thirds of the way to its control.
+                PathSpot written[2] = {quadratic, currentDecimal};
+
+                cubicToStored(c1, c2, to, written, 3);
+
                 control = q;
+                controlDecimal = quadratic;
                 current = to;
                 break;
             }
@@ -19798,10 +19938,11 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
                 // one whose ends this precision puts together needs
                 // more (D61).
                 Spot to = next(v[5], v[6]);
+                PathSpot toDecimal{x.exact, y.exact};
 
                 if (to.x != current.x || to.y != current.y) {
-                    Point from = stored(current);
-                    Point end = stored(to);
+                    Point from = stored(current, currentDecimal);
+                    Point end = stored(to, toDecimal);
 
                     if (from.x == end.x && from.y == end.y) {
                         imprecise = true;
@@ -19831,6 +19972,7 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
                 }
 
                 current = to;
+                currentDecimal = toDecimal;
                 break;
             }
         }
@@ -20174,7 +20316,7 @@ auto Render<M>::cubicAt(Point p0, Point p1, Point p2, Point p3, R t) -> Point {
 }
 
 template <class M>
-bool Render<M>::straightCubic(Point p0, Point p1, Point p2, Point p3, R scale, R* leans, const Point* steps, R reach) {
+bool Render<M>::straightCubic(Point p0, Point p1, Point p2, Point p3, R scale, R* leans, const Point* steps, R reach, u8 lined) {
     R dx = real(p3.x) - p0.x;
     R dy = real(p3.y) - p0.y;
     R x1 = real(p1.x) - p0.x;
@@ -20227,6 +20369,16 @@ bool Render<M>::straightCubic(Point p0, Point p1, Point p2, Point p3, R scale, R
     // are, are off by under 20 roundings of M L, and those along the
     // chord round as those off it do.
     R error = slack * real(3.) * magnitude * sqrt(length);
+
+    // Where its data decided whether its points lie on a line, as
+    // written, they are on the chord or off it exactly, and only whether
+    // the controls are between its ends is left to the values (D61).
+    if (lined) {
+        bool on = lined == 1;
+
+        return on && along1 >= real(0.0) && along2 >= along1 && along2 <= length;
+    }
+
     bool near = fabs(off1) <= error && fabs(off2) <= error;
     bool between = along1 >= -error && along2 >= along1 - real(2.) * error && along2 <= length + real(2.) * error;
 
@@ -20917,7 +21069,9 @@ void Render<M>::flatten(const Path& path, const Matrix& m, R tol, R half, Flat& 
                 // can round its final chord into a false stroke-join tangent.
                 R leans[2] = {real(0.), real(0.)};
 
-                if (straightCubic(p0, p1, p2, p3, tolerance / tol, half > real(0.) ? leans : nullptr, stepped ? steps : nullptr, stepReach)) {
+                u8 lined = pi + 2 < path.lined.length() ? path.lined[pi + 2] : 0;
+
+                if (straightCubic(p0, p1, p2, p3, tolerance / tol, half > real(0.) ? leans : nullptr, stepped ? steps : nullptr, stepReach, lined)) {
                     // Its chord, the sum of its steps where the mode's
                     // points round coarser than them.
                     if constexpr (sizeof(R) < sizeof(Wide)) {
@@ -20938,7 +21092,7 @@ void Render<M>::flatten(const Path& path, const Matrix& m, R tol, R half, Flat& 
                     size_t first = out.points.length();
                     Point controls[4] = {p0, p1, p2, p3};
 
-                    strokeCurve(out, controls, steps, tol, half, capped && path.verbs[v - 1] == VerbMove, capped && (v + 1 == verbCount || path.verbs[v + 1] == VerbMove), verb != VerbCubic, pi + 2 < path.lined.length() ? path.lined[pi + 2] : 0);
+                    strokeCurve(out, controls, steps, tol, half, capped && path.verbs[v - 1] == VerbMove, capped && (v + 1 == verbCount || path.verbs[v + 1] == VerbMove), verb != VerbCubic, lined);
 
                     // Its curvature where it leaves its start and comes
                     // to its end, an arc's its own.

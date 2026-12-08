@@ -1042,13 +1042,19 @@ would be weighed. Where the mode's points round coarser than the steps,
 as float's do, the controls are measured from the start by the steps,
 their rounding that of the cubic's own size. Whether a cubic of path
 data lies along a line, which decides whether a stroke turns back on
-it with a cusp or sweeps round, is decided where the data is read, on
-its numbers as read: its points' differences from its start, exact in
-double where they are near, and their cross products, exact by
-Kahan's product, none exactly where the product is none; every
-precision takes that answer, precise's own. Where the differences are
-not exact, a cubic within the rounding of its powers of a line that
-turns back on it is noted, a float's powers of its rounded steps. The
+it with a cusp or sweeps round, and so whether a stroked one is
+straight, is decided where the data is read, on its numbers as
+written: the decimals' differences from its start and their cross
+products, exact in 128 bits, each decimal of no trailing zeros one way
+written. Where a number has more digits than that holds, it is decided
+on the doubles read, their differences exact where they are near and
+their cross products by Kahan's product, none exactly where the product
+is none. Every precision takes that answer, precise too: a cubic whose
+decimals lie on a line lies on it in every precision, though the
+doubles they are read as leave it off the line by their rounding, and
+none draws a curve of it that another draws straight. Where neither
+decides, a cubic within the rounding of its powers of a line that turns
+back on it is noted, a float's powers of its rounded steps. The
 miter limit is decided past the turn's wobble. A dash's cuts carry the
 rounding of the distances that advance them. An extent above
 zero that its place's rounding takes away, two points of path data apart
@@ -1150,6 +1156,13 @@ the same, bit for bit, as when every operation is.
 It is slow where the answers need the values: a stroke's outline, divided
 by lengths that are square roots, and the sums over it take denominators
 of thousands of bits.
+
+It reads the document's numbers as the other modes do, in double, and
+takes what the decimals of path data decide of its structure as they do
+(D61). Read as fractions of powers of ten, the positions took the same
+drawings, but a drawing of hundreds of thousands of decimal points, the
+expected drawing of `stroke-linejoin-arcs`, took 265 seconds against one:
+its edges' fractions no longer had the powers of two a double's have.
 
 ## D63. A clip cuts the pixels its edge crosses exactly
 
