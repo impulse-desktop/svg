@@ -6870,7 +6870,8 @@ namespace {
         struct ExactStep;
         struct ExactScope;
         struct ExactEvent;
-        struct ExactFar;
+        struct ExactFlat;
+        struct ExactEntry;
         struct ExactSpan;
         struct ExactWithin;
         struct ExactCross;
@@ -7342,8 +7343,8 @@ namespace {
         void exactKeep(ExactSource* source, int x0, int y, const u16* row, int count);
         ExactMask* exactMask(Raster& r, const Op* op, const IntBox& box);
         void exactEnd(Raster& r, const Lowering& l, const Op* ops, u32 count, const Plane& plane, const IntBox& box, bool keep, u8* parts);
-        u32 exactRegion(ExactPlan& plan, u32 first, u32 count, u32 bands, u8 rule, bool aliased, const Box& bounds, const Op* fill);
-        void exactStrip(ExactPlan& plan, const Lowering& l, u32 index, R top, R bottom);
+        u32 exactRegion(ExactPlan& plan, u32 first, u32 count, u32 bands, u32 flatFirst, u32 flatCount, u32 flatBands, u8 rule, bool aliased, const Box& bounds, const Op* fill);
+        void exactStrip(ExactPlan& plan, const Lowering& l, u32 index, int first, int last, u64 held, const u64* cut, size_t words, int left, int right, const ExactEntry* entries, size_t entryCount);
         void exactClip(Raster& r, ExactPlan& plan, const Lowering& l, const Op& op, ExactStep& step, const Vector<u64>& skipped);
         void exactSteps(Raster& r, ExactPlan& plan, const Lowering& l, const Op* ops, u32 count, Vector<ExactStep>& steps, bool content, const Vector<u64>& skipped);
         bool exactInside(const ExactPlan& plan, const ExactScratch& s, u32 region);
@@ -7356,14 +7357,13 @@ namespace {
         void exactColor(Raster& r, ExactPlan& plan, ExactScratch& s, const ExactStep* steps, u32 count, int px, int py, u16* out);
         size_t exactKey(ExactScratch& s);
         void exactPiece(ExactScratch& s, R area);
-        void exactFarAt(ExactScratch& s, u32 region, R y, i64 dir);
-        void exactFarEdge(const ExactPlan& plan, ExactScratch& s, u32 k, R top, R bottom);
+        void exactFarEdge(const ExactPlan& plan, ExactScratch& s, u32 k, R top);
         void exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y1, u32 depth, size_t edgeFirst, size_t edgeCount, size_t baseFirst, size_t eventFirst, size_t eventCount);
         R exactSweep(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y1, const ExactWithin* within, size_t withinCount, const ExactEvent* changes, size_t changeCount);
         void exactRest(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y1, u32 depth, size_t edgeFirst, size_t edgeCount, size_t baseFirst, size_t eventFirst, size_t eventCount);
         void exactSplit(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y1, u32 depth, size_t edgeFirst, size_t edgeCount, size_t event, size_t eventEnd);
         void exactPixel(Raster& r, ExactPlan& plan, ExactScratch& s, int px, int py, u16* out);
-        void exactRow(Raster& r, ExactPlan& plan, ExactScratch& s, const ExactScope& scope, const Plane& plane, const Vector<u32>& row, int y, int lo, int hi);
+        void exactRow(Raster& r, ExactPlan& plan, ExactScratch& s, const Plane& plane, Vector<u32>& row, int y, int bit, const int* cuts, size_t cutCount, size_t flatFirst, size_t flatLast);
         void exactColumns(const u32* keys, size_t count, u32 columns, Vector<u32>& first, Vector<u32>& items);
         void exactPass(Raster& r, const Lowering& l, const Op* ops, u32 count, const Plane& plane, const IntBox& box);
         Curve curveOf(Raster& r, bool toLinear);
@@ -8629,6 +8629,9 @@ namespace {
     struct Render<M>::ClipShape {
         u32 first;
         u32 count;
+        // Its level edges, among the lowering's.
+        u32 flatFirst;
+        u32 flatCount;
         u8 rule;
         // Its edges' bounds, in device pixels.
         Box bounds;
@@ -8709,6 +8712,11 @@ namespace {
         // The ordinary edge count before the straight stroke bands, or
         // zero when this fill needs only the ordinary winding rule.
         u32 bandStart;
+        // Its level edges among the lowering's, and how many of them are
+        // the outline's, before the bands'.
+        u32 flatFirst;
+        u32 flatCount;
+        u32 flatBandStart;
         Box bounds;
         DevicePaint* paint;
         R opacity;
@@ -8860,6 +8868,9 @@ namespace {
         Vector<Op> programs;
         Vector<Op>* out;
         Vector<Edge> edges;
+        // The level edges of the outlines, which the raster leaves out and
+        // the exact pixels take (D64).
+        Vector<Edge> flats;
         size_t edgeBytes;
         Vector<ClipShape> clips;
         Matrix screen;
@@ -8913,6 +8924,7 @@ Render<M>::Lowering::Lowering(Context& ctx)
     , ops(ctx)
     , programs(ctx)
     , edges(ctx)
+    , flats(ctx)
     , clips(ctx)
     , broken(ctx)
     , patternPrograms(ctx)
@@ -24369,7 +24381,8 @@ bool Render<M>::geometryWork(Lowering& l, size_t count) {
     return true;
 }
 
-// The edges of an outline's contours, none level. Simplified, a point
+// The edges of an outline's contours, none level: its level ones go to the
+// lowering's own, which the exact pixels take (D64). Simplified, a point
 // within 2^-9 px of the line from the last point kept to the one after
 // it, and between them, where the outline turns by under sixty degrees
 // at it, is passed over, as are those passed over before it while each
@@ -24428,6 +24441,8 @@ void Render<M>::emitEdges(Lowering& l, const Flat& flat, Box& bounds, bool simpl
 
                 if (p.y != q.y) {
                     l.edges.pushBack(Edge{real(p.x), real(p.y), real(q.x), real(q.y)});
+                } else if (p.x != q.x) {
+                    l.flats.pushBack(Edge{real(p.x), real(p.y), real(q.x), real(q.y)});
                 }
 
                 a = k;
@@ -24454,11 +24469,13 @@ void Render<M>::emitFill(Lowering& l, const Flat& flat, u8 rule, DevicePaint* pa
     op.linear = linear;
     op.paint = paint;
     op.first = (u32)l.edges.length();
+    op.flatFirst = (u32)l.flats.length();
     op.bounds = emptyBox();
     emitEdges(l, flat, op.bounds, stroked && !aliased);
 
     if (flat.bands.length()) {
         op.bandStart = (u32)l.edges.length() - op.first;
+        op.flatBandStart = (u32)l.flats.length() - op.flatFirst;
         for (size_t k = 0; k < flat.bands.length(); k += 4) {
             for (size_t j = 0; j < 4; j++) {
                 Point a = flat.bands[k + j];
@@ -24467,12 +24484,15 @@ void Render<M>::emitFill(Lowering& l, const Flat& flat, u8 rule, DevicePaint* pa
 
                 if (a.y != b.y) {
                     l.edges.pushBack(Edge{real(a.x), real(a.y), real(b.x), real(b.y)});
+                } else if (a.x != b.x) {
+                    l.flats.pushBack(Edge{real(a.x), real(a.y), real(b.x), real(b.y)});
                 }
             }
         }
     }
 
     op.count = (u32)l.edges.length() - op.first;
+    op.flatCount = (u32)l.flats.length() - op.flatFirst;
 
     if (op.count && boxValid(op.bounds)) {
         if (paint->type == PaintType::Pattern) {
@@ -26479,12 +26499,14 @@ void Render<M>::addClipShape(Lowering& l, const Path& path, const Matrix& m, u8 
 
     flatten(path, m, tolerance, flat);
     shape.first = (u32)l.edges.length();
+    shape.flatFirst = (u32)l.flats.length();
 
     if (geometryWork(l, flat.points.length())) {
         emitEdges(l, flat, bounds);
     }
 
     shape.count = (u32)l.edges.length() - shape.first;
+    shape.flatCount = (u32)l.flats.length() - shape.flatFirst;
     shape.rule = rule;
     shape.bounds = bounds;
     l.clips.pushBack(shape);
@@ -35507,6 +35529,35 @@ namespace {
         return nullptr;
     }
 
+    // Whether any of the bits from a to b of words is set; none where b is
+    // before a.
+    static bool exactAny(const u64* words, int a, int b) {
+        if (a > b) {
+            return false;
+        }
+
+        int first = a >> 6;
+        int last = b >> 6;
+        u64 from = ~0ull << (a & 63);
+        u64 to = ~0ull >> (63 - (b & 63));
+
+        if (first == last) {
+            return (words[first] & from & to) != 0;
+        }
+
+        if (words[first] & from) {
+            return true;
+        }
+
+        for (int w = first + 1; w < last; w++) {
+            if (words[w]) {
+                return true;
+            }
+        }
+
+        return (words[last] & to) != 0;
+    }
+
     // Whether an op is among those whose addresses are sorted in list.
     static bool exactSkipped(const Vector<u64>& list, const void* op) {
         u64 key = (u64)(uintptr_t)op;
@@ -35529,13 +35580,17 @@ namespace {
     // A fill, a shape of a clip or the region of a mask's layer as the
     // exact pixels take it: its edges in the lowering, how many its
     // outline has before its straight stroke bands, which wind past the
-    // outline, the rule they are taken by, whether it takes a pixel by its
-    // centre, its bounds, and a fill's op and step.
+    // outline, and its level edges there and how many of those its
+    // outline has; the rule they are taken by, whether it takes a pixel by
+    // its centre, its bounds, and a fill's op and step.
     template <class M>
     struct Render<M>::ExactRegion {
         u32 first;
         u32 count;
         u32 bands;
+        u32 flatFirst;
+        u32 flatCount;
+        u32 flatBands;
         u8 rule;
         bool aliased;
         Box bounds;
@@ -35643,14 +35698,28 @@ namespace {
         u32 b;
     };
 
-    // A height within the row where the edges of a region left of a pixel
-    // all along the row start or stop winding, by how much, and the next
-    // such height of the region.
+    // A level edge of a region within a row, as the exact pixels take it:
+    // its ends' x, from where it starts to where it ends, its height, the
+    // change below it in the winding left of a side it crosses, and its
+    // region.
     template <class M>
-    struct Render<M>::ExactFar {
+    struct Render<M>::ExactFlat {
+        R x0;
+        R x1;
         R y;
         i64 dir;
-        u32 next;
+        u32 owner;
+    };
+
+    // An edge of a region put by a band of rows it crosses: its index in the
+    // lowering, the first and last of the band's rows it crosses, from the
+    // band's first, and whether it lies within a row, spanning no row's top.
+    template <class M>
+    struct Render<M>::ExactEntry {
+        u32 edge;
+        u8 from;
+        u8 to;
+        bool inRow;
     };
 
     // A layer of a group's mask as the exact pixels take it: its region,
@@ -35668,7 +35737,7 @@ namespace {
     // of clips and masks in it, its masks' layers, and which of its steps
     // are rasters. For the rows cut together, the edges the regions that
     // reach them have there in device pixels, by their tops, each with its
-    // region.
+    // region, and their level edges within rows, by their rows.
     template <class M>
     struct Render<M>::ExactPlan {
         Vector<ExactRegion> regions;
@@ -35678,6 +35747,7 @@ namespace {
         Vector<u32> rasters;
         Vector<BandEdge> edges;
         Vector<u32> owners;
+        Vector<ExactFlat> flats;
 
         explicit ExactPlan(Context& ctx);
     };
@@ -35685,17 +35755,25 @@ namespace {
     // What cutting a program's pixels reuses.
     // For each region: its slot at the pixel where it varies across it, or
     // none; the stamp of the pixel it last reached, and there, where it does
-    // not vary, whether the pixel is in it; of its edges left of the pixel
-    // all along the row, the winding of those that span the row's top and
-    // the first height where others start or stop; and its paint at the
-    // pixel it was last painted at, and whether it has one there.
+    // not vary, whether the pixel is in it; the stamp of the last pixel a
+    // level edge of it crosses the left side of and changes its winding
+    // there; whether its edges are put by the bands they cross, and so, the
+    // first of its bands' starts among the runs' and its first band, the
+    // entries of all such regions following each other by their bands, a
+    // region's and their bands as they are put; the rows of the band where
+    // its bounds hold pixels to cut, a
+    // bit each, the last row that took it and whether that row's bit is
+    // set; the winding of its edges left of the pixel all along the row
+    // that span the row's top; and its paint at the pixel it was last
+    // painted at, and whether it has one there.
     // For the row: its regions; its edges, their spans across it and which
     // of them are left of the pixel all along; the edges by the columns
     // where they come to reach the pixel and where they are left of it, and
     // the regions by those where they come in, each a count sort's items
-    // and the first of each column's; the heights, of an entry free, where
-    // edges left of the pixel start or stop; and the edges and regions that
-    // reach the pixel.
+    // and the first of each column's; its level edges, the column each
+    // stops crossing the pixels' left sides at, and them by the column they
+    // start at; and the edges, regions and level edges that reach the
+    // pixel.
     // For the pixel: its stamp; the slots' regions, windings and windings
     // left of it, whether its centre is in them, their rules and whether
     // they take centres, and their windings and pieces at its left side; the edges that reach
@@ -35716,8 +35794,18 @@ namespace {
         Vector<u32> slot;
         Vector<u32> live;
         Vector<u8> fixed;
+        Vector<u32> flatStamp;
+        Vector<u8> indexed;
+        Vector<u32> runFirst;
+        Vector<int> runBand;
+        Vector<u32> runStarts;
+        Vector<ExactEntry> runEntries;
+        Vector<ExactEntry> entries;
+        Vector<u32> entryBands;
+        Vector<u64> bandRows;
+        Vector<int> heldRow;
+        Vector<u8> held;
         Vector<i64> farTop;
-        Vector<u32> farHead;
         Vector<u32> paintStamp;
         Vector<u16> regionPaints;
         Vector<u8> regionPainted;
@@ -35733,12 +35821,16 @@ namespace {
         Vector<u32> farFirst;
         Vector<u32> enterItems;
         Vector<u32> enterFirst;
-        Vector<ExactFar> far;
-        Vector<u32> farFree;
+        Vector<u32> rowFlats;
+        Vector<int> flatPast;
+        Vector<u32> flatItems;
+        Vector<u32> flatFirst;
         Vector<u32> liveRegions;
         Vector<u32> liveEdges;
+        Vector<u32> liveFlats;
         size_t liveRegionCount = 0;
         size_t liveEdgeCount = 0;
+        size_t liveFlatCount = 0;
         u32 pixel = 0;
         Vector<u32> active;
         Vector<i64> winding;
@@ -35752,6 +35844,7 @@ namespace {
         Vector<SweepEvent> nearOrder;
         Vector<SweepEvent> nearScratch;
         Vector<ExactEvent> events;
+        Vector<ExactEvent> flatEvents;
         Vector<ExactEvent> eventScratch;
         Vector<R> levels;
         Vector<R> levelScratch;
@@ -35843,6 +35936,7 @@ Render<M>::ExactPlan::ExactPlan(Context& ctx)
     , rasters(ctx)
     , edges(ctx)
     , owners(ctx)
+    , flats(ctx)
 {
 }
 
@@ -35851,8 +35945,18 @@ Render<M>::ExactScratch::ExactScratch(Context& ctx)
     : slot(ctx)
     , live(ctx)
     , fixed(ctx)
+    , flatStamp(ctx)
+    , indexed(ctx)
+    , runFirst(ctx)
+    , runBand(ctx)
+    , runStarts(ctx)
+    , runEntries(ctx)
+    , entries(ctx)
+    , entryBands(ctx)
+    , bandRows(ctx)
+    , heldRow(ctx)
+    , held(ctx)
     , farTop(ctx)
-    , farHead(ctx)
     , paintStamp(ctx)
     , regionPaints(ctx)
     , regionPainted(ctx)
@@ -35868,10 +35972,13 @@ Render<M>::ExactScratch::ExactScratch(Context& ctx)
     , farFirst(ctx)
     , enterItems(ctx)
     , enterFirst(ctx)
-    , far(ctx)
-    , farFree(ctx)
+    , rowFlats(ctx)
+    , flatPast(ctx)
+    , flatItems(ctx)
+    , flatFirst(ctx)
     , liveRegions(ctx)
     , liveEdges(ctx)
+    , liveFlats(ctx)
     , active(ctx)
     , winding(ctx)
     , left(ctx)
@@ -35884,6 +35991,7 @@ Render<M>::ExactScratch::ExactScratch(Context& ctx)
     , nearOrder(ctx)
     , nearScratch(ctx)
     , events(ctx)
+    , flatEvents(ctx)
     , eventScratch(ctx)
     , levels(ctx)
     , levelScratch(ctx)
@@ -36112,25 +36220,79 @@ void Render<M>::exactEnd(Raster& r, const Lowering& l, const Op* ops, u32 count,
 // A region of the plan, of edges from first in the lowering, bands of
 // them before its stroke bands.
 template <class M>
-u32 Render<M>::exactRegion(ExactPlan& plan, u32 first, u32 count, u32 bands, u8 rule, bool aliased, const Box& bounds, const Op* fill) {
-    plan.regions.pushBack(ExactRegion{first, count, bands, rule, aliased, bounds, fill, noExact});
+u32 Render<M>::exactRegion(ExactPlan& plan, u32 first, u32 count, u32 bands, u32 flatFirst, u32 flatCount, u32 flatBands, u8 rule, bool aliased, const Box& bounds, const Op* fill) {
+    plan.regions.pushBack(ExactRegion{first, count, bands, flatFirst, flatCount, flatBands, rule, aliased, bounds, fill, noExact});
 
     return (u32)plan.regions.length() - 1;
 }
 
-// The edges of a region that cross the rows from top to bottom, in device
+// The edges of a region that cross the rows from first to last, in device
 // pixels, added to the plan's with the region: a fill's straight stroke
 // bands weighted past the windings of its outline, as the raster takes
-// them.
+// them. Of those, only the ones that cross one of the rows where the
+// region's bounds hold pixels to cut, the bits of held from first's, as
+// the rows take an edge from the one its top is in to the one before its
+// bottom; and of one within a row that spans no row's top, only one that
+// reaches a pixel to cut of its row, as the row takes it: else it changes
+// the winding left of a pixel only where it starts or stops, which the
+// pixel takes from the edges that reach it (exactPixel). Its level edges
+// within such a row, on no row's top, that cross the left side of a pixel
+// to cut of the row go to the plan's with the region, each the opposite
+// of the region's turn there. The pixels to cut of the rows are the bits
+// of cut, words of them a row, of the columns from left to right. The
+// region's edges that cross the rows are the count of entries, as the
+// lowering has them, where it puts its edges by bands; else they are found
+// among all its edges.
 template <class M>
-void Render<M>::exactStrip(ExactPlan& plan, const Lowering& l, u32 index, R top, R bottom) {
+void Render<M>::exactStrip(ExactPlan& plan, const Lowering& l, u32 index, int first, int last, u64 held, const u64* cut, size_t words, int left, int right, const ExactEntry* entries, size_t entryCount) {
     const ExactRegion& region = plan.regions[index];
+    R top = real(first);
+    R bottom = real(last);
+    // Whether a pixel to cut of a row lies in the columns from a to b, as
+    // the reals round down give them.
+    auto any = [&](int row, R a, R b) {
+        int from = (int)minf(maxf(a, real(left)), real(right)) - left;
+        int to = (int)minf(maxf(b, real(left - 1)), real(right - 1)) - left;
 
-    for (u32 i = region.first; i < region.first + region.count; i++) {
+        return exactAny(cut + (size_t)row * words, from, to);
+    };
+
+    for (u32 i = region.flatFirst; i < region.flatFirst + region.flatCount; i++) {
+        const Edge& e = l.flats[i];
+        i64 weight = region.bands && i - region.flatFirst >= region.flatBands ? (i64)region.bands + 1 : 1;
+        R y = e.y0;
+
+        if (!(y > top && y < bottom) || !(y > floor(y))) {
+            continue;
+        }
+
+        int row = (int)floor(y) - first;
+        R xa = bandCoordinate(e.x0);
+        R xb = bandCoordinate(e.x1);
+        R low = minf(xa, xb);
+        R high = maxf(xa, xb);
+
+        if (((held >> row) & 1) && xa != xb && any(row, floor(low) + real(1.), floor(high))) {
+            plan.flats.pushBack(ExactFlat{xa, xb, y, xa < xb ? -weight : weight, index});
+        }
+    }
+
+    // The edge i, crossing the rows from a to b of the band, within one of
+    // them where inRow.
+    auto take = [&](u32 i, int a, int b, bool inRow) {
         const Edge& e = l.edges[i];
 
-        if (!spansRows(e) || !(maxf(e.y0, e.y1) > top && minf(e.y0, e.y1) < bottom)) {
-            continue;
+        if (!(held & (((2ull << (b - a)) - 1) << a))) {
+            return;
+        }
+
+        if (inRow) {
+            R low = minf(bandCoordinate(e.x0), bandCoordinate(e.x1));
+            R high = maxf(bandCoordinate(e.x0), bandCoordinate(e.x1));
+
+            if (!any(a, ceil(low) - real(1.), floor(high))) {
+                return;
+            }
         }
 
         size_t at = plan.edges.length();
@@ -36140,6 +36302,29 @@ void Render<M>::exactStrip(ExactPlan& plan, const Lowering& l, u32 index, R top,
         for (size_t k = at; k < plan.edges.length(); k++) {
             plan.owners.pushBack(index);
         }
+    };
+
+    if (entries) {
+        for (size_t m = 0; m < entryCount; m++) {
+            take(entries[m].edge, entries[m].from, entries[m].to, entries[m].inRow);
+        }
+
+        return;
+    }
+
+    for (u32 i = region.first; i < region.first + region.count; i++) {
+        const Edge& e = l.edges[i];
+        R ya = minf(e.y0, e.y1);
+        R yb = maxf(e.y0, e.y1);
+
+        if (!spansRows(e) || !(yb > top && ya < bottom)) {
+            continue;
+        }
+
+        int a = (int)minf(maxf(floor(ya), top), bottom - real(1.)) - first;
+        int b = (int)minf(maxf(ceil(yb) - real(1.), top), bottom - real(1.)) - first;
+
+        take(i, a, b, !(ceil(ya) < yb));
     }
 }
 
@@ -36171,7 +36356,7 @@ void Render<M>::exactClip(Raster& r, ExactPlan& plan, const Lowering& l, const O
     for (u32 k = op.clipFirst; k < op.clipFirst + op.clipCount; k++) {
         const ClipShape& shape = l.clips[k];
 
-        exactRegion(plan, shape.first, shape.count, 0, shape.rule, false, shape.bounds, nullptr);
+        exactRegion(plan, shape.first, shape.count, 0, shape.flatFirst, shape.flatCount, 0, shape.rule, false, shape.bounds, nullptr);
     }
 }
 
@@ -36195,7 +36380,7 @@ void Render<M>::exactSteps(Raster& r, ExactPlan& plan, const Lowering& l, const 
             }
 
             step.kind = ExactKind::Fill;
-            step.region = exactRegion(plan, op.first, op.count, op.bandStart, op.rule, op.aliased, op.bounds, &op);
+            step.region = exactRegion(plan, op.first, op.count, op.bandStart, op.flatFirst, op.flatCount, op.flatBandStart, op.rule, op.aliased, op.bounds, &op);
 
             if (content) {
                 plan.regions.mut(step.region).step = (u32)steps.length();
@@ -36220,7 +36405,7 @@ void Render<M>::exactSteps(Raster& r, ExactPlan& plan, const Lowering& l, const 
                 for (u32 m = 0; m < op.maskLayerCount; m++) {
                     const MaskLayerOp& source = op.maskLayers[m];
                     const ClipShape& shape = l.clips[source.region];
-                    ExactLayer layer{exactRegion(plan, shape.first, shape.count, 0, shape.rule, false, shape.bounds, nullptr), exactProgram(l, l.programs.data() + source.first, source.count), 0, 0};
+                    ExactLayer layer{exactRegion(plan, shape.first, shape.count, 0, shape.flatFirst, shape.flatCount, 0, shape.rule, false, shape.bounds, nullptr), exactProgram(l, l.programs.data() + source.first, source.count), 0, 0};
 
                     if (layer.piece) {
                         Vector<ExactStep> content(ctx);
@@ -36612,63 +36797,17 @@ void Render<M>::exactPiece(ExactScratch& s, R area) {
     }
 }
 
-// A height within the row where the region's edges left of the pixel
-// start or stop winding, by dir: added to the one there, which goes when
-// the two cancel, as where two edges of a contour meet.
-template <class M>
-void Render<M>::exactFarAt(ExactScratch& s, u32 region, R y, i64 dir) {
-    u32 previous = noExact;
-
-    for (u32 e = s.farHead[region]; e != noExact; e = s.far[e].next) {
-        if (s.far[e].y == y) {
-            ExactFar& entry = s.far.mut(e);
-
-            entry.dir += dir;
-
-            if (entry.dir == 0) {
-                if (previous == noExact) {
-                    s.farHead.mut(region) = entry.next;
-                } else {
-                    s.far.mut(previous).next = entry.next;
-                }
-
-                s.farFree.pushBack(e);
-            }
-
-            return;
-        }
-
-        previous = e;
-    }
-
-    u32 e;
-
-    if (s.farFree.empty()) {
-        e = (u32)s.far.length();
-        s.far.pushBack(ExactFar{y, dir, noExact});
-    } else {
-        e = s.farFree.popBack();
-    }
-
-    s.far.mut(e) = ExactFar{y, dir, s.farHead[region]};
-    s.farHead.mut(region) = e;
-}
-
 // An edge of the row that is now left of the pixel all along the row: it
-// winds its region from its top, or from the row's, to its bottom.
+// winds its region at the row's top, where it spans that. Where it starts
+// or stops within the row, the winding there does not change, but by the
+// edges that reach the pixel and the level edges that cross its left side
+// (exactPixel).
 template <class M>
-void Render<M>::exactFarEdge(const ExactPlan& plan, ExactScratch& s, u32 k, R top, R bottom) {
+void Render<M>::exactFarEdge(const ExactPlan& plan, ExactScratch& s, u32 k, R top) {
     const BandEdge& e = plan.edges[k];
-    u32 region = plan.owners[k];
 
     if (e.y0 <= top) {
-        s.farTop.mut(region) += e.dir;
-    } else {
-        exactFarAt(s, region, e.y0, e.dir);
-    }
-
-    if (e.y1 < bottom) {
-        exactFarAt(s, region, e.y1, -e.dir);
+        s.farTop.mut(plan.owners[k]) += e.dir;
     }
 }
 
@@ -37889,22 +38028,22 @@ void Render<M>::exactSplit(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R
     }
 }
 
-// The pixel at px, py cut exactly (D64), the row's regions and edges that
-// reach it live in the scratch. A region varies across the pixel where an
-// edge of it reaches the pixel, near, or where its edges left of the pixel
-// all along the row start or stop winding within the row; those are the
-// slots. Each other one holds all of the pixel or none, by the winding of
-// its edges left of it. Between the levels where a near edge ends, crosses
-// a side of the pixel or crosses another within it, or an edge left of it
-// starts or stops winding, each near edge is left of the pixel, within it
-// or right of it the whole level, and those within keep their order: the
-// pieces between them, from the left side to the right, are trapezoids,
-// each in the slots its windings say. A region taken by centres takes the
-// windings at the pixel's centre, as its raster does. The pixel is the sum
-// of the pieces' colours by their areas: the colours of the steps of the
-// fills and rasters that reach it, within the groups that hold them, from
-// the last fill the pixel is wholly in that is opaque there, which hides
-// what lies under it in its group.
+// The pixel at px, py cut exactly (D64), the row's regions, edges and level
+// edges that reach it live in the scratch. A region varies across the pixel
+// where an edge of it reaches the pixel, near, or where its winding left of
+// the pixel changes within the row as a level edge of it crosses the pixel's
+// left side; those are the slots. Each other one holds all of the pixel or
+// none, by the winding of its edges left of it. Between the levels where a
+// near edge ends, crosses a side of the pixel or crosses another within it, or
+// an edge left of it starts or stops winding, each near edge is left of the
+// pixel, within it or right of it the whole level, and those within keep their
+// order: the pieces between them, from the left side to the right, are
+// trapezoids, each in the slots its windings say. A region taken by centres
+// takes the windings at the pixel's centre, as its raster does. The pixel is
+// the sum of the pieces' colours by their areas: the colours of the steps of
+// the fills and rasters that reach it, within the groups that hold them, from
+// the last fill the pixel is wholly in that is opaque there, which hides what
+// lies under it in its group.
 template <class M>
 void Render<M>::exactPixel(Raster& r, ExactPlan& plan, ExactScratch& s, int px, int py, u16* out) {
     R x0 = real(px);
@@ -37922,6 +38061,7 @@ void Render<M>::exactPixel(Raster& r, ExactPlan& plan, ExactScratch& s, int px, 
     // The pixels' stamps go round: past the last, all are cleared.
     if (++s.pixel == 0) {
         memset(live, 0, sizeof(u32) * s.live.length());
+        memset(s.flatStamp.mutData(), 0, sizeof(u32) * s.flatStamp.length());
         memset(s.paintStamp.mutData(), 0, sizeof(u32) * s.paintStamp.length());
         memset(s.stateStamp.mutData(), 0, sizeof(u32) * s.stateStamp.length());
         s.pixel = 1;
@@ -37957,6 +38097,48 @@ void Render<M>::exactPixel(Raster& r, ExactPlan& plan, ExactScratch& s, int px, 
         }
     }
 
+    // The level edges within the row that cross the pixel's left side, of
+    // the regions that reach it, by region and height, each sum the change
+    // below it in the region's winding left of the pixel; one whose sum is
+    // not none makes its region vary across the pixel.
+    const ExactFlat* flats = plan.flats.data();
+    const u32* rowFlats = s.rowFlats.data();
+    size_t flatCount = 0;
+
+    s.flatEvents.clear();
+
+    for (size_t m = 0; m < s.liveFlatCount; m++) {
+        const ExactFlat& f = flats[rowFlats[s.liveFlats[m]]];
+
+        if (live[f.owner] == pixel) {
+            s.flatEvents.pushBack(ExactEvent{f.y, f.owner, f.dir});
+        }
+    }
+
+    if (!s.flatEvents.empty()) {
+        exactSort(s.flatEvents, s.eventScratch, [](const ExactEvent& a, const ExactEvent& b) {
+            return a.slot < b.slot || (a.slot == b.slot && a.y < b.y);
+        });
+
+        ExactEvent* sums = s.flatEvents.mutData();
+
+        for (size_t v = 0; v < s.flatEvents.length(); v++) {
+            if (flatCount > 0 && sums[flatCount - 1].slot == sums[v].slot && sums[flatCount - 1].y == sums[v].y) {
+                sums[flatCount - 1].dir += sums[v].dir;
+
+                if (sums[flatCount - 1].dir == 0) {
+                    flatCount--;
+                }
+            } else {
+                sums[flatCount++] = sums[v];
+            }
+        }
+
+        for (size_t v = 0; v < flatCount; v++) {
+            s.flatStamp.mut(sums[v].slot) = pixel;
+        }
+    }
+
     for (size_t m = 0; m < liveRegionCount; m++) {
         u32 g = liveRegions[m];
 
@@ -37964,7 +38146,7 @@ void Render<M>::exactPixel(Raster& r, ExactPlan& plan, ExactScratch& s, int px, 
             continue;
         }
 
-        if (s.farHead[g] != noExact) {
+        if (s.flatStamp[g] == pixel) {
             slotOf[g] = (u32)s.active.length();
             s.active.pushBack(g);
         } else {
@@ -38009,10 +38191,62 @@ void Render<M>::exactPixel(Raster& r, ExactPlan& plan, ExactScratch& s, int px, 
         rule[slot] = regions[g].rule;
         aliased[slot] = regions[g].aliased ? 1 : 0;
         centres = centres || regions[g].aliased;
+    }
 
-        for (u32 e = s.farHead[g]; e != noExact; e = s.far[e].next) {
-            s.events.pushBack(ExactEvent{s.far[e].y, (u32)slot, s.far[e].dir});
+    // Where the edges left of the pixel all along the row start or stop
+    // within the row, a region's winding left of the pixel changes by what
+    // they make there. At a height within the row, a region's edges that
+    // meet at a point close its contours, what they make there summing to
+    // none: at a point left of the pixel's left side, those left of the
+    // pixel all along make the opposite of what the ones that reach it
+    // make there. A level run of a contour from such a point to another
+    // edge, which no edge's sum sees, makes what its level edges that cross
+    // the left side make, each the opposite of its region's turn, so that
+    // the edges left of the pixel make what those level edges make, less
+    // what the edges that reach it make at their ends left of its left
+    // side.
+    for (u32 k : s.near) {
+        const BandEdge& e = edges[k];
+        u32 slot = slotOf[owners[k]];
+
+        if (e.y0 > y0 && e.y0 < y1 && e.x0 < x0) {
+            s.events.pushBack(ExactEvent{e.y0, slot, -e.dir});
         }
+
+        if (e.y1 > y0 && e.y1 < y1 && e.x1 < x0) {
+            s.events.pushBack(ExactEvent{e.y1, slot, e.dir});
+        }
+    }
+
+    for (size_t v = 0; v < flatCount; v++) {
+        const ExactEvent& f = s.flatEvents[v];
+
+        s.events.pushBack(ExactEvent{f.y, slotOf[f.slot], f.dir});
+    }
+
+    // Those by their heights, those of a slot at one height summed, and
+    // gone where they cancel.
+    exactSort(s.events, s.eventScratch, [](const ExactEvent& a, const ExactEvent& b) {
+        return a.y < b.y || (a.y == b.y && a.slot < b.slot);
+    });
+
+    size_t merged = 0;
+    ExactEvent* events = s.events.mutData();
+
+    for (size_t v = 0; v < s.events.length(); v++) {
+        if (merged > 0 && events[merged - 1].y == events[v].y && events[merged - 1].slot == events[v].slot) {
+            events[merged - 1].dir += events[v].dir;
+
+            if (events[merged - 1].dir == 0) {
+                merged--;
+            }
+        } else {
+            events[merged++] = events[v];
+        }
+    }
+
+    while (s.events.length() > merged) {
+        s.events.popBack();
     }
 
     // A region taken by centres is in or out of the whole pixel, by the
@@ -38095,11 +38329,6 @@ void Render<M>::exactPixel(Raster& r, ExactPlan& plan, ExactScratch& s, int px, 
             s.near.popBack();
         }
     }
-
-    // The changes left of the pixel down it.
-    exactSort(s.events, s.eventScratch, [](const ExactEvent& a, const ExactEvent& b) {
-        return a.y < b.y;
-    });
 
     // The steps of the fills and rasters that reach the pixel, within the
     // groups that hold them. A group whose clip holds none of the pixel
@@ -38301,7 +38530,7 @@ void Render<M>::exactColumns(const u32* keys, size_t count, u32 columns, Vector<
         starts[c + 1] += starts[c];
     }
 
-    items.zero(starts[columns]);
+    exactRoom(items, starts[columns], ctx);
 
     u32* at = items.mutData();
 
@@ -38318,70 +38547,83 @@ void Render<M>::exactColumns(const u32* keys, size_t count, u32 columns, Vector<
     starts[0] = 0;
 }
 
-// The row y of the rows cut together, its edges among the plan's those in
-// row, its pixels from lo to hi that two or more of the scope's fills,
-// clips and masks' regions cover in part cut exactly. Along the row, an
-// edge comes to reach a pixel where its span across the row comes within
-// one of it, and is left of the pixels from where its span ends left of
-// them; a region reaches the pixels its bounds come into. Each is taken
-// where the column it comes in at is, as the pixels go right.
+// The row y of the rows cut together (D64), its pixels to cut the count
+// from cuts on, in order. Its edges are the plan's in row that cross it,
+// row kept to them, of the regions whose bounds hold some of its pixels
+// to cut, as the bit of the row the band's rows of each say; its level
+// edges the plan's from flatFirst to flatLast. Along the row, an edge
+// comes to reach a pixel where its span across the row comes within one
+// of it, and is left of the pixels from where its span ends left of them;
+// a region reaches the pixels its bounds come into; a level edge crosses
+// the left sides of the pixels past its left end, to its right end. Each
+// is taken where the column it comes in at is, as the pixels go right. An
+// edge left of a pixel winds its region there and at the pixels right of
+// it, of those its bounds come to.
 template <class M>
-void Render<M>::exactRow(Raster& r, ExactPlan& plan, ExactScratch& s, const ExactScope& scope, const Plane& plane, const Vector<u32>& row, int y, int lo, int hi) {
+void Render<M>::exactRow(Raster& r, ExactPlan& plan, ExactScratch& s, const Plane& plane, Vector<u32>& row, int y, int bit, const int* cuts, size_t cutCount, size_t flatFirst, size_t flatLast) {
     R top = real(y);
     R bottom = real(y + 1);
+    int lo = cuts[0];
+    int hi = cuts[cutCount - 1] + 1;
     u32 columns = (u32)(hi - lo);
-    size_t n = row.length();
-    const u32* rows = row.data();
+    size_t total = row.length();
+    u32* list = row.mutData();
     const BandEdge* edges = plan.edges.data();
     const u32* owners = plan.owners.data();
+    const ExactRegion* all = plan.regions.data();
     const R* slopes = s.slope.data();
-    u32* slotOf = s.slot.mutData();
+    const u64* bandRows = s.bandRows.data();
 
-    // The row's regions, none of their edges yet left of a pixel.
-    exactRoom(s.regions, n, ctx);
+    // The row's edges, its regions as they first come, none of their edges
+    // yet left of a pixel; each edge's span across the row. One that ends
+    // left of the first pixel to cut is left of all of them; one that
+    // begins right of the last reaches none.
+    exactRoom(s.regions, total, ctx);
+    exactRoom(s.rowEdges, total, ctx);
+    exactRoom(s.rowLow, total, ctx);
+    exactRoom(s.rowHigh, total, ctx);
+    exactRoom(s.rowFar, total, ctx);
+    exactRoom(s.keys, total, ctx);
 
     u32* regions = s.regions.mutData();
-    size_t regionCount = 0;
-
-    for (size_t m = 0; m < n; m++) {
-        u32 g = owners[rows[m]];
-
-        if (slotOf[g] == noExact) {
-            slotOf[g] = 0;
-            regions[regionCount++] = g;
-        }
-    }
-
-    i64* farTop = s.farTop.mutData();
-    u32* farHead = s.farHead.mutData();
-
-    for (size_t m = 0; m < regionCount; m++) {
-        slotOf[regions[m]] = noExact;
-        farTop[regions[m]] = 0;
-        farHead[regions[m]] = noExact;
-    }
-
-    s.far.clear();
-    s.farFree.clear();
-
-    // Each edge's span across the row. One that ends left of the first
-    // pixel to cut is left of all of them; one that begins right of the
-    // last reaches none.
-    exactRoom(s.rowEdges, n, ctx);
-    exactRoom(s.rowLow, n, ctx);
-    exactRoom(s.rowHigh, n, ctx);
-    exactRoom(s.keys, n > regionCount ? n : regionCount, ctx);
-    s.rowFar.zero(n);
-
     u32* rowEdges = s.rowEdges.mutData();
     R* rowLow = s.rowLow.mutData();
     R* rowHigh = s.rowHigh.mutData();
     u8* rowFar = s.rowFar.mutData();
     u32* keys = s.keys.mutData();
+    int* heldRow = s.heldRow.mutData();
+    u8* held = s.held.mutData();
+    i64* farTop = s.farTop.mutData();
+    size_t regionCount = 0;
+    size_t n = 0;
+    size_t kept = 0;
 
-    for (size_t i = 0; i < n; i++) {
-        u32 k = rows[i];
+    for (size_t m = 0; m < total; m++) {
+        u32 k = list[m];
         const BandEdge& e = edges[k];
+
+        if (!(e.y1 > top)) {
+            continue;
+        }
+
+        list[kept++] = k;
+
+        u32 g = owners[k];
+
+        if (heldRow[g] != y) {
+            heldRow[g] = y;
+            held[g] = (u8)((bandRows[g] >> bit) & 1);
+
+            if (held[g]) {
+                regions[regionCount++] = g;
+                farTop[g] = 0;
+            }
+        }
+
+        if (!held[g]) {
+            continue;
+        }
+
         R slope = slopes[k];
         R xa = e.y0 < top ? e.x0 + (top - e.y0) * slope : e.x0;
         R xb = e.y1 > bottom ? e.x0 + (bottom - e.y0) * slope : e.x1;
@@ -38390,18 +38632,45 @@ void Render<M>::exactRow(Raster& r, ExactPlan& plan, ExactScratch& s, const Exac
         int reach = (int)minf(maxf(ceil(low) - real(1.), real(lo)), real(hi));
         int past = (int)minf(maxf(floor(high) + real(1.), real(lo)), real(hi));
 
-        rowEdges[i] = k;
-        rowLow[i] = low;
-        rowHigh[i] = high;
+        rowEdges[n] = k;
+        rowLow[n] = low;
+        rowHigh[n] = high;
+        rowFar[n] = 0;
 
         if (past <= lo) {
-            rowFar[i] = 1;
-            exactFarEdge(plan, s, k, top, bottom);
+            rowFar[n] = 1;
+            exactFarEdge(plan, s, k, top);
         }
 
-        keys[i] = past > lo && reach < hi ? (u32)(reach - lo) : noExact;
+        keys[n] = past > lo && reach < hi ? (u32)(reach - lo) : noExact;
+        n++;
     }
 
+    while (row.length() > kept) {
+        row.popBack();
+    }
+
+    // The regions of its level edges too, whose edges within the row may
+    // reach none of its pixels to cut, as one wholly within the row.
+    size_t flatCount = flatLast - flatFirst;
+    const ExactFlat* flats = plan.flats.data();
+
+    exactRoom(s.regions, regionCount + flatCount, ctx);
+    regions = s.regions.mutData();
+
+    for (size_t f = flatFirst; f < flatLast; f++) {
+        u32 g = flats[f].owner;
+
+        if (heldRow[g] != y) {
+            heldRow[g] = y;
+            held[g] = 1;
+            regions[regionCount++] = g;
+            farTop[g] = 0;
+        }
+    }
+
+    exactRoom(s.keys, regionCount > flatCount ? regionCount : flatCount, ctx);
+    keys = s.keys.mutData();
     exactColumns(keys, n, columns, s.nearFirst, s.nearItems);
 
     for (size_t i = 0; i < n; i++) {
@@ -38413,8 +38682,6 @@ void Render<M>::exactRow(Raster& r, ExactPlan& plan, ExactScratch& s, const Exac
     exactColumns(keys, n, columns, s.farFirst, s.farItems);
 
     // The regions by the columns their bounds come into.
-    const ExactRegion* all = plan.regions.data();
-
     for (size_t m = 0; m < regionCount; m++) {
         int in = (int)minf(maxf(floor(all[regions[m]].bounds.x0), real(lo)), real(hi));
 
@@ -38423,35 +38690,66 @@ void Render<M>::exactRow(Raster& r, ExactPlan& plan, ExactScratch& s, const Exac
 
     exactColumns(keys, regionCount, columns, s.enterFirst, s.enterItems);
 
-    const u8* partial = scope.partial + (size_t)(y - scope.box.y0) * (size_t)(scope.box.x1 - scope.box.x0);
+    // The level edges by the columns of the first pixels whose left sides
+    // they cross.
+    exactRoom(s.rowFlats, flatCount, ctx);
+    exactRoom(s.flatPast, flatCount, ctx);
+
+    u32* rowFlats = s.rowFlats.mutData();
+    int* flatPast = s.flatPast.mutData();
+    size_t flatTaken = 0;
+
+    for (size_t f = flatFirst; f < flatLast; f++) {
+        R low = minf(flats[f].x0, flats[f].x1);
+        R high = maxf(flats[f].x0, flats[f].x1);
+        int from = (int)minf(maxf(floor(low) + real(1.), real(lo)), real(hi));
+        int past = (int)minf(maxf(floor(high) + real(1.), real(lo)), real(hi));
+
+        if (from < past) {
+            rowFlats[flatTaken] = (u32)f;
+            flatPast[flatTaken] = past;
+            keys[flatTaken] = (u32)(from - lo);
+            flatTaken++;
+        }
+    }
+
+    exactColumns(keys, flatTaken, columns, s.flatFirst, s.flatItems);
+
     const u32* nearFirst = s.nearFirst.data();
     const u32* nearItems = s.nearItems.data();
     const u32* farFirst = s.farFirst.data();
     const u32* farItems = s.farItems.data();
     const u32* enterFirst = s.enterFirst.data();
     const u32* enterItems = s.enterItems.data();
+    const u32* flatFirsts = s.flatFirst.data();
+    const u32* flatItems = s.flatItems.data();
     u32 column = 0;
 
     exactRoom(s.liveRegions, regionCount, ctx);
     exactRoom(s.liveEdges, n, ctx);
+    exactRoom(s.liveFlats, flatTaken, ctx);
 
     u32* liveRegions = s.liveRegions.mutData();
     u32* liveEdges = s.liveEdges.mutData();
+    u32* liveFlats = s.liveFlats.mutData();
 
     s.liveRegionCount = 0;
     s.liveEdgeCount = 0;
+    s.liveFlatCount = 0;
 
-    for (int x = lo; x < hi; x++) {
-        if (partial[x - scope.box.x0] < 2) {
-            continue;
-        }
-
+    for (size_t c = 0; c < cutCount; c++) {
+        int x = cuts[c];
         R left = real(x);
 
         for (; column <= (u32)(x - lo); column++) {
             for (u32 at = farFirst[column]; at < farFirst[column + 1]; at++) {
+                u32 k = rowEdges[farItems[at]];
+
                 rowFar[farItems[at]] = 1;
-                exactFarEdge(plan, s, rowEdges[farItems[at]], top, bottom);
+
+                if (all[owners[k]].bounds.x1 > left) {
+                    exactFarEdge(plan, s, k, top);
+                }
             }
 
             for (u32 at = nearFirst[column]; at < nearFirst[column + 1]; at++) {
@@ -38461,26 +38759,39 @@ void Render<M>::exactRow(Raster& r, ExactPlan& plan, ExactScratch& s, const Exac
             for (u32 at = enterFirst[column]; at < enterFirst[column + 1]; at++) {
                 liveRegions[s.liveRegionCount++] = regions[enterItems[at]];
             }
+
+            for (u32 at = flatFirsts[column]; at < flatFirsts[column + 1]; at++) {
+                liveFlats[s.liveFlatCount++] = flatItems[at];
+            }
         }
 
-        size_t kept = 0;
+        size_t live = 0;
 
         for (size_t m = 0; m < s.liveEdgeCount; m++) {
             if (!rowFar[liveEdges[m]]) {
-                liveEdges[kept++] = liveEdges[m];
+                liveEdges[live++] = liveEdges[m];
             }
         }
 
-        s.liveEdgeCount = kept;
-        kept = 0;
+        s.liveEdgeCount = live;
+        live = 0;
 
         for (size_t m = 0; m < s.liveRegionCount; m++) {
             if (all[liveRegions[m]].bounds.x1 > left) {
-                liveRegions[kept++] = liveRegions[m];
+                liveRegions[live++] = liveRegions[m];
             }
         }
 
-        s.liveRegionCount = kept;
+        s.liveRegionCount = live;
+        live = 0;
+
+        for (size_t m = 0; m < s.liveFlatCount; m++) {
+            if (flatPast[liveFlats[m]] > x) {
+                liveFlats[live++] = liveFlats[m];
+            }
+        }
+
+        s.liveFlatCount = live;
         exactPixel(r, plan, s, x, y, planeAt(plane, x, y));
     }
 }
@@ -38488,36 +38799,34 @@ void Render<M>::exactRow(Raster& r, ExactPlan& plan, ExactScratch& s, const Exac
 // The pixels of a program's plane within box that two or more of its
 // fills, clips and masks' regions cover in part, cut exactly (D64). The
 // program's steps are those of ops, its rasters' pixels those its scope
-// kept. The rows go a band of them at a time: the regions whose bounds
-// hold some of the band's pixels to cut give their edges in it, by the
-// rows they begin in, and each row takes those that cross it of the
-// regions whose bounds hold some of its pixels to cut.
+// kept. The rows go a band of them at a time: each region gives its edges
+// that cross the band's rows where its bounds hold some of the pixels to
+// cut, by the rows they begin in, and each row takes those that cross it
+// of the regions whose bounds hold some of its pixels to cut.
 template <class M>
 void Render<M>::exactPass(Raster& r, const Lowering& l, const Op* ops, u32 count, const Plane& plane, const IntBox& box) {
     const ExactScope& scope = *r.scopes.back();
     int width = scope.box.x1 - scope.box.x0;
     IntBox within = boxInside(box, boxInside(plane.box, scope.box));
-    Vector<int> spans(ctx);
-    bool any = false;
+    // The pixels to cut row by row, each row's in order from its first.
+    Vector<int> cuts(ctx);
+    Vector<u32> cutFirst(ctx);
 
     for (int y = within.y0; y < within.y1; y++) {
         const u8* partial = scope.partial + (size_t)(y - scope.box.y0) * (size_t)width;
-        int lo = within.x1;
-        int hi = within.x0;
+
+        cutFirst.pushBack((u32)cuts.length());
 
         for (int x = within.x0; x < within.x1; x++) {
             if (partial[x - scope.box.x0] >= 2) {
-                lo = x < lo ? x : lo;
-                hi = x + 1;
+                cuts.pushBack(x);
             }
         }
-
-        spans.pushBack(lo);
-        spans.pushBack(hi);
-        any = any || lo < hi;
     }
 
-    if (!any) {
+    cutFirst.pushBack((u32)cuts.length());
+
+    if (cuts.empty()) {
         return;
     }
 
@@ -38553,9 +38862,15 @@ void Render<M>::exactPass(Raster& r, const Lowering& l, const Op* ops, u32 count
 
     for (size_t g = 0; g < regions; g++) {
         s.slot.pushBack(noExact);
-        s.farHead.pushBack(noExact);
+        s.heldRow.pushBack(within.y0 - 1);
     }
 
+    s.indexed.zero(regions);
+    s.runFirst.zero(regions);
+    s.runBand.zero(regions);
+    s.flatStamp.zero(regions);
+    s.bandRows.zero(regions);
+    s.held.zero(regions);
     s.farTop.zero(regions);
     s.live.zero(regions);
     s.fixed.zero(regions);
@@ -38567,64 +38882,135 @@ void Render<M>::exactPass(Raster& r, const Lowering& l, const Op* ops, u32 count
 
     Vector<u32> band(ctx);
     Vector<u32> row(ctx);
-    Vector<u32> taken(ctx);
+    Vector<u32> filled(ctx);
     Vector<BandEdge> edges(ctx);
     Vector<u32> owners(ctx);
     Vector<u32> starts(ctx);
-    Vector<u32> columns(ctx);
-    Vector<u32> relevant(ctx);
-    Vector<int> relevantRow(ctx);
+    Vector<ExactFlat> flats(ctx);
+    Vector<u32> flatStarts(ctx);
     size_t nextTop = 0;
-    int columnCount = within.x1 - within.x0;
 
-    relevantRow.zero(regions);
+    // A region's edges put by the bands they cross, as the lowering has
+    // them, once a pass, where its bounds' rows span more than two bands:
+    // each band then takes its own, rather than finding them among all.
+    // Whether it does.
+    auto index = [&](u32 g) {
+        if (s.indexed[g]) {
+            return s.indexed[g] == 2;
+        }
 
-    for (size_t g = 0; g < regions; g++) {
-        relevantRow.mut(g) = within.y0 - 1;
-    }
+        const ExactRegion& region = plan.regions[g];
+        int r0 = (int)minf(maxf(floor(region.bounds.y0), real(within.y0)), real(within.y1 - 1));
+        int r1 = (int)minf(maxf(ceil(region.bounds.y1) - real(1.), real(within.y0)), real(within.y1 - 1));
+        int b0 = (r0 - within.y0) / exactRows;
+        int b1 = (r1 - within.y0) / exactRows;
 
-    relevant.zero(regions);
+        s.indexed.mut(g) = 1;
 
-    // How many pixels to cut lie in the columns before each, of the given
-    // rows; and whether a region's bounds hold some of them.
-    auto tally = [&](int ya, int yb) {
-        columns.zero((size_t)columnCount + 1);
+        if (b1 - b0 < 2) {
+            return false;
+        }
 
-        u32* c = columns.mutData();
+        s.entries.clear();
+        s.entryBands.clear();
 
-        for (int y = ya; y < yb; y++) {
-            int a = spans[(size_t)(y - within.y0) * 2];
-            int b = spans[(size_t)(y - within.y0) * 2 + 1];
-            const u8* partial = scope.partial + (size_t)(y - scope.box.y0) * (size_t)width;
+        for (u32 i = region.first; i < region.first + region.count; i++) {
+            const Edge& e = l.edges[i];
+            R ya = minf(e.y0, e.y1);
+            R yb = maxf(e.y0, e.y1);
 
-            for (int x = a; x < b; x++) {
-                if (partial[x - scope.box.x0] >= 2) {
-                    c[x - within.x0 + 1]++;
-                }
+            if (!spansRows(e) || !(yb > real(within.y0) && ya < real(within.y1))) {
+                continue;
+            }
+
+            int ra = (int)minf(maxf(floor(ya), real(within.y0)), real(within.y1 - 1));
+            int rb = (int)minf(maxf(ceil(yb) - real(1.), real(within.y0)), real(within.y1 - 1));
+            int ba = (ra - within.y0) / exactRows;
+            int bb = (rb - within.y0) / exactRows;
+            bool inRow = !(ceil(ya) < yb);
+
+            for (int b = ba > b0 ? ba : b0; b <= bb && b <= b1; b++) {
+                int top = within.y0 + b * exactRows;
+                int bottom = top + exactRows < within.y1 ? top + exactRows : within.y1;
+
+                s.entries.pushBack(ExactEntry{i, (u8)((ra > top ? ra : top) - top), (u8)((rb < bottom - 1 ? rb : bottom - 1) - top), inRow});
+                s.entryBands.pushBack((u32)(b - b0));
             }
         }
 
-        for (int x = 0; x < columnCount; x++) {
-            c[x + 1] += c[x];
+        size_t bands = (size_t)(b1 - b0) + 1;
+        size_t base = s.runStarts.length();
+        size_t at = s.runEntries.length();
+
+        for (size_t b = 0; b <= bands; b++) {
+            s.runStarts.pushBack(0);
         }
+
+        u32* starts = s.runStarts.mutData() + base;
+
+        for (u32 b : s.entryBands) {
+            starts[b + 1]++;
+        }
+
+        for (size_t b = 0; b < bands; b++) {
+            starts[b + 1] += starts[b];
+        }
+
+        for (size_t b = 0; b <= bands; b++) {
+            starts[b] += (u32)at;
+        }
+
+        // Each band's from its start, as they come.
+        size_t count = s.entries.length();
+
+        s.runEntries.append(s.entries.data(), count);
+
+        for (size_t b = 0; b < bands; b++) {
+            s.entryBands.pushBack(starts[b]);
+        }
+
+        u32* filled = s.entryBands.mutData() + count;
+
+        for (size_t m = 0; m < count; m++) {
+            s.runEntries.mut(filled[s.entryBands[m]]++) = s.entries[m];
+        }
+
+        s.runFirst.mut(g) = (u32)base;
+        s.runBand.mut(g) = b0;
+        s.indexed.mut(g) = 2;
+
+        return true;
     };
-    auto holds = [&](u32 g) {
+
+    // The band's pixels to cut, a bit each, words of them a row.
+    Vector<u64> cutBits(ctx);
+    size_t words = (size_t)((within.x1 - within.x0) >> 6) + 1;
+
+    // The rows from y0 to y1 where a region's bounds hold pixels to cut:
+    // one of a row's in the columns the bounds come into, rounded out; a
+    // bit for each row from y0's. Its edges lie within its bounds' rows.
+    auto held = [&](u32 g, int y0, int y1) {
         const Box& b = plan.regions[g].bounds;
         int a = (int)minf(maxf(floor(b.x0), real(within.x0)), real(within.x1));
         int e = (int)minf(maxf(ceil(b.x1), real(within.x0)), real(within.x1));
+        int from = (int)minf(maxf(floor(b.y0), real(y0)), real(y1));
+        int to = (int)minf(maxf(ceil(b.y1), real(y0)), real(y1));
+        u64 rows = 0;
 
-        return a < e && columns[(size_t)(e - within.x0)] > columns[(size_t)(a - within.x0)];
+        for (int y = from; a < e && y < to; y++) {
+            if (exactAny(cutBits.data() + (size_t)(y - y0) * words, a - within.x0, e - 1 - within.x0)) {
+                rows |= 1ull << (y - y0);
+            }
+        }
+
+        return rows;
     };
 
     for (int y0 = within.y0; y0 < within.y1; y0 += exactRows) {
         int y1 = y0 + exactRows < within.y1 ? y0 + exactRows : within.y1;
         R top = real(y0);
         R bottom = real(y1);
-        bool any = false;
-
-        for (int y = y0; y < y1; y++) {
-            any = any || spans[(size_t)(y - within.y0) * 2] < spans[(size_t)(y - within.y0) * 2 + 1];
-        }
+        bool any = cutFirst[(size_t)(y1 - within.y0)] > cutFirst[(size_t)(y0 - within.y0)];
 
         // The regions whose bounds meet the band's rows.
         for (; nextTop < tops.length() && tops[nextTop].y < bottom; nextTop++) {
@@ -38649,11 +39035,34 @@ void Render<M>::exactPass(Raster& r, const Lowering& l, const Op* ops, u32 count
 
         plan.edges.clear();
         plan.owners.clear();
-        tally(y0, y1);
+        plan.flats.clear();
+        cutBits.zero((size_t)(y1 - y0) * words);
+
+        for (int y = y0; y < y1; y++) {
+            u64* bits = cutBits.mutData() + (size_t)(y - y0) * words;
+
+            for (u32 at = cutFirst[(size_t)(y - within.y0)]; at < cutFirst[(size_t)(y - within.y0) + 1]; at++) {
+                int c = cuts[at] - within.x0;
+
+                bits[c >> 6] |= 1ull << (c & 63);
+            }
+        }
 
         for (u32 g : band) {
-            if (holds(g)) {
-                exactStrip(plan, l, g, top, bottom);
+            u64 rows = held(g, y0, y1);
+
+            s.bandRows.mut(g) = rows;
+
+            if (!rows) {
+                continue;
+            }
+
+            if (index(g)) {
+                const u32* starts = s.runStarts.data() + s.runFirst[g] + ((y0 - within.y0) / exactRows - s.runBand[g]);
+
+                exactStrip(plan, l, g, y0, y1, rows, cutBits.data(), words, within.x0, within.x1, s.runEntries.data() + starts[0], starts[1] - starts[0]);
+            } else {
+                exactStrip(plan, l, g, y0, y1, rows, cutBits.data(), words, within.x0, within.x1, nullptr, 0);
             }
         }
 
@@ -38677,15 +39086,15 @@ void Render<M>::exactPass(Raster& r, const Lowering& l, const Op* ops, u32 count
 
         edges.zero(n);
         owners.zero(n);
-        taken.zero((size_t)rows);
+        filled.zero((size_t)rows);
 
         for (size_t k = 0; k < n; k++) {
             R y = plan.edges[k].y0;
             int at = y < top ? 0 : (int)floor(y) - y0;
             size_t bucket = (size_t)(at < rows ? at : rows - 1);
-            size_t to = starts[bucket] + taken[bucket];
+            size_t to = starts[bucket] + filled[bucket];
 
-            taken.mut(bucket)++;
+            filled.mut(bucket)++;
 
             edges.mut(to) = plan.edges[k];
             owners.mut(to) = plan.owners[k];
@@ -38695,21 +39104,50 @@ void Render<M>::exactPass(Raster& r, const Lowering& l, const Op* ops, u32 count
         plan.owners.xchg(owners);
         row.clear();
 
+        // The level edges by their rows.
+        size_t flatCount = plan.flats.length();
+
+        flatStarts.zero((size_t)rows + 1);
+
+        for (size_t f = 0; f < flatCount; f++) {
+            flatStarts.mut((size_t)((int)floor(plan.flats[f].y) - y0) + 1)++;
+        }
+
+        for (int y = 0; y < rows; y++) {
+            flatStarts.mut((size_t)y + 1) += flatStarts[(size_t)y];
+        }
+
+        flats.zero(flatCount);
+        filled.zero((size_t)rows);
+
+        for (size_t f = 0; f < flatCount; f++) {
+            size_t bucket = (size_t)((int)floor(plan.flats[f].y) - y0);
+
+            flats.mut(flatStarts[bucket] + filled[bucket]) = plan.flats[f];
+            filled.mut(bucket)++;
+        }
+
+        plan.flats.xchg(flats);
+
         // Each edge's run in x along y, its run in y along x as a cut first
-        // needs it, and its place in a sweep, none yet.
-        s.slope.zero(n);
-        s.run.zero(n);
+        // needs it, and its place in a sweep, none yet: a sweep leaves the
+        // places it takes none, and the x it keeps at a height are of
+        // stamps past those before.
+        exactRoom(s.slope, n, ctx);
+        exactRoom(s.run, n, ctx);
         s.runKnown.zero(n);
-        s.sweepPlace.zero(n);
-        s.sweepEnd.zero(n);
-        s.sweepX.zero(n);
-        s.sweepXStamp.zero(n);
-        s.sweepStamp = 0;
+        exactRoom(s.sweepPlace, n, ctx);
+        exactRoom(s.sweepEnd, n, ctx);
+        exactRoom(s.sweepX, n, ctx);
+        exactRoom(s.sweepXStamp, n, ctx);
+
+        R* slopes = s.slope.mutData();
+        const BandEdge* bandEdges = plan.edges.data();
 
         for (size_t k = 0; k < n; k++) {
-            const BandEdge& e = plan.edges[k];
+            const BandEdge& e = bandEdges[k];
 
-            s.slope.mut(k) = (e.x1 - e.x0) / (e.y1 - e.y0);
+            slopes[k] = (e.x1 - e.x0) / (e.y1 - e.y0);
         }
 
         // The edges that cross each row to cut: those of the row before
@@ -38718,14 +39156,12 @@ void Render<M>::exactPass(Raster& r, const Lowering& l, const Op* ops, u32 count
         int caught = y0;
 
         for (int y = y0; y < y1; y++) {
-            int a = spans[(size_t)(y - within.y0) * 2];
-            int b = spans[(size_t)(y - within.y0) * 2 + 1];
+            u32 first = cutFirst[(size_t)(y - within.y0)];
+            u32 last = cutFirst[(size_t)(y - within.y0) + 1];
 
-            if (a >= b) {
+            if (first == last) {
                 continue;
             }
-
-            R rowTop = real(y);
 
             for (; caught <= y; caught++) {
                 for (u32 k = starts[(size_t)(caught - y0)]; k < starts[(size_t)(caught - y0) + 1]; k++) {
@@ -38733,37 +39169,7 @@ void Render<M>::exactPass(Raster& r, const Lowering& l, const Op* ops, u32 count
                 }
             }
 
-            kept = 0;
-
-            for (size_t m = 0; m < row.length(); m++) {
-                if (plan.edges[row[m]].y1 > rowTop) {
-                    row.mut(kept++) = row[m];
-                }
-            }
-
-            while (row.length() > kept) {
-                row.popBack();
-            }
-
-            // The row's edges of the regions whose bounds hold some of its
-            // pixels to cut.
-            tally(y, y + 1);
-            taken.clear();
-
-            for (u32 k : row) {
-                u32 g = plan.owners[k];
-
-                if (relevantRow[g] != y) {
-                    relevantRow.mut(g) = y;
-                    relevant.mut(g) = holds(g) ? 1 : 0;
-                }
-
-                if (relevant[g]) {
-                    taken.pushBack(k);
-                }
-            }
-
-            exactRow(r, plan, s, scope, plane, taken, y, a, b);
+            exactRow(r, plan, s, plane, row, y, y - y0, cuts.data() + first, last - first, flatStarts[(size_t)(y - y0)], flatStarts[(size_t)(y - y0) + 1]);
         }
     }
 }
