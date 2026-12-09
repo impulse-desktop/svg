@@ -1018,7 +1018,24 @@ its entries: a product's are the product of its factors' magnitudes, so
 that a scale along one axis does not weigh the other, and a viewBox's
 scale the magnitudes of the sides its size is the difference of; a fill's points, a stroke's reach, an image's texels and a gradient's
 or pattern's paint are weighed by them against their reach from their
-origin. A path's points come with their steps, the vectors to them from
+origin. Where the mode's numbers are narrower than the document's,
+as float's are, a map of the document's values keeps them beside its own:
+a transform as parsed, the root's viewBox and its stretch onto the raster
+of the numbers and the size as read, an svg's or a symbol's of its own
+lengths, a use's x and y, and the products and inverses of such maps,
+made in double and rounded once, whose terms are then their entries and
+the rounding of the products they stand for. A map of a value this
+precision made, a percentage of its viewport, a bounding box, a marker's
+place or a transform's origin, is not one. A path read from data, a
+polyline's and a polygon's points too, keeps its points from its first,
+of the numbers as read and rounded once; where its space's origin leaves
+its positions short of the position tolerance and its first point bounds
+them tighter, its fill, stroke, markers and clips are drawn from there, by
+the map moved there exactly. A gradient of the document's lengths is
+placed so from its start, a radial one from its focus, its pixels' t
+then of their reach from it. A drawing whose transforms move it back from
+tens of thousands of units, which double draws as it is, needs no more
+than float. A path's points come with their steps, the vectors to them from
 the points before them, made where and in the precision the points were
 and rounded once: path data's from its numbers as read, in double in
 every precision, so the next precision makes the same step from the same

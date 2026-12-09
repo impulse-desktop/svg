@@ -7552,13 +7552,21 @@ namespace {
         void storePixel(u16* p, const R* c);
         Matrix identity();
         Matrix translation(R x, R y);
+        Matrix placeTranslation(const Document& doc, const Node* node, Viewport vp, R fontSize);
+        bool ownLength(const Document& doc, const Node* node, u32 name, Wide& out);
+        static bool absolute(const Length& length);
+        bool gradientOwn(Lowering& l, Node* gradient, u32 name, bool fallback);
+        bool placedFrom(Matrix& space, Wide x, Wide y, R extent, R reach, DevicePaint* paint);
+        bool ownPlace(const Document& doc, const Node* node, Wide& x, Wide& y);
         Matrix scaling(R x, R y);
         Matrix multiply(const Matrix& m, const Matrix& n);
         R linearReach(const Matrix& m);
         R shiftReach(const Matrix& m);
         Matrix termsOf(const Matrix& m);
         Matrix spreadTerms(const Matrix& m, R by);
+        Matrix exactly(Matrix m, Wide a, Wide b, Wide c, Wide d, Wide e, Wide f);
         bool positioned(const Matrix& m, R extent);
+        bool fromOrigin(Path& path, const Matrix& m, R grow, Matrix& drawn);
         void turned(R half, R scale, R amplify, R wobble);
         Point apply(const Matrix& m, Point p);
         bool invert(const Matrix& m, Matrix& out);
@@ -7693,6 +7701,9 @@ namespace {
         Matrix flatTransform(Tokens value, const TransformBasis* basis = nullptr);
         bool parseViewBoxText(ObjPool& pool, StringView text, Box& out);
         bool parseViewBox(const Document& doc, const Node* node, Box& out);
+        bool parseViewBoxNumbers(ObjPool& pool, StringView text, Wide (&out)[4]);
+        void aspectOf(const Document& doc, const Node* node, int& alignX, int& alignY, bool& slice, bool& none);
+        Matrix readViewBoxTransform(const Document& doc, const Node* node, const Wide (&numbers)[4], Wide width, Wide height);
         Matrix viewBoxTransform(const Document& doc, const Node* node, const Box& viewBox, R width, R height);
         void moveTo(Path& path, Point p);
         void lineTo(Path& path, Point p);
@@ -7879,7 +7890,7 @@ namespace {
         R pathLength(const Path& path, R& error);
         ComputedStyle authorDashes(Lowering& l, const Node* node, const Path& path, const ComputedStyle& style, Viewport vp);
         void lowerShape(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp);
-        void lowerViewport(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp, Node* content, R x, R y, R w, R h, bool clip);
+        void lowerViewport(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp, Node* content, R x, R y, R w, R h, bool clip, const Wide* own = nullptr);
         void givenSize(const Document& doc, const Node* root, R& width, R& height);
         bool explicitSide(const Document& doc, const Node* root, u32 name);
         bool givenSide(const Document& doc, const Node* node, u32 name);
@@ -8290,6 +8301,17 @@ namespace {
         R rd = R();
         R re = R();
         R rf = R();
+        // Where the mode's reals are narrower than the document's values,
+        // the entries in those, where they are the document's own or a
+        // product of maps that are: a product of such maps is made in
+        // them and rounded once (D61).
+        Wide wa = Wide();
+        Wide wb = Wide();
+        Wide wc = Wide();
+        Wide wd = Wide();
+        Wide we = Wide();
+        Wide wf = Wide();
+        bool wide = false;
     };
 
     // A 3D transform seen on the plane z = 0 in perspective: a point goes to
@@ -8874,6 +8896,15 @@ namespace {
         // numbers as written: 1 where they do, 2 where they do not, none
         // where the test could not tell (D61).
         Vector<u8> back;
+        // Where the mode's reals are narrower than the data's, per point,
+        // the vector to it from the path's first point, made of the data
+        // as read and rounded once, and that first point as read: drawn
+        // from there by a map of the document's values made exactly, a
+        // path far from its space's origin keeps its precision (D61).
+        // None where a point is not the data's.
+        Vector<Point> local;
+        Wide originX = Wide();
+        Wide originY = Wide();
         // Its data needs more precision than this one (D61).
         bool imprecise = false;
 
@@ -8891,6 +8922,7 @@ Render<M>::Path::Path(Context& ctx)
     , bent(ctx)
     , lined(ctx)
     , back(ctx)
+    , local(ctx)
 {
 }
 
@@ -9604,6 +9636,11 @@ namespace {
         u32 height;
         R docWidth;
         R docHeight;
+        // The document's size as read, where its root draws: the maps of
+        // its root are made of it (Matrix::wide).
+        Wide docWidthRead = Wide();
+        Wide docHeightRead = Wide();
+        bool docRead = false;
         u32 depth;
         bool backgroundInputs;
         // An element drawn on its layer of a transform in perspective: its
@@ -10185,7 +10222,26 @@ namespace {
 
 template <class M>
 auto Render<M>::identity() -> Matrix {
-    return Matrix{real(1.), real(0.), real(0.), real(1.), real(0.), real(0.)};
+    Matrix out{real(1.), real(0.), real(0.), real(1.), real(0.), real(0.)};
+
+    return exactly(out, num(1.), num(0.), num(0.), num(1.), num(0.), num(0.));
+}
+
+// A map whose entries are exactly the values given, in the document's
+// precision, which a narrower mode keeps beside its own (Matrix::wide).
+template <class M>
+auto Render<M>::exactly(Matrix m, Wide a, Wide b, Wide c, Wide d, Wide e, Wide f) -> Matrix {
+    if constexpr (sizeof(R) < sizeof(Wide)) {
+        m.wa = a;
+        m.wb = b;
+        m.wc = c;
+        m.wd = d;
+        m.we = e;
+        m.wf = f;
+        m.wide = true;
+    }
+
+    return m;
 }
 
 template <class M>
@@ -10207,8 +10263,7 @@ template <class M>
 auto Render<M>::multiply(const Matrix& m, const Matrix& n) -> Matrix {
     Matrix p = termsOf(m);
     Matrix q = termsOf(n);
-
-    return Matrix{
+    Matrix out{
         (real(m.a) * n.a + real(m.c) * n.b),
         (real(m.b) * n.a + real(m.d) * n.b),
         (real(m.a) * n.c + real(m.c) * n.d),
@@ -10222,6 +10277,33 @@ auto Render<M>::multiply(const Matrix& m, const Matrix& n) -> Matrix {
         p.a * q.e + p.c * q.f + p.e,
         p.b * q.e + p.d * q.f + p.f,
     };
+
+    // Of two maps of the document's values, made in those and rounded
+    // once: an entry is off by its rounding, and by the wider rounding of
+    // the terms it was made of, a mode's rounding of them at most.
+    if constexpr (sizeof(R) < sizeof(Wide)) {
+        if (m.wide && n.wide) {
+            Wide a = m.wa * n.wa + m.wc * n.wb;
+            Wide b = m.wb * n.wa + m.wd * n.wb;
+            Wide c = m.wa * n.wc + m.wc * n.wd;
+            Wide d = m.wb * n.wc + m.wd * n.wd;
+            Wide e = m.wa * n.we + m.wc * n.wf + m.we;
+            Wide f = m.wb * n.we + m.wd * n.wf + m.wf;
+            R unit = real(M::roundoff);
+            Matrix exact{real(real(a)), real(real(b)), real(real(c)), real(real(d)), real(real(e)), real(real(f))};
+
+            exact.ra = fabs(exact.a) + unit * out.ra;
+            exact.rb = fabs(exact.b) + unit * out.rb;
+            exact.rc = fabs(exact.c) + unit * out.rc;
+            exact.rd = fabs(exact.d) + unit * out.rd;
+            exact.re = fabs(exact.e) + unit * out.re;
+            exact.rf = fabs(exact.f) + unit * out.rf;
+
+            return exactly(exact, a, b, c, d, e, f);
+        }
+    }
+
+    return out;
 }
 
 // The magnitudes of the terms of a map's entries, an entry's own where
@@ -10252,6 +10334,53 @@ auto Render<M>::shiftReach(const Matrix& m) -> R {
     Matrix t = termsOf(m);
 
     return maxf(t.e, t.f);
+}
+
+// A path read from its first point may be drawn from there, in a mode
+// narrower than its data, by a map of the document's values: its points
+// become the vectors from it (Path::local), and the map moves to it,
+// made exactly and rounded once. Its positions are then as precise as
+// that map and their reach from the path's first point, grown by its
+// stroke, let them be. It is where its space's origin leaves them short
+// of the position tolerance and its first point bounds them tighter
+// (D61). Whether it is, and the map it is drawn by.
+template <class M>
+bool Render<M>::fromOrigin(Path& path, const Matrix& m, R grow, Matrix& drawn) {
+    drawn = m;
+
+    if constexpr (sizeof(R) < sizeof(Wide)) {
+        if (m.wide && path.local.length() && path.local.length() == path.points.length()) {
+            auto reach = [&](const Vector<Point>& points) {
+                R x = real(0.);
+                R y = real(0.);
+
+                for (const Point& p : points) {
+                    x = maxf(x, fabs(p.x));
+                    y = maxf(y, fabs(p.y));
+                }
+
+                return x + y;
+            };
+            R own = linearReach(m) * (reach(path.points) + grow) + shiftReach(m);
+
+            if (slack * own <= positionTolerance) {
+                return false;
+            }
+
+            Matrix origin = exactly(translation(narrowed(path.originX), narrowed(path.originY)), num(1.), num(0.), num(0.), num(1.), path.originX, path.originY);
+            Matrix moved = multiply(m, origin);
+
+            if (linearReach(moved) * (reach(path.local) + grow) + shiftReach(moved) < own) {
+                drawn = moved;
+                path.points.xchg(path.local);
+                path.local.clear();
+
+                return true;
+            }
+        }
+    }
+
+    return false;
 }
 
 // Geometry within extent of the origin of its space, mapped by m: its
@@ -10352,6 +10481,30 @@ bool Render<M>::invert(const Matrix& m, Matrix& out) {
     out.rd = real(0.);
     out.re = real(0.);
     out.rf = real(0.);
+    out.wide = false;
+
+    // The inverse of a map of the document's values, made in those and
+    // rounded once, where this precision found it one.
+    if constexpr (sizeof(R) < sizeof(Wide)) {
+        Wide wideDet = m.wa * m.wd - m.wb * m.wc;
+
+        if (m.wide && wideDet != 0.0) {
+            Wide ia = m.wd / wideDet;
+            Wide ib = -m.wb / wideDet;
+            Wide ic = -m.wc / wideDet;
+            Wide id = m.wa / wideDet;
+            Wide ie = -(ia * m.we + ic * m.wf);
+            Wide jf = -(ib * m.we + id * m.wf);
+
+            out.a = real(real(ia));
+            out.b = real(real(ib));
+            out.c = real(real(ic));
+            out.d = real(real(id));
+            out.e = real(real(ie));
+            out.f = real(real(jf));
+            out = exactly(out, ia, ib, ic, id, ie, jf);
+        }
+    }
 
     // An inverse past the range has its infinities, as a sample past
     // the range paints nothing.
@@ -18062,11 +18215,70 @@ bool Render<M>::lengthAttribute(const Document& doc, const Node* node, u32 name,
     return true;
 }
 
+// An element's length as the document gives it, needing nothing of this
+// precision's own: a number, of px or of an absolute unit, as read. Of a
+// relative unit, a percentage or a math function, none; a narrower mode
+// keeps the maps it makes exact (Matrix::wide).
+template <class M>
+bool Render<M>::ownLength(const Document& doc, const Node* node, u32 name, Wide& out) {
+    u32 value = attribute(node, name);
+    Length length;
+
+    if (!value || !attributeLength(doc, value, length) || !absolute(length)) {
+        return false;
+    }
+
+    out = unitLength(written(length), length.unit, Viewport{}, num(0.));
+
+    return true;
+}
+
+// Whether a length is a number, of px or of an absolute unit, which
+// needs nothing of a precision's own to resolve.
+template <class M>
+bool Render<M>::absolute(const Length& length) {
+    if (length.calc) {
+        return false;
+    }
+
+    switch (length.unit) {
+        case Unit::Number:
+        case Unit::Px:
+        case Unit::In:
+        case Unit::Cm:
+        case Unit::Mm:
+        case Unit::Pt:
+        case Unit::Pc:
+        case Unit::Q:
+            return true;
+        default:
+            return false;
+    }
+}
+
 template <class M>
 auto Render<M>::lengthOr(const Document& doc, const Node* node, u32 name, Axis axis, Viewport vp, R fontSize, R fallback) -> R {
     R value;
 
     return lengthAttribute(doc, node, name, axis, vp, fontSize, value) ? value : fallback;
+}
+
+// The translation by an element's x and y; of the document's own lengths
+// or of none, exact (Matrix::wide).
+template <class M>
+auto Render<M>::placeTranslation(const Document& doc, const Node* node, Viewport vp, R fontSize) -> Matrix {
+    Matrix out = translation(lengthOr(doc, node, AtomX, Axis::X, vp, fontSize, real(0.)), lengthOr(doc, node, AtomY, Axis::Y, vp, fontSize, real(0.)));
+    Wide x = num(0.);
+    Wide y = num(0.);
+
+    return ownPlace(doc, node, x, y) ? exactly(out, num(1.), num(0.), num(0.), num(1.), x, y) : out;
+}
+
+// Whether an element's x and y are the document's own lengths or none,
+// and those.
+template <class M>
+bool Render<M>::ownPlace(const Document& doc, const Node* node, Wide& x, Wide& y) {
+    return (!attribute(node, AtomX) || ownLength(doc, node, AtomX, x)) && (!attribute(node, AtomY) || ownLength(doc, node, AtomY, y));
 }
 
 template <class M>
@@ -19281,7 +19493,9 @@ auto Render<M>::numberFrom(Wide v) -> Number {
 template <class M>
 template <class From>
 auto Render<M>::matrixFrom(const From& m) -> Matrix {
-    return Matrix{narrowed(m.a), narrowed(m.b), narrowed(m.c), narrowed(m.d), narrowed(m.e), narrowed(m.f)};
+    Matrix out{narrowed(m.a), narrowed(m.b), narrowed(m.c), narrowed(m.d), narrowed(m.e), narrowed(m.f)};
+
+    return exactly(out, m.a, m.b, m.c, m.d, m.e, m.f);
 }
 
 // A transform's kind into a projective map, and its entries where it
@@ -19670,6 +19884,26 @@ bool Render<M>::parseViewBoxText(ObjPool& pool, StringView text, Box& out) {
     return true;
 }
 
+// A viewBox's four numbers as read: x, y, width and height.
+template <class M>
+bool Render<M>::parseViewBoxNumbers(ObjPool& pool, StringView text, Wide (&out)[4]) {
+    Lexer x{&pool, text.begin(), text.end()};
+
+    for (u32 i = 0; i < 4; i++) {
+        if (!listNumber(x, out[i])) {
+            return false;
+        }
+
+        if (i < 3) {
+            skipListComma(x);
+        }
+    }
+
+    skipBlank(x);
+
+    return x.p == x.end && !(out[2] < 0.0) && !(out[3] < 0.0);
+}
+
 template <class M>
 bool Render<M>::parseViewBox(const Document& doc, const Node* node, Box& out) {
     u32 value = attribute(node, AtomViewBox);
@@ -19714,6 +19948,64 @@ auto Render<M>::viewBoxTransform(const Document& doc, const Node* node, const Bo
     int alignY = 1;
     bool slice = false;
     bool none = false;
+
+    aspectOf(doc, node, alignX, alignY, slice, none);
+
+    // A box's size is as exact as the difference of its sides, and so
+    // is the scale it gives, which its terms' magnitudes carry (D61).
+    R spread = maxf((fabs(viewBox.x0) + fabs(viewBox.x1)) / vw, (fabs(viewBox.y0) + fabs(viewBox.y1)) / vh);
+
+    if (none) {
+        return spreadTerms(multiply(scaling(sx, sy), translation(-viewBox.x0, -viewBox.y0)), spread);
+    }
+
+    // The side that sets the scale is filled exactly; only the other is
+    // aligned.
+    R s = slice ? (sx > sy ? sx : sy) : (sx < sy ? sx : sy);
+    R offsetX = s == sx ? real(0.0) : (width - vw * s) * alignX * real(0.5);
+    R offsetY = s == sy ? real(0.0) : (height - vh * s) * alignY * real(0.5);
+
+    return Matrix{s, real(0.), real(0.), s, -real(viewBox.x0) * s + offsetX, -real(viewBox.y0) * s + offsetY, s * spread, real(0.), real(0.), s * spread, fabs(viewBox.x0 * s) * spread + fabs(offsetX), fabs(viewBox.y0 * s) * spread + fabs(offsetY)};
+}
+
+// The map of a viewBox of numbers as read, x, y, width and height, onto a
+// box of a size as read: in a mode whose reals are narrower than those,
+// made in them and rounded once, which keeps them (Matrix::wide); else
+// as any viewBox's.
+template <class M>
+auto Render<M>::readViewBoxTransform(const Document& doc, const Node* node, const Wide (&numbers)[4], Wide width, Wide height) -> Matrix {
+    if constexpr (sizeof(R) < sizeof(Wide)) {
+        int alignX = 1;
+        int alignY = 1;
+        bool slice = false;
+        bool none = false;
+
+        aspectOf(doc, node, alignX, alignY, slice, none);
+
+        Wide sx = width / numbers[2];
+        Wide sy = height / numbers[3];
+        Wide s = slice ? (sx > sy ? sx : sy) : (sx < sy ? sx : sy);
+        Wide a = none ? sx : s;
+        Wide d = none ? sy : s;
+        Wide offsetX = none || s == sx ? num(0.) : (width - numbers[2] * s) * alignX * 0.5;
+        Wide offsetY = none || s == sy ? num(0.) : (height - numbers[3] * s) * alignY * 0.5;
+        Wide e = -numbers[0] * a + offsetX;
+        Wide f = -numbers[1] * d + offsetY;
+        R unit = real(M::roundoff);
+        Matrix out{real(real(a)), real(0.), real(0.), real(real(d)), real(real(e)), real(real(f))};
+
+        out.re = fabs(out.e) + unit * real(real(fabs(numbers[0] * a) + fabs(offsetX)));
+        out.rf = fabs(out.f) + unit * real(real(fabs(numbers[1] * d) + fabs(offsetY)));
+
+        return exactly(out, a, num(0.), num(0.), d, e, f);
+    } else {
+        return viewBoxTransform(doc, node, Box{real(numbers[0]), real(numbers[1]), real(numbers[0] + numbers[2]), real(numbers[1] + numbers[3])}, real(width), real(height));
+    }
+}
+
+// How a box fits a viewBox, as its preserveAspectRatio says.
+template <class M>
+void Render<M>::aspectOf(const Document& doc, const Node* node, int& alignX, int& alignY, bool& slice, bool& none) {
     u32 value = attribute(node, AtomPreserveAspectRatio);
     StringView text = value ? trim(textOf(doc, value)) : StringView();
 
@@ -19737,22 +20029,6 @@ auto Render<M>::viewBoxTransform(const Document& doc, const Node* node, const Bo
 
         slice = text.length() > 8 && StringView(text.end() - 5, text.end()) == SV("slice");
     }
-
-    // A box's size is as exact as the difference of its sides, and so
-    // is the scale it gives, which its terms' magnitudes carry (D61).
-    R spread = maxf((fabs(viewBox.x0) + fabs(viewBox.x1)) / vw, (fabs(viewBox.y0) + fabs(viewBox.y1)) / vh);
-
-    if (none) {
-        return spreadTerms(multiply(scaling(sx, sy), translation(-viewBox.x0, -viewBox.y0)), spread);
-    }
-
-    // The side that sets the scale is filled exactly; only the other is
-    // aligned.
-    R s = slice ? (sx > sy ? sx : sy) : (sx < sy ? sx : sy);
-    R offsetX = s == sx ? real(0.0) : (width - vw * s) * alignX * real(0.5);
-    R offsetY = s == sy ? real(0.0) : (height - vh * s) * alignY * real(0.5);
-
-    return Matrix{s, real(0.), real(0.), s, -real(viewBox.x0) * s + offsetX, -real(viewBox.y0) * s + offsetY, s * spread, real(0.), real(0.), s * spread, fabs(viewBox.x0 * s) * spread + fabs(offsetX), fabs(viewBox.y0 * s) * spread + fabs(offsetY)};
 }
 
 template <class M>
@@ -20522,10 +20798,22 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
 
             return at;
         };
+        // The point the path just took, from its first (Path::local).
+        auto keepLocal = [&](Spot q) {
+            if constexpr (sizeof(R) < sizeof(Wide)) {
+                if (path.points.length() == 1) {
+                    path.originX = widen(q.x);
+                    path.originY = widen(q.y);
+                }
+
+                path.local.pushBack(Point{narrowed(widen(q.x) - path.originX), narrowed(widen(q.y) - path.originY)});
+            }
+        };
         auto lineToStored = [&](Spot q, const PathSpot& written) {
             Point at = stored(q, written);
 
             lineTo(path, at, storedStep, real(0.));
+            keepLocal(q);
             pending = 0;
         };
         // A cubic, whether it lies on a line decided on the points of the
@@ -20559,6 +20847,9 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
             Point steps[3] = {sa, sb, storedStep};
 
             cubicTo(path, a, b, c, steps, real(0.), lined);
+            keepLocal(c1);
+            keepLocal(c2);
+            keepLocal(to);
             pending = 0;
         };
 
@@ -20588,6 +20879,7 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
 
         if (needMove && upper != 'M') {
             moveTo(path, storedStart(current, currentDecimal));
+            keepLocal(current);
             pending = 0;
         }
 
@@ -20669,6 +20961,7 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
                 startX = x;
                 startY = y;
                 moveTo(path, storedStart(current, currentDecimal));
+                keepLocal(current);
                 pending = 0;
                 break;
             case 'L':
@@ -20765,6 +21058,7 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
                             Spot at = k + 1 < arc.points.length() ? Spot{arc.points[k].x, arc.points[k].y} : to;
 
                             path.points.pushBack(k + 1 < arc.points.length() ? Point{narrowed(arc.points[k].x), narrowed(arc.points[k].y)} : end);
+                            keepLocal(at);
                             path.steps.pushBack(Point{narrowed(widen(at.x) - widen(before.x)), narrowed(widen(at.y) - widen(before.y))});
                             path.reaches.pushBack(real(0.));
                             before = at;
@@ -20995,6 +21289,9 @@ bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle&
                 path.reaches.append(fresh.reaches.data(), fresh.reaches.length());
                 path.lined.append(fresh.lined.data(), fresh.lined.length());
                 path.back.append(fresh.back.data(), fresh.back.length());
+                path.local.append(fresh.local.data(), fresh.local.length());
+                path.originX = fresh.originX;
+                path.originY = fresh.originY;
             } else if (d) {
                 Vector<void*>& parsed = doc.paths[M::index];
 
@@ -21025,6 +21322,9 @@ bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle&
                 path.reaches.append(cached.reaches.data(), cached.reaches.length());
                 path.lined.append(cached.lined.data(), cached.lined.length());
                 path.back.append(cached.back.data(), cached.back.length());
+                path.local.append(cached.local.data(), cached.local.length());
+                path.originX = cached.originX;
+                path.originY = cached.originY;
             }
         } break;
         case AtomRect: {
@@ -21174,6 +21474,15 @@ bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle&
 
             if (node->name == AtomPolygon) {
                 closePath(path, step(0, count - 1), real(0.));
+            }
+
+            if constexpr (sizeof(R) < sizeof(Wide)) {
+                path.originX = numbers[0];
+                path.originY = numbers[1];
+
+                for (size_t i = 0; i < count; i++) {
+                    path.local.pushBack(step(i, 0));
+                }
             }
 
             // Whether its steps turn back at its points, decided on its
@@ -26752,6 +27061,51 @@ auto Render<M>::gradientLength(Lowering& l, Node* gradient, u32 name, bool boxUn
     return boxUnits ? boxFraction(length, vp, fs) : resolveLength(length, axis, vp, fs);
 }
 
+// Whether a gradient's length is the document's own as read: given in an
+// absolute unit, or not given where its initial value is (fallback).
+template <class M>
+bool Render<M>::gradientOwn(Lowering& l, Node* gradient, u32 name, bool fallback) {
+    u32 value = gradientAttribute(*l.doc, gradient, name);
+    Length length;
+
+    if (!value || !attributeLength(*l.doc, value, length)) {
+        return fallback;
+    }
+
+    return absolute(length);
+}
+
+// A gradient may be placed from a point of its own, x and y, its start
+// or its focus, of the document's values, where the map to its space is
+// too: the map moves there, made exactly and rounded once, and its
+// pixels' t go as their reach from that point (D61). It is where its
+// space's origin leaves the places of its stops, within extent of it,
+// short of the position tolerance and the point, reach from them,
+// bounds them tighter. Whether it is; then space is the moved map and
+// the paint's inverse its.
+template <class M>
+bool Render<M>::placedFrom(Matrix& space, Wide x, Wide y, R extent, R reach, DevicePaint* paint) {
+    if constexpr (sizeof(R) < sizeof(Wide)) {
+        R own = linearReach(space) * extent + shiftReach(space);
+
+        if (!space.wide || slack * own <= positionTolerance) {
+            return false;
+        }
+
+        Matrix moved = multiply(space, exactly(translation(narrowed(x), narrowed(y)), num(1.), num(0.), num(0.), num(1.), x, y));
+        Matrix inverse;
+
+        if (linearReach(moved) * reach + shiftReach(moved) < own && invert(moved, inverse)) {
+            space = moved;
+            paint->inverse = inverse;
+
+            return true;
+        }
+    }
+
+    return false;
+}
+
 template <class M>
 bool Render<M>::singularTransform(const Document& doc, Node* server) {
     // As authored, in the parse precision (D61).
@@ -26919,12 +27273,25 @@ auto Render<M>::gradientPaint(Lowering& l, Node* gradient, R opacity, Box bbox, 
         paint->ux = narrowed((x2 - x1) / square);
         paint->uy = narrowed((y2 - y1) / square);
 
+        // Where its stops land (D61), from its start where that is
+        // tighter.
+        R extent = maxf(fabs(paint->x1), fabs(paint->x2)) + maxf(fabs(paint->y1), fabs(paint->y2));
+        R dx = narrowed(x2 - x1);
+        R dy = narrowed(y2 - y1);
+
+        if (gradientOwn(l, gradient, AtomX1, true) && gradientOwn(l, gradient, AtomY1, true) && gradientOwn(l, gradient, AtomX2, boxUnits) && gradientOwn(l, gradient, AtomY2, true) && placedFrom(space, x1, y1, extent, fabs(dx) + fabs(dy), paint)) {
+            paint->x1 = real(0.);
+            paint->y1 = real(0.);
+            paint->x2 = dx;
+            paint->y2 = dy;
+            extent = fabs(dx) + fabs(dy);
+        }
+
         if (paint->x1 == paint->x2 && paint->y1 == paint->y2) {
             imprecise = true;
         }
 
-        // Where its stops land (D61).
-        paint->placed = positioned(space, maxf(fabs(paint->x1), fabs(paint->x2)) + maxf(fabs(paint->y1), fabs(paint->y2)));
+        paint->placed = positioned(space, extent);
     } else {
         paint->type = PaintType::Radial;
         Wide cx = gradientLength(l, gradient, AtomCx, boxUnits, Axis::X, vp, boxUnits ? widen(0.5) : widen((vp.width / 2.)));
@@ -26957,8 +27324,24 @@ auto Render<M>::gradientPaint(Lowering& l, Node* gradient, R opacity, Box bbox, 
             return nullptr;
         }
 
-        // Where its stops land (D61).
-        paint->placed = positioned(space, maxf(fabs(paint->cx) + paint->r, fabs(paint->fx) + paint->fr) + maxf(fabs(paint->cy) + paint->r, fabs(paint->fy) + paint->fr));
+        // Where its stops land (D61), from its focus where that is
+        // tighter.
+        R extent = maxf(fabs(paint->cx) + paint->r, fabs(paint->fx) + paint->fr) + maxf(fabs(paint->cy) + paint->r, fabs(paint->fy) + paint->fr);
+        R ox = narrowed(cx - fx);
+        R oy = narrowed(cy - fy);
+        R reach = maxf(fabs(ox) + paint->r, paint->fr) + maxf(fabs(oy) + paint->r, paint->fr);
+        bool ownX = gradientOwn(l, gradient, AtomCx, boxUnits);
+        bool ownY = gradientOwn(l, gradient, AtomCy, boxUnits);
+
+        if (ownX && ownY && gradientOwn(l, gradient, AtomFx, ownX) && gradientOwn(l, gradient, AtomFy, ownY) && placedFrom(space, fx, fy, extent, reach, paint)) {
+            paint->cx = ox;
+            paint->cy = oy;
+            paint->fx = real(0.);
+            paint->fy = real(0.);
+            extent = reach;
+        }
+
+        paint->placed = positioned(space, extent);
 
         Wide apart = hypot(cx - fx, cy - fy);
 
@@ -28343,7 +28726,10 @@ bool Render<M>::resolveClip(Lowering& l, Node* element, const ComputedStyle& par
             Path path(ctx);
 
             if (clipChild(l, child, space, vp, item) && buildShape(l, item.shape, item.style, vp, path)) {
-                addClipShape(l, path, item.space, item.style.clipRule);
+                Matrix drawn;
+
+                fromOrigin(path, item.space, real(0.), drawn);
+                addClipShape(l, path, drawn, item.style.clipRule);
             }
         }
 
@@ -28387,8 +28773,10 @@ bool Render<M>::resolveClip(Lowering& l, Node* element, const ComputedStyle& par
         }
 
         Flat flat(ctx);
+        Matrix drawn;
 
-        flatten(path, item.space, tolerance, flat);
+        fromOrigin(path, item.space, real(0.), drawn);
+        flatten(path, drawn, tolerance, flat);
         emitFill(l, flat, item.style.clipRule, solidPaint(l, Color{real(1.), real(1.), real(1.), real(1.)}, real(1.)), false);
 
         if (inner.clipped) {
@@ -30922,16 +31310,21 @@ void Render<M>::lowerShape(Lowering& l, Node* node, const ComputedStyle& style, 
     boxLost = false;
 
     Box box = pathBox(path, identity());
-    // How far the shape reaches from its space's origin, for the
-    // precision of its device positions (D61).
-    R extent = maxf(fabs(box.x0), fabs(box.x1)) + maxf(fabs(box.y0), fabs(box.y1));
+    // The shape is drawn from its first point where it can be; its
+    // paints keep its space (D61).
+    Matrix drawn;
+    R grow = style.strokeWidth > real(0.) ? style.strokeWidth * maxf(style.miterLimit, real(1.)) : real(0.);
+    Box from = fromOrigin(path, m, grow, drawn) ? pathBox(path, identity()) : box;
+    // How far the shape reaches from the origin it is drawn from, for
+    // the precision of its device positions (D61).
+    R extent = maxf(fabs(from.x0), fabs(from.x1)) + maxf(fabs(from.y0), fabs(from.y1));
 
     for (u8 layer : style.paintOrder) {
         if (layer == 0 && style.visible) {
             if (DevicePaint* fill = devicePaint(l, node, AtomFill, style.fill, style.fillOpacity, style, style.fill.context ? contextBoxOf(l) : box, style.fill.context ? l.contextMatrix : m, vp)) {
                 Flat flat(ctx);
 
-                flatten(path, m, tolerance, flat);
+                flatten(path, drawn, tolerance, flat);
                 emitFill(l, flat, style.fillRule, fill, style.aliased, style.linearColors);
             }
         } else if (layer == 1 && style.visible && style.strokeWidth > real(0.)) {
@@ -30954,7 +31347,7 @@ void Render<M>::lowerShape(Lowering& l, Node* node, const ComputedStyle& style, 
 
                     cull = deviceBox(hostInverse, raster);
 
-                    Matrix hosting = multiply(hostInverse, m);
+                    Matrix hosting = multiply(hostInverse, drawn);
 
                     if (boxValid(box)) {
                         positioned(hosting, extent);
@@ -30973,12 +31366,12 @@ void Render<M>::lowerShape(Lowering& l, Node* node, const ComputedStyle& style, 
                     }
                 } else {
                     Matrix inverse;
-                    bool culled = invert(m, inverse);
+                    bool culled = invert(drawn, inverse);
 
                     cull = culled ? deviceBox(inverse, raster) : raster;
 
                     if (boxValid(box)) {
-                        positioned(m, extent + style.strokeWidth * maxf(style.miterLimit, real(1.)));
+                        positioned(drawn, extent + style.strokeWidth * maxf(style.miterLimit, real(1.)));
                     }
 
                     strokePath(path, dashed, matrixScale(m), culled ? &cull : nullptr, outline);
@@ -30986,10 +31379,10 @@ void Render<M>::lowerShape(Lowering& l, Node* node, const ComputedStyle& style, 
                     device.closed.xchg(outline.closed);
 
                     for (Point p : outline.points) {
-                        device.points.pushBack(apply(m, p));
+                        device.points.pushBack(apply(drawn, p));
                     }
                     for (Point p : outline.bands) {
-                        device.bands.pushBack(apply(m, p));
+                        device.bands.pushBack(apply(drawn, p));
                     }
                 }
 
@@ -31014,7 +31407,7 @@ void Render<M>::lowerShape(Lowering& l, Node* node, const ComputedStyle& style, 
             l.contextMatrix = m;
             l.contextBox = box;
             l.contextTarget = nullptr;
-            lowerMarkers(l, node, path, style, m, vp);
+            lowerMarkers(l, node, path, style, drawn, vp);
             l.contextMatrix = outerMatrix;
             l.contextBox = outerBox;
             l.contextTarget = outerTarget;
@@ -31022,8 +31415,10 @@ void Render<M>::lowerShape(Lowering& l, Node* node, const ComputedStyle& style, 
     }
 }
 
+// Of a box the document gives, x, y, width and height as read (own), and
+// a viewBox it gives, the maps are exact (Matrix::wide).
 template <class M>
-void Render<M>::lowerViewport(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp, Node* content, R x, R y, R w, R h, bool clip) {
+void Render<M>::lowerViewport(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp, Node* content, R x, R y, R w, R h, bool clip, const Wide* own) {
     if (w <= real(0.) || h <= real(0.)) {
         return;
     }
@@ -31037,7 +31432,13 @@ void Render<M>::lowerViewport(Lowering& l, Node* node, const ComputedStyle& styl
             return;
         }
 
-        boxed = viewBoxTransform(*l.doc, node, viewBox, w, h);
+        Wide numbers[4];
+
+        if (sizeof(R) < sizeof(Wide) && own && parseViewBoxNumbers(*l.doc->pool, textOf(*l.doc, attribute(node, AtomViewBox)), numbers)) {
+            boxed = readViewBoxTransform(*l.doc, node, numbers, own[2], own[3]);
+        } else {
+            boxed = viewBoxTransform(*l.doc, node, viewBox, w, h);
+        }
         inside = Viewport{viewBox.x1 - viewBox.x0, viewBox.y1 - viewBox.y0, vp.screenWidth, vp.screenHeight, l.rootFontSize};
     }
 
@@ -31053,9 +31454,11 @@ void Render<M>::lowerViewport(Lowering& l, Node* node, const ComputedStyle& styl
 
         x -= hasX ? ref.x : real(0.);
         y -= hasY ? ref.y : real(0.);
+        own = hasX || hasY ? nullptr : own;
     }
 
-    Matrix inner = multiply(multiply(m, translation(x, y)), boxed);
+    Matrix place = translation(x, y);
+    Matrix inner = multiply(multiply(m, own ? exactly(place, num(1.), num(0.), num(0.), num(1.), own[0], own[1]) : place), boxed);
 
     // The clip property cuts the viewport, overflow or not; not the
     // outermost svg's, whose CSS box is not absolutely positioned.
@@ -31155,6 +31558,13 @@ auto Render<M>::rootContent(Lowering& l, Node* node) -> Matrix {
     R ch = real(l.height);
 
     if (parseViewBox(*l.doc, node, viewBox)) {
+        Wide numbers[4];
+
+        // The root's viewBox onto the raster, of the numbers as read.
+        if (sizeof(R) < sizeof(Wide) && l.docRead && node == l.doc->root && parseViewBoxNumbers(*l.doc->pool, textOf(*l.doc, attribute(node, AtomViewBox)), numbers)) {
+            return readViewBoxTransform(*l.doc, node, numbers, num((double)l.width), num((double)l.height));
+        }
+
         return viewBoxTransform(*l.doc, node, viewBox, cw, ch);
     }
 
@@ -31167,12 +31577,40 @@ auto Render<M>::rootContent(Lowering& l, Node* node) -> Matrix {
 // document's (D51). A document of no size has the raster's.
 template <class M>
 auto Render<M>::rootStretch(const Lowering& l) -> Matrix {
-    return l.docWidth > real(0.) && l.docHeight > real(0.) ? scaling(real(l.width) / l.docWidth, real(l.height) / l.docHeight) : identity();
+    if (!(l.docWidth > real(0.) && l.docHeight > real(0.))) {
+        return identity();
+    }
+
+    // Of the document's size as read, where it is the root's.
+    if constexpr (sizeof(R) < sizeof(Wide)) {
+        if (l.docRead) {
+            Wide sx = Wide(l.width) / l.docWidthRead;
+            Wide sy = Wide(l.height) / l.docHeightRead;
+
+            return exactly(scaling(real(real(sx)), real(real(sy))), sx, num(0.), num(0.), sy, num(0.), num(0.));
+        }
+    }
+
+    return scaling(real(l.width) / l.docWidth, real(l.height) / l.docHeight);
 }
 
 template <class M>
 auto Render<M>::rootUnstretch(const Lowering& l) -> Matrix {
-    return l.docWidth > real(0.) && l.docHeight > real(0.) && l.width > 0 && l.height > 0 ? scaling(l.docWidth / real(l.width), l.docHeight / real(l.height)) : identity();
+    if (!(l.docWidth > real(0.) && l.docHeight > real(0.) && l.width > 0 && l.height > 0)) {
+        return identity();
+    }
+
+    // Of the document's size as read, where it is the root's.
+    if constexpr (sizeof(R) < sizeof(Wide)) {
+        if (l.docRead) {
+            Wide sx = l.docWidthRead / Wide(l.width);
+            Wide sy = l.docHeightRead / Wide(l.height);
+
+            return exactly(scaling(real(real(sx)), real(real(sy))), sx, num(0.), num(0.), sy, num(0.), num(0.));
+        }
+    }
+
+    return scaling(l.docWidth / real(l.width), l.docHeight / real(l.height));
 }
 
 template <class M>
@@ -31200,7 +31638,7 @@ void Render<M>::lowerSvg(Lowering& l, Node* node, const ComputedStyle& style, co
                 return;
             }
 
-            l.screen = multiply(m, scaling(real(w) / iw, real(h) / ih));
+            l.screen = multiply(m, rootStretch(l));
 
             // A root with no side of its own zooms its content.
             if (style.zoom != real(1.) && !explicitSide(*l.doc, node, AtomWidth) && !explicitSide(*l.doc, node, AtomHeight)) {
@@ -31231,7 +31669,10 @@ void Render<M>::lowerSvg(Lowering& l, Node* node, const ComputedStyle& style, co
             return;
         }
 
-        lowerViewport(l, node, style, m, vp, node, real(0.), real(0.), w, h, !style.overflowVisible);
+        // The raster's own size, its place none.
+        Wide own[4] = {num(0.), num(0.), widen(real(l.width)), widen(real(l.height))};
+
+        lowerViewport(l, node, style, m, vp, node, real(0.), real(0.), w, h, !style.overflowVisible, own);
 
         return;
     }
@@ -31240,13 +31681,18 @@ void Render<M>::lowerSvg(Lowering& l, Node* node, const ComputedStyle& style, co
     R w = lengthOr(*l.doc, node, AtomWidth, Axis::X, vp, fs, vp.width);
     R h = lengthOr(*l.doc, node, AtomHeight, Axis::Y, vp, fs, vp.height);
 
-    if (l.sized == node) {
+    bool sized = l.sized == node;
+
+    if (sized) {
         w = l.sizedWidth >= real(0.) ? l.sizedWidth : w;
         h = l.sizedHeight >= real(0.) ? l.sizedHeight : h;
         l.sized = nullptr;
     }
 
-    lowerViewport(l, node, style, m, vp, node, lengthOr(*l.doc, node, AtomX, Axis::X, vp, fs, real(0.)), lengthOr(*l.doc, node, AtomY, Axis::Y, vp, fs, real(0.)), w, h, !style.overflowVisible);
+    Wide own[4] = {num(0.), num(0.), num(0.), num(0.)};
+    bool exact = !sized && ownPlace(*l.doc, node, own[0], own[1]) && ownLength(*l.doc, node, AtomWidth, own[2]) && ownLength(*l.doc, node, AtomHeight, own[3]);
+
+    lowerViewport(l, node, style, m, vp, node, lengthOr(*l.doc, node, AtomX, Axis::X, vp, fs, real(0.)), lengthOr(*l.doc, node, AtomY, Axis::Y, vp, fs, real(0.)), w, h, !style.overflowVisible, exact ? own : nullptr);
 }
 
 template <class M>
@@ -32074,6 +32520,7 @@ void Render<M>::drawImage(Lowering& l, Node* node, const ImageSource& source, co
         fit = Matrix{(concrete->x1 - concrete->x0) / (viewBox.x1 - viewBox.x0), real(0.), real(0.), (concrete->y1 - concrete->y0) / (viewBox.y1 - viewBox.y0), real(0.), real(0.)};
         fit.e = concrete->x0 - fit.a * viewBox.x0;
         fit.f = concrete->y0 - fit.d * viewBox.y0;
+        fit.wide = false;
     }
     Matrix place = multiply(m, fit);
 
@@ -32144,6 +32591,7 @@ void Render<M>::drawImage(Lowering& l, Node* node, const ImageSource& source, co
     ComputedStyle rootStyle = computeStyle(l, nested->root, initialStyle(), vp);
     R outerFontSize = l.rootFontSize;
     R outerDocWidth = l.docWidth;
+    bool outerDocRead = l.docRead;
     R outerDocHeight = l.docHeight;
 
     // The image-rendering rectangle is the embedded document's
@@ -32183,6 +32631,7 @@ void Render<M>::drawImage(Lowering& l, Node* node, const ImageSource& source, co
     // gives; a side it leaves open is the box's.
     l.docWidth = real(explicitSide(*nested, nested->root, AtomWidth) ? source.width : real(l.width));
     l.docHeight = real(explicitSide(*nested, nested->root, AtomHeight) ? source.height : real(l.height));
+    l.docRead = false;
 
     l.backgroundInputs = l.backgroundInputs || usesBackground(*nested, nested->root);
 
@@ -32210,6 +32659,7 @@ void Render<M>::drawImage(Lowering& l, Node* node, const ImageSource& source, co
     l.rootFontSize = outerFontSize;
     l.docWidth = outerDocWidth;
     l.docHeight = outerDocHeight;
+    l.docRead = outerDocRead;
     l.imageDepth--;
     l.doc = outer;
     l.documentStyles.xchg(outerStyles);
@@ -32607,9 +33057,11 @@ void Render<M>::lowerContent(Lowering& l, Node* node, const ComputedStyle& style
 
             R x = lengthOr(*l.doc, node, AtomX, Axis::X, vp, fs, real(0.));
             R y = lengthOr(*l.doc, node, AtomY, Axis::Y, vp, fs, real(0.));
+            Wide own[4] = {num(0.), num(0.), num(0.), num(0.)};
+            bool exact = l.sizedWidth < real(0.) && l.sizedHeight < real(0.) && ownPlace(*l.doc, node, own[0], own[1]) && ownLength(*l.doc, node, AtomWidth, own[2]) && ownLength(*l.doc, node, AtomHeight, own[3]);
 
             l.sized = nullptr;
-            lowerViewport(l, node, style, m, vp, node, x, y, w, h, !style.overflowVisible);
+            lowerViewport(l, node, style, m, vp, node, x, y, w, h, !style.overflowVisible, exact ? own : nullptr);
             break;
         }
         case AtomSwitch:
@@ -32814,6 +33266,7 @@ bool Render<M>::lowerFilteredLayer(Lowering& l, Node* node, const ComputedStyle&
             toLayer.d = round(toLayer.d);
             toLayer.e = real(0.);
             toLayer.f = real(0.);
+            toLayer.wide = false;
         }
 
         Box visible = deviceBox(toLayer, Box{real(0.), real(0.), real(l.width), real(l.height)});
@@ -33511,6 +33964,8 @@ auto Render<M>::vectorEffectMatrix(const Matrix& host, const Matrix& m, const Ma
 
     linear.e = effects & 4 ? own.e : ctm.e;
     linear.f = effects & 4 ? own.f : ctm.f;
+    // Its entries are no longer a product of the document's values.
+    linear.wide = false;
 
     return multiply(host, linear);
 }
@@ -33697,7 +34152,7 @@ void Render<M>::lowerElementIn(Lowering& l, Node* node, const ComputedStyle& par
     }
 
     if (node->name == AtomUse) {
-        m = multiply(m, translation(lengthOr(*l.doc, node, AtomX, Axis::X, vp, style.fontSize, real(0.)), lengthOr(*l.doc, node, AtomY, Axis::Y, vp, style.fontSize, real(0.))));
+        m = multiply(m, placeTranslation(*l.doc, node, vp, style.fontSize));
     }
 
     // The space of the element's own boxes, the root's its CSS box.
@@ -45835,6 +46290,9 @@ void Render<M>::draw(SvgDocument& document, ObjPool& scratch, u16* base, u32 wid
     l.height = height;
     l.docWidth = real(real(document.width));
     l.docHeight = real(real(document.height));
+    l.docWidthRead = num(document.width);
+    l.docHeightRead = num(document.height);
+    l.docRead = true;
     l.depth = 0;
     l.patternDepth = 0;
     l.draws = true;
