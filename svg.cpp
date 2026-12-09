@@ -7548,6 +7548,7 @@ namespace {
         void loadPixel(const u16* p, R* c);
         u32 toUnit16(R v);
         void unpremultiplyStored(const u16* s, u32* c);
+        void straightStored(const u16* s, u32* c);
         void storeColor(u16* out, Color c);
         void storePixel(u16* p, const R* c);
         Matrix identity();
@@ -8049,14 +8050,16 @@ namespace {
         Plane backgroundBuffer(Raster& r, const IntBox& box);
         bool readsInSrgb(const Filter& filter, int index);
         bool consumesInput(const FilterRun& run, int index, const Plane& in);
-        Plane filterInputBuffer(FilterRun& run, int index, bool linear);
+        Plane filterInputBuffer(FilterRun& run, int index, bool linear, bool* straight = nullptr);
+        void convertStraight(Raster& r, const Plane& src, const Plane& out, bool toLinear);
+        bool straightRead(const Filter& filter, int index);
         Box supportOf(const FilterRun& run, int index);
         Box edgesOf(const FilterRun& run, int index);
         Box movedBox(const Box& box, Point d);
         Box spreadBox(const Box& box, Point radius);
         Box movedSamples(const Box& box, Point d);
         Box keptBox(u8 keeps, const Box& a, const Box& b);
-        void coverEdges(const Plane& plane, const Box& box);
+        void coverEdges(const Plane& plane, const Box& box, bool straight = false);
         Box interiorCut(const Box& clip, const Box& hard);
         void keepSupport(const Plane& plane, const Box& support);
         IntBox inputBox(const FilterRun& run, int index);
@@ -8105,7 +8108,7 @@ namespace {
         void noise2(const Turbulence& tb, R vx, R vy, const Stitch* stitch, R* out);
         void stitchTiles(R& fx, R& fy, R tileX, R tileY, R tileW, R tileH, Stitch& stitch);
         void turbulenceAt(const Turbulence& tb, R px, R py, R fx, R fy, int octaves, bool fractal, const Stitch* stitching, R* out);
-        void filterTurbulence(FilterRun& run, const FilterPrimitive& p, const Plane& out);
+        void filterTurbulence(FilterRun& run, const FilterPrimitive& p, const Plane& out, const Plane& straight);
         void filterDisplacement(FilterRun& run, const FilterPrimitive& p, const Plane& out, Box& reach, Box& hard);
         Vector3 normalize3(Vector3 v);
         R dot3(Vector3 a, Vector3 b);
@@ -10065,6 +10068,18 @@ void Render<M>::unpremultiplyStored(const u16* s, u32* c) {
     }
 
     c[3] = a;
+}
+
+// A stored pixel kept not premultiplied, as unpremultiplyStored gives one
+// premultiplied: its colours as they are, none where it has no alpha, as
+// the colours of a pixel premultiplied have none there (D66).
+template <class M>
+void Render<M>::straightStored(const u16* s, u32* c) {
+    for (int k = 0; k < 3; k++) {
+        c[k] = s[3] ? s[k] : 0u;
+    }
+
+    c[3] = s[3];
 }
 
 template <class M>
@@ -42499,6 +42514,12 @@ namespace {
         bool linear;
         Box support;
         Box edges;
+        // Beside it, its colours not premultiplied, as a turbulence makes
+        // them, where a reader takes them so: it takes them as they are,
+        // not out of the premultiplied plane, whose division by a small
+        // alpha would carry its rounding (filter-effects-1.md, the note
+        // on non-premultiplied data buffering). None elsewhere.
+        Plane straight = Plane{nullptr, IntBox{0, 0, 0, 0}};
     };
 
     template <class M>
@@ -42520,6 +42541,8 @@ namespace {
         Vector<FilterResult> results;
         Vector<Plane> linearCache;
         Vector<Plane> srgbCache;
+        // A result's colours not premultiplied, in the other space.
+        Vector<Plane> straightCache;
         // The readers each result and input still has among the primitives
         // the final one reaches.
         Vector<u32> readers;
@@ -42539,6 +42562,7 @@ Render<M>::FilterRun::FilterRun(Context& ctx)
     : results(ctx)
     , linearCache(ctx)
     , srgbCache(ctx)
+    , straightCache(ctx)
     , readers(ctx)
 {
 }
@@ -42703,7 +42727,11 @@ bool Render<M>::consumesInput(const FilterRun& run, int index, const Plane& in) 
 }
 
 template <class M>
-Plane Render<M>::filterInputBuffer(FilterRun& run, int index, bool linear) {
+Plane Render<M>::filterInputBuffer(FilterRun& run, int index, bool linear, bool* straight) {
+    if (straight) {
+        *straight = false;
+    }
+
     if (index == InputFillPaint || index == InputStrokePaint) {
         int kind = index == InputStrokePaint ? 1 : 0;
         Plane& buffer = run.paint[kind][0];
@@ -42805,6 +42833,23 @@ Plane Render<M>::filterInputBuffer(FilterRun& run, int index, bool linear) {
 
     const FilterResult& result = run.results[index];
 
+    // Its colours not premultiplied, to a reader that takes them so, where
+    // they are kept: converted between the spaces as they are.
+    if (straight && result.straight.data) {
+        *straight = true;
+
+        if (result.linear == linear) {
+            return result.straight;
+        }
+
+        if (!run.straightCache[index].data) {
+            run.straightCache.mut(index) = makePlane(ctx, result.straight.box);
+            convertStraight(*run.raster, result.straight, run.straightCache[index], linear);
+        }
+
+        return run.straightCache[index];
+    }
+
     if (result.linear == linear) {
         return result.plane;
     }
@@ -42816,6 +42861,26 @@ Plane Render<M>::filterInputBuffer(FilterRun& run, int index, bool linear) {
     }
 
     return cache[index];
+}
+
+// A plane of colours not premultiplied, its colours from one space to the
+// other as they are, alpha as it is.
+template <class M>
+void Render<M>::convertStraight(Raster& r, const Plane& src, const Plane& out, bool toLinear) {
+    Curve curve = curveOf(r, toLinear);
+
+    for (int y = src.box.y0; y < src.box.y1; y++) {
+        const u16* s = planeAt(src, src.box.x0, y);
+        u16* d = planeAt(out, src.box.x0, y);
+
+        for (int x = 0; x < src.box.x1 - src.box.x0; x++) {
+            for (int k = 0; k < 3; k++) {
+                d[x * 4 + k] = (u16)curveValue(curve, s[x * 4 + k]);
+            }
+
+            d[x * 4 + 3] = s[x * 4 + 3];
+        }
+    }
 }
 
 // Where an input can be other than transparent, in pixels.
@@ -42880,8 +42945,9 @@ auto Render<M>::keptBox(u8 keeps, const Box& a, const Box& b) -> Box {
 // Scales the pixels of a plane by the part of each the box covers: an
 // image cut by a box past the pixels' bounds keeps its area within
 // each. Only rows the box cuts are scaled whole; the rest at its sides.
+// A plane of colours not premultiplied has its alpha alone scaled.
 template <class M>
-void Render<M>::coverEdges(const Plane& plane, const Box& box) {
+void Render<M>::coverEdges(const Plane& plane, const Box& box, bool straight) {
     const IntBox& b = plane.box;
     int whole = (int)fmin(fmax(ceil(box.x0), real(b.x0)), real(b.x1));
     int edge = (int)fmin(fmax(floor(box.x1), real(whole)), real(b.x1));
@@ -42890,7 +42956,7 @@ void Render<M>::coverEdges(const Plane& plane, const Box& box) {
             R c = cy * clampUnit(minf(real(x) + real(1.), box.x1) - maxf(real(x), box.x0));
             u16* v = planeAt(plane, x, y);
 
-            for (int k = 0; k < 4; k++) {
+            for (int k = straight ? 3 : 0; k < 4; k++) {
                 v[k] = (u16)(real(v[k]) * c + real(0.5));
             }
         }
@@ -43788,7 +43854,8 @@ namespace {
 template <class M>
 bool Render<M>::filterColorMatrix(FilterRun& run, const FilterPrimitive& p, const Plane& out) {
     const Document& doc = *run.filter->doc;
-    Plane in = filterInputBuffer(run, p.in1, p.linear);
+    bool straight = false;
+    Plane in = filterInputBuffer(run, p.in1, p.linear, &straight);
     R m[20] = {num(1), num(0), num(0), num(0), num(0), num(0), num(1), num(0), num(0), num(0), num(0), num(0), num(1), num(0), num(0), num(0), num(0), num(0), num(1), num(0)};
     u32 type = p.node ? attribute(p.node, AtomType) : 0;
     StringView kind = type ? trim(textOf(doc, type)) : SV("matrix");
@@ -43872,7 +43939,12 @@ bool Render<M>::filterColorMatrix(FilterRun& run, const FilterPrimitive& p, cons
             u32 c[4];
             u32 v[4];
 
-            unpremultiplyStored(row.data() + x * 4, c);
+            // Not premultiplied, as it is stored or out of it.
+            if (straight) {
+                straightStored(row.data() + x * 4, c);
+            } else {
+                unpremultiplyStored(row.data() + x * 4, c);
+            }
 
             for (int k = 0; k < 4; k++) {
                 const i32* q = factors[k];
@@ -43972,7 +44044,8 @@ u32 Render<M>::transfer(TransferFunction& f, u32 c) {
 template <class M>
 bool Render<M>::filterComponentTransfer(FilterRun& run, const FilterPrimitive& p, const Plane& out) {
     const Document& doc = *run.filter->doc;
-    Plane in = filterInputBuffer(run, p.in1, p.linear);
+    bool straight = false;
+    Plane in = filterInputBuffer(run, p.in1, p.linear, &straight);
     TransferFunction functions[4] = {TransferFunction(ctx), TransferFunction(ctx), TransferFunction(ctx), TransferFunction(ctx)};
     u32 names[4] = {AtomFeFuncR, AtomFeFuncG, AtomFeFuncB, AtomFeFuncA};
 
@@ -44036,7 +44109,12 @@ bool Render<M>::filterComponentTransfer(FilterRun& run, const FilterPrimitive& p
         for (size_t x = 0; x < n; x++) {
             u32 c[4];
 
-            unpremultiplyStored(row.data() + x * 4, c);
+            // Not premultiplied, as it is stored or out of it.
+            if (straight) {
+                straightStored(row.data() + x * 4, c);
+            } else {
+                unpremultiplyStored(row.data() + x * 4, c);
+            }
 
             u32 alpha = transfer(functions[3], c[3]);
 
@@ -44961,7 +45039,11 @@ void Render<M>::filterTile(FilterRun& run, const FilterPrimitive& p, const Plane
 template <class M>
 bool Render<M>::filterConvolve(FilterRun& run, const FilterPrimitive& p, const Plane& out) {
     const Document& doc = *run.filter->doc;
-    Plane in = filterInputBuffer(run, p.in1, p.linear);
+    u32 preserveValue = attribute(p.node, AtomPreserveAlpha);
+    bool preserve = preserveValue && trim(textOf(doc, preserveValue)) == SV("true");
+    // Colours not premultiplied are read so where alpha is preserved.
+    bool straight = false;
+    Plane in = preserve ? filterInputBuffer(run, p.in1, p.linear, &straight) : filterInputBuffer(run, p.in1, p.linear);
     R ox = real(3.);
     R oy = real(3.);
 
@@ -45034,8 +45116,6 @@ bool Render<M>::filterConvolve(FilterRun& run, const FilterPrimitive& p, const P
 
     // A unit within the sampling tolerance of a pixel is one (D61).
     bool spaced = !within(fabs(unitX - real(1.)), samplingTolerance, slack * unitX) || !within(fabs(unitY - real(1.)), samplingTolerance, slack * unitY);
-    u32 preserveValue = attribute(p.node, AtomPreserveAlpha);
-    bool preserve = preserveValue && trim(textOf(doc, preserveValue)) == SV("true");
     IntBox src = inputBox(run, p.in1);
     const IntBox& box = p.box;
     int n = box.x1 - box.x0;
@@ -45089,10 +45169,26 @@ bool Render<M>::filterConvolve(FilterRun& run, const FilterPrimitive& p, const P
     }
 
     // A tap is the input as stored, held across a duplicated edge, or
-    // not premultiplied when alpha is preserved.
+    // not premultiplied when alpha is preserved: then its colour is the
+    // stored pixel's own over its own alpha, held or not, the share a
+    // duplicated edge holds it by cancelling there. Taken through the
+    // held pixel, its colour would carry the rounding of that pixel over
+    // its alpha, a level of a pixel nearly clear thousands (D48, D61).
     Box support = supportOf(run, p.in1);
     auto read = [&](int sx, int sy, u32* c) {
         u16 s[4];
+
+        if (preserve) {
+            const u16* stored = planeRead(in, sx, sy);
+
+            if (straight) {
+                straightStored(stored, c);
+            } else {
+                unpremultiplyStored(stored, c);
+            }
+
+            return;
+        }
 
         if (edge == EdgeMode::Duplicate) {
             readHeld(in, sx, sy, support, s);
@@ -45100,12 +45196,8 @@ bool Render<M>::filterConvolve(FilterRun& run, const FilterPrimitive& p, const P
             memcpy(s, planeRead(in, sx, sy), sizeof(s));
         }
 
-        if (preserve) {
-            unpremultiplyStored(s, c);
-        } else {
-            for (int k = 0; k < 4; k++) {
-                c[k] = s[k];
-            }
+        for (int k = 0; k < 4; k++) {
+            c[k] = s[k];
         }
     };
     auto taps = [&](int r) {
@@ -45514,7 +45606,7 @@ void Render<M>::turbulenceAt(const Turbulence& tb, R px, R py, R fx, R fy, int o
 }
 
 template <class M>
-void Render<M>::filterTurbulence(FilterRun& run, const FilterPrimitive& p, const Plane& out) {
+void Render<M>::filterTurbulence(FilterRun& run, const FilterPrimitive& p, const Plane& out, const Plane& straight) {
     const Filter& f = *run.filter;
     const Document& doc = *f.doc;
     R fx = real(0.);
@@ -45589,7 +45681,7 @@ void Render<M>::filterTurbulence(FilterRun& run, const FilterPrimitive& p, const
     }
 
     // The noise of a row at the pixel centres in its space, premultiplied
-    // and stored at once.
+    // and stored at once; not premultiplied too where straight is kept.
     size_t n = (size_t)(box.x1 - box.x0);
     Vector<R> noise(ctx);
     Vector<R> row(ctx);
@@ -45606,6 +45698,10 @@ void Render<M>::filterTurbulence(FilterRun& run, const FilterPrimitive& p, const
 
         premultiplySpan(row.mutData(), noise.data(), n);
         writeSpan(out, box.x0, box.x1, y, row.data());
+
+        if (straight.data) {
+            writeSpan(straight, box.x0, box.x1, y, noise.data());
+        }
     }
 }
 
@@ -45627,7 +45723,8 @@ void Render<M>::filterDisplacement(FilterRun& run, const FilterPrimitive& p, con
         return;
     }
 
-    Plane map = filterInputBuffer(run, p.in2, p.linearMap);
+    bool straight = false;
+    Plane map = filterInputBuffer(run, p.in2, p.linearMap, &straight);
     auto channel = [&](u32 name) {
         u32 value = attribute(p.node, name);
         StringView text = value ? trim(textOf(doc, value)) : SV("A");
@@ -45659,7 +45756,12 @@ void Render<M>::filterDisplacement(FilterRun& run, const FilterPrimitive& p, con
         for (int x = box.x0; x < box.x1; x++) {
             u32 m[4];
 
-            unpremultiplyStored(row.data() + (size_t)(x - box.x0) * 4, m);
+            // Not premultiplied, as it is stored or out of it.
+            if (straight) {
+                straightStored(row.data() + (size_t)(x - box.x0) * 4, m);
+            } else {
+                unpremultiplyStored(row.data() + (size_t)(x - box.x0) * 4, m);
+            }
 
             // Far past the raster is far enough, and an int holds it.
             R fx = maxf(minf(real(x) + sx * (real(m[cx]) / real(65535.) - real(0.5)), real(1e9)), -real(1e9));
@@ -46179,6 +46281,34 @@ void Render<M>::filterImage(FilterRun& run, const FilterPrimitive& p, const Plan
 
 // Whether the primitive reads the result of the primitive at index: the
 // inputs lowerFilter gave it.
+// Whether a primitive of the filter takes an input's colours not
+// premultiplied: a colour matrix, a component transfer, a convolution
+// that preserves alpha, or a displacement's map (filter-effects-1.md).
+template <class M>
+bool Render<M>::straightRead(const Filter& filter, int index) {
+    for (u32 k = 0; k < filter.count; k++) {
+        const FilterPrimitive& p = filter.primitives[k];
+
+        if ((p.kind == AtomFeColorMatrix || p.kind == AtomFeComponentTransfer) && p.in1 == index) {
+            return true;
+        }
+
+        if (p.kind == AtomFeDisplacementMap && p.in2 == index) {
+            return true;
+        }
+
+        if (p.kind == AtomFeConvolveMatrix && p.in1 == index && p.node) {
+            u32 value = attribute(p.node, AtomPreserveAlpha);
+
+            if (value && trim(textOf(*filter.doc, value)) == SV("true")) {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
 template <class M>
 bool Render<M>::readsResult(const FilterPrimitive& p, int index) {
     if (p.kind == AtomFeMerge) {
@@ -46316,6 +46446,7 @@ auto Render<M>::applyFilter(Raster& r, const Lowering& l, const Filter& lowered,
     run.sourceAlpha = run.empty;
     run.linearCache.zero(filter.count);
     run.srgbCache.zero(filter.count);
+    run.straightCache.zero(filter.count);
     run.results.zero(filter.count);
 
     // A primitive is computed when a reader needs it, the final one first
@@ -46391,6 +46522,7 @@ auto Render<M>::applyFilter(Raster& r, const Lowering& l, const Filter& lowered,
         }
 
         Plane out = makePlane(ctx, p.box);
+        Plane straight = Plane{nullptr, IntBox{0, 0, 0, 0}};
         // Where the result reaches and the hard edges of what it holds,
         // before its subregion cuts them: everywhere for a primitive that
         // makes its pixels anew; its inputs' where it keeps transparent
@@ -46481,7 +46613,11 @@ auto Render<M>::applyFilter(Raster& r, const Lowering& l, const Filter& lowered,
 
                 break;
             case AtomFeTurbulence:
-                filterTurbulence(run, p, out);
+                if (straightRead(filter, (int)k)) {
+                    straight = makePlane(ctx, out.box);
+                }
+
+                filterTurbulence(run, p, out, straight);
                 break;
             case AtomFeDisplacementMap:
                 filterDisplacement(run, p, out, reach, hard);
@@ -46501,7 +46637,15 @@ auto Render<M>::applyFilter(Raster& r, const Lowering& l, const Filter& lowered,
 
         coverEdges(out, interiorCut(p.clip, hard));
         keepSupport(out, support);
-        run.results.mut(k) = FilterResult{out, p.linear, support, meetBoxes(p.clip, hard)};
+
+        // A turbulence's colours not premultiplied, kept beside where a
+        // reader takes them so, cut as its alpha is.
+        if (straight.data) {
+            coverEdges(straight, interiorCut(p.clip, hard), true);
+            keepSupport(straight, support);
+        }
+
+        run.results.mut(k) = FilterResult{out, p.linear, support, meetBoxes(p.clip, hard), straight};
         done.mut(k) = 1;
         stack.popBack();
 
@@ -46511,6 +46655,8 @@ auto Render<M>::applyFilter(Raster& r, const Lowering& l, const Filter& lowered,
                 releasePlane(ctx, run.results.mut(i).plane);
                 releasePlane(ctx, run.linearCache.mut(i));
                 releasePlane(ctx, run.srgbCache.mut(i));
+                releasePlane(ctx, run.results.mut(i).straight);
+                releasePlane(ctx, run.straightCache.mut(i));
             }
         }
 
@@ -46558,6 +46704,8 @@ auto Render<M>::applyFilter(Raster& r, const Lowering& l, const Filter& lowered,
         releasePlane(ctx, run.results.mut(k).plane);
         releasePlane(ctx, run.linearCache.mut(k));
         releasePlane(ctx, run.srgbCache.mut(k));
+        releasePlane(ctx, run.results.mut(k).straight);
+        releasePlane(ctx, run.straightCache.mut(k));
     }
 
     if (run.sourceLinear.data != run.source.data) {

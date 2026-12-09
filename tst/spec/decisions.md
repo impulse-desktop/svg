@@ -1446,3 +1446,35 @@ and the library did so until it built without exceptions; going on past
 a failed parse needs a parser that returns from every place it can fail,
 which this one does not. An embedded image whose root is not SVG is no
 failed parse, and still leaves only its image empty.
+
+## D66. A filter's colours not premultiplied are not taken out of premultiplied ones
+
+A filter's results are stored premultiplied, 16 bits a channel, as
+`filter-effects-1.md` assumes its inputs are. A primitive that works on
+colours not premultiplied, a colour matrix, a component transfer, a
+convolution that preserves alpha and a displacement's map, divides a
+stored colour by its stored alpha, which turns a level of the colour's
+rounding into as many levels as the alpha is short of a whole one: at an
+alpha of 12 of 65535, five thousand. Every precision stores the same
+levels but where a value lies within its rounding of the middle of two,
+and there float's differ from double's: through such a division the
+difference shows. `openclipart/213198` showed float 14/255 off double
+where its turbulence's alpha is near nothing and a component transfer
+gives it a half; `inkscape/share__examples__filters` 56/255 through a
+convolution that preserves alpha, at a pixel of 12 of 65535; neither was
+noted, and the other precisions draw them alike.
+
+A turbulence makes its colours not premultiplied, its colour and its
+alpha each the function's value (`filter-effects-1.md`, feTurbulence),
+which the note on non-premultiplied data buffering lets a user agent
+keep. Where such a primitive reads a turbulence, its colours are kept so
+beside its premultiplied result, cut at the subregion as its alpha is,
+and read as they are, a pixel of no alpha having no colour, as one
+premultiplied has none; a reader of premultiplied colours, and the
+result drawn, take the premultiplied result as before. A convolution that
+preserves alpha takes a tap's colour as the stored pixel's own over its
+own alpha, held across a duplicated edge or not (D48): the share that
+holds it cancels there, where the held pixel would carry its rounding
+over its alpha. Every precision draws `filter-turbulence-displacement` up
+to 31/255 otherwise in two pixels, its map's channels now the
+turbulence's own, and the two files above as double does.
