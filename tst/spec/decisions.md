@@ -1063,7 +1063,11 @@ from a point outside, through its start; and stroked from the surface's
 middle. Within the surface the stroke is the whole path's, a cut end's
 cap past it. A gradient's places are
 weighed where they land on the surface, within the reach in its space of
-the surface's corners. A path's points come with their steps, the vectors to them from
+the surface's corners; a padded one none of whose stops lands on the
+surface, its t there past its ends by more than it can be off, or a
+radial one's surface outside its end circle by more than a point of it
+can be off, its focal circle within that, has no places to weigh: its
+colour there is one end's. A path's points come with their steps, the vectors to them from
 the points before them, made where and in the precision the points were
 and rounded once: path data's from its numbers as read, in double in
 every precision, so the next precision makes the same step from the same

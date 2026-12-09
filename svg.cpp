@@ -7558,6 +7558,7 @@ namespace {
         bool gradientOwn(Lowering& l, Node* gradient, u32 name, bool fallback);
         bool placedFrom(Matrix& space, Wide x, Wide y, R extent, R reach, DevicePaint* paint);
         R surfaceReach(const Lowering& l, const Matrix& inverse, R extent);
+        bool stopsOff(const Lowering& l, const DevicePaint* paint, const Matrix& space, R extent);
         bool ownPlace(const Document& doc, const Node* node, Wide& x, Wide& y);
         Matrix scaling(R x, R y);
         Matrix multiply(const Matrix& m, const Matrix& n);
@@ -27801,6 +27802,100 @@ auto Render<M>::surfaceReach(const Lowering& l, const Matrix& inverse, R extent)
     }
 }
 
+// Whether no stop of a padded gradient lands on the surface, so that
+// where its stops are moves no pixel: its colour there is one end's. A
+// linear one's t over the surface, at its corners, is past its ends by
+// more than t can be off there; a radial one's focal circle within its
+// end circle, the surface in its space is outside the end circle by more
+// than a point of it can be off. A point is off by the map's rounding of
+// the places the surface takes in its space, through the inverse, and by
+// the rounding of its own value. In a mode that notes a lack; else none
+// is taken as off (D61).
+template <class M>
+bool Render<M>::stopsOff(const Lowering& l, const DevicePaint* paint, const Matrix& space, R extent) {
+    if constexpr (M::fallible) {
+        if (paint->spread != SpreadPad) {
+            return false;
+        }
+
+        const Matrix& inverse = paint->inverse;
+        Point corners[4] = {{real(0.), real(0.)}, {real(l.width), real(0.)}, {real(l.width), real(l.height)}, {real(0.), real(l.height)}};
+        Point g[4];
+        R far = real(0.);
+
+        for (int k = 0; k < 4; k++) {
+            g[k] = apply(inverse, corners[k]);
+            far = maxf(far, fabs(g[k].x) + fabs(g[k].y));
+        }
+
+        // How far a place the surface takes in the paint's space can be off
+        // there: the map's error over the scale back, and the inverse's own.
+        R spread = fabs(inverse.a) + fabs(inverse.b) + fabs(inverse.c) + fabs(inverse.d);
+        R off = slack * (linearReach(space) * surfaceReach(l, inverse, extent) + shiftReach(space)) * spread + slack * (far + fabs(inverse.e) + fabs(inverse.f));
+
+        if (!(off < INFINITY)) {
+            return false;
+        }
+
+        if (paint->type == PaintType::Linear) {
+            R low = INFINITY;
+            R high = -INFINITY;
+
+            for (int k = 0; k < 4; k++) {
+                R t = (g[k].x - paint->x1) * paint->ux + (g[k].y - paint->y1) * paint->uy;
+
+                low = minf(low, t);
+                high = maxf(high, t);
+            }
+
+            R error = (fabs(paint->ux) + fabs(paint->uy)) * (off + real(3.) * slack * (far + fabs(paint->x1) + fabs(paint->y1)));
+
+            return low - error > real(1.) || high + error < real(0.);
+        }
+
+        if (paint->type == PaintType::Radial) {
+            R cx = paint->cx;
+            R cy = paint->cy;
+
+            // Its t is past 1 outside its end circle only where the focal
+            // circle is within it.
+            if (!(paint->r > paint->fr + hypot(cx - paint->fx, cy - paint->fy) + slack * (paint->r + fabs(cx) + fabs(cy) + fabs(paint->fx) + fabs(paint->fy)))) {
+                return false;
+            }
+
+            // The surface's nearest point to the centre: none away where the
+            // centre is within it, else along an edge.
+            R nearest = INFINITY;
+            int side = 0;
+
+            for (int k = 0; k < 4; k++) {
+                Point a = g[k];
+                Point b = g[(k + 1) & 3];
+                R ex = b.x - a.x;
+                R ey = b.y - a.y;
+                R cross = ex * (cy - a.y) - ey * (cx - a.x);
+
+                side |= cross > real(0.) ? 1 : (cross < real(0.) ? 2 : 0);
+
+                R square = ex * ex + ey * ey;
+                R t = square > real(0.) ? minf(maxf(((cx - a.x) * ex + (cy - a.y) * ey) / square, real(0.)), real(1.)) : real(0.);
+
+                nearest = minf(nearest, hypot(cx - (a.x + ex * t), cy - (a.y + ey * t)));
+            }
+
+            if (side != 3) {
+                return false;
+            }
+
+            return nearest - off - slack * (far + fabs(cx) + fabs(cy)) > paint->r * (real(1.) + slack);
+        }
+
+        return false;
+    } else {
+        return false;
+    }
+}
+
 template <class M>
 bool Render<M>::placedFrom(Matrix& space, Wide x, Wide y, R extent, R reach, DevicePaint* paint) {
     if constexpr (sizeof(R) < sizeof(Wide)) {
@@ -28009,7 +28104,7 @@ auto Render<M>::gradientPaint(Lowering& l, Node* gradient, R opacity, Box bbox, 
             imprecise = true;
         }
 
-        paint->placed = positioned(space, surfaceReach(l, paint->inverse, extent));
+        paint->placed = stopsOff(l, paint, space, extent) || positioned(space, surfaceReach(l, paint->inverse, extent));
     } else {
         paint->type = PaintType::Radial;
         Wide cx = gradientLength(l, gradient, AtomCx, boxUnits, Axis::X, vp, boxUnits ? widen(0.5) : widen((vp.width / 2.)));
@@ -28059,7 +28154,7 @@ auto Render<M>::gradientPaint(Lowering& l, Node* gradient, R opacity, Box bbox, 
             extent = reach;
         }
 
-        paint->placed = positioned(space, surfaceReach(l, paint->inverse, extent));
+        paint->placed = stopsOff(l, paint, space, extent) || positioned(space, surfaceReach(l, paint->inverse, extent));
 
         Wide apart = hypot(cx - fx, cy - fy);
 
