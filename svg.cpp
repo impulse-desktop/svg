@@ -1,6 +1,9 @@
 #include "svg.h"
 
+#include <float.h>
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 // The pixel kernels take 16-bit lanes eight at a time and multiply 32-bit
@@ -1518,190 +1521,28 @@ namespace {
         using Type = u64;
     };
 
-    // A double-double's bits sort by its parts apart, not as one key: its
-    // sorts compare instead, and this type only lets their code compile.
-    struct DoubleDouble;
+    // A long double's bits: where it is wider than a double, padding past
+    // its own (x87's) or more than one sort key holds, and its sorts
+    // compare instead; this type then only lets their code compile.
+    template <bool wide>
+    struct LongDoubleBits {
+        using Type = u64;
+    };
 
     template <>
-    struct BitsOf<DoubleDouble> {
+    struct LongDoubleBits<true> {
         using Type = unsigned __int128;
     };
 
-    // A number of two doubles, its value their exact sum, the second within
-    // half an ulp of the first: some 106 bits, which the best mode computes
-    // in (D61). Its sums and products are double's error-free
-    // transformations, the product by Dekker's split, which constant
-    // expressions take as well as code compiled without fused multiply-add.
-    // A value past double's finite numbers is the first double alone.
-    struct DoubleDouble {
-        double hi;
-        double lo;
-
-        constexpr DoubleDouble();
-        constexpr DoubleDouble(double v);
-        constexpr DoubleDouble(float v);
-        constexpr DoubleDouble(int v);
-        constexpr DoubleDouble(unsigned v);
-        constexpr DoubleDouble(long v);
-        constexpr DoubleDouble(unsigned long v);
-        constexpr DoubleDouble(long long v);
-        constexpr DoubleDouble(unsigned long long v);
-        static constexpr DoubleDouble raw(double h, double l);
-        explicit constexpr operator double() const;
-        explicit constexpr operator float() const;
-        explicit constexpr operator bool() const;
-        long long truncated() const;
-        explicit operator int() const;
-        explicit operator unsigned() const;
-        explicit operator long() const;
-        explicit operator unsigned long() const;
-        explicit operator long long() const;
-        explicit operator unsigned long long() const;
-        explicit operator unsigned char() const;
-        explicit operator unsigned short() const;
-        constexpr DoubleDouble operator-() const;
-        constexpr DoubleDouble operator+() const;
-        constexpr DoubleDouble& operator+=(const DoubleDouble& b);
-        constexpr DoubleDouble& operator-=(const DoubleDouble& b);
-        constexpr DoubleDouble& operator*=(const DoubleDouble& b);
-        constexpr DoubleDouble& operator/=(const DoubleDouble& b);
+    template <>
+    struct BitsOf<long double> {
+        using Type = typename LongDoubleBits<(sizeof(long double) > sizeof(double))>::Type;
     };
 }
 
-constexpr DoubleDouble::DoubleDouble()
-    : hi(0.)
-    , lo(0.)
-{
-}
-
-constexpr DoubleDouble::DoubleDouble(double v)
-    : hi(v)
-    , lo(0.)
-{
-}
-
-constexpr DoubleDouble::DoubleDouble(float v)
-    : hi(v)
-    , lo(0.)
-{
-}
-
-constexpr DoubleDouble::DoubleDouble(int v)
-    : hi(v)
-    , lo(0.)
-{
-}
-
-constexpr DoubleDouble::DoubleDouble(unsigned v)
-    : hi(v)
-    , lo(0.)
-{
-}
-
-constexpr DoubleDouble::DoubleDouble(long v)
-    : hi((double)v)
-    , lo((double)(v - (long)(double)v))
-{
-}
-
-constexpr DoubleDouble::DoubleDouble(unsigned long v)
-    : hi((double)v)
-    , lo(v >= (unsigned long)(double)v ? (double)(v - (unsigned long)(double)v) : -(double)((unsigned long)(double)v - v))
-{
-}
-
-constexpr DoubleDouble::DoubleDouble(long long v)
-    : hi((double)v)
-    , lo((double)(v - (long long)(double)v))
-{
-}
-
-constexpr DoubleDouble::DoubleDouble(unsigned long long v)
-    : hi((double)v)
-    , lo(v >= (unsigned long long)(double)v ? (double)(v - (unsigned long long)(double)v) : -(double)((unsigned long long)(double)v - v))
-{
-}
-
-constexpr DoubleDouble DoubleDouble::raw(double h, double l) {
-    DoubleDouble d;
-
-    d.hi = h;
-    d.lo = l;
-
-    return d;
-}
-
-constexpr DoubleDouble::operator double() const {
-    return hi + lo;
-}
-
-constexpr DoubleDouble::operator float() const {
-    return (float)(hi + lo);
-}
-
-constexpr DoubleDouble::operator bool() const {
-    return hi != 0.;
-}
-
-// The integer the value truncates to: the first part's, where it
-// is not whole, for the second is less than its fraction; else the
-// first part moved by the second's whole part toward zero.
-long long DoubleDouble::truncated() const {
-    double t = __builtin_trunc(hi);
-
-    if (t != hi) {
-        return (long long)t;
-    }
-
-    if (hi > 0.) {
-        return (long long)hi + (long long)__builtin_floor(lo);
-    }
-
-    return hi < 0. ? (long long)hi + (long long)__builtin_ceil(lo) : 0;
-}
-
-DoubleDouble::operator int() const {
-    return (int)truncated();
-}
-
-DoubleDouble::operator unsigned() const {
-    return (unsigned)truncated();
-}
-
-DoubleDouble::operator long() const {
-    return (long)truncated();
-}
-
-DoubleDouble::operator unsigned long() const {
-    return hi >= 0x1p63 ? (unsigned long)hi + (unsigned long)(long)__builtin_floor(lo) : (unsigned long)truncated();
-}
-
-DoubleDouble::operator long long() const {
-    return truncated();
-}
-
-DoubleDouble::operator unsigned long long() const {
-    return hi >= 0x1p63 ? (unsigned long long)hi + (unsigned long long)(long long)__builtin_floor(lo) : (unsigned long long)truncated();
-}
-
-DoubleDouble::operator unsigned char() const {
-    return (unsigned char)truncated();
-}
-
-DoubleDouble::operator unsigned short() const {
-    return (unsigned short)truncated();
-}
-
-constexpr DoubleDouble DoubleDouble::operator-() const {
-    return raw(-hi, -lo);
-}
-
-constexpr DoubleDouble DoubleDouble::operator+() const {
-    return *this;
-}
-
 namespace {
-    // The C library's functions stay in sight beside the overloads below.
+    // The C library's functions stay in sight beside the precise mode's
+    // overloads.
     using ::acos;
     using ::asin;
     using ::atan;
@@ -1736,35 +1577,37 @@ namespace {
     using ::trunc;
 
     // s + e = a + b exactly.
-    static constexpr void twoSum(double a, double b, double& s, double& e) {
+    template <typename T>
+    constexpr void twoSum(T a, T b, T& s, T& e) {
         s = a + b;
 
-        double bb = s - a;
+        T bb = s - a;
 
         e = (a - (s - bb)) + (b - bb);
     }
 
     // Whether a cubic's points, as path data read them, lie on one line:
     // 1 where they do, 2 where they do not, 0 where the differences from
-    // its start are not exact in double and the test cannot tell. Each
+    // its start are not exact in their type and the test cannot tell. Each
     // cross product a d - b c is Kahan's, the product's rounding error
     // taken back by fma: none exactly where the product is none (D61).
-    static u8 collinearPoints(const double* x, const double* y) {
-        double dx[3];
-        double dy[3];
+    template <typename T>
+    u8 collinearPoints(const T* x, const T* y) {
+        T dx[3];
+        T dy[3];
 
         for (int k = 0; k < 3; k++) {
-            double e;
+            T e;
 
             twoSum(x[k + 1], -x[0], dx[k], e);
 
-            if (e != 0.0) {
+            if (e != T(0)) {
                 return 0;
             }
 
             twoSum(y[k + 1], -y[0], dy[k], e);
 
-            if (e != 0.0) {
+            if (e != T(0)) {
                 return 0;
             }
         }
@@ -1772,7 +1615,7 @@ namespace {
         int along = -1;
 
         for (int k = 0; k < 3 && along < 0; k++) {
-            if (dx[k] != 0.0 || dy[k] != 0.0) {
+            if (dx[k] != T(0) || dy[k] != T(0)) {
                 along = k;
             }
         }
@@ -1782,11 +1625,11 @@ namespace {
         }
 
         for (int k = 0; k < 3; k++) {
-            double w = dy[along] * dx[k];
-            double e = ::fma(-dy[along], dx[k], w);
-            double f = ::fma(dx[along], dy[k], -w);
+            T w = dy[along] * dx[k];
+            T e = fma(-dy[along], dx[k], w);
+            T f = fma(dx[along], dy[k], -w);
 
-            if (k != along && f + e != 0.0) {
+            if (k != along && f + e != T(0)) {
                 return 2;
             }
         }
@@ -1794,638 +1637,15 @@ namespace {
         return 1;
     }
 
-    // The same where |a| >= |b|.
-    static constexpr void quickTwoSum(double a, double b, double& s, double& e) {
-        s = a + b;
-        e = b - (s - a);
-    }
-
-    // hi + lo = a, each of 26 bits.
-    static constexpr void split(double a, double& hi, double& lo) {
-        constexpr double splitter = 134217729.;
-        constexpr double threshold = 6.69692879491417e+299;
-
-        if (a > threshold || a < -threshold) {
-            a *= 3.7252902984619140625e-09;
-
-            double t = splitter * a;
-
-            hi = t - (t - a);
-            lo = a - hi;
-            hi *= 268435456.;
-            lo *= 268435456.;
-        } else {
-            double t = splitter * a;
-
-            hi = t - (t - a);
-            lo = a - hi;
-        }
-    }
-
-    // p + e = a b exactly.
-    static constexpr void twoProduct(double a, double b, double& p, double& e) {
-        double ah = 0.;
-        double al = 0.;
-        double bh = 0.;
-        double bl = 0.;
-
-        p = a * b;
-        split(a, ah, al);
-        split(b, bh, bl);
-        e = ((ah * bh - p) + ah * bl + al * bh) + al * bl;
-    }
-
-    // A pair from s and e, or s alone past double's finite numbers.
-    static constexpr DoubleDouble pairOf(double s, double e) {
-        return s - s == 0. ? DoubleDouble::raw(s, e) : DoubleDouble::raw(s, 0.);
-    }
-
-    static constexpr DoubleDouble operator+(const DoubleDouble& a, const DoubleDouble& b) {
-        double s1 = 0.;
-        double s2 = 0.;
-        double t1 = 0.;
-        double t2 = 0.;
-
-        twoSum(a.hi, b.hi, s1, s2);
-
-        if (!(s1 - s1 == 0.)) {
-            return DoubleDouble::raw(s1, 0.);
-        }
-
-        twoSum(a.lo, b.lo, t1, t2);
-        s2 += t1;
-        quickTwoSum(s1, s2, s1, s2);
-        s2 += t2;
-        quickTwoSum(s1, s2, s1, s2);
-
-        // A sum of zero is signed as double's sum of the first parts is.
-        if (s1 == 0.) {
-            return DoubleDouble::raw(a.hi + b.hi, 0.);
-        }
-
-        return pairOf(s1, s2);
-    }
-
-    static constexpr DoubleDouble operator-(const DoubleDouble& a, const DoubleDouble& b) {
-        return a + (-b);
-    }
-
-    static constexpr DoubleDouble operator*(const DoubleDouble& a, const DoubleDouble& b) {
-        double p1 = 0.;
-        double p2 = 0.;
-
-        twoProduct(a.hi, b.hi, p1, p2);
-
-        if (!(p1 - p1 == 0.) || p1 == 0.) {
-            return DoubleDouble::raw(p1, 0.);
-        }
-
-        p2 += a.hi * b.lo + a.lo * b.hi;
-        quickTwoSum(p1, p2, p1, p2);
-
-        return pairOf(p1, p2);
-    }
-
-    static constexpr DoubleDouble operator/(const DoubleDouble& a, const DoubleDouble& b) {
-        double q1 = a.hi / b.hi;
-
-        if (!(q1 - q1 == 0.) || q1 == 0. || !(b.hi - b.hi == 0.)) {
-            return DoubleDouble::raw(q1, 0.);
-        }
-
-        DoubleDouble r = a - b * DoubleDouble(q1);
-        double q2 = r.hi / b.hi;
-
-        r = r - b * DoubleDouble(q2);
-
-        double q3 = r.hi / b.hi;
-        double s = 0.;
-        double e = 0.;
-
-        quickTwoSum(q1, q2, s, e);
-
-        return DoubleDouble::raw(s, e) + DoubleDouble(q3);
-    }
-}
-
-constexpr DoubleDouble& DoubleDouble::operator+=(const DoubleDouble& b) {
-    return *this = *this + b;
-}
-
-constexpr DoubleDouble& DoubleDouble::operator-=(const DoubleDouble& b) {
-    return *this = *this - b;
-}
-
-constexpr DoubleDouble& DoubleDouble::operator*=(const DoubleDouble& b) {
-    return *this = *this * b;
-}
-
-constexpr DoubleDouble& DoubleDouble::operator/=(const DoubleDouble& b) {
-    return *this = *this / b;
-}
-
-namespace {
-    static constexpr bool operator==(const DoubleDouble& a, const DoubleDouble& b) {
-        return a.hi == b.hi && a.lo == b.lo;
-    }
-
-    static constexpr bool operator!=(const DoubleDouble& a, const DoubleDouble& b) {
-        return !(a == b);
-    }
-
-    static constexpr bool operator<(const DoubleDouble& a, const DoubleDouble& b) {
-        return a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo);
-    }
-
-    static constexpr bool operator>(const DoubleDouble& a, const DoubleDouble& b) {
-        return b < a;
-    }
-
-    static constexpr bool operator<=(const DoubleDouble& a, const DoubleDouble& b) {
-        return a.hi < b.hi || (a.hi == b.hi && a.lo <= b.lo);
-    }
-
-    static constexpr bool operator>=(const DoubleDouble& a, const DoubleDouble& b) {
-        return b <= a;
-    }
-
-    static inline DoubleDouble fabs(const DoubleDouble& a) {
-        return a.hi < 0. || (a.hi == 0. && __builtin_signbit(a.hi)) ? -a : a;
-    }
-
-    static inline bool isfinite(const DoubleDouble& a) {
-        return __builtin_isfinite(a.hi);
-    }
-
-    static inline bool isnan(const DoubleDouble& a) {
-        return __builtin_isnan(a.hi) || __builtin_isnan(a.lo);
-    }
-
-    static inline bool isinf(const DoubleDouble& a) {
-        return __builtin_isinf(a.hi);
-    }
-
-    [[maybe_unused]] static inline bool signbit(const DoubleDouble& a) {
-        return __builtin_signbit(a.hi);
-    }
-
-    static inline DoubleDouble copysign(const DoubleDouble& a, const DoubleDouble& b) {
-        return __builtin_signbit(a.hi) == __builtin_signbit(b.hi) ? a : -a;
-    }
-
-    static inline DoubleDouble ldexp(const DoubleDouble& a, int e) {
-        return DoubleDouble::raw(__builtin_ldexp(a.hi, e), __builtin_ldexp(a.lo, e));
-    }
-
-    static inline DoubleDouble floor(const DoubleDouble& a) {
-        double f = __builtin_floor(a.hi);
-
-        if (f != a.hi || a.lo == 0.) {
-            return DoubleDouble(f);
-        }
-
-        double s;
-        double e;
-
-        quickTwoSum(f, __builtin_floor(a.lo), s, e);
-
-        return pairOf(s, e);
-    }
-
-    static inline DoubleDouble ceil(const DoubleDouble& a) {
-        return -floor(-a);
-    }
-
-    static inline DoubleDouble trunc(const DoubleDouble& a) {
-        return a.hi < 0. ? ceil(a) : floor(a);
-    }
-
-    // Halves away from zero, as round does; a zero, an infinity or not a
-    // number as it is.
-    static inline DoubleDouble round(const DoubleDouble& a) {
-        if (a.hi == 0. || !(a.hi - a.hi == 0.)) {
-            return a;
-        }
-
-        return a.hi < 0. ? -floor(-a + DoubleDouble(0.5)) : floor(a + DoubleDouble(0.5));
-    }
-
-    // The remainder of a by b, of a's sign, as C's is: exact by a double,
-    // each part's remainder exact and their sum within a divisor of it;
-    // by two parts, by the divisor's multiples a power of two apart, each
-    // within a factor two of what is left, the long division's steps.
-    static inline DoubleDouble fmod(const DoubleDouble& a, const DoubleDouble& b) {
-        if (!isfinite(a) || b.hi == 0. || isnan(b)) {
-            return DoubleDouble(__builtin_nan(""));
-        }
-
-        if (!isfinite(b) || a.hi == 0.) {
-            return a;
-        }
-
-        bool negative = __builtin_signbit(a.hi);
-        DoubleDouble r;
-
-        if (b.lo == 0.) {
-            double m = __builtin_fabs(b.hi);
-
-            r = DoubleDouble(__builtin_fmod(a.hi, m)) + DoubleDouble(__builtin_fmod(a.lo, m));
-
-            if (!negative) {
-                r = r < DoubleDouble(0.) ? r + DoubleDouble(m) : r;
-                r = r >= DoubleDouble(m) ? r - DoubleDouble(m) : r;
-            } else {
-                r = r > DoubleDouble(0.) ? r - DoubleDouble(m) : r;
-                r = r <= DoubleDouble(-m) ? r + DoubleDouble(m) : r;
-            }
-
-            return r;
-        }
-
-        DoubleDouble m = fabs(b);
-
-        r = fabs(a);
-
-        while (r >= m) {
-            DoubleDouble step = ldexp(m, __builtin_ilogb(r.hi) - __builtin_ilogb(m.hi));
-
-            r -= step > r ? ldexp(step, -1) : step;
-        }
-
-        return negative ? -r : r;
-    }
-
-    static inline DoubleDouble fma(const DoubleDouble& a, const DoubleDouble& b, const DoubleDouble& c) {
-        return a * b + c;
-    }
-
-    static inline DoubleDouble fmax(const DoubleDouble& a, const DoubleDouble& b) {
-        return isnan(a) ? b : (isnan(b) ? a : (a < b ? b : a));
-    }
-
-    static inline DoubleDouble fmin(const DoubleDouble& a, const DoubleDouble& b) {
-        return isnan(a) ? b : (isnan(b) ? a : (b < a ? b : a));
-    }
-
-    // Halves to even, as rint does in the default rounding.
-    static inline DoubleDouble rint(const DoubleDouble& a) {
-        DoubleDouble t = a + DoubleDouble(0.5);
-        DoubleDouble f = floor(t);
-
-        if (f == t && fmod(f, DoubleDouble(2.)) != DoubleDouble(0.)) {
-            f = f - DoubleDouble(1.);
-        }
-
-        return f;
-    }
-
-    // The exponent of the value, one less than the first double's where it
-    // is a power of two the second takes below.
-    static inline int ilogb(const DoubleDouble& a) {
-        int e = __builtin_ilogb(a.hi);
-
-        if (__builtin_fabs(a.hi) == __builtin_ldexp(1., e) && a.lo != 0. && __builtin_signbit(a.lo) != __builtin_signbit(a.hi)) {
-            e--;
-        }
-
-        return e;
-    }
-
-    static inline bool isnormal(const DoubleDouble& a) {
-        return __builtin_isnormal(a.hi);
-    }
-
-    static inline DoubleDouble sqrt(const DoubleDouble& a) {
-        if (!(a.hi > 0.)) {
-            return DoubleDouble(a.hi == 0. ? a.hi : __builtin_nan(""));
-        }
-
-        if (!isfinite(a)) {
-            return a;
-        }
-
-        double x = 1. / __builtin_sqrt(a.hi);
-        double ax = a.hi * x;
-        DoubleDouble square = DoubleDouble(ax) * DoubleDouble(ax);
-        double s;
-        double e;
-
-        twoSum(ax, (a - square).hi * (x * 0.5), s, e);
-
-        return pairOf(s, e);
-    }
-
-    // sqrt(a^2 + b^2), scaled by a power of two out of overflow and
-    // underflow.
-    static inline DoubleDouble hypot(const DoubleDouble& a, const DoubleDouble& b) {
-        double m = __builtin_fmax(__builtin_fabs(a.hi), __builtin_fabs(b.hi));
-
-        if (m == 0. || !__builtin_isfinite(m)) {
-            return DoubleDouble(__builtin_isinf(a.hi) || __builtin_isinf(b.hi) ? __builtin_inf() : m);
-        }
-
-        int e;
-
-        __builtin_frexp(m, &e);
-
-        DoubleDouble x = ldexp(a, -e);
-        DoubleDouble y = ldexp(b, -e);
-
-        return ldexp(sqrt(x * x + y * y), e);
-    }
-
-    static constexpr DoubleDouble ddLog2 = DoubleDouble::raw(6.931471805599452862e-01, 2.319046813846299558e-17);
-
-    static inline DoubleDouble exp(const DoubleDouble& a) {
-        if (a.hi <= -745.) {
-            return DoubleDouble(0.);
-        }
-
-        if (a.hi >= 709.8) {
-            return DoubleDouble(__builtin_inf());
-        }
-
-        if (!isfinite(a)) {
-            return a;
-        }
-
-        // e^a = 2^m e^r, r within half ln 2, taken a 512th of to sum.
-        double m = __builtin_floor(a.hi / ddLog2.hi + 0.5);
-        DoubleDouble r = ldexp(a - ddLog2 * DoubleDouble(m), -9);
-        DoubleDouble term = r;
-        DoubleDouble sum = r;
-
-        for (int k = 2; k < 30 && __builtin_fabs(term.hi) > 1e-36; k++) {
-            term = term * r / DoubleDouble(k);
-            sum = sum + term;
-        }
-
-        // (1 + s)^2 - 1, nine times, keeps the small part's digits.
-        for (int k = 0; k < 9; k++) {
-            sum = sum * DoubleDouble(2.) + sum * sum;
-        }
-
-        return ldexp(sum + DoubleDouble(1.), (int)m);
-    }
-
-    static inline DoubleDouble log(const DoubleDouble& a) {
-        if (!(a.hi > 0.)) {
-            return DoubleDouble(a.hi == 0. ? -__builtin_inf() : __builtin_nan(""));
-        }
-
-        if (!isfinite(a)) {
-            return a;
-        }
-
-        // A step of Newton's from double's: x + a e^-x - 1.
-        DoubleDouble x(__builtin_log(a.hi));
-
-        return x + a * exp(-x) - DoubleDouble(1.);
-    }
-
-    static inline DoubleDouble log2(const DoubleDouble& a) {
-        return log(a) / ddLog2;
-    }
-
-    static inline DoubleDouble pow(const DoubleDouble& a, const DoubleDouble& b) {
-        if (b == DoubleDouble(0.)) {
-            return DoubleDouble(1.);
-        }
-
-        // A whole power by squares: a negative base too, and exactly where
-        // the factors are.
-        if (b == trunc(b) && __builtin_fabs(b.hi) <= 1e9) {
-            long long n = (long long)b.hi + (long long)b.lo;
-            unsigned long long k = n < 0 ? (unsigned long long)-n : (unsigned long long)n;
-            DoubleDouble result(1.);
-            DoubleDouble base = a;
-
-            while (k) {
-                if (k & 1) {
-                    result = result * base;
-                }
-
-                base = base * base;
-                k >>= 1;
-            }
-
-            return n < 0 ? DoubleDouble(1.) / result : result;
-        }
-
-        if (a.hi == 0.) {
-            return DoubleDouble(b.hi > 0. ? 0. : __builtin_inf());
-        }
-
-        if (a.hi < 0.) {
-            return DoubleDouble(__builtin_nan(""));
-        }
-
-        return exp(b * log(a));
-    }
-
-    [[maybe_unused]] static inline DoubleDouble cbrt(const DoubleDouble& a) {
-        if (a.hi == 0. || !isfinite(a)) {
-            return a;
-        }
-
-        // A step of Newton's from double's: x - (x^3 - a) / 3x^2.
-        DoubleDouble x(__builtin_cbrt(a.hi));
-
-        return x - (x * x * x - a) / (DoubleDouble(3.) * x * x);
-    }
-
-    // sin and cos of j pi / 16, j from 0 to 8, to their second parts.
-    static constexpr DoubleDouble sinSixteenths[9] = {
-        DoubleDouble::raw(0.0, 0.0),
-        DoubleDouble::raw(0.19509032201612828, -7.991079068461731e-18),
-        DoubleDouble::raw(0.3826834323650898, -1.0050772696461588e-17),
-        DoubleDouble::raw(0.5555702330196022, 4.709410940561677e-17),
-        DoubleDouble::raw(0.7071067811865476, -4.833646656726457e-17),
-        DoubleDouble::raw(0.8314696123025452, 1.4073856984728024e-18),
-        DoubleDouble::raw(0.9238795325112867, 1.7645047084336677e-17),
-        DoubleDouble::raw(0.9807852804032304, 1.8546939997825006e-17),
-        DoubleDouble::raw(1.0, 0.0),
-    };
-
-    static constexpr DoubleDouble cosSixteenths[9] = {
-        DoubleDouble::raw(1.0, 0.0),
-        DoubleDouble::raw(0.9807852804032304, 1.8546939997825006e-17),
-        DoubleDouble::raw(0.9238795325112867, 1.7645047084336677e-17),
-        DoubleDouble::raw(0.8314696123025452, 1.4073856984728024e-18),
-        DoubleDouble::raw(0.7071067811865476, -4.833646656726457e-17),
-        DoubleDouble::raw(0.5555702330196022, 4.709410940561677e-17),
-        DoubleDouble::raw(0.3826834323650898, -1.0050772696461588e-17),
-        DoubleDouble::raw(0.19509032201612828, -7.991079068461731e-18),
-        DoubleDouble::raw(0.0, 0.0),
-    };
-
-    static constexpr DoubleDouble ddTwoOverPi = DoubleDouble::raw(0.6366197723675814, -3.935735335036497e-17);
-
-    // a less k c, for c the sum of three doubles, as a double-double: each
-    // product of k exact, by its two parts, taken off from the largest.
-    static inline DoubleDouble reduced(const DoubleDouble& a, double k, double c0, double c1, double c2) {
-        double p0 = 0.;
-        double e0 = 0.;
-        double p1 = 0.;
-        double e1 = 0.;
-
-        twoProduct(k, c0, p0, e0);
-        twoProduct(k, c1, p1, e1);
-
-        return (((a - DoubleDouble(p0)) - DoubleDouble(e0)) - DoubleDouble(p1)) - DoubleDouble(e1 + k * c2);
-    }
-
-    static constexpr DoubleDouble ddSixteenOverPi = DoubleDouble::raw(5.092958178940651, -3.1485882680291977e-16);
-
-    // 1 / k! for k up to 21, each from the one before.
-    struct InverseFactorials {
-        DoubleDouble v[22];
-    };
-
-    static constexpr InverseFactorials inverseFactorialsOf() {
-        InverseFactorials out{};
-
-        out.v[0] = DoubleDouble(1.);
-
-        for (int k = 1; k < 22; k++) {
-            out.v[k] = out.v[k - 1] / DoubleDouble((double)k);
-        }
-
-        return out;
-    }
-
-    static constexpr InverseFactorials inverseFactorials = inverseFactorialsOf();
-
-    // sin and cos of t within pi / 32 of zero, by their series in Horner's
-    // form to the terms of t^19 and t^18, past which the rest is under the
-    // second part's last bit.
-    static inline void sinCosSeries(const DoubleDouble& t, DoubleDouble& s, DoubleDouble& c) {
-        DoubleDouble x = t * t;
-        DoubleDouble ps = -inverseFactorials.v[19];
-        DoubleDouble pc = inverseFactorials.v[18];
-
-        for (int i = 8; i >= 0; i--) {
-            DoubleDouble odd = inverseFactorials.v[2 * i + 1];
-            DoubleDouble even = inverseFactorials.v[2 * i];
-
-            ps = ps * x + (i % 2 ? -odd : odd);
-            pc = pc * x + (i % 2 ? -even : even);
-        }
-
-        s = t * ps;
-        c = pc;
-    }
-
-    // The nearest quarter turn off, the nearest sixteenth of a half turn off
-    // that, and the rest by the series: the sixteenth's sine and cosine,
-    // known, turned by the rest's.
-    static inline void sinCos(const DoubleDouble& a, DoubleDouble& s, DoubleDouble& c) {
-        if (!isfinite(a)) {
-            s = DoubleDouble(__builtin_nan(""));
-            c = s;
-
-            return;
-        }
-
-        double k = __builtin_floor((a * ddTwoOverPi).hi + 0.5);
-        DoubleDouble r = reduced(a, k, 1.5707963267948966, 6.123233995736766e-17, -1.4973849048591698e-33);
-        double j = __builtin_floor((r * ddSixteenOverPi).hi + 0.5);
-
-        j = j < -4. ? -4. : (j > 4. ? 4. : j);
-
-        DoubleDouble t = reduced(r, j, 0.19634954084936207, 7.654042494670958e-18, -1.8717311310739623e-34);
-        DoubleDouble ts;
-        DoubleDouble tc;
-
-        sinCosSeries(t, ts, tc);
-
-        int m = (int)__builtin_fabs(j);
-        DoubleDouble sj = j < 0. ? -sinSixteenths[m] : sinSixteenths[m];
-        DoubleDouble cj = cosSixteenths[m];
-        DoubleDouble rs = sj * tc + cj * ts;
-        DoubleDouble rc = cj * tc - sj * ts;
-        long quarter = (long)__builtin_fmod(k, 4.);
-
-        quarter = quarter < 0 ? quarter + 4 : quarter;
-        s = quarter == 0 ? rs : (quarter == 1 ? rc : (quarter == 2 ? -rs : -rc));
-        c = quarter == 0 ? rc : (quarter == 1 ? -rs : (quarter == 2 ? -rc : rs));
-    }
-
-    static inline DoubleDouble sin(const DoubleDouble& a) {
-        DoubleDouble s;
-        DoubleDouble c;
-
-        sinCos(a, s, c);
-
-        return s;
-    }
-
-    static inline DoubleDouble cos(const DoubleDouble& a) {
-        DoubleDouble s;
-        DoubleDouble c;
-
-        sinCos(a, s, c);
-
-        return c;
-    }
-
-    static inline DoubleDouble tan(const DoubleDouble& a) {
-        DoubleDouble s;
-        DoubleDouble c;
-
-        sinCos(a, s, c);
-
-        return s / c;
-    }
-
-    // From double's angle a step of Newton's on the angle's sine and cosine:
-    // z + (y cos z - x sin z) / (x cos z + y sin z). Zeros, infinities and
-    // NaNs are double's.
-    static inline DoubleDouble atan2(const DoubleDouble& y, const DoubleDouble& x) {
-        double z = __builtin_atan2(y.hi, x.hi);
-
-        if (!isfinite(x) || !isfinite(y) || (x.hi == 0. && y.hi == 0.) || !__builtin_isfinite(z)) {
-            return DoubleDouble(z);
-        }
-
-        DoubleDouble angle(z);
-        DoubleDouble s;
-        DoubleDouble c;
-
-        sinCos(angle, s, c);
-
-        return angle + (y * c - x * s) / (x * c + y * s);
-    }
-
-    [[maybe_unused]] static inline DoubleDouble atan(const DoubleDouble& a) {
-        return atan2(a, DoubleDouble(1.));
-    }
-
-    static inline DoubleDouble asin(const DoubleDouble& a) {
-        if (fabs(a) > DoubleDouble(1.)) {
-            return DoubleDouble(__builtin_nan(""));
-        }
-
-        return atan2(a, sqrt((DoubleDouble(1.) - a) * (DoubleDouble(1.) + a)));
-    }
-
-    static inline DoubleDouble acos(const DoubleDouble& a) {
-        if (fabs(a) > DoubleDouble(1.)) {
-            return DoubleDouble(__builtin_nan(""));
-        }
-
-        return atan2(sqrt((DoubleDouble(1.) - a) * (DoubleDouble(1.) + a)), a);
-    }
-
-    // pi and e in a real type, a double-double's to its second part.
+    // pi and e in a real type, rounded once to it.
     template <typename T>
     constexpr T piOf() {
         return T(3.14159265358979323846);
     }
 
     template <>
-    constexpr DoubleDouble piOf<DoubleDouble>() {
-        return DoubleDouble::raw(3.141592653589793116e+00, 1.224646799147353207e-16);
+    constexpr long double piOf<long double>() {
+        return 3.14159265358979323846264338327950288L;
     }
 
     template <typename T>
@@ -2434,54 +1654,133 @@ namespace {
     }
 
     template <>
-    constexpr DoubleDouble eOf<DoubleDouble>() {
-        return DoubleDouble::raw(2.718281828459045091e+00, 1.4456468917292502e-16);
+    constexpr long double eOf<long double>() {
+        return 2.71828182845904523536028747135266250L;
     }
 
+    // A real type's format: the bits of its significand.
+    template <typename T>
+    struct FormatOf;
+
+    template <>
+    struct FormatOf<float> {
+        static constexpr int bits = FLT_MANT_DIG;
+    };
+
+    template <>
+    struct FormatOf<double> {
+        static constexpr int bits = DBL_MANT_DIG;
+    };
+
+    template <>
+    struct FormatOf<long double> {
+        static constexpr int bits = LDBL_MANT_DIG;
+    };
+
     // A decimal constant as written, its digits over a power of ten, which
-    // each mode takes rounded once to its own numbers: float and double as
-    // their literals are, a double-double to its 106 bits, where double's
-    // rounding of the same digits would be off past them (D61). Written
+    // each mode takes rounded once to its own numbers, to the nearest and
+    // to the even one at a tie, as a literal of its type is (D61). Written
     // 0.213_d; up to 19 digits, and up to 22 of them past the point.
     struct Decimal {
         unsigned long long digits;
         int scale;
 
-        constexpr DoubleDouble exact() const;
-        explicit constexpr operator double() const;
+        template <typename T>
+        constexpr T rounded() const;
         explicit constexpr operator float() const;
-        constexpr operator DoubleDouble() const;
+        explicit constexpr operator double() const;
+        explicit constexpr operator long double() const;
     };
 }
 
-constexpr DoubleDouble Decimal::exact() const {
-    DoubleDouble power(1.);
-
-    for (int k = 0; k < scale; k++) {
-        power = power * DoubleDouble(10.);
+// Its digits over 5^scale bit by bit from the highest, a long division
+// exact in 64 bits as 5^22 < 2^52, kept to the type's significand, the
+// bit past them and whether any after it is set rounding the last; then
+// over 2^scale, exactly for the normal numbers the constants are.
+template <typename T>
+constexpr T Decimal::rounded() const {
+    if (digits == 0) {
+        return T(0);
     }
 
-    return DoubleDouble(digits) / power;
-}
-
-// Below 2^53 the digits and the power are doubles, and their
-// quotient double's rounding of the decimal, as a literal's is.
-constexpr Decimal::operator double() const {
-    double power = 1.;
+    unsigned long long five = 1;
 
     for (int k = 0; k < scale; k++) {
-        power *= 10.;
+        five *= 5;
     }
 
-    return digits < (1ull << 53) ? (double)digits / power : exact().hi;
+    unsigned long long whole = digits / five;
+    unsigned long long rest = digits % five;
+    int next = 0;
+
+    while (next < 64 && (whole >> next) != 0) {
+        next++;
+    }
+
+    // The power of two of the next bit, of the last one kept, and how
+    // many are kept.
+    next--;
+
+    T value = T(0);
+    int last = 0;
+    int kept = 0;
+    bool odd = false;
+    bool half = false;
+    bool more = false;
+
+    for (;;) {
+        bool bit = false;
+
+        if (next >= 0) {
+            bit = ((whole >> next) & 1) != 0;
+        } else {
+            rest *= 2;
+            bit = rest >= five;
+            rest -= bit ? five : 0;
+        }
+
+        if (kept == FormatOf<T>::bits) {
+            half = bit;
+            more = rest != 0 || (next > 0 && (whole & ((1ull << next) - 1)) != 0);
+
+            break;
+        }
+
+        if (kept > 0 || bit) {
+            value = value * T(2) + T(bit ? 1 : 0);
+            kept++;
+            last = next;
+            odd = bit;
+        }
+
+        next--;
+    }
+
+    if (half && (more || odd)) {
+        value += T(1);
+    }
+
+    for (int k = last - scale; k > 0; k--) {
+        value *= T(2);
+    }
+
+    for (int k = last - scale; k < 0; k++) {
+        value /= T(2);
+    }
+
+    return value;
 }
 
 constexpr Decimal::operator float() const {
-    return (float)(double)*this;
+    return rounded<float>();
 }
 
-constexpr Decimal::operator DoubleDouble() const {
-    return exact();
+constexpr Decimal::operator double() const {
+    return rounded<double>();
+}
+
+constexpr Decimal::operator long double() const {
+    return rounded<long double>();
 }
 
 namespace {
@@ -6919,14 +6218,15 @@ namespace {
     }
 
     // The modes a drawing computes in, each in one real type throughout:
-    // float, double and double-double, with the same algorithms. Their index
-    // keeps what a document caches for each apart. A fallible mode fails a
-    // drawing whose decisions or positions its precision cannot make as the
-    // next mode would; the best mode makes them by the values it has, the
-    // ones within its rounding of a bound at it. Roundoff is the unit
+    // float, double and long double, with the same algorithms. Their index
+    // keeps what a document caches for each apart. Each fails a drawing
+    // whose decisions or positions its precision cannot make as the next
+    // mode would, long double's the precise mode. Roundoff is the unit
     // roundoff of Real; margin, how much more a value rounds than in the
-    // next mode (D61). Smallest is its least normal number, a double-double's
-    // that whose second part is still normal.
+    // next mode, which for double is long double where that is wider, and
+    // the precise mode, which does not round, where it is not (D61, D67).
+    // Smallest is its least normal number.
+    static_assert(LDBL_MANT_DIG == DBL_MANT_DIG || LDBL_MANT_DIG == 64 || LDBL_MANT_DIG == 113, "long double is double, x87's extended or binary128");
     struct Float32 {
         using Real = float;
         static constexpr u32 index = 0;
@@ -6941,17 +6241,17 @@ namespace {
         static constexpr u32 index = 1;
         static constexpr bool fallible = true;
         static constexpr Real roundoff = 0x1p-53;
-        static constexpr Real margin = 0x1p-53 - 0x1p-106;
+        static constexpr Real margin = 0x1p-53 - (LDBL_MANT_DIG > DBL_MANT_DIG ? (Real)(LDBL_EPSILON / 2) : 0.);
         static constexpr Real smallest = 0x1p-1022;
     };
 
-    struct Best106 {
-        using Real = DoubleDouble;
+    struct LongDouble {
+        using Real = long double;
         static constexpr u32 index = 2;
-        static constexpr bool fallible = false;
-        static constexpr Real roundoff = 0x1p-106;
-        static constexpr Real margin = 0.;
-        static constexpr Real smallest = 0x1p-969;
+        static constexpr bool fallible = true;
+        static constexpr Real roundoff = LDBL_EPSILON / 2;
+        static constexpr Real margin = LDBL_EPSILON / 2;
+        static constexpr Real smallest = LDBL_MIN;
     };
 
     // The precise mode, the reference the others are measured against: its
@@ -7063,6 +6363,14 @@ namespace {
     template <>
     struct IsExact<Exact> {
         static constexpr bool value = true;
+    };
+
+    // Whether a type takes the document's numbers as written, cast to it
+    // once: the precise mode's exactly, and a long double wider than the
+    // double the document is parsed in to its own bits (D62, D67).
+    template <typename T>
+    struct ReadsWritten {
+        static constexpr bool value = IsExact<T>::value || sizeof(T) > sizeof(double);
     };
 
     // What a value derived from the document's computes in, by the mode's
@@ -7365,9 +6673,8 @@ namespace {
 
         // A value computed in R from terms of a total magnitude is within
         // slack times that magnitude of what the next mode computes: a few
-        // roundings of the margin each (D61). The best mode has no next one:
-        // its slack is a few of its own roundings, within which a value at a
-        // bound is taken for the bound, an exact tie, decided as the tie is.
+        // roundings of the margin each (D61); none in the precise mode,
+        // which does not round.
         const R slack;
         // An exact case of computed geometry is recognized within a distance
         // in device pixels, set by what taking it wrongly would draw (D61):
@@ -7731,7 +7038,7 @@ namespace {
         R shapeLengthOr(const Pass& l, const Node* node, u32 property, Axis axis, Viewport vp, R fontSize, R fallback);
         bool buildShape(const Pass& l, const Node* node, const ComputedStyle& style, Viewport vp, Path& path);
         Point cubicAt(Point p0, Point p1, Point p2, Point p3, R t);
-        bool straightCubic(Point p0, Point p1, Point p2, Point p3, R scale, R* leans, const Point* steps = nullptr, R reach = R(), u8 lined = 0);
+        bool straightCubic(Point p0, Point p1, Point p2, Point p3, R* leans, const Point* steps = nullptr, R reach = R(), u8 lined = 0);
         void flattenCubic(Point p0, Point p1, Point p2, Point p3, const Point* steps, R tol, Vector<Point>& points);
         Powers powers(Point p0, Point p1, Point p2, Point p3);
         Powers powers(Point p0, Point p3, const Point* steps);
@@ -8136,7 +7443,7 @@ Render<M>::Render(Context& context)
     , tolerance(real(0.025))
     , maxDashes(real(1 << 20))
     , maxOutline(real(1 << 23))
-    , slack(real(8) * real(M::fallible ? M::margin : M::roundoff))
+    , slack(real(8) * real(M::margin))
     , coverageTolerance(real(0x1p-10))
     , samplingTolerance(real(0x1p-20))
     , positionTolerance(tolerance)
@@ -9350,9 +8657,6 @@ namespace {
         // the average of its colours (pservers.md, RadialGradientNotes).
         bool beyond;
         u16 beyond16[4];
-        // Whether a gradient's positions are within the position tolerance,
-        // where the best mode's t within its rounding of a jump is at it.
-        bool placed;
         // The device bounds of the fill a pattern paints and whether a filter
         // samples it everywhere; the tile pixels its tile is drawn over,
         // unwrapped.
@@ -10977,9 +10281,8 @@ void Render<M>::cutStroke(const Path& path, const Box& keep, Path& out) {
 // Geometry within extent of the origin of its space, mapped by m: its
 // device positions are off by the mode's rounding of the terms that
 // make them, which past the position tolerance needs more precision.
-// Whether they are within it: where the best mode's are, a value of
-// them within its rounding of a bound is at the bound; where they are
-// not, its precision is short, and the value decides (D61).
+// Whether they are within it: where they are not, its precision is
+// short, and the value decides (D61).
 template <class M>
 bool Render<M>::positioned(const Matrix& m, R extent) {
     R error = slack * (linearReach(m) * extent + shiftReach(m));
@@ -11051,13 +10354,8 @@ bool Render<M>::invert(const Matrix& m, Matrix& out) {
         return false;
     }
 
-    // The best mode's determinant within its rounding of zero is zero.
     if (fabs(det) <= slack * (fabs(a * d) + fabs(bc))) {
         imprecise = true;
-
-        if constexpr (!M::fallible) {
-            return false;
-        }
     }
 
     out.a = ldexp(d / det, -k0);
@@ -11231,10 +10529,6 @@ bool Render<M>::invertProjective(const Projective& p, Projective& out) {
 
     if (fabs(determinant) <= slack * terms) {
         imprecise = true;
-
-        if constexpr (!M::fallible) {
-            return false;
-        }
     }
 
     out.on = true;
@@ -18630,10 +17924,24 @@ bool Render<M>::parseLength(Tokens value, Length& out) {
     return readLength(p, v.end, out) && p == v.end;
 }
 
+namespace {
+    // A number as a document writes it, cast to long double by the C
+    // library's strtold, rounded once (D67).
+    static long double writtenLongDouble(Context& ctx, StringView text) {
+        Vector<char> copy(ctx);
+
+        copy.append((const char*)text.begin(), text.length());
+        copy.pushBack(0);
+
+        return strtold(copy.data(), nullptr);
+    }
+}
+
 // A number of the document as the mode takes it: the precise mode the
-// decimal the text writes, exactly; the other modes the double it was
-// read as (D62). A number a reader saturates, as CSS's at 3e38, is the
-// bound past it.
+// decimal the text writes, exactly; a long double wider than double that
+// decimal cast to it; the other modes the double it was read as (D62,
+// D67). A number a reader saturates, as CSS's at 3e38, is the bound past
+// it.
 template <class M>
 auto Render<M>::written(double binary, StringView text, bool saturates) const -> Wide {
     if constexpr (IsExact<Wide>::value) {
@@ -18645,6 +17953,16 @@ auto Render<M>::written(double binary, StringView text, bool saturates) const ->
             }
 
             return exact;
+        }
+    } else if constexpr (ReadsWritten<Wide>::value) {
+        if (text.length()) {
+            Wide cast = writtenLongDouble(ctx, text);
+
+            if (saturates && fabs(cast) > widen(3.0e38)) {
+                return widen(binary);
+            }
+
+            return cast;
         }
     }
 
@@ -20911,6 +20229,7 @@ namespace {
         static bool scale(i64& value, i64 power);
         void add(PathDecimal value);
         double value() const;
+        long double castLong() const;
         PathDecimal minus(PathDecimal value) const;
     };
 
@@ -21085,6 +20404,15 @@ double PathDecimal::value() const {
     return scaledDecimal((double)coefficient, exponent);
 }
 
+// Cast to long double once by strtold, as a number written so is (D67).
+long double PathDecimal::castLong() const {
+    char text[48];
+
+    snprintf(text, sizeof(text), "%llde%lld", (long long)coefficient, (long long)exponent);
+
+    return strtold(text, nullptr);
+}
+
 namespace {
     // The span is a number readPathNumber took: it has a digit, and an e
     // only with digits after it, a sign perhaps between.
@@ -21230,17 +20558,31 @@ T PathCoordinate<T>::update(PathNumber value, T number, bool relative) {
 
         return origin;
     } else {
+        // The number as the type takes it: the double read, or a wider
+        // long double's cast of the decimal written (D67).
+        T taken = number;
+
+        if constexpr (!ReadsWritten<T>::value) {
+            taken = value.binary;
+        }
+
         if (!relative) {
             exact = value.decimal;
-            origin = value.binary;
-            sum = residual = 0.0;
+            origin = taken;
+            sum = residual = T();
             return origin;
         }
-        double next = sum + value.binary;
-        residual += fabs(sum) >= fabs(value.binary) ? (sum - next) + value.binary : (value.binary - next) + sum;
+        T next = sum + taken;
+        residual += fabs(sum) >= fabs(taken) ? (sum - next) + taken : (taken - next) + sum;
         sum = next;
         exact.add(value.decimal);
-        return exact.known ? exact.value() : origin + (sum + residual);
+
+        // A wider long double's is its decimal cast once (D67).
+        if constexpr (ReadsWritten<T>::value) {
+            return exact.known ? exact.castLong() : origin + (sum + residual);
+        } else {
+            return exact.known ? exact.value() : origin + (sum + residual);
+        }
     }
 }
 
@@ -21264,9 +20606,10 @@ T PathCoordinate<T>::at(PathNumber value, T number, bool relative) const {
 template <class M>
 bool Render<M>::parsePathData(StringView text, Path& path) {
     // The data's points: in the precise mode its numbers exactly as
-    // written (D62), in the others the doubles they are read as.
-    using Coordinate = typename Choose<IsExact<Wide>::value, Wide, double>::Type;
-    using Spot = typename Render<typename Choose<IsExact<Wide>::value, M, ParseMode>::Type>::DPoint;
+    // written (D62), in a long double wider than double cast to it (D67),
+    // in the others the doubles they are read as.
+    using Coordinate = typename Choose<ReadsWritten<Wide>::value, Wide, double>::Type;
+    using Spot = typename Render<typename Choose<ReadsWritten<Wide>::value, M, ParseMode>::Type>::DPoint;
     Spot storedSpot{num(0.0), num(0.0)};
     Point storedStep{real(0.), real(0.)};
     // The points as written, decimals beside the doubles read: the
@@ -21328,7 +20671,7 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
         u8 upper = relative ? (u8)(command - 32) : command;
         // A number of the data as the mode takes it.
         auto coordinate = [&](const PathNumber& v) -> Coordinate {
-            if constexpr (IsExact<Wide>::value) {
+            if constexpr (ReadsWritten<Wide>::value) {
                 return written(v.binary, v.text, false);
             } else {
                 return v.binary;
@@ -21350,9 +20693,10 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
             return PathSpot{ax.exact, ay.exact};
         };
         // Two thirds of the way from a point toward another, a quadratic's
-        // control as its cubic's: in the precise mode exactly.
+        // control as its cubic's: in the precise mode exactly, in a wider
+        // long double to its own rounding.
         auto twoThirds = [&](Spot from, Spot toward) {
-            if constexpr (IsExact<Wide>::value) {
+            if constexpr (ReadsWritten<Wide>::value) {
                 return Spot{from.x + (toward.x - from.x) * 2.0 / 3.0, from.y + (toward.y - from.y) * 2.0 / 3.0};
             } else {
                 return Spot{from.x + 2.0 / 3.0 * (toward.x - from.x), from.y + 2.0 / 3.0 * (toward.y - from.y)};
@@ -21436,13 +20780,19 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
             u8 lined = collinearDecimals(spots, count);
 
             // Past the decimals, the precise mode decides on its exact
-            // points, the others on the doubles read.
+            // points, a wider long double on its own, the others on the
+            // doubles read.
             if (!lined) {
                 if constexpr (IsExact<Wide>::value) {
                     Coordinate xs[4] = {storedSpot.x, c1.x, c2.x, to.x};
                     Coordinate ys[4] = {storedSpot.y, c1.y, c2.y, to.y};
 
                     lined = collinearExact(xs, ys);
+                } else if constexpr (ReadsWritten<Wide>::value) {
+                    Coordinate xs[4] = {storedSpot.x, c1.x, c2.x, to.x};
+                    Coordinate ys[4] = {storedSpot.y, c1.y, c2.y, to.y};
+
+                    lined = collinearPoints(xs, ys);
                 } else {
                     double xs[4] = {(double)storedSpot.x, (double)c1.x, (double)c2.x, (double)to.x};
                     double ys[4] = {(double)storedSpot.y, (double)c1.y, (double)c2.y, (double)to.y};
@@ -21676,7 +21026,7 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
                             path.reaches.pushBack(real(0.));
                             before = at;
                         }
-                    } else if constexpr (IsExact<Wide>::value) {
+                    } else if constexpr (ReadsWritten<Wide>::value) {
                         arcTo(path, from, narrowed(coordinate(v[0])), narrowed(coordinate(v[1])), coordinate(v[2]), largeArc, sweepArc, end);
                     } else {
                         arcTo(path, from, num((double)v[0]), num((double)v[1]), num((double)v[2]), largeArc, sweepArc, end);
@@ -22217,7 +21567,7 @@ auto Render<M>::cubicAt(Point p0, Point p1, Point p2, Point p3, R t) -> Point {
 }
 
 template <class M>
-bool Render<M>::straightCubic(Point p0, Point p1, Point p2, Point p3, R scale, R* leans, const Point* steps, R reach, u8 lined) {
+bool Render<M>::straightCubic(Point p0, Point p1, Point p2, Point p3, R* leans, const Point* steps, R reach, u8 lined) {
     R dx = real(p3.x) - p0.x;
     R dy = real(p3.y) - p0.y;
     R x1 = real(p1.x) - p0.x;
@@ -22284,16 +21634,6 @@ bool Render<M>::straightCubic(Point p0, Point p1, Point p2, Point p3, R scale, R
     bool between = along1 >= -error && along2 >= along1 - real(2.) * error && along2 <= length + real(2.) * error;
 
     if (leans && near && between && (off1 != real(0.) || off2 != real(0.))) {
-        // The best mode's control points within its rounding of the
-        // chord are on it, where that rounding, scaled to device pixels,
-        // is within the position tolerance.
-        if constexpr (!M::fallible) {
-            if (error / sqrt(length) * scale <= positionTolerance) {
-                off1 = real(0.);
-                off2 = real(0.);
-            }
-        }
-
         // Taken as curved, its ends' tangents run along their arms, each
         // as far from the chord's direction as the control it runs to is
         // from the chord, over the arm's length: as far as the stroke's
@@ -23028,7 +22368,7 @@ void Render<M>::flatten(const Path& path, const Matrix& m, R tol, R half, Flat& 
 
                 u8 lined = pi + 2 < path.lined.length() ? path.lined[pi + 2] : 0;
 
-                if (straightCubic(p0, p1, p2, p3, tolerance / tol, half > real(0.) ? leans : nullptr, stepped ? steps : nullptr, stepReach, lined)) {
+                if (straightCubic(p0, p1, p2, p3, half > real(0.) ? leans : nullptr, stepped ? steps : nullptr, stepReach, lined)) {
                     // Its chord, the sum of its steps where the mode's
                     // points round coarser than them.
                     if constexpr (sizeof(R) < sizeof(Wide)) {
@@ -27364,10 +26704,11 @@ namespace {
     // A key's reals the same: bit for bit, as a cache keeps them; the
     // precise mode's by their values, which numbers made apart hold in
     // fractions of their own, and their nearest doubles, the sign of a
-    // zero with them (D62).
+    // zero with them (D62), as a long double's wider than a double are,
+    // x87's padded past its bits.
     template <typename T>
     bool sameValues(const T* a, const T* b, size_t count) {
-        if constexpr (IsExact<T>::value) {
+        if constexpr (IsExact<T>::value || sizeof(T) > sizeof(double)) {
             for (size_t k = 0; k < count; k++) {
                 double x = (double)a[k];
                 double y = (double)b[k];
@@ -27384,10 +26725,10 @@ namespace {
     }
 
     // The hash of a key's reals: of their bits; of the precise mode's
-    // nearest doubles, which equal numbers share.
+    // and a wider long double's nearest doubles, which equal numbers share.
     template <typename T>
     u64 valuesHash(const T* values, size_t count) {
-        if constexpr (IsExact<T>::value) {
+        if constexpr (IsExact<T>::value || sizeof(T) > sizeof(double)) {
             u64 hash = 0;
 
             for (size_t k = 0; k < count; k++) {
@@ -28173,7 +27514,11 @@ auto Render<M>::gradientPaint(Lowering& l, Node* gradient, R opacity, Box bbox, 
             imprecise = true;
         }
 
-        paint->placed = stopsOff(l, paint, space, extent) || positioned(space, surfaceReach(l, paint->inverse, extent));
+        // Its places within the tolerance, where its stops land on the
+        // surface (D61).
+        if (!stopsOff(l, paint, space, extent)) {
+            positioned(space, surfaceReach(l, paint->inverse, extent));
+        }
     } else {
         paint->type = PaintType::Radial;
         Wide cx = gradientLength(l, gradient, AtomCx, boxUnits, Axis::X, vp, boxUnits ? widen(0.5) : widen((vp.width / 2.)));
@@ -28250,7 +27595,11 @@ auto Render<M>::gradientPaint(Lowering& l, Node* gradient, R opacity, Box bbox, 
             }
         }
 
-        paint->placed = stopsOff(l, paint, space, extent) || positioned(space, surfaceReach(l, paint->inverse, extent));
+        // Its places within the tolerance, where its stops land on the
+        // surface (D61).
+        if (!stopsOff(l, paint, space, extent)) {
+            positioned(space, surfaceReach(l, paint->inverse, extent));
+        }
 
         Wide apart = hypot(cx - fx, cy - fy);
 
@@ -28573,17 +27922,6 @@ void Render<M>::meshTriangle(u16* buffer, int width, int height, const MeshVerte
             R ec = edgeSide(a.p, b.p, px, py) * turn;
 
             unsure |= fabs(ea) <= reach[0] || fabs(eb) <= reach[1] || fabs(ec) <= reach[2];
-
-            // The best mode's centre within its rounding of an edge is
-            // on it, which the edge's owner takes, where its points are
-            // within the position tolerance.
-            if constexpr (!M::fallible) {
-                if (error <= positionTolerance) {
-                    ea = fabs(ea) <= reach[0] ? real(0.) : ea;
-                    eb = fabs(eb) <= reach[1] ? real(0.) : eb;
-                    ec = fabs(ec) <= reach[2] ? real(0.) : ec;
-                }
-            }
 
             if (ea < real(0.) || eb < real(0.) || ec < real(0.) || (ea == real(0.) && !edgeOwns(b.p, c.p, turn)) || (eb == real(0.) && !edgeOwns(c.p, a.p, turn)) || (ec == real(0.) && !edgeOwns(a.p, b.p, turn))) {
                 continue;
@@ -30419,7 +29757,7 @@ auto Render<M>::cssGradientPaint(Lowering& l, const CssGradient& g, R w, R h, co
 
     // An ellipse too thin for a float draws as one of no height.
     // Where its stops land over the image (D61).
-    paint->placed = positioned(space, w + h);
+    positioned(space, w + h);
 
     return invert(multiply(space, ellipse), paint->inverse) ? paint : flatGradient(l, g, real(1048576.), vp, fs);
 }
@@ -32143,7 +31481,7 @@ auto Render<M>::pathLength(const Path& path, R& error) -> R {
             case VerbConicCubic: {
                 Point p[4] = {last, pts[pi], pts[pi + 1], pts[pi + 2]};
 
-                if (straightCubic(p[0], p[1], p[2], p[3], real(1.), nullptr)) {
+                if (straightCubic(p[0], p[1], p[2], p[3], nullptr)) {
                     add(hypot(real(p[3].x) - p[0].x, real(p[3].y) - p[0].y), size(p[0]) + size(p[3]));
                 } else {
                     Powers q = powers(p[0], p[1], p[2], p[3]);
@@ -35866,13 +35204,12 @@ namespace {
         R dr;
         R a;
         bool beyond;
-        bool placed;
     };
 }
 
 template <class M>
 auto Render<M>::radialOf(const DevicePaint& paint) -> Radial {
-    return Radial{paint.cdx, paint.cdy, paint.fr, paint.dr, paint.qa, paint.beyond, paint.placed};
+    return Radial{paint.cdx, paint.cdy, paint.fr, paint.dr, paint.qa, paint.beyond};
 }
 
 // The t of a radial gradient at pdx, pdy from its focus, not spread;
@@ -35900,15 +35237,10 @@ bool Render<M>::radialT(const Radial& g, R pdx, R pdy, R& t, R& rate, bool& unsu
         R disc = b * b - g.a * c;
 
         // Whether it paints at all, at the edge of its cone, is the
-        // sign of a difference its rounding can carry (D61): the best
-        // mode's within it is the edge, of no difference.
+        // sign of a difference its rounding can carry (D61).
         bool tangent = fabs(disc) < slack * (b * b + fabs(g.a * c));
 
         unsure |= tangent;
-
-        if constexpr (!M::fallible) {
-            disc = tangent && g.placed ? real(0.) : disc;
-        }
 
         R root = sqrt(disc);
         R q = b + copysign(root, b);
@@ -35926,11 +35258,6 @@ bool Render<M>::radialT(const Radial& g, R pdx, R pdy, R& t, R& rate, bool& unsu
     bool rim = fabs(edge) < slack * (fabs(g.fr) + fabs(t * g.dr));
 
     unsure |= rim;
-
-    // The best mode's circle within its rounding of no radius has none.
-    if constexpr (!M::fallible) {
-        edge = rim && g.placed ? real(0.) : edge;
-    }
 
     return kept && !(edge < real(0.));
 }
@@ -36309,8 +35636,7 @@ void Render<M>::addAliasedEdge(u64* acc, u32 stride, u32 width, u32 height, Edge
 
     // A pixel is in or out by its centre: an end within its rounding,
     // error, of a row's centre, or a crossing within its own of a
-    // column's, could fall either side (D61). The best mode's is on
-    // the centre.
+    // column's, could fall either side (D61).
     bool unsure = false;
     R across = error * (real(1.) + fabs((e.x1 - e.x0) / (e.y1 - e.y0)));
     R top = e.y0 + real(0.5);
@@ -36321,11 +35647,6 @@ void Render<M>::addAliasedEdge(u64* acc, u32 stride, u32 width, u32 height, Edge
         bool onBottom = fabs(bottom - round(bottom)) <= error;
 
         unsure = onTop || onBottom;
-
-        if constexpr (!M::fallible) {
-            top = onTop && error <= positionTolerance ? round(top) : top;
-            bottom = onBottom && error <= positionTolerance ? round(bottom) : bottom;
-        }
     }
 
     // Rows and columns clamp to the raster; one that is not a number
@@ -36338,10 +35659,6 @@ void Render<M>::addAliasedEdge(u64* acc, u32 stride, u32 width, u32 height, Edge
         bool onColumn = fabs(x - round(x)) <= across;
 
         unsure |= onColumn;
-
-        if constexpr (!M::fallible) {
-            x = onColumn && error <= positionTolerance ? round(x) : x;
-        }
 
         int column = (int)minf(maxf(floor(x), real(0.)), real(width));
 
@@ -36408,8 +35725,8 @@ void Render<M>::countCrossings(Vector<Crossing>& crossings, R width, Vector<Cros
         data[i].x = data[i].x < real(0.) ? real(0.) : (data[i].x > width ? width : data[i].x);
     }
 
-    // A double-double sorts by x and then by direction, as the passes of
-    // the others' bytes come out.
+    // A type wider than a double sorts by x and then by direction,
+    // comparing, as the passes of the others' bytes come out.
     if constexpr (sizeof(R) > sizeof(double)) {
         if (count > 1) {
             stableSort(data, other, count, [](const Crossing& a, const Crossing& b) {
@@ -36761,7 +36078,7 @@ void Render<M>::sortEvents(Vector<SweepEvent>& events, Vector<SweepEvent>& scrat
 
     scratch.zero(n);
 
-    // A double-double sorts by y comparing, its parts apart.
+    // A type wider than a double sorts by y, comparing.
     if constexpr (sizeof(R) > sizeof(double)) {
         stableSort(v, scratch.mutData(), n, [](const SweepEvent& a, const SweepEvent& b) {
             return a.y < b.y;
@@ -38208,9 +37525,9 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
         // A conic's t is its turn's share of the stops' span, spread
         // below as the others' are. Its turn is off by as much as its
         // point over its distance from the centre: where that leaves
-        // the direction open, the value decides, and where it could
-        // carry the turn across its start, a seam of the colour, the
-        // best mode's turn is the start (D61).
+        // the direction open, the value decides, as it does where it
+        // could carry the turn across its start, a seam of the colour
+        // (D61).
         rows.error.zero(count);
 
         R* errors = rows.error.mutData();
@@ -38231,13 +37548,7 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
             } else {
                 R error = real(3.) * (reach / (real(2.) * pi * distance) + slack * (real(2.) + fabs(paint.x1) / real(360.)));
 
-                if (fabs(turn - round(turn)) <= error) {
-                    unsure = true;
-
-                    if constexpr (!M::fallible) {
-                        turn = paint.placed ? real(0.) : turn;
-                    }
-                }
+                unsure |= fabs(turn - round(turn)) <= error;
 
                 errors[i] = (error + real(3.) * slack * (real(1.) + fabs(paint.fr))) / fabs(span);
             }
@@ -38284,24 +37595,10 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
             // clamped there exactly, and needs none of this.
             R t = paint.spread == SpreadPad ? ts[i] : spreadT(ts[i], paint.spread);
 
-            if (paint.restarts && fabs(ts[i] - round(ts[i])) <= error) {
-                unsure = true;
+            unsure |= paint.restarts && fabs(ts[i] - round(ts[i])) <= error;
 
-                // The best mode's t at a restart, to its rounding, is
-                // the restart.
-                if constexpr (!M::fallible) {
-                    if (paint.placed) {
-                        ts[i] = round(ts[i]);
-                        t = paint.spread == SpreadPad ? ts[i] : spreadT(ts[i], paint.spread);
-                    }
-                }
-            }
-
-            // And at a jump, the jump nearest: t moved by as much as t
-            // as the stops take it is off, a repeat's across its restart.
-            R nearestJump = real(0.);
-            R nearestOff = real(INFINITY);
-
+            // And at a jump: t moved by as much as t as the stops take it
+            // is off, a repeat's across its restart.
             for (u32 k = 0; k < paint.jumpCount; k++) {
                 R off = fabs(t - paint.jumps[k]);
 
@@ -38309,21 +37606,7 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
                     off = minf(off, real(1.) - off);
                 }
 
-                if (off <= error && off < nearestOff) {
-                    nearestJump = paint.jumps[k];
-                    nearestOff = off;
-                }
-            }
-
-            if (nearestOff <= error) {
-                unsure = true;
-
-                if constexpr (!M::fallible) {
-                    if (paint.placed) {
-                        ts[i] += nearestJump - t;
-                        t = nearestJump;
-                    }
-                }
+                unsure |= off <= error;
             }
 
             // And where the error could move its colour by more than the
@@ -43134,8 +42417,9 @@ int Render<M>::integerOf(const Document& doc, const Node* node, u32 name, int fa
         return fallback;
     }
 
-    // The precise mode's whole number is the written one's, exactly.
-    if constexpr (IsExact<Wide>::value) {
+    // The precise mode's whole number is the written one's, exactly, a
+    // wider long double's that of its cast (D67).
+    if constexpr (ReadsWritten<Wide>::value) {
         Wide whole = written(*p);
 
         return whole > real(2147483647.0) ? 2147483647 : (whole < -real(2147483648.0) ? (int)-2147483648ll : (int)whole);
@@ -46932,13 +46216,6 @@ auto Render<M>::compositeLayer(Raster& r, const Lowering& l, const Op& op) -> Bo
 
                 unsure |= onCut;
 
-                // The best mode's centre within its rounding of the cut
-                // is on it, which the cut gives the piece it owns to,
-                // where that rounding is within the position tolerance.
-                if constexpr (!M::fallible) {
-                    side = onCut && reach <= positionTolerance * hypot(cut[0], cut[1]) ? real(0.) : side;
-                }
-
                 front &= cut[3] != real(0.) ? side > real(0.) : side >= real(0.);
             }
 
@@ -47297,8 +46574,7 @@ void Render<M>::measureRoot(Pass& p, R& width, R& height) {
 
 // Whether value is above bound, its error at most error. Where the error
 // could carry it across, the drawing's precision cannot tell: the value
-// decides, and the drawing is marked imprecise. The best mode's error is
-// its own rounding, within which the value is the bound, not above it.
+// decides, and the drawing is marked imprecise.
 template <class M>
 bool Render<M>::above(R value, R bound, R error) {
     if (value - error > bound) {
@@ -47311,7 +46587,7 @@ bool Render<M>::above(R value, R bound, R error) {
 
     imprecise = true;
 
-    return M::fallible ? value > bound : false;
+    return value > bound;
 }
 
 // Whether distance is within tolerance, its error at most error, decided
@@ -47354,14 +46630,6 @@ template <class M>
 auto Render<M>::nearest(R value) -> R {
     if (fabs(value - floor(value) - real(0.5)) <= slack * fabs(value)) {
         imprecise = true;
-
-        // The best mode's half, to its rounding, is a half: away from
-        // zero, as round takes one.
-        if constexpr (!M::fallible) {
-            R half = floor(value) + real(0.5);
-
-            return half < real(0.) ? half - real(0.5) : half + real(0.5);
-        }
     }
 
     return round(value);
@@ -47394,6 +46662,17 @@ bool Render<M>::wholePlacement(const Matrix& m, R width, R height, R tolerance) 
 template <class M>
 void Render<M>::draw(SvgDocument& document, ObjPool& scratch, u16* base, u32 width, u32 height) {
     Document& doc = *document.doc;
+
+    // Its numbers as the processor rounds them: one set to round to
+    // fewer bits than the type has, as x87's control word can set it,
+    // rounds past the mode's roundoff, and the drawing needs more (D67).
+    if constexpr (M::fallible) {
+        volatile R one = real(1.);
+
+        if (one + real(M::roundoff) * real(2.) == one) {
+            fail(document.fail, SVG_RENDER_PRECISION);
+        }
+    }
 
     imprecise = false;
 
@@ -47625,7 +46904,7 @@ SvgImage* svg_document_render(SvgDocument* document, uint32_t width, uint32_t he
             drawPrecise(context, *document, scratch, base, width, height);
             break;
         default:
-            Render<Best106>(context).draw(*document, scratch, base, width, height);
+            Render<LongDouble>(context).draw(*document, scratch, base, width, height);
             break;
     }
 

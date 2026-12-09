@@ -3,14 +3,14 @@
 
 usage: precision_probes.py SVG
 
-Each tst/precision/X.svg is drawn at its own size at float, double and
-best. Double and float each draw what best does, or fail for want of
-precision; never anything else. What best does is within the positions
-the modes keep to, the flattening tolerance of 0.025 px (D1, D61): a
-coverage of 6.4 of 255, and a level for the rounding, 8 of 255
-premultiplied. Where
-tst/precision/X.expect.svg is there, best draws X as it draws that, a
-plain drawing of the same thing. A dash along a long random walk is made
+Each tst/precision/X.svg is drawn at its own size at float, double, long
+double and precise. Float, double and long double each draw what precise
+does, or fail for want of precision; never anything else. What precise
+does is within the positions the modes keep to, the flattening tolerance
+of 0.025 px (D1, D61): a coverage of 6.4 of 255, and a level for the
+rounding, 8 of 255 premultiplied. Where tst/precision/X.expect.svg is
+there, precise draws X as it draws that, a plain drawing of the same
+thing. A dash along a long random walk is made
 here rather than kept: its rounding gathers over sixty thousand segments.
 """
 import math
@@ -75,22 +75,21 @@ def main():
             w, h = size(probe)
 
             def draw(precision, path, out):
-                return subprocess.run([binary, f'--precision={precision}', 'render', str(path), str(out), w, h], capture_output=True, text=True, timeout=120)
+                return subprocess.run([binary, f'--precision={precision}', 'render', str(path), str(out), w, h], capture_output=True, text=True, timeout=1200)
 
-            best = root / 'best.png'
-            double = root / 'double.png'
-            single = root / 'float.png'
+            precise = root / 'precise.png'
 
-            if draw('best', probe, best).returncode:
+            if draw('precise', probe, precise).returncode:
                 failures.append(probe.stem + ' (no drawing)')
                 continue
 
-            for precision, out in (('double', double), ('float', single)):
+            for precision in ('long-double', 'double', 'float'):
+                out = root / f'{precision}.png'
                 done = draw(precision, probe, out)
 
                 if done.returncode == 3 and 'needs more precision' in done.stderr:
                     pass
-                elif done.returncode or differ(out, best):
+                elif done.returncode or differ(out, precise):
                     failures.append(f'{probe.stem} ({precision})')
 
             expect = probe.with_name(probe.stem + '.expect.svg')
@@ -98,7 +97,7 @@ def main():
             if expect.exists():
                 plain = root / 'expect.png'
 
-                if draw('best', expect, plain).returncode or differ(plain, best, 2):
+                if draw('precise', expect, plain).returncode or differ(plain, precise, 2):
                     failures.append(probe.stem + ' (expected)')
 
             count += 1

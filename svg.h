@@ -95,21 +95,22 @@ extern "C" {
         SVG_RENDER_UNSTABLE,              // a drawing PRECISE does not draw alike at more bits, or cannot hold
     } SvgError;
 
-    // How precisely a document is drawn. FLOAT computes in float throughout
-    // and DOUBLE in double, each with the same algorithms; where that is not
-    // precise enough for the drawing, the render fails with
-    // SVG_RENDER_PRECISION, and the caller draws it again at the next
-    // precision. BEST computes in double-double, some 106 bits, with the
-    // same algorithms and never fails for want of precision. PRECISE, the
-    // reference the others are measured against, computes in exact
+    // How precisely a document is drawn. FLOAT computes in float throughout,
+    // DOUBLE in double and LONG_DOUBLE in long double, each with the same
+    // algorithms; where that is not precise enough for the drawing, the
+    // render fails with SVG_RENDER_PRECISION, and the caller draws it again
+    // at the next precision. Long double is the platform's: 64 bits on x86,
+    // 113 where it is binary128, and double where it is no wider. PRECISE,
+    // the reference the others are measured against, computes in exact
     // fractions, square roots, sines and the like at 64 bits, then at twice
     // as many and on, until the drawing comes out as the one before; where
     // it does not, or where its exact numbers grow past 2^21 bits, it fails
-    // with SVG_RENDER_UNSTABLE. It is slow.
+    // with SVG_RENDER_UNSTABLE. It never fails for want of precision, and it
+    // is slow.
     typedef enum SvgPrecision {
         SVG_PRECISION_FLOAT,
         SVG_PRECISION_DOUBLE,
-        SVG_PRECISION_BEST,
+        SVG_PRECISION_LONG_DOUBLE,
         SVG_PRECISION_PRECISE,
     } SvgPrecision;
 

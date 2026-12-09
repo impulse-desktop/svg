@@ -46,8 +46,8 @@ namespace {
 
     // The precision every drawing is made at. Auto draws at float, then at
     // each next precision the renderer asks for, as a client does; float,
-    // double or best draws at that one alone, so a drawing that needs more
-    // fails.
+    // double, long double or precise draws at that one alone, so a drawing
+    // that needs more fails.
     constexpr int precisionAuto = -1;
 
     static int precisionChoice = precisionAuto;
@@ -64,7 +64,7 @@ namespace {
             {"auto", precisionAuto},
             {"float", SVG_PRECISION_FLOAT},
             {"double", SVG_PRECISION_DOUBLE},
-            {"best", SVG_PRECISION_BEST},
+            {"long-double", SVG_PRECISION_LONG_DOUBLE},
             {"precise", SVG_PRECISION_PRECISE},
         };
 
@@ -88,7 +88,7 @@ namespace {
     static bool precisionUnstable = false;
 
     static const char* precisionName(int precision) {
-        return precision == SVG_PRECISION_FLOAT ? "float" : (precision == SVG_PRECISION_DOUBLE ? "double" : (precision == SVG_PRECISION_PRECISE ? "precise" : "best"));
+        return precision == SVG_PRECISION_FLOAT ? "float" : (precision == SVG_PRECISION_DOUBLE ? "double" : (precision == SVG_PRECISION_PRECISE ? "precise" : "long double"));
     }
 
     // With SVG_REPORT_PRECISION set, auto reports the precision a drawing
@@ -116,7 +116,7 @@ namespace {
             }
         }
 
-        static const SvgPrecision fallible[] = {SVG_PRECISION_FLOAT, SVG_PRECISION_DOUBLE};
+        static const SvgPrecision fallible[] = {SVG_PRECISION_FLOAT, SVG_PRECISION_DOUBLE, SVG_PRECISION_LONG_DOUBLE};
 
         for (SvgPrecision precision : fallible) {
             if (precision < precisionStart) {
@@ -136,9 +136,17 @@ namespace {
             }
         }
 
-        reportPrecision(SVG_PRECISION_BEST);
+        reportPrecision(SVG_PRECISION_PRECISE);
 
-        return svg_document_render(document, width, height, SVG_PRECISION_BEST);
+        try {
+            return svg_document_render(document, width, height, SVG_PRECISION_PRECISE);
+        } catch (const SvgFailure& failure) {
+            if (failure.error == SVG_RENDER_UNSTABLE) {
+                precisionUnstable = true;
+            }
+
+            throw;
+        }
     }
 
     struct Pixels {
@@ -1867,10 +1875,11 @@ namespace {
 int main(int argc, char** argv) {
     int result = 2;
 
-    // --precision=auto, float, double or best before the command.
+    // --precision=auto, float, double, long-double or precise before the
+    // command.
     if (argc >= 2 && strncmp(argv[1], "--precision=", 12) == 0) {
         if (!choosePrecision(argv[1] + 12)) {
-            fprintf(stderr, "svg: --precision is auto, float, double, best or precise\n");
+            fprintf(stderr, "svg: --precision is auto, float, double, long-double or precise\n");
 
             return 2;
         }
@@ -1894,7 +1903,7 @@ int main(int argc, char** argv) {
         } else if (argc >= 2 && strcmp(argv[1], "size") == 0) {
             result = size(argc, argv);
         } else {
-            fprintf(stderr, "usage: svg [--precision=auto|float|double|best|precise] render|test|unit|shrink|scale|size ...\n");
+            fprintf(stderr, "usage: svg [--precision=auto|float|double|long-double|precise] render|test|unit|shrink|scale|size ...\n");
         }
     } catch (const std::exception& error) {
         fprintf(stderr, "svg: %s\n", error.what());

@@ -17,7 +17,7 @@ namespace {
 
     // As a client does: float, then each next precision the renderer asks for.
     SvgImage* render(SvgDocument* document) {
-        static const SvgPrecision fallible[] = {SVG_PRECISION_FLOAT, SVG_PRECISION_DOUBLE};
+        static const SvgPrecision fallible[] = {SVG_PRECISION_FLOAT, SVG_PRECISION_DOUBLE, SVG_PRECISION_LONG_DOUBLE};
 
         for (SvgPrecision precision : fallible) {
             try {
@@ -29,7 +29,7 @@ namespace {
             }
         }
 
-        return svg_document_render(document, renderSize, renderSize, SVG_PRECISION_BEST);
+        return svg_document_render(document, renderSize, renderSize, SVG_PRECISION_PRECISE);
     }
 }
 

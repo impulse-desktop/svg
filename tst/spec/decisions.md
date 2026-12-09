@@ -371,8 +371,9 @@ exact algorithm used for this filter effect." Filter Effects' code draws a
 lattice gradient again while it is zero or longer than one ("Make
 feTurbulence algorithms respect uniformity"); SVG 1.1's code normalizes
 whatever it draws. The renderer runs Filter Effects' code as it is
-written, in double, at double and best precision; float computes the same
-within its error bound, past which it falls back (D61).
+written, at each precision in its numbers; float, double and long double
+compute the same within their error bounds, past which they fall back
+(D61).
 
 `#elementdef-fespotlight`: no light where -L.S is below the cosine of
 limitingConeAngle, and the light's focus is pow(-L.S, specularExponent);
@@ -929,30 +930,24 @@ outline points lie thousandths of a pixel apart, some behind the chord.
 
 ## D61. A drawing is made at a precision it reports it lacks
 
-`svg_document_render` takes a precision: float, double, or best, which
-computes in double-double, a pair of doubles whose sum is the value, some
-106 bits, by the same algorithms: the renderer is one template on its
-numbers, and best's are a class with double's operators and functions.
-Float and double draw what the next precision draws or fail with
-`SVG_RENDER_PRECISION`; best never fails, so a client draws at float, then
-at double, then at best, as the driver's `--precision=auto` does. A mode
-fails where a decision or a position it computes could come out otherwise
-at the next precision: the renderer notes it as it goes and fails at the
-end of the lowering or of the raster, so no layer or plane is left behind.
+`svg_document_render` takes a precision: float, double, long double
+(D67), or precise (D62). The first three compute by the same algorithms:
+the renderer is one template on its numbers. Each draws what the next
+precision draws or fails with `SVG_RENDER_PRECISION`, long double's next
+precise, so a client draws at float, then at double, then at long double,
+then at precise, as the driver's `--precision=auto` does. A mode fails
+where a decision or a position it computes could come out otherwise at
+the next precision: the renderer notes it as it goes and fails at the end
+of the lowering or of the raster, so no layer or plane is left behind.
 Its margin is how much more it rounds than the next: float the difference
-of float's unit roundoff and double's, double that of double's and
-best's.
+of float's unit roundoff and double's, double that of double's and long
+double's, and long double its own, precise not rounding.
 
 A decision on a computed value takes its outcome only where the value is
 further from the bound than the margin can carry it: eight margins of the
 magnitudes it is computed from. Within that band the mode notes that it
-lacks precision and decides as the value says. Best has no next mode: its
-band is eight of its own roundings, and a value within it is at the bound,
-the exact case it is a rounding off, decided as the exact case is: a jump
-of a gradient's colour at the jump, a centre on an edge for the edge's
-owner, a determinant zero. Where its positions are not within the position
-tolerance its precision is short, and the value decides. The exact cases
-the renderer recognizes in computed geometry take a tolerance, by what a
+lacks precision and decides as the value says. The exact cases the
+renderer recognizes in computed geometry take a tolerance, by what a
 wrong outcome costs:
 
 - Coverage, 2^-10 px: whole tile and repeat counts, layer and pixel
@@ -975,17 +970,19 @@ singular where its determinant is exactly zero, that of its rows scaled
 by powers of two with the products' difference to the last bit; one within
 the rounding of zero, or whose inverse is past the range, is noted.
 
-Values derived from the document's compute in double, or in best's
-numbers in best: CSS math, colours, units and transform functions, and
-path data keeps its points in double until they are stored, so each
-rounds to float once. The precise mode computes them exactly, from the
-decimals as written (D62). A length given by a math function is evaluated
-again where best resolves it. The specs' decimal constants, a filter
-region's -10% and 120%, the ratios of absolute units, the colour spaces'
-matrices and transfer functions, the filters' colour matrices, are their
-decimals rounded once to each mode, best's to its 106 bits, where double's
-of the same digits would be off past them; pi and e are best's to its
-second part, and so is an exact ratio of whole numbers. So do the cubics of a path's arcs, the corners of
+Values derived from the document's compute in double, or in long double's
+numbers in long double: CSS math, colours, units and transform functions,
+and path data keeps its points in double until they are stored, so each
+rounds to float once. Long double reads the document's numbers as written,
+each cast to it once (D67), and the precise mode computes them exactly,
+from the decimals as written (D62). A length given by a math function is
+evaluated again where long double resolves it. The specs' decimal
+constants, a filter region's -10% and 120%, the ratios of absolute units,
+the colour spaces' matrices and transfer functions, the filters' colour
+matrices, are their decimals rounded once to each mode, long double's to
+its own bits, where double's of the same digits would be off past them;
+pi and e are long double's to its own bits, and so is an exact ratio of
+whole numbers. So do the cubics of a path's arcs, the corners of
 a mesh, which add relative edges along its rows, a gradient's frame (a
 linear one's vector over its length squared, a radial one's centre from
 its focus and the leading term of its quadratic) and the edges a border
@@ -1011,8 +1008,9 @@ tolerance of 0.025 px: the curves already keep to the shapes they stand
 for only so closely (D1), and two precisions that flatten a curve each
 its own way within it draw it up to 8/255 apart, so a mode that kept its
 positions closer than that would fail for differences of its own
-approximations. Over the corpus at 256 px, best draws what precise does
-within 4/255 wherever double does not, so double never needs it there. A map keeps the magnitudes of the terms it was
+approximations. Over the corpus at 256 px double lacks precision in 4
+files and long double in 3 of them, which precise draws; wherever double
+draws, long double draws within 8/255 of it. A map keeps the magnitudes of the terms it was
 multiplied from, entry by entry, which a cancellation leaves larger than
 its entries: a product's are the product of its factors' magnitudes, so
 that a scale along one axis does not weigh the other, and a viewBox's
@@ -1214,11 +1212,10 @@ a gradient's 256 stops per pixel, an image's mip levels, an arc's count of
 cubics) are decided as the value says: either side draws within the
 leeway the specs give.
 
-Best's 106 bits have their own end. A turbulence whose lattice coordinates
-pass about 2^100, as a base frequency of 1e30 makes them, has noise whose
-fraction no double-double holds: best draws it as its numbers give it, as
-double drew none; only exact numbers would draw it as the reference code
-defines it.
+Long double's bits have their own end. A turbulence whose lattice
+coordinates pass them, as a base frequency of 1e30 makes them, has noise
+whose fraction long double does not hold: it notes the lack, and the
+precise mode draws the noise as the reference code defines it.
 
 ## D62. The precise mode is the reference the others are measured against
 
@@ -1277,7 +1274,8 @@ off and bounded in doubles.
 
 It reads the document's numbers as they are written, exactly: the decimal
 of each number a token, a length, path data or a mesh's edges give,
-where the other modes read the double nearest it. A reader that
+where float and double read the double nearest it and long double its
+own nearest (D67). A reader that
 saturates, as CSS's does at 3·10^38, saturates it at the same bound. Its
 path data sums relative numbers exactly, and puts a quadratic's controls
 exactly two thirds of the way to its control. What the decimals of path
@@ -1482,3 +1480,51 @@ holds it cancels there, where the held pixel would carry its rounding
 over its alpha. Every precision draws `filter-turbulence-displacement` up
 to 31/255 otherwise in two pixels, its map's channels now the
 turbulence's own, and the two files above as double does.
+
+## D67. Long double is the precision after double, as float and double are
+
+`SVG_PRECISION_LONG_DOUBLE` draws in the platform's long double by the
+same algorithms as float and double, and like them fails with
+`SVG_RENDER_PRECISION` where a decision or a position it computes could
+come out otherwise at the next precision, for it the precise mode (D61,
+D62). It takes the place of a mode in double-double, some 106 bits, that
+never failed: a value within its rounding of a bound it took for the
+bound, and so it drew, with no lack noted, what precise does not:
+`mask-conic` and `clipping-region` 255/255 off, `filter-runtime-edges`
+51/255, and in the corpus tabler's `Food__mushroom` 170/255 and
+graphviz's `g0143-osage-cairo` 15/255, which double draws as precise
+does.
+
+Long double is the platform's: x87's 64 bits of significand on x86,
+binary128's 113 where it is that, double's where it is no wider; another
+format does not compile. Its roundoff and its margin are its unit
+roundoff, LDBL_EPSILON over two, the precise mode not rounding; double's
+margin is its roundoff less long double's where that is wider, and its
+own where it is not. A drawing at long double fails at once where the
+processor rounds to fewer bits than the type has, as x87's control word
+can set it.
+
+It reads the document's numbers as written, each cast to long double
+once by the C library's strtold, where float and double take the double
+the parser rounds it to, and a relative coordinate of path data is its
+decimal sum cast so. Precise reads them exactly, and a double's rounding
+of a decimal is past long double's own: 45 times the 0.7 of a scale is
+31.5, a pixel's centre, which long double finds within its rounding, as
+precise has it, where the double nearest 0.7 puts it at
+31.499999999999998 (`mesh-edge-on-centres`). The decimal constants are
+rounded once to it, pi and e are its own.
+
+The precision probes draw float, double and long double against
+precise. Over the units long double notes a lack in 34 the double-double
+mode drew, among them `mask-conic` and `filter-runtime-edges`, and draws
+48 otherwise: 27 nearer precise, `clipping-region` by 255/255, 14 as
+near, and 7 further, 6 of them by 1/255 and `filter-layers-more` by
+9/255 where a blur's deviation is 2 to its rounding, a threshold either
+side of which the specs allow (D61). Over the corpus at 256 px double
+lacks precision in 4 files; long double draws one of them as precise
+does and notes a lack in 3, which precise draws in 3 s at most. It draws
+1228 files otherwise than the double-double mode, 1169 by 1/255; of the
+four most moved tabler's mushroom is now 1/255 off precise and
+graphviz's osage as precise. Transforms whose product passes the doubles
+are drawn as precise draws them: a triangle scaled 1e342 covers half the
+canvas, where it drew nothing (`render_boundaries`).

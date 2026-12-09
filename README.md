@@ -76,8 +76,7 @@ static void fail(SvgError error) {
 
 SvgLibrary* library = svg_library_create(NULL, NULL, fail, NULL);
 SvgDocument* document = svg_library_parse(library, bytes, length);
-/* a C program cannot catch SVG_RENDER_PRECISION: it draws at BEST */
-SvgImage* image = svg_document_render(document, 512, 512, SVG_PRECISION_BEST);
+SvgImage* image = svg_document_render(document, 512, 512, SVG_PRECISION_DOUBLE);
 const uint8_t* rgba = svg_image_data(image);
 
 /* svg_image_width(image) by svg_image_height(image) pixels */
@@ -105,19 +104,20 @@ viewBox fits them as its `preserveAspectRatio` says. The pixels are RGBA, 8
 bits a channel, not premultiplied.
 
 The precision is that of the numbers the drawing is computed in. The
-document's values are read in double at every precision; the geometry and
-the pixels made from them are computed in float at `SVG_PRECISION_FLOAT`
-and in double at `SVG_PRECISION_DOUBLE`, with the same algorithms. Where
-that is not precise enough for the drawing, the render fails with
-`SVG_RENDER_PRECISION`, and the caller draws it again at the next precision.
-`SVG_PRECISION_BEST` computes in double-double, some 106 bits, with the
-same algorithms, and never fails for want of precision. A C++ program
-draws at float and catches what it throws from `fail` to go on; a C
-program, whose `fail` cannot return, draws at `SVG_PRECISION_BEST`.
-`SVG_PRECISION_PRECISE`, the reference the others are measured against,
-computes in exact fractions, its square roots, sines and the like at a
-precision it raises until the drawing stops changing, and fails with
-`SVG_RENDER_UNSTABLE` where it does not; it is slow.
+geometry and the pixels are computed in float at `SVG_PRECISION_FLOAT`,
+in double at `SVG_PRECISION_DOUBLE` and in long double at
+`SVG_PRECISION_LONG_DOUBLE`, with the same algorithms; float and double
+read the document's values in double, long double in long double, which
+is the platform's: 64 bits on x86, 113 where it is binary128, and double
+where it is no wider. Where that is not precise enough for the drawing,
+the render fails with `SVG_RENDER_PRECISION`, and the caller draws it
+again at the next precision; a C++ program draws at float and catches
+what it throws from `fail` to go on. `SVG_PRECISION_PRECISE`, the
+reference the others are measured against, reads the document's values
+exactly and computes in exact fractions, its square roots, sines and the
+like at a precision it raises until the drawing stops changing; it never
+fails for want of precision, fails with `SVG_RENDER_UNSTABLE` where the
+drawing does not settle, and is slow.
 
 To draw raster images, pass `svg_library_create` a function that turns their
 bytes into an `SvgImage` of your own, a struct that starts with an `SvgImage`
