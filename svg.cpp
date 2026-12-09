@@ -29115,7 +29115,7 @@ void Render<M>::childExtent(Pass& p, Node* child, const Matrix& m, const Compute
     Matrix full = multiply(m, boxTransform(p, child, inherited, vp));
 
     if (child->name == AtomUse) {
-        full = multiply(full, translation(lengthOr(*p.doc, child, AtomX, Axis::X, vp, inherited.fontSize, real(0.)), lengthOr(*p.doc, child, AtomY, Axis::Y, vp, inherited.fontSize, real(0.))));
+        full = multiply(full, placeTranslation(*p.doc, child, vp, inherited.fontSize));
     }
 
     if (how.tight) {
@@ -29534,7 +29534,7 @@ bool Render<M>::clipChild(Lowering& l, Node* child, const Matrix& space, Viewpor
             return false;
         }
 
-        out.space = multiply(out.space, translation(lengthOr(doc, child, AtomX, Axis::X, vp, useStyle.fontSize, real(0.)), lengthOr(doc, child, AtomY, Axis::Y, vp, useStyle.fontSize, real(0.))));
+        out.space = multiply(out.space, placeTranslation(doc, child, vp, useStyle.fontSize));
         out.space = multiply(out.space, boxTransform(l, out.shape, useStyle, vp));
         out.style = computeStyle(l, out.shape, useStyle, vp);
     } else if (isShape(child->name)) {
@@ -34203,6 +34203,8 @@ bool Render<M>::lowerFilteredLayer(Lowering& l, Node* node, const ComputedStyle&
             imprecise = true;
         }
 
+        // A permutation's entries are whole, which it keeps exactly
+        // (Matrix::wide).
         if (permutes(real(0.))) {
             toLayer.a = round(toLayer.a);
             toLayer.b = round(toLayer.b);
@@ -34210,6 +34212,14 @@ bool Render<M>::lowerFilteredLayer(Lowering& l, Node* node, const ComputedStyle&
             toLayer.d = round(toLayer.d);
             toLayer.e = real(0.);
             toLayer.f = real(0.);
+            toLayer.ra = real(0.);
+            toLayer.rb = real(0.);
+            toLayer.rc = real(0.);
+            toLayer.rd = real(0.);
+            toLayer.re = real(0.);
+            toLayer.rf = real(0.);
+            toLayer = exactly(toLayer, widen(toLayer.a), widen(toLayer.b), widen(toLayer.c), widen(toLayer.d), num(0.), num(0.));
+        } else {
             toLayer.wide = false;
         }
 
@@ -34260,7 +34270,9 @@ bool Render<M>::lowerFilteredLayer(Lowering& l, Node* node, const ComputedStyle&
         return false;
     }
 
-    Matrix layer = multiply(translation(-x0, -y0), toLayer);
+    // Its origin, of this precision's values, which its map keeps
+    // exactly (Matrix::wide).
+    Matrix layer = multiply(exactly(translation(-x0, -y0), num(1.), num(0.), num(0.), num(1.), widen(-x0), widen(-y0)), toLayer);
     Matrix inner = multiply(layer, m);
     u32 width = l.width;
     u32 height = l.height;

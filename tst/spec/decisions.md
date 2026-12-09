@@ -1024,7 +1024,8 @@ origin. Where the mode's numbers are narrower than the document's,
 as float's are, a map of the document's values keeps them beside its own:
 a transform as parsed, the root's viewBox and its stretch onto the raster
 of the numbers and the size as read, an svg's or a symbol's of its own
-lengths, a use's x and y, and the products and inverses of such maps,
+lengths, a use's x and y, in a clip as well, a filter layer's origin and
+its axes permuted, and the products and inverses of such maps,
 made in double and rounded once, whose terms are then their entries and
 the rounding of the products they stand for. A map of a value this
 precision made, a percentage of its viewport, a bounding box, a marker's
