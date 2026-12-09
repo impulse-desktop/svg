@@ -21648,6 +21648,21 @@ void Render<M>::strokeRange(Flat& out, const Point* p, const Point* steps, R ta,
     // no conversion error and keeps the whole flattening tolerance.
     tol *= conic ? real(0.5) : real(1.);
     Powers q = steps ? powers(p[0], p[3], steps) : powers(p[0], p[1], p[2], p[3]);
+
+    // A range of no parameter, as a dash's cut at the cubic's end leaves
+    // it where the precision cannot tell the two apart, is its end alone,
+    // come to along the cubic: a piece of no length has no chord, nor a
+    // way on past the end to leave by.
+    if (!(tb > ta)) {
+        DPoint back = leaving(q, tb, -real(1.0), false);
+        R length = lengthOf(back.x, back.y);
+
+        addCurvePoint(out, p[0], p[3], q, tb, tb);
+        out.dirs.mutBack() = length > real(0.) ? Point{-back.x / length, -back.y / length} : Point{real(0.), real(0.)};
+        out.kinds.mutBack() = PointCorner;
+
+        return;
+    }
     R at[2];
     u8 kind;
     bool line;

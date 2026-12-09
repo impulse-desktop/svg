@@ -1075,7 +1075,11 @@ rounding of the distances that advance them: a segment's by its step's
 reach, a part of a cubic by its steps' reach over its share of the
 parameter, the sums of the dashes advanced by their roundings as they
 fall, which a sum and its rounding, two terms that add to the terms
-exactly, give, and a path length that scaled the dashes by its own. A box
+exactly, give, and a path length that scaled the dashes by its own. A
+dash cut where a cubic ends, which a precision may not tell from its end,
+leaves the end alone, come to along the cubic: the piece of no parameter
+had left its end the way the cubic leaves it, past the end, and turned
+back there in a half circle of the stroke. A box
 with no extent along an axis its path's steps go along, its place's
 rounding having taken it away, is noted where a decision rests on its
 having none: a paint, a clip, a mask or a filter of its bounding box. A
