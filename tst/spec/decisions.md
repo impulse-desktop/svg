@@ -1035,7 +1035,17 @@ the map moved there exactly. A gradient of the document's lengths is
 placed so from its start, a radial one from its focus, its pixels' t
 then of their reach from it. A drawing whose transforms move it back from
 tens of thousands of units, which double draws as it is, needs no more
-than float. A path's points come with their steps, the vectors to them from
+than float. A fill whose points reach so far past the surface it is
+drawn on that their rounding takes that bound past the tolerance is
+weighed, in float, where it is drawn: an edge is off where it crosses the
+surface as its ends are, in the proportions its points there take of
+them, and along its normal; one left of the surface only along y, for the
+rows it spans; one past its right side, above it or below it not at all,
+where no error carries it in across a pixel; a cubic by the most any of
+its controls is off. Its edges are then cut in double to the surface grown
+by a pixel, a part past a side taken onto that side along the rows it
+spans, so that the raster computes with the surface's magnitudes, not the
+points'. A path's points come with their steps, the vectors to them from
 the points before them, made where and in the precision the points were
 and rounded once: path data's from its numbers as read, in double in
 every precision, so the next precision makes the same step from the same

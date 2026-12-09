@@ -7750,8 +7750,10 @@ namespace {
         R curveRate(const Point* p, R tol);
         void strokeRange(Flat& out, const Point* p, const Point* steps, R ta, R tb, R tol, R half, bool capA, bool capB, bool conic, u8 lined = 0);
         void strokeCurve(Flat& out, const Point* p, const Point* steps, R reach, R tol, R half, bool capA, bool capB, bool conic, u8 lined = 0);
-        void flatten(const Path& path, const Matrix& m, R tol, R half, Flat& out);
-        void flatten(const Path& path, const Matrix& m, R tol, Flat& out);
+        void flatten(const Path& path, const Matrix& m, R tol, R half, Flat& out, const Box* surface = nullptr);
+        void flatten(const Path& path, const Matrix& m, R tol, Flat& out, const Box* surface = nullptr);
+        bool placedOn(const Path& path, const Matrix& m, const Box& surface);
+        void cutEdge(Lowering& l, Box& bounds, const Box& surface, Point p, Point q);
         void cubicExtremes(R p0, R p1, R p2, R p3, R& lo, R& hi);
         Box pathBox(const Path& path, const Matrix& m);
         void addPolygon(Flat& out, const Point* points, size_t count);
@@ -8999,6 +9001,10 @@ namespace {
         Vector<u32> curveOf;
         Vector<R> paramOf;
         Vector<FlatCurve> curves;
+        // A fill whose positions are within the tolerance only on the
+        // surface it is drawn on has its edges cut to it (D61).
+        bool cuts = false;
+        Box surface = Box{};
 
         explicit Flat(Context& ctx);
     };
@@ -10381,6 +10387,272 @@ bool Render<M>::fromOrigin(Path& path, const Matrix& m, R grow, Matrix& drawn) {
     }
 
     return false;
+}
+
+// A fill mapped by m onto a surface, whose positions its reach from its
+// space's origin leaves past the tolerance, may still be within it where
+// it is drawn, in a mode narrower than the document's. Each point is off
+// along each axis by the rounding of the terms that make it; an edge is
+// off where it crosses the surface as its ends are, in the proportions
+// its points there take of them, and moves pixels only along its normal.
+// One past the surface's right side, above it or below it moves none;
+// one left of it only the windings of the rows it spans, along y. A
+// cubic is within the hull of its controls and is taken as off by the
+// most any of them is, wherever they are about the surface. The surface
+// is grown by a pixel, past which an edge's own error must not carry it
+// in. Whether the fill is within the tolerance so (D61); its edges are
+// then cut to the grown surface exactly, so that the raster's arithmetic
+// is of the surface's magnitudes, not of the points'.
+template <class M>
+bool Render<M>::placedOn(const Path& path, const Matrix& m, const Box& surface) {
+    if constexpr (sizeof(R) < sizeof(Wide)) {
+        Matrix t = termsOf(m);
+        Box grown{surface.x0 - real(1.), surface.y0 - real(1.), surface.x1 + real(1.), surface.y1 + real(1.)};
+        const Point* pts = path.points.data();
+        R worst = real(0.);
+        struct Placed {
+            Point at;
+            R ex;
+            R ey;
+        };
+        auto placed = [&](Point p) {
+            R x = fabs(p.x);
+            R y = fabs(p.y);
+
+            return Placed{apply(m, p), slack * (t.a * x + t.c * y + t.e), slack * (t.b * x + t.d * y + t.f)};
+        };
+        // A line from a to b, as its ends' errors interpolate along it.
+        // Its part across the rows of the grown surface counts: left of
+        // it along y, past its right side not at all where no error
+        // carries it in, else along the normal; its parts above and
+        // below where no error carries them in to the surface.
+        auto line = [&](const Placed& a, const Placed& b) {
+            R dx = b.at.x - a.at.x;
+            R dy = b.at.y - a.at.y;
+
+            for (const Placed* p : {&a, &b}) {
+                bool above = p->at.y < grown.y0 && !(p->at.y + p->ey < surface.y0);
+                bool below = p->at.y > grown.y1 && !(p->at.y - p->ey > surface.y1);
+
+                if (above || below) {
+                    worst = maxf(worst, maxf(p->ex, p->ey));
+                }
+            }
+
+            R s0 = real(0.);
+            R s1 = real(1.);
+
+            if (dy != real(0.)) {
+                R t0 = (grown.y0 - a.at.y) / dy;
+                R t1 = (grown.y1 - a.at.y) / dy;
+
+                s0 = maxf(s0, minf(t0, t1));
+                s1 = minf(s1, maxf(t0, t1));
+            } else if (a.at.y < grown.y0 || a.at.y > grown.y1) {
+                return;
+            }
+
+            if (!(s1 >= s0)) {
+                return;
+            }
+
+            R length = lengthOf(dx, dy);
+            R nx = length > real(0.) ? fabs(dy) / length : real(1.);
+            R ny = length > real(0.) ? fabs(dx) / length : real(1.);
+            auto sample = [&](R s, bool side) {
+                R u = real(1.) - s;
+                R x = a.at.x + dx * s;
+                R ex = u * a.ex + s * b.ex;
+                R ey = u * a.ey + s * b.ey;
+                R normal = nx * ex + ny * ey;
+
+                // On the grown surface's top or bottom, or a side, the
+                // error must not carry the edge across the pixel grown.
+                if ((s == s0 && s0 > real(0.)) || (s == s1 && s1 < real(1.)) || side) {
+                    worst = maxf(worst, ex > real(1.) || ey > real(1.) ? maxf(ex, ey) : real(0.));
+                }
+
+                if (x > grown.x1) {
+                    worst = maxf(worst, x - ex > surface.x1 ? real(0.) : maxf(ex, ey));
+                } else if (x + ex < grown.x0) {
+                    worst = maxf(worst, ey);
+                } else {
+                    worst = maxf(worst, side ? maxf(normal, ey) : normal);
+                }
+            };
+
+            sample(s0, false);
+            sample(s1, false);
+
+            if (dx != real(0.)) {
+                for (R side : {grown.x0, grown.x1}) {
+                    R s = (side - a.at.x) / dx;
+
+                    if (s > s0 && s < s1) {
+                        sample(s, true);
+                    }
+                }
+            }
+        };
+        auto curve = [&](const Placed* c) {
+            bool right = true;
+            bool above = true;
+            bool below = true;
+            bool left = true;
+            R ex = real(0.);
+            R ey = real(0.);
+
+            for (int k = 0; k < 4; k++) {
+                right = right && c[k].at.x - c[k].ex > grown.x1;
+                above = above && c[k].at.y + c[k].ey < grown.y0;
+                below = below && c[k].at.y - c[k].ey > grown.y1;
+                left = left && c[k].at.x + c[k].ex < grown.x0;
+                ex = maxf(ex, c[k].ex);
+                ey = maxf(ey, c[k].ey);
+            }
+
+            if (!(right || above || below)) {
+                worst = maxf(worst, left ? ey : maxf(ex, ey));
+            }
+        };
+        Placed start{};
+        Placed last{};
+        bool open = false;
+        size_t pi = 0;
+
+        for (u8 verb : path.verbs) {
+            switch (verb) {
+                case VerbMove:
+                    if (open) {
+                        line(last, start);
+                    }
+
+                    start = placed(pts[pi++]);
+                    last = start;
+                    open = true;
+                    break;
+                case VerbLine: {
+                    Placed next = placed(pts[pi++]);
+
+                    line(last, next);
+                    last = next;
+                    break;
+                }
+                case VerbCubic:
+                case VerbArcCubic:
+                case VerbConicCubic: {
+                    Placed c[4] = {last, placed(pts[pi]), placed(pts[pi + 1]), placed(pts[pi + 2])};
+
+                    curve(c);
+                    last = c[3];
+                    pi += 3;
+                    break;
+                }
+                case VerbClose:
+                    line(last, start);
+                    last = start;
+                    open = false;
+                    break;
+            }
+        }
+
+        if (open) {
+            line(last, start);
+        }
+
+        return worst <= positionTolerance;
+    } else {
+        return false;
+    }
+}
+
+// An edge of a fill cut to a surface grown by a pixel, in the document's
+// precision: its parts above or below the surface dropped, those past a
+// side taken onto that side along the rows they span, the rest as it is.
+// The rows take the windings they did, and the raster's arithmetic is of
+// the surface's magnitudes (D61).
+template <class M>
+void Render<M>::cutEdge(Lowering& l, Box& bounds, const Box& surface, Point p, Point q) {
+    if constexpr (sizeof(R) < sizeof(Wide)) {
+        Wide x0 = widen(surface.x0) - 1.0;
+        Wide y0 = widen(surface.y0) - 1.0;
+        Wide x1 = widen(surface.x1) + 1.0;
+        Wide y1 = widen(surface.y1) + 1.0;
+        Wide ax = widen(p.x);
+        Wide ay = widen(p.y);
+        Wide dx = widen(q.x) - ax;
+        Wide dy = widen(q.y) - ay;
+
+        if (dy == 0.0) {
+            return;
+        }
+
+        Wide u0 = (y0 - ay) / dy;
+        Wide u1 = (y1 - ay) / dy;
+        Wide cuts[4] = {u0 < u1 ? u0 : u1, u0 < u1 ? u1 : u0, 0.0, 0.0};
+        int count = 2;
+
+        cuts[0] = cuts[0] > 0.0 ? cuts[0] : num(0.);
+        cuts[1] = cuts[1] < 1.0 ? cuts[1] : num(1.);
+
+        if (!(cuts[1] > cuts[0])) {
+            return;
+        }
+
+        if (dx != 0.0) {
+            for (Wide side : {x0, x1}) {
+                Wide u = (side - ax) / dx;
+
+                if (u > cuts[0] && u < cuts[1]) {
+                    cuts[count++] = u;
+                }
+            }
+        }
+
+        for (int i = 1; i < count; i++) {
+            for (int j = i; j > 0 && cuts[j] < cuts[j - 1]; j--) {
+                Wide u = cuts[j];
+
+                cuts[j] = cuts[j - 1];
+                cuts[j - 1] = u;
+            }
+        }
+
+        // A point along it, its ends exactly.
+        auto at = [&](Wide u, Wide& x, Wide& y) {
+            x = u == 0.0 ? ax : (u == 1.0 ? widen(q.x) : ax + dx * u);
+            y = u == 0.0 ? ay : (u == 1.0 ? widen(q.y) : (u == u0 ? y0 : (u == u1 ? y1 : ay + dy * u)));
+        };
+
+        for (int i = 0; i + 1 < count; i++) {
+            Wide ax0;
+            Wide ay0;
+            Wide bx0;
+            Wide by0;
+
+            at(cuts[i], ax0, ay0);
+            at(cuts[i + 1], bx0, by0);
+
+            Wide mid = (ax0 + bx0) * 0.5;
+
+            if (mid < x0) {
+                ax0 = x0;
+                bx0 = x0;
+            } else if (mid > x1) {
+                ax0 = x1;
+                bx0 = x1;
+            }
+
+            Point a{narrowed(ax0), narrowed(ay0)};
+            Point b{narrowed(bx0), narrowed(by0)};
+
+            if (a.y != b.y) {
+                extend(bounds, a);
+                extend(bounds, b);
+                l.edges.pushBack(Edge{real(a.x), real(a.y), real(b.x), real(b.y)});
+            }
+        }
+    }
 }
 
 // Geometry within extent of the origin of its space, mapped by m: its
@@ -22157,7 +22429,7 @@ void Render<M>::strokeCurve(Flat& out, const Point* p, const Point* steps, R rea
 // A path's points to the tolerance; for a stroke of the half width,
 // half above zero, their kinds and directions too.
 template <class M>
-void Render<M>::flatten(const Path& path, const Matrix& m, R tol, R half, Flat& out) {
+void Render<M>::flatten(const Path& path, const Matrix& m, R tol, R half, Flat& out, const Box* surface) {
     const Point* pts = path.points.data();
     // A stroke's directions from the path's steps, where it has them for
     // every point, mapped by the map's linear part (D61).
@@ -22187,8 +22459,9 @@ void Render<M>::flatten(const Path& path, const Matrix& m, R tol, R half, Flat& 
     Point last{real(0.), real(0.)};
 
     // A fill's points are device positions: as precise as the map and
-    // their reach from its origin let them be (D61). A stroke's are
-    // its path's own, which lowerShape weighs.
+    // their reach from its origin let them be (D61), or, where that is
+    // past the tolerance, as its edges are on the surface it is drawn on.
+    // A stroke's are its path's own, which lowerShape weighs.
     if (half == real(0.) && path.points.length()) {
         R x = real(0.);
         R y = real(0.);
@@ -22198,7 +22471,14 @@ void Render<M>::flatten(const Path& path, const Matrix& m, R tol, R half, Flat& 
             y = maxf(y, fabs(p.y));
         }
 
-        positioned(m, x + y);
+        if (!(slack * (linearReach(m) * (x + y) + shiftReach(m)) <= positionTolerance)) {
+            if (surface && placedOn(path, m, *surface)) {
+                out.cuts = true;
+                out.surface = *surface;
+            } else {
+                imprecise = true;
+            }
+        }
     }
 
     // The point the subpath starts at, whose step a close takes.
@@ -22422,8 +22702,8 @@ void Render<M>::flatten(const Path& path, const Matrix& m, R tol, R half, Flat& 
 }
 
 template <class M>
-void Render<M>::flatten(const Path& path, const Matrix& m, R tol, Flat& out) {
-    flatten(path, m, tol, real(0.), out);
+void Render<M>::flatten(const Path& path, const Matrix& m, R tol, Flat& out, const Box* surface) {
+    flatten(path, m, tol, real(0.), out, surface);
 }
 
 // Widens a range by the extremes of a cubic's coordinate between its
@@ -26384,7 +26664,9 @@ void Render<M>::emitEdges(Lowering& l, const Flat& flat, Box& bounds, bool simpl
             u32 run = 0;
 
             for (u32 k = begin + 1; k <= end; k++) {
-                extend(bounds, flat.points[k - 1]);
+                if (!flat.cuts) {
+                    extend(bounds, flat.points[k - 1]);
+                }
 
                 if (simplify && k < end && run < 16) {
                     Point p = flat.points[a];
@@ -26421,7 +26703,9 @@ void Render<M>::emitEdges(Lowering& l, const Flat& flat, Box& bounds, bool simpl
                 Point p = flat.points[a];
                 Point q = flat.points[k < end ? k : begin];
 
-                if (p.y != q.y) {
+                if (flat.cuts && p.y != q.y) {
+                    cutEdge(l, bounds, flat.surface, p, q);
+                } else if (p.y != q.y) {
                     l.edges.pushBack(Edge{real(p.x), real(p.y), real(q.x), real(q.y)});
                 } else if (p.x != q.x) {
                     l.flats.pushBack(Edge{real(p.x), real(p.y), real(q.x), real(q.y)});
@@ -28561,8 +28845,9 @@ void Render<M>::addClipShape(Lowering& l, const Path& path, const Matrix& m, u8 
     Flat flat(ctx);
     Box bounds = emptyBox();
     ClipShape shape;
+    Box surface{real(0.), real(0.), real(l.width), real(l.height)};
 
-    flatten(path, m, tolerance, flat);
+    flatten(path, m, tolerance, flat, &surface);
     shape.first = (u32)l.edges.length();
     shape.flatFirst = (u32)l.flats.length();
 
@@ -28775,8 +29060,10 @@ bool Render<M>::resolveClip(Lowering& l, Node* element, const ComputedStyle& par
         Flat flat(ctx);
         Matrix drawn;
 
+        Box surface{real(0.), real(0.), real(l.width), real(l.height)};
+
         fromOrigin(path, item.space, real(0.), drawn);
-        flatten(path, drawn, tolerance, flat);
+        flatten(path, drawn, tolerance, flat, &surface);
         emitFill(l, flat, item.style.clipRule, solidPaint(l, Color{real(1.), real(1.), real(1.), real(1.)}, real(1.)), false);
 
         if (inner.clipped) {
@@ -31323,8 +31610,9 @@ void Render<M>::lowerShape(Lowering& l, Node* node, const ComputedStyle& style, 
         if (layer == 0 && style.visible) {
             if (DevicePaint* fill = devicePaint(l, node, AtomFill, style.fill, style.fillOpacity, style, style.fill.context ? contextBoxOf(l) : box, style.fill.context ? l.contextMatrix : m, vp)) {
                 Flat flat(ctx);
+                Box surface{real(0.), real(0.), real(l.width), real(l.height)};
 
-                flatten(path, drawn, tolerance, flat);
+                flatten(path, drawn, tolerance, flat, &surface);
                 emitFill(l, flat, style.fillRule, fill, style.aliased, style.linearColors);
             }
         } else if (layer == 1 && style.visible && style.strokeWidth > real(0.)) {
