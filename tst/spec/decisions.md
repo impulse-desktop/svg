@@ -1049,9 +1049,17 @@ by a pixel, a part past a side taken onto that side along the rows it
 spans, so that the raster computes with the surface's magnitudes, not the
 points'; each point of an edge cut so is taken from the end nearer it,
 so that a part next to the surface keeps its place however far the other
-end is. A stroke is not weighed so: past the surface its outline's joins
+end is. A stroke's outline is not weighed so: past the surface its joins
 are decided on points its rounding moves by more than the stroke is
-wide, which no bound on its positions covers. A gradient's places are
+wide, which no bound on its positions covers. Its path is cut instead,
+in float and double, where its reach takes its positions past the
+tolerance and it is not dashed: to the surface grown by the stroke's
+reach and two pixels, its lines where they cross that, each point of a
+cut from the end nearer it and a part's step the share of the line's it
+is, its cubics that reach into it whole, a closed subpath taken round
+from a point outside, through its start; and stroked from the surface's
+middle. Within the surface the stroke is the whole path's, a cut end's
+cap past it. A gradient's places are
 weighed where they land on the surface, within the reach in its space of
 the surface's corners. A path's points come with their steps, the vectors to them from
 the points before them, made where and in the precision the points were

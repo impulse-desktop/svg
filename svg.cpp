@@ -7568,6 +7568,7 @@ namespace {
         Matrix exactly(Matrix m, Wide a, Wide b, Wide c, Wide d, Wide e, Wide f);
         bool positioned(const Matrix& m, R extent);
         bool fromOrigin(Path& path, const Matrix& m, R grow, Matrix& drawn);
+        void cutStroke(const Path& path, const Box& keep, Path& out);
         void turned(R half, R scale, R amplify, R wobble);
         Point apply(const Matrix& m, Point p);
         bool invert(const Matrix& m, Matrix& out);
@@ -10668,6 +10669,287 @@ void Render<M>::cutEdge(Lowering& l, Box& bounds, const Box& surface, Point p, P
 
             // Along the edge's own way.
             l.edges.pushBack(ay < by ? Edge{real(a.x), real(a.y), real(b.x), real(b.y)} : Edge{real(b.x), real(b.y), real(a.x), real(a.y)});
+        }
+    }
+}
+
+// The part of a stroke's path within a box, the surface grown by the
+// stroke's reach and past that in its own space: its lines cut where they
+// cross the box, each point of a cut taken from the end nearer it and the
+// part's step the share of the line's it is; its cubics that reach into
+// the box whole; the rest dropped. A closed subpath cut somewhere is taken
+// round from past a cut, through its start, so that its join there stays.
+// Within the surface the stroke is the whole path's: past the box a
+// segment covers nothing of it, and a cut end's cap no more (D61).
+template <class M>
+void Render<M>::cutStroke(const Path& path, const Box& keep, Path& out) {
+    if constexpr (M::fallible) {
+        const Point* pts = path.points.data();
+        // A point of the path as the cut path takes it, with what the
+        // path knows of it.
+        auto copy = [&](size_t k, Point step, R reach) {
+            out.points.pushBack(pts[k]);
+            out.steps.pushBack(step);
+            out.reaches.pushBack(reach);
+
+            size_t at = out.points.length() - 1;
+
+            if (k < path.lined.length() && path.lined[k]) {
+                while (out.lined.length() <= at) {
+                    out.lined.pushBack(0);
+                }
+
+                out.lined.mut(at) = path.lined[k];
+            }
+
+            if (k < path.back.length() && path.back[k]) {
+                while (out.back.length() <= at) {
+                    out.back.pushBack(0);
+                }
+
+                out.back.mut(at) = path.back[k];
+            }
+
+            if (k < path.bent.length() && path.bent[k]) {
+                setBend(out, at, path.bends[k]);
+            }
+        };
+        auto inside = [&](Point p) {
+            return p.x >= keep.x0 && p.x <= keep.x1 && p.y >= keep.y0 && p.y <= keep.y1;
+        };
+        // A line from a to b cut to the box, from the end nearer each
+        // side: the part's ends, none where it misses the box.
+        auto clip = [&](Point a, Point b, Point& from, Point& to) {
+            Wide px = widen(a.x);
+            Wide py = widen(a.y);
+            Wide qx = widen(b.x);
+            Wide qy = widen(b.y);
+            // Against one side: x along it where axis is 0, keeping the
+            // values at most bound where below, at least where not.
+            auto side = [&](bool vertical, Wide bound, bool below) {
+                Wide pv = vertical ? px : py;
+                Wide qv = vertical ? qx : qy;
+                bool pIn = below ? pv <= bound : pv >= bound;
+                bool qIn = below ? qv <= bound : qv >= bound;
+
+                if (pIn && qIn) {
+                    return true;
+                }
+
+                if (!pIn && !qIn) {
+                    return false;
+                }
+
+                // Where the line crosses the side, from its end nearer it.
+                bool nearP = fabs(bound - pv) <= fabs(bound - qv);
+                Wide share = nearP ? (bound - pv) / (qv - pv) : (bound - qv) / (pv - qv);
+                Wide cx = vertical ? bound : (nearP ? px + (qx - px) * share : qx + (px - qx) * share);
+                Wide cy = vertical ? (nearP ? py + (qy - py) * share : qy + (py - qy) * share) : bound;
+
+                if (pIn) {
+                    qx = cx;
+                    qy = cy;
+                } else {
+                    px = cx;
+                    py = cy;
+                }
+
+                return true;
+            };
+
+            if (!(side(true, widen(keep.x0), false) && side(true, widen(keep.x1), true) && side(false, widen(keep.y0), false) && side(false, widen(keep.y1), true))) {
+                return false;
+            }
+
+            from = Point{narrowed(px), narrowed(py)};
+            to = Point{narrowed(qx), narrowed(qy)};
+
+            return true;
+        };
+        // The share of the line from a to b a part of it spans, along
+        // the axis it moves most along.
+        auto shareOf = [&](Point a, Point b, Point from, Point to) {
+            Wide dx = widen(b.x) - widen(a.x);
+            Wide dy = widen(b.y) - widen(a.y);
+
+            return fabs(dx) >= fabs(dy) ? (widen(to.x) - widen(from.x)) / dx : (widen(to.y) - widen(from.y)) / dy;
+        };
+        size_t verbCount = path.verbs.length();
+        size_t pi = 0;
+
+        for (size_t v = 0; v < verbCount;) {
+            // A subpath: its move, its segments, and whether it closes.
+            size_t start = pi++;
+            size_t first = v + 1;
+            size_t last = first;
+            bool closed = false;
+
+            while (last < verbCount && path.verbs[last] != VerbMove) {
+                closed = closed || path.verbs[last] == VerbClose;
+                last++;
+            }
+
+            // Its segments: the verb, the index of its last point, and the
+            // point it starts from.
+            struct Piece {
+                u8 verb;
+                size_t end;
+                size_t from;
+            };
+            Vector<Piece> pieces(ctx);
+            size_t at = start;
+
+            for (size_t k = first; k < last; k++) {
+                u8 verb = path.verbs[k];
+
+                if (verb == VerbLine) {
+                    pieces.pushBack(Piece{VerbLine, pi, at});
+                    at = pi++;
+                } else if (verb == VerbClose) {
+                    pieces.pushBack(Piece{VerbClose, start, at});
+                    at = start;
+                } else {
+                    pieces.pushBack(Piece{verb, pi + 2, at});
+                    at = pi + 2;
+                    pi += 3;
+                }
+            }
+
+            v = last;
+
+            // A segment wholly within the box, and one that reaches into
+            // it, a cubic by its controls' box.
+            auto whole = [&](const Piece& p) {
+                if (p.verb == VerbLine || p.verb == VerbClose) {
+                    return inside(pts[p.from]) && inside(pts[p.end]);
+                }
+
+                return inside(pts[p.from]) && inside(pts[p.end - 2]) && inside(pts[p.end - 1]) && inside(pts[p.end]);
+            };
+            size_t count = pieces.length();
+            bool cut = false;
+            // Where a closed one is taken from: the first segment that
+            // starts outside the box. With none its lines are all within
+            // it, and its cubics reach into it: it is kept whole.
+            size_t breakAt = count;
+
+            for (size_t k = 0; k < count; k++) {
+                cut = cut || !whole(pieces[k]);
+
+                if (breakAt == count && !inside(pts[pieces[k].from])) {
+                    breakAt = k;
+                }
+            }
+
+            // Whole within the box: as it is.
+            if (!cut || (closed && breakAt == count)) {
+                copy(start, Point{real(0.), real(0.)}, real(0.));
+                out.subpath = out.points.length() - 1;
+                out.verbs.pushBack(VerbMove);
+
+                for (const Piece& p : pieces) {
+                    if (p.verb == VerbClose) {
+                        out.steps.mut(out.subpath) = path.steps[start];
+                        out.reaches.mut(out.subpath) = path.reaches[start];
+                        out.verbs.pushBack(VerbClose);
+                    } else if (p.verb == VerbLine) {
+                        copy(p.end, path.steps[p.end], path.reaches[p.end]);
+                        out.verbs.pushBack(VerbLine);
+                    } else {
+                        for (size_t j = p.end - 2; j <= p.end; j++) {
+                            copy(j, path.steps[j], path.reaches[j]);
+                        }
+
+                        out.verbs.pushBack(p.verb);
+                    }
+                }
+
+                continue;
+            }
+
+            // Cut: a closed one from a segment that starts outside the
+            // box, round through its start; its pen down where a part of
+            // it is kept.
+            bool down = false;
+            size_t order = closed ? breakAt : 0;
+
+            for (size_t n = 0; n < count; n++) {
+                const Piece& p = pieces[(order + n) % count];
+                Point a = pts[p.from];
+
+                if (p.verb == VerbClose || p.verb == VerbLine) {
+                    Point b = pts[p.end];
+                    Point step = p.verb == VerbClose ? path.steps[start] : path.steps[p.end];
+                    R reach = p.verb == VerbClose ? path.reaches[start] : path.reaches[p.end];
+
+                    // A close of no length comes back along the segment
+                    // before it, its join there that segment's.
+                    if (p.verb == VerbClose && step.x == real(0.) && step.y == real(0.) && a.x == b.x && a.y == b.y) {
+                        continue;
+                    }
+
+                    Point from;
+                    Point to;
+
+                    if (!clip(a, b, from, to)) {
+                        down = false;
+                        continue;
+                    }
+
+                    bool cutFrom = from.x != a.x || from.y != a.y;
+                    bool cutTo = to.x != b.x || to.y != b.y;
+
+                    if (!down || cutFrom) {
+                        out.subpath = out.points.length();
+                        out.verbs.pushBack(VerbMove);
+
+                        if (cutFrom) {
+                            out.points.pushBack(from);
+                            out.steps.pushBack(Point{real(0.), real(0.)});
+                            out.reaches.pushBack(real(0.));
+                        } else {
+                            copy(p.from, Point{real(0.), real(0.)}, real(0.));
+                        }
+                    }
+
+                    Wide share = cutFrom || cutTo ? shareOf(a, b, from, to) : num(1.);
+                    Point part = cutFrom || cutTo ? Point{narrowed(widen(step.x) * share), narrowed(widen(step.y) * share)} : step;
+
+                    if (cutTo) {
+                        out.points.pushBack(to);
+                        out.steps.pushBack(part);
+                        out.reaches.pushBack(reach);
+                    } else {
+                        copy(p.end, part, reach);
+                    }
+
+                    out.verbs.pushBack(VerbLine);
+                    down = !cutTo;
+                } else {
+                    Point c1 = pts[p.end - 2];
+                    Point c2 = pts[p.end - 1];
+                    Point d = pts[p.end];
+                    Box hull{minf(minf(a.x, c1.x), minf(c2.x, d.x)), minf(minf(a.y, c1.y), minf(c2.y, d.y)), maxf(maxf(a.x, c1.x), maxf(c2.x, d.x)), maxf(maxf(a.y, c1.y), maxf(c2.y, d.y))};
+
+                    if (hull.x1 < keep.x0 || hull.x0 > keep.x1 || hull.y1 < keep.y0 || hull.y0 > keep.y1) {
+                        down = false;
+                        continue;
+                    }
+
+                    if (!down) {
+                        out.subpath = out.points.length();
+                        out.verbs.pushBack(VerbMove);
+                        copy(p.from, Point{real(0.), real(0.)}, real(0.));
+                    }
+
+                    for (size_t j = p.end - 2; j <= p.end; j++) {
+                        copy(j, path.steps[j], path.reaches[j]);
+                    }
+
+                    out.verbs.pushBack(p.verb);
+                    down = true;
+                }
+            }
         }
     }
 }
@@ -31725,19 +32007,50 @@ void Render<M>::lowerShape(Lowering& l, Node* node, const ComputedStyle& style, 
 
                     cull = culled ? deviceBox(inverse, raster) : raster;
 
+                    // A stroke whose reach from its origin leaves its
+                    // positions past the tolerance is drawn, undashed, from
+                    // its path cut to the surface grown by its reach and
+                    // two pixels, from the surface's middle: within the
+                    // surface it is the whole path's (D61).
+                    const Path* stroked = &path;
+                    Matrix along = drawn;
+                    Path cut(ctx);
+                    Point middle{real(0.), real(0.)};
+
                     if (boxValid(box)) {
-                        positioned(drawn, extent + style.strokeWidth * maxf(style.miterLimit, real(1.)));
+                        if (M::fallible && culled && !dashed.dashCount && !(slack * (linearReach(drawn) * (extent + grow) + shiftReach(drawn)) <= positionTolerance)) {
+                            R margin = grow + real(2.) / minimumScale(drawn) + slack * (fabs(cull.x0) + fabs(cull.x1) + fabs(cull.y0) + fabs(cull.y1));
+                            Box keep{cull.x0 - margin, cull.y0 - margin, cull.x1 + margin, cull.y1 + margin};
+
+                            middle = Point{(cull.x0 + cull.x1) * real(0.5), (cull.y0 + cull.y1) * real(0.5)};
+                            cutStroke(path, keep, cut);
+
+                            Point* moved = cut.points.mutData();
+
+                            for (size_t k = 0; k < cut.points.length(); k++) {
+                                moved[k] = Point{moved[k].x - middle.x, moved[k].y - middle.y};
+                            }
+
+                            Box b = pathBox(cut, identity());
+
+                            along = multiply(drawn, exactly(translation(middle.x, middle.y), num(1.), num(0.), num(0.), num(1.), widen(middle.x), widen(middle.y)));
+                            stroked = &cut;
+                            cull = Box{cull.x0 - middle.x, cull.y0 - middle.y, cull.x1 - middle.x, cull.y1 - middle.y};
+                            positioned(along, (boxValid(b) ? maxf(fabs(b.x0), fabs(b.x1)) + maxf(fabs(b.y0), fabs(b.y1)) : real(0.)) + grow);
+                        } else {
+                            positioned(drawn, extent + style.strokeWidth * maxf(style.miterLimit, real(1.)));
+                        }
                     }
 
-                    strokePath(path, dashed, matrixScale(m), culled ? &cull : nullptr, outline);
+                    strokePath(*stroked, dashed, matrixScale(m), culled ? &cull : nullptr, outline);
                     device.ends.xchg(outline.ends);
                     device.closed.xchg(outline.closed);
 
                     for (Point p : outline.points) {
-                        device.points.pushBack(apply(drawn, p));
+                        device.points.pushBack(apply(along, p));
                     }
                     for (Point p : outline.bands) {
-                        device.bands.pushBack(apply(drawn, p));
+                        device.bands.pushBack(apply(along, p));
                     }
                 }
 
