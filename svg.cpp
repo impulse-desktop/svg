@@ -8869,6 +8869,11 @@ namespace {
         // decided on its numbers as read: 1 where they do, 2 where they do
         // not, none where the test could not tell (D61).
         Vector<u8> lined;
+        // Per point, whether the steps into it and out of it turn back on
+        // each other, along one line the opposite ways, decided on its
+        // numbers as written: 1 where they do, 2 where they do not, none
+        // where the test could not tell (D61).
+        Vector<u8> back;
         // Its data needs more precision than this one (D61).
         bool imprecise = false;
 
@@ -8885,6 +8890,7 @@ Render<M>::Path::Path(Context& ctx)
     , bends(ctx)
     , bent(ctx)
     , lined(ctx)
+    , back(ctx)
 {
 }
 
@@ -20069,6 +20075,32 @@ namespace {
         return p == q && pe == qe;
     }
 
+    // Whether the steps of points of path data as written, from a to b and
+    // from b to c, turn back on each other: 1 where they lie along one
+    // line the opposite ways, 2 where they do not, 0 where one of them is
+    // none or a difference does not fit the decimals (D61).
+    static u8 turnsBackDecimals(const PathSpot& a, const PathSpot& b, const PathSpot& c) {
+        PathSpot in{b.x.minus(a.x), b.y.minus(a.y)};
+        PathSpot out{c.x.minus(b.x), c.y.minus(b.y)};
+
+        if (!a.x.known || !a.y.known || !b.x.known || !b.y.known || !c.x.known || !c.y.known || !in.x.known || !in.y.known || !out.x.known || !out.y.known) {
+            return 0;
+        }
+
+        if ((in.x.coefficient == 0 && in.y.coefficient == 0) || (out.x.coefficient == 0 && out.y.coefficient == 0)) {
+            return 0;
+        }
+
+        if (!decimalCrossNone(in.x, out.y, in.y, out.x)) {
+            return 2;
+        }
+
+        // Along one line, where a side of one is none so is the other's.
+        bool opposite = in.x.coefficient != 0 ? (in.x.coefficient < 0) != (out.x.coefficient < 0) : (in.y.coefficient < 0) != (out.y.coefficient < 0);
+
+        return opposite ? 1 : 2;
+    }
+
     // Whether points of path data as written lie on one line: 1 where
     // they do, 2 where they do not, 0 where a difference does not fit the
     // decimals and the test cannot tell (D61).
@@ -20352,6 +20384,17 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
     // precise mode takes them exactly, and whether a cubic lies on a line
     // is decided on them.
     PathSpot storedDecimal;
+    // The point stored before it, and whether a step of its subpath came
+    // to the last, for whether the steps into it and out of it turn back;
+    // the subpath's second point and how many it has, for its close's.
+    PathSpot priorDecimal;
+    bool entered = false;
+    PathSpot secondDecimal;
+    size_t subpathPoints = 0;
+    // Where the last point stored goes in the path, and how many stored
+    // points the path is yet to take, a cubic's three at once.
+    size_t storedIndex = 0;
+    size_t pending = 0;
     PathSpot currentDecimal;
     PathSpot startDecimal;
     PathSpot controlDecimal;
@@ -20431,6 +20474,14 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
         auto reflected = [&](const PathSpot& about, const PathSpot& of) {
             return PathSpot{about.x.minus(of.x.minus(about.x)), about.y.minus(of.y.minus(about.y))};
         };
+        // Whether the steps into point k and out of it turn back.
+        auto turnedBack = [&](size_t k, u8 back) {
+            while (path.back.length() <= k) {
+                path.back.pushBack(0);
+            }
+
+            path.back.mut(k) = back;
+        };
         // A point of the data as stored. Its step from the one before it
         // is the data's, made as the points are, rounded once: where this
         // precision puts the two together, the stroke and the markers
@@ -20440,8 +20491,34 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
 
             storedStep = Point{narrowed(widen(q.x) - widen(storedSpot.x)), narrowed(widen(q.y) - widen(storedSpot.y))};
 
+            // The last point's steps are both known now.
+            if (entered) {
+                turnedBack(storedIndex, turnsBackDecimals(priorDecimal, storedDecimal, written));
+            }
+
+            storedIndex = path.points.length() + pending;
+            pending++;
+
+            if (subpathPoints == 1) {
+                secondDecimal = written;
+            }
+
+            subpathPoints++;
             storedSpot = q;
+            priorDecimal = storedDecimal;
             storedDecimal = written;
+            entered = true;
+
+            return at;
+        };
+        // A subpath's first point, which no step of it comes to.
+        auto storedStart = [&](Spot q, const PathSpot& written) {
+            entered = false;
+            subpathPoints = 0;
+
+            Point at = stored(q, written);
+
+            entered = false;
 
             return at;
         };
@@ -20449,6 +20526,7 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
             Point at = stored(q, written);
 
             lineTo(path, at, storedStep, real(0.));
+            pending = 0;
         };
         // A cubic, whether it lies on a line decided on the points of the
         // data as written, or where they do not fit the decimals, as read.
@@ -20481,11 +20559,22 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
             Point steps[3] = {sa, sb, storedStep};
 
             cubicTo(path, a, b, c, steps, real(0.), lined);
+            pending = 0;
         };
 
         // A closepath takes no comma after it (paths.md, PathDataBNF):
         // the comma is an error.
         if (upper == 'Z') {
+            // The close turns from the last step and into the first as
+            // written, as the others do.
+            if (entered) {
+                turnedBack(storedIndex, turnsBackDecimals(priorDecimal, storedDecimal, startDecimal));
+            }
+
+            if (subpathPoints > 1) {
+                turnedBack(path.subpath, turnsBackDecimals(storedDecimal, startDecimal, secondDecimal));
+            }
+
             closePath(path, Point{narrowed(widen(start.x) - widen(storedSpot.x)), narrowed(widen(start.y) - widen(storedSpot.y))}, real(0.));
 
             current = start;
@@ -20498,7 +20587,8 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
         }
 
         if (needMove && upper != 'M') {
-            moveTo(path, stored(current, currentDecimal));
+            moveTo(path, storedStart(current, currentDecimal));
+            pending = 0;
         }
 
         needMove = false;
@@ -20578,7 +20668,8 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
                 y.rebase(current.y);
                 startX = x;
                 startY = y;
-                moveTo(path, stored(current, currentDecimal));
+                moveTo(path, storedStart(current, currentDecimal));
+                pending = 0;
                 break;
             case 'L':
                 current = next(v[0], v[1]);
@@ -20683,6 +20774,11 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
                     } else {
                         arcTo(path, from, num((double)v[0]), num((double)v[1]), num((double)v[2]), largeArc, sweepArc, end);
                     }
+
+                    // Its cubics' points are computed: whether the steps at
+                    // its end turn back is not one of its numbers.
+                    entered = false;
+                    pending = 0;
                 }
 
                 current = to;
@@ -20872,6 +20968,7 @@ bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle&
                 path.steps.append(fresh.steps.data(), fresh.steps.length());
                 path.reaches.append(fresh.reaches.data(), fresh.reaches.length());
                 path.lined.append(fresh.lined.data(), fresh.lined.length());
+                path.back.append(fresh.back.data(), fresh.back.length());
             } else if (d) {
                 Vector<void*>& parsed = doc.paths[M::index];
 
@@ -20901,6 +20998,7 @@ bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle&
                 path.steps.append(cached.steps.data(), cached.steps.length());
                 path.reaches.append(cached.reaches.data(), cached.reaches.length());
                 path.lined.append(cached.lined.data(), cached.lined.length());
+                path.back.append(cached.back.data(), cached.back.length());
             }
         } break;
         case AtomRect: {
@@ -30140,6 +30238,10 @@ namespace {
         // are of the points (D61).
         R inReach;
         R outReach;
+        // Whether in and out turn back on each other as the path's data
+        // has them: 1 where they do, 2 where they do not, none where it
+        // cannot tell (Path::back).
+        u8 back;
     };
 
     // A rect, circle or ellipse ends its outline with a close that only
@@ -30164,6 +30266,9 @@ void Render<M>::markerVertices(const Path& path, bool completing, Vector<MarkerV
     size_t start = 0;
     size_t startPoint = 0;
     bool arc = false;
+    // Whether the subpath was closed since its last segment: a close
+    // after a close has no length, whatever step the first took.
+    bool closed = false;
     auto along = [&](size_t k, Point from) {
         return steps && nonZero(steps[k]) ? steps[k] : direction(from, pts[k]);
     };
@@ -30171,10 +30276,15 @@ void Render<M>::markerVertices(const Path& path, bool completing, Vector<MarkerV
     auto reachAlong = [&](size_t k) {
         return reaches && nonZero(steps[k]) ? reaches[k] : -real(1.);
     };
+    // Whether the steps into point k and out of it turn back, as the data
+    // has it: of the steps the directions are, the path's own.
+    auto backAt = [&](size_t k) -> u8 {
+        return k < path.back.length() ? path.back[k] : 0;
+    };
 
     // A path starts with a move, and a segment never follows an arc's
-    // own cubics, which the cubic case joins.
-    auto segment = [&](Point startDir, R startReach, Point endDir, R endReach, Point end) {
+    // own cubics, which the cubic case joins. end is the point at k.
+    auto segment = [&](Point startDir, R startReach, Point endDir, R endReach, Point end, size_t k) {
         MarkerVertex& last = out.mutData()[out.length() - 1];
 
         if (!last.hasOut) {
@@ -30183,17 +30293,18 @@ void Render<M>::markerVertices(const Path& path, bool completing, Vector<MarkerV
             last.hasOut = true;
         }
 
-        out.pushBack(MarkerVertex{end, endDir, Point{real(0.), real(0.)}, true, false, endReach, -real(1.)});
+        out.pushBack(MarkerVertex{end, endDir, Point{real(0.), real(0.)}, true, false, endReach, -real(1.), backAt(k)});
         current = end;
     };
 
     for (u8 verb : path.verbs) {
         switch (verb) {
             case VerbMove:
+                closed = false;
                 startPoint = pi;
                 current = pts[pi++];
                 start = out.length();
-                out.pushBack(MarkerVertex{current, Point{real(0.), real(0.)}, Point{real(0.), real(0.)}, false, false, -real(1.), -real(1.)});
+                out.pushBack(MarkerVertex{current, Point{real(0.), real(0.)}, Point{real(0.), real(0.)}, false, false, -real(1.), -real(1.), 0});
                 arc = false;
                 break;
             case VerbLine: {
@@ -30201,8 +30312,9 @@ void Render<M>::markerVertices(const Path& path, bool completing, Vector<MarkerV
                 R reach = reachAlong(pi);
                 Point end = pts[pi++];
 
-                segment(d, reach, d, reach, end);
+                segment(d, reach, d, reach, end, pi - 1);
                 arc = false;
+                closed = false;
             } break;
             case VerbCubic:
             case VerbArcCubic:
@@ -30233,10 +30345,13 @@ void Render<M>::markerVertices(const Path& path, bool completing, Vector<MarkerV
                     last.p = end;
                     last.in = endDir;
                     last.inReach = endReach;
+                    last.back = backAt(pi - 1);
                     current = end;
                 } else {
-                    segment(startDir, startReach, endDir, endReach, end);
+                    segment(startDir, startReach, endDir, endReach, end, pi - 1);
                 }
+
+                closed = false;
 
                 arc = verb == VerbArcCubic;
                 break;
@@ -30244,8 +30359,12 @@ void Render<M>::markerVertices(const Path& path, bool completing, Vector<MarkerV
             default: {
                 // VerbClose.
                 MarkerVertex first = out[start];
-                Point d = steps && nonZero(steps[startPoint]) ? steps[startPoint] : direction(current, first.p);
-                R reach = reachAlong(startPoint);
+                bool stepped = !closed && steps && nonZero(steps[startPoint]);
+                Point d = stepped ? steps[startPoint] : direction(current, first.p);
+                R reach = stepped ? reachAlong(startPoint) : -real(1.);
+                u8 back = closed ? 0 : backAt(startPoint);
+
+                closed = true;
 
                 if (completing && !nonZero(d)) {
                     MarkerVertex& last = out.mutData()[out.length() - 1];
@@ -30266,7 +30385,7 @@ void Render<M>::markerVertices(const Path& path, bool completing, Vector<MarkerV
                     reach = first.outReach;
                 }
 
-                segment(d, reach, d, reach, first.p);
+                segment(d, reach, d, reach, first.p, path.points.length());
 
                 MarkerVertex& closing = out.mutData()[out.length() - 1];
                 MarkerVertex& opening = out.mutData()[start];
@@ -30274,9 +30393,11 @@ void Render<M>::markerVertices(const Path& path, bool completing, Vector<MarkerV
                 closing.out = first.out;
                 closing.outReach = first.outReach;
                 closing.hasOut = first.hasOut;
+                closing.back = back;
                 opening.in = d;
                 opening.inReach = reach;
                 opening.hasIn = true;
+                opening.back = back;
                 arc = false;
                 break;
             }
@@ -30314,7 +30435,11 @@ auto Render<M>::vertexAngle(const MarkerVertex& v) -> R {
         // way in, as the angles' halves have it exactly (D61).
         R cross = v.in.x * v.out.y - v.in.y * v.out.x;
 
-        if (v.in.x * v.out.x + v.in.y * v.out.y < real(0.)) {
+        // A turn back of the path's data, exactly as written, is one in
+        // every precision.
+        if (v.back == 1) {
+            turn = -real(180.);
+        } else if (v.in.x * v.out.x + v.in.y * v.out.y < real(0.)) {
             R scale = hypot(v.in.x, v.in.y) * hypot(v.out.x, v.out.y);
             R reach = (fabs(v.p.x) + fabs(v.p.y)) * (fabs(v.in.x) + fabs(v.in.y) + fabs(v.out.x) + fabs(v.out.y)) + scale;
 

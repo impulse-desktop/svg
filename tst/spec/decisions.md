@@ -1026,7 +1026,8 @@ numbers. A subpath's close takes the step from its last point back to its start,
 which path data makes as it makes the others: a close whose step is none
 comes back along the last segment, though the points' rounding left them
 apart, and one whose step has length is a segment of its own along it,
-though the rounding put them together. A shape's steps are of its own
+though the rounding put them together. A close after a close of its
+subpath has no length, whatever step the first took. A shape's steps are of its own
 size, a rectangle's sides its width and height, a rounded one's less its
 radii, an ellipse's arcs of its radii alone, and round as they do, not as
 the shape's place; a line's, a polyline's and a polygon's are its
@@ -1117,7 +1118,10 @@ the chord's middle exactly, within it from 1 - s and 1 + s. A radial
 gradient's roots are taken from the one whose terms add. A marker's
 bisector turns the way the directions' cross product does; one within the
 rounding in double of its points of a turn back is one, a quarter turn
-short of the way in. A plane within the rounding in double of its column
+short of the way in. Whether the steps of path data into a vertex and out
+of it, a close's too, turn back on each other, along one line the opposite
+ways, is decided where the data is read, on its decimals as written, and
+every precision takes a turn back so found. A plane within the rounding in double of its column
 of edge on shows its front to backface-visibility. An image's inverse and a vector effect's
 area take invert's determinant. An edge past the floats' range is cut
 along its line where it leaves it, not clamped at its ends. Thresholds
