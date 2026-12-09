@@ -7559,6 +7559,7 @@ namespace {
         bool placedFrom(Matrix& space, Wide x, Wide y, R extent, R reach, DevicePaint* paint);
         R surfaceReach(const Lowering& l, const Matrix& inverse, R extent);
         bool stopsOff(const Lowering& l, const DevicePaint* paint, const Matrix& space, R extent);
+        bool surfaceMiddle(const Lowering& l, const Matrix& plain, Point& middle, Matrix& moved, Matrix& inverse);
         bool ownPlace(const Document& doc, const Node* node, Wide& x, Wide& y);
         Matrix scaling(R x, R y);
         Matrix multiply(const Matrix& m, const Matrix& n);
@@ -27896,6 +27897,31 @@ bool Render<M>::stopsOff(const Lowering& l, const DevicePaint* paint, const Matr
     }
 }
 
+// The middle of the surface in a paint's space, an exact value of this
+// precision there, and the map of the document's values to that space
+// moved to it, made exactly and rounded once, with its inverse: a paint
+// whose places, weighed from its own points, are still past the
+// tolerance may be placed from there, its pixels' places then of their
+// reach from the surface's middle. Whether it may be, in a mode narrower
+// than the document's (D61).
+template <class M>
+bool Render<M>::surfaceMiddle(const Lowering& l, const Matrix& plain, Point& middle, Matrix& moved, Matrix& inverse) {
+    if constexpr (sizeof(R) < sizeof(Wide)) {
+        Matrix back;
+
+        if (!plain.wide || !invert(plain, back)) {
+            return false;
+        }
+
+        middle = apply(back, Point{real(l.width) * real(0.5), real(l.height) * real(0.5)});
+        moved = multiply(plain, exactly(translation(middle.x, middle.y), num(1.), num(0.), num(0.), num(1.), widen(middle.x), widen(middle.y)));
+
+        return invert(moved, inverse);
+    } else {
+        return false;
+    }
+}
+
 template <class M>
 bool Render<M>::placedFrom(Matrix& space, Wide x, Wide y, R extent, R reach, DevicePaint* paint) {
     if constexpr (sizeof(R) < sizeof(Wide)) {
@@ -28091,13 +28117,40 @@ auto Render<M>::gradientPaint(Lowering& l, Node* gradient, R opacity, Box bbox, 
         R extent = maxf(fabs(paint->x1), fabs(paint->x2)) + maxf(fabs(paint->y1), fabs(paint->y2));
         R dx = narrowed(x2 - x1);
         R dy = narrowed(y2 - y1);
+        bool own = gradientOwn(l, gradient, AtomX1, true) && gradientOwn(l, gradient, AtomY1, true) && gradientOwn(l, gradient, AtomX2, boxUnits) && gradientOwn(l, gradient, AtomY2, true);
+        Matrix plain = space;
 
-        if (gradientOwn(l, gradient, AtomX1, true) && gradientOwn(l, gradient, AtomY1, true) && gradientOwn(l, gradient, AtomX2, boxUnits) && gradientOwn(l, gradient, AtomY2, true) && placedFrom(space, x1, y1, extent, fabs(dx) + fabs(dy), paint)) {
+        if (own && placedFrom(space, x1, y1, extent, fabs(dx) + fabs(dy), paint)) {
             paint->x1 = real(0.);
             paint->y1 = real(0.);
             paint->x2 = dx;
             paint->y2 = dy;
             extent = fabs(dx) + fabs(dy);
+        }
+
+        // Still past the tolerance, from the middle of the surface where
+        // that is tighter.
+        Point middle;
+        Matrix moved;
+        Matrix movedInverse;
+        R bound = linearReach(space) * surfaceReach(l, paint->inverse, extent) + shiftReach(space);
+
+        if (own && !(slack * bound <= positionTolerance) && !stopsOff(l, paint, space, extent) && surfaceMiddle(l, plain, middle, moved, movedInverse)) {
+            R ax = narrowed(x1 - widen(middle.x));
+            R ay = narrowed(y1 - widen(middle.y));
+            R bx = narrowed(x2 - widen(middle.x));
+            R by = narrowed(y2 - widen(middle.y));
+            R reach = maxf(fabs(ax), fabs(bx)) + maxf(fabs(ay), fabs(by));
+
+            if (linearReach(moved) * surfaceReach(l, movedInverse, reach) + shiftReach(moved) < bound) {
+                space = moved;
+                paint->inverse = movedInverse;
+                paint->x1 = ax;
+                paint->y1 = ay;
+                paint->x2 = bx;
+                paint->y2 = by;
+                extent = reach;
+            }
         }
 
         if (paint->x1 == paint->x2 && paint->y1 == paint->y2) {
@@ -28145,13 +28198,40 @@ auto Render<M>::gradientPaint(Lowering& l, Node* gradient, R opacity, Box bbox, 
         R reach = maxf(fabs(ox) + paint->r, paint->fr) + maxf(fabs(oy) + paint->r, paint->fr);
         bool ownX = gradientOwn(l, gradient, AtomCx, boxUnits);
         bool ownY = gradientOwn(l, gradient, AtomCy, boxUnits);
+        bool own = ownX && ownY && gradientOwn(l, gradient, AtomFx, ownX) && gradientOwn(l, gradient, AtomFy, ownY);
+        Matrix plain = space;
 
-        if (ownX && ownY && gradientOwn(l, gradient, AtomFx, ownX) && gradientOwn(l, gradient, AtomFy, ownY) && placedFrom(space, fx, fy, extent, reach, paint)) {
+        if (own && placedFrom(space, fx, fy, extent, reach, paint)) {
             paint->cx = ox;
             paint->cy = oy;
             paint->fx = real(0.);
             paint->fy = real(0.);
             extent = reach;
+        }
+
+        // Still past the tolerance, from the middle of the surface where
+        // that is tighter.
+        Point middle;
+        Matrix moved;
+        Matrix movedInverse;
+        R bound = linearReach(space) * surfaceReach(l, paint->inverse, extent) + shiftReach(space);
+
+        if (own && !(slack * bound <= positionTolerance) && !stopsOff(l, paint, space, extent) && surfaceMiddle(l, plain, middle, moved, movedInverse)) {
+            R mcx = narrowed(cx - widen(middle.x));
+            R mcy = narrowed(cy - widen(middle.y));
+            R mfx = narrowed(fx - widen(middle.x));
+            R mfy = narrowed(fy - widen(middle.y));
+            R span = maxf(fabs(mcx) + paint->r, fabs(mfx) + paint->fr) + maxf(fabs(mcy) + paint->r, fabs(mfy) + paint->fr);
+
+            if (linearReach(moved) * surfaceReach(l, movedInverse, span) + shiftReach(moved) < bound) {
+                space = moved;
+                paint->inverse = movedInverse;
+                paint->cx = mcx;
+                paint->cy = mcy;
+                paint->fx = mfx;
+                paint->fy = mfy;
+                extent = span;
+            }
         }
 
         paint->placed = stopsOff(l, paint, space, extent) || positioned(space, surfaceReach(l, paint->inverse, extent));

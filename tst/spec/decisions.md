@@ -1037,7 +1037,9 @@ its positions short of the position tolerance and its first point bounds
 them tighter, its fill, stroke, markers and clips are drawn from there, by
 the map moved there exactly. A gradient of the document's lengths is
 placed so from its start, a radial one from its focus, its pixels' t
-then of their reach from it. A drawing whose transforms move it back from
+then of their reach from it; where that is still past the tolerance,
+from the middle of the surface in its space, an exact value of the mode
+there, where that is tighter. A drawing whose transforms move it back from
 tens of thousands of units, which double draws as it is, needs no more
 than float. A fill whose points reach so far past the surface it is
 drawn on that their rounding takes that bound past the tolerance is
