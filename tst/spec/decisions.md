@@ -1020,17 +1020,27 @@ the points before them, made where and in the precision the points were
 and rounded once: path data's from its numbers as read, in double in
 every precision, so the next precision makes the same step from the same
 numbers. A subpath's close takes the step from its last point back to its start,
-which path data makes as it makes the others. A stroke takes its
-segments' directions, its close's and its cubics' arms and powers from
-them; a direction turns by its step's own rounding, not by
-its points' over its length, which in float, past a few hundred units
-from the origin, turned a segment of a twentieth of a unit by a
-thousandth of a radian. Where a step is its points' difference, as a
-shape's and a mapped path's are, a stroke's direction along a line
+which path data makes as it makes the others: a close whose step is none
+comes back along the last segment, though the points' rounding left them
+apart, and one whose step has length is a segment of its own along it,
+though the rounding put them together. A shape's steps are of its own
+size, a rectangle's sides its width and height, a rounded one's less its
+radii, an ellipse's arcs of its radii alone, and round as they do, not as
+the shape's place. A stroke takes its segments' directions, its close's
+and its cubics' arms, powers and chords from them, a marker its
+directions and a dash the lengths it measures; a direction turns by its
+step's own rounding, not by its points' over its length, which in float,
+past a few hundred units from the origin, turned a segment of a twentieth
+of a unit by a thousandth of a radian. A step a map takes rounds as the
+terms of the map do, which a cancellation leaves larger than the step:
+their excess over it is of its rounding too. Where a step is its points'
+difference, as a mapped path's is, a stroke's direction along a line
 segment turns by its points' rounding over the segment's length, which
 moves the outline by as many half widths: a bevel's ends as far, a miter's tip by as much over one and
 the cosine of the turn, a round join or cap not at all; a curve's tangents
-turn so over its extent. A cubic of a stroke is straight only where its
+turn so over its extent. A dash's pieces carry the arms, leans and
+reaches of the points they take, and its joins where it is cut at a
+vertex weigh them as a stroke's corners do. A cubic of a stroke is straight only where its
 controls are exactly on its chord; one whose controls are off it by no
 more than the rounding of its points, each within a rounding of the
 largest of its coordinates and so the products off the chord within 20
@@ -1057,10 +1067,19 @@ none draws a curve of it that another draws straight. Where neither
 decides, a cubic within the rounding of its powers of a line that turns
 back on it is noted, a float's powers of its rounded steps. The
 miter limit is decided past the turn's wobble. A dash's cuts carry the
-rounding of the distances that advance them. An extent above
-zero that its place's rounding takes away, two points of path data apart
-that the mode puts together, a stroke past the finite numbers and a fill
-whose bounds are lost are noted too.
+rounding of the distances that advance them: a segment's by its step's
+reach, a part of a cubic by its steps' reach over its share of the
+parameter, the sums of the dashes advanced by their roundings as they
+fall, which a sum and its rounding, two terms that add to the terms
+exactly, give, and a path length that scaled the dashes by its own. A box
+with no extent along an axis its path's steps go along, its place's
+rounding having taken it away, is noted where a decision rests on its
+having none: a paint, a clip, a mask or a filter of its bounding box. A
+stroke past the finite numbers and a fill whose bounds are lost are noted
+too. A shape's extent its place's rounding takes away, and two points of
+path data apart that the mode puts together, are not: their steps keep
+their directions, and the rounding moves their positions by no more than
+it may wherever they are within the position tolerance.
 
 The raster's sweep computes in the mode as well, and decides so that its
 roundings cannot carry an order past the edges' own extent. Whether two
@@ -1078,7 +1097,11 @@ than its edges.
 Computations that would lose their digits at any precision are taken
 another way in every mode. A miter's cosine of half the turn is half the
 normals' sum, and an inner corner's cut back over the square of the
-directions' sum, where 1 + dot has no digits left near a turn back. An
+directions' sum, where 1 + dot has no digits left near a turn back. A
+turbulence's lattice cell is its point's floor, and its place in the cell
+the point less that, the spec's offset of 4096 added to the cell, not to
+the point first, which rounds the place, in float to a 2048th of the
+cell. An
 arc's centre comes from how far apart its ends are for its radii, past 1
 the chord's middle exactly, within it from 1 - s and 1 + s. A radial
 gradient's roots are taken from the one whose terms add. A marker's
@@ -1101,7 +1124,14 @@ adding as squares; an automatic marker angle, through its turn's reach; a
 gradient's t within its error of a jump of the colour, or along a stop
 steep enough for it to move by half a level, a conic one's for each pixel
 by its point's rounding over its distance from the centre, its start a
-seam; a radial gradient's edge; an
+seam, a radial one's for each pixel by its quadratic's rounding over the
+rate the quadratic changes at the root, not over the cone's opening, the
+worst a direction can take, which bounds nothing where a focus on the
+circle has its circles run off along the tangent through it; a radial
+gradient's edge; a nearest texel's sample within its rounding of where
+the texel changes; a filter layer's frame taken as an axis permutation,
+its entries none within a millionth, where the test comes out otherwise
+at either end of their rounding; an
 aliased fill's ends and crossings at pixel centres; a mesh's points and
 the centres along its outside; a spot light's cone; a blur's box size; a
 turbulence's lattice past a level over its octaves; and a 3D cut through

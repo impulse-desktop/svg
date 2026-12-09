@@ -7384,6 +7384,11 @@ namespace {
         // the drawing's precision could not make it; a fallible mode fails
         // the drawing for it.
         bool imprecise = false;
+        // Set when a box of a path made since it was cleared has no extent
+        // along an axis its steps go along: its points' rounding at their
+        // place took the extent away. A decision on the box having none
+        // then needs more precision (D61).
+        bool boxLost = false;
 
         // What a drawing in the mode the document's values are read in holds
         // to read them: nothing, as it reads them itself.
@@ -7553,7 +7558,6 @@ namespace {
         R shiftReach(const Matrix& m);
         bool positioned(const Matrix& m, R extent);
         void turned(R half, R scale, R amplify, R wobble);
-        void resolved(R at, R extent);
         Point apply(const Matrix& m, Point p);
         bool invert(const Matrix& m, Matrix& out);
         Projective projectiveOf(const Matrix& m);
@@ -7708,7 +7712,7 @@ namespace {
         bool buildShape(const Pass& l, const Node* node, const ComputedStyle& style, Viewport vp, Path& path);
         Point cubicAt(Point p0, Point p1, Point p2, Point p3, R t);
         bool straightCubic(Point p0, Point p1, Point p2, Point p3, R scale, R* leans, const Point* steps = nullptr, R reach = R(), u8 lined = 0);
-        void flattenCubic(Point p0, Point p1, Point p2, Point p3, R tol, Vector<Point>& points);
+        void flattenCubic(Point p0, Point p1, Point p2, Point p3, const Point* steps, R tol, Vector<Point>& points);
         Powers powers(Point p0, Point p1, Point p2, Point p3);
         Powers powers(Point p0, Point p3, const Point* steps);
         DPoint powerAt(const Powers& q, R t);
@@ -7732,7 +7736,7 @@ namespace {
         void strokePiece(Flat& out, Point p0, Point p3, const Powers& q, R ta, R tb, bool cuspA, bool cuspB, R rate, R half, R tol, bool tangentA, bool tangentB, bool capA, bool capB);
         R curveRate(const Point* p, R tol);
         void strokeRange(Flat& out, const Point* p, const Point* steps, R ta, R tb, R tol, R half, bool capA, bool capB, bool conic, u8 lined = 0);
-        void strokeCurve(Flat& out, const Point* p, const Point* steps, R tol, R half, bool capA, bool capB, bool conic, u8 lined = 0);
+        void strokeCurve(Flat& out, const Point* p, const Point* steps, R reach, R tol, R half, bool capA, bool capB, bool conic, u8 lined = 0);
         void flatten(const Path& path, const Matrix& m, R tol, R half, Flat& out);
         void flatten(const Path& path, const Matrix& m, R tol, Flat& out);
         void cubicExtremes(R p0, R p1, R p2, R p3, R& lo, R& hi);
@@ -7746,7 +7750,6 @@ namespace {
         void addArcsJoin(Vector<Point>& out, const StrokeParams& s, Point p, Point d0, Point d1, R wobble, R bendIn, R bendOut);
         void setBend(Path& path, size_t index, R value);
         R cubicBend(Point a, Point b, Point c);
-        R wobbleAt(Point p, R in, R out);
         void addJoinShape(Flat& out, const StrokeParams& s, Point p, Point d0, Point d1, R wobble, R bendIn = R(), R bendOut = R());
         void addCapPoints(Vector<Point>& out, const StrokeParams& s, Point p, Point d);
         void addOutline(Flat& out, const Vector<Point>& points);
@@ -7756,7 +7759,7 @@ namespace {
         bool strokeOutside(const StrokeParams& s, const Point* points, size_t count, const Box* cull);
         R arcLength(const Powers& q, R t0, R t1);
         R lengthParameter(const Powers& q, R t0, R t1, R length, R whole);
-        void dashPolyline(Flat& out, const StrokeParams& s, const Point* points, const u8* kinds, const Point* into, const u32* curveOf, const R* paramOf, const FlatCurve* curves, size_t count, bool closed, const R* dashes, u32 dashCount, R offset, const Box* cull, const R* bendIn, const R* bendOut);
+        void dashPolyline(Flat& out, const StrokeParams& s, const Point* points, const u8* kinds, const Point* into, const u32* curveOf, const R* paramOf, const FlatCurve* curves, size_t count, bool closed, const R* dashes, u32 dashCount, R dashError, R offset, const Box* cull, const R* bendIn, const R* bendOut, const R* arms, const R* leans, const R* spans, const R* reaches, Point closingStep, R closingSpan, R closingReach);
         Path transformedPath(const Path& path, const Matrix& m);
         void strokePath(const Path& path, const ComputedStyle& style, R scale, const Box* cull, Flat& out);
         bool parseOpacity(Tokens value, R& out);
@@ -7871,7 +7874,7 @@ namespace {
         void lowerMarkers(Lowering& l, Node* node, const Path& path, const ComputedStyle& style, const Matrix& m, Viewport vp);
         void markerContentExtent(Pass& p, Node* marker, const ComputedStyle& shapeStyle, const Matrix& m, Viewport vp, const MarkerVertex& userVertex, const MarkerVertex& deviceVertex, bool start, Extent how, u32 depth, Box& box);
         void markerExtent(Pass& p, Node* node, const Path& path, const ComputedStyle& style, const Matrix& m, Viewport vp, Extent how, u32 depth, Box& box);
-        R pathLength(const Path& path);
+        R pathLength(const Path& path, R& error);
         ComputedStyle authorDashes(Lowering& l, const Node* node, const Path& path, const ComputedStyle& style, Viewport vp);
         void lowerShape(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp);
         void lowerViewport(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp, Node* content, R x, R y, R w, R h, bool clip);
@@ -7933,7 +7936,7 @@ namespace {
         void gradientAt(const DevicePaint& paint, R t, u16* out);
         R linearT(R x1, R y1, R ux, R uy, R x, R y);
         Radial radialOf(const DevicePaint& paint);
-        bool radialT(const Radial& g, R pdx, R pdy, R& t, bool& unsure);
+        bool radialT(const Radial& g, R pdx, R pdy, R& t, R& rate, bool& unsure);
         R conicTurn(const DevicePaint& paint, R dx, R dy);
         bool gradientT(const DevicePaint& paint, Point p, R& t);
         void bilinear(const u16* c00, const u16* c10, const u16* c01, const u16* c11, R tx, R ty, u16* out);
@@ -8077,6 +8080,7 @@ namespace {
         void turbulenceInit(Turbulence& t, long seed);
         R sCurve(R t);
         R lerp(R t, R a, R b);
+        int latticeCell(R v, R& place);
         void noise2(const Turbulence& tb, R vx, R vy, const Stitch* stitch, R* out);
         void stitchTiles(R& fx, R& fy, R tileX, R tileY, R tileW, R tileH, Stitch& stitch);
         void turbulenceAt(const Turbulence& tb, R px, R py, R fx, R fy, int octaves, bool fractal, const Stitch* stitching, R* out);
@@ -8893,11 +8897,14 @@ namespace {
     template <class M>
     struct Render<M>::FlatCurve {
         Point p[4];
-        // The steps to its controls and end, as its path has them.
+        // The steps to its controls and end, as its path has them, and the
+        // magnitude their rounding goes with beyond their lengths: none of
+        // path data's, its points' where they are their differences (D61).
         Point s[3];
         bool conic;
         // Whether it lies on a line, as its path has it.
         u8 lined;
+        R reach;
     };
 
     template <class M>
@@ -8937,6 +8944,10 @@ namespace {
         // its path's steps have it; below zero where it is of the rounded
         // points, twice the point's own.
         Vector<R> reaches;
+        // For a stroke, per point, the length of the segment that comes to
+        // it as its step measures it, which its points' rounding does not
+        // move; below zero where its points measure it (D61).
+        Vector<R> spans;
         // For a dashed stroke, per point: the cubic it lies on, an index into
         // curves or none, and its parameter there, so that dashes are
         // measured and cut on the cubic, not on its chords.
@@ -8964,6 +8975,7 @@ Render<M>::Flat::Flat(Context& ctx)
     , arms(ctx)
     , leans(ctx)
     , reaches(ctx)
+    , spans(ctx)
     , curveOf(ctx)
     , paramOf(ctx)
     , curves(ctx)
@@ -9098,6 +9110,9 @@ namespace {
         R fontSize;
         R* dashes;
         u32 dashCount;
+        // How far off each dash may be beyond its own rounding, over its
+        // length: the rounding of a path length that scaled it (D61).
+        R dashError;
         // stroke-width's, stroke-dashoffset's and the dashes' lengths where
         // they hold a percentage.
         const HeldLength* widthHeld;
@@ -10216,35 +10231,6 @@ bool Render<M>::positioned(const Matrix& m, R extent) {
     }
 
     return true;
-}
-
-// How far a turn at p between segments of the lengths in and out can
-// be off, in radians: each direction by its points' rounding over its
-// length, a neighbour's magnitude within its length of p's. A segment
-// of no length gives its direction from another.
-template <class M>
-auto Render<M>::wobbleAt(Point p, R in, R out) -> R {
-    R magnitude = real(2.) * (fabs(p.x) + fabs(p.y));
-    R wobble = real(0.);
-
-    if (in > real(0.)) {
-        wobble += slack * (magnitude + in) / in;
-    }
-
-    if (out > real(0.)) {
-        wobble += slack * (magnitude + out) / out;
-    }
-
-    return wobble;
-}
-
-// An extent above zero at a place, which the place's rounding takes
-// away, leaves a shape another precision draws (D61).
-template <class M>
-void Render<M>::resolved(R at, R extent) {
-    if (extent > real(0.) && at + extent == at) {
-        imprecise = true;
-    }
 }
 
 // A stroke's outline at a point where its directions can be off by a
@@ -20328,7 +20314,6 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
     using Coordinate = typename Choose<IsExact<Wide>::value, Wide, double>::Type;
     using Spot = typename Render<typename Choose<IsExact<Wide>::value, M, ParseMode>::Type>::DPoint;
     Spot storedSpot{num(0.0), num(0.0)};
-    Point storedPoint{real(0.), real(0.)};
     Point storedStep{real(0.), real(0.)};
     // The points as written, decimals beside the doubles read: the
     // precise mode takes them exactly, and whether a cubic lies on a line
@@ -20413,22 +20398,17 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
         auto reflected = [&](const PathSpot& about, const PathSpot& of) {
             return PathSpot{about.x.minus(of.x.minus(about.x)), about.y.minus(of.y.minus(about.y))};
         };
-        // A point of the data as stored; one apart from the one before
-        // it, which this precision puts on it, needs more (D61). Its step
-        // from that one is the data's, made as the points are, rounded
-        // once.
+        // A point of the data as stored. Its step from the one before it
+        // is the data's, made as the points are, rounded once: where this
+        // precision puts the two together, the stroke and the markers
+        // still go along it (D61).
         auto stored = [&](Spot q, const PathSpot& written) {
             Point at{narrowed(num(q.x)), narrowed(num(q.y))};
-
-            if ((q.x != storedSpot.x || q.y != storedSpot.y) && at.x == storedPoint.x && at.y == storedPoint.y) {
-                imprecise = true;
-            }
 
             storedStep = Point{narrowed(widen(q.x) - widen(storedSpot.x)), narrowed(widen(q.y) - widen(storedSpot.y))};
 
             storedSpot = q;
             storedDecimal = written;
-            storedPoint = at;
 
             return at;
         };
@@ -20735,10 +20715,25 @@ void Render<M>::ellipseQuarter(Path& path, DPoint center, DPoint u, DPoint v, Po
     const R k = sizeof(R) > sizeof(double) ? real(real(4.)) / real(3.) * tan(real(pi) / real(16.)) : real(0.2652164898395440093);
     DPoint middle{center.x + (u.x + v.x) * diagonal, center.y + (u.y + v.y) * diagonal};
     DPoint tangent{(v.x - u.x) * diagonal, (v.y - u.y) * diagonal};
+    // Its steps, of its radii alone: the differences of its points above
+    // its centre, which round as the radii do and not as the centre's
+    // magnitude, so a circle's arms run along its axes exactly (D61).
+    DPoint half{(u.x + v.x) * diagonal, (u.y + v.y) * diagonal};
+    Point first[3] = {
+        Point{k * v.x, k * v.y},
+        Point{half.x - k * tangent.x - u.x - k * v.x, half.y - k * tangent.y - u.y - k * v.y},
+        Point{k * tangent.x, k * tangent.y},
+    };
+    Point second[3] = {
+        Point{k * tangent.x, k * tangent.y},
+        Point{v.x + k * u.x - half.x - k * tangent.x, v.y + k * u.y - half.y - k * tangent.y},
+        Point{-k * u.x, -k * u.y},
+    };
+    R reach = fabs(u.x) + fabs(u.y) + fabs(v.x) + fabs(v.y);
 
-    cubicTo(path, Point{center.x + u.x + k * v.x, center.y + u.y + k * v.y}, Point{middle.x - k * tangent.x, middle.y - k * tangent.y}, Point{middle.x, middle.y});
+    cubicTo(path, Point{center.x + u.x + k * v.x, center.y + u.y + k * v.y}, Point{middle.x - k * tangent.x, middle.y - k * tangent.y}, Point{middle.x, middle.y}, first, reach);
     path.verbs.mutData()[path.verbs.length() - 1] = VerbArcCubic;
-    cubicTo(path, Point{middle.x + k * tangent.x, middle.y + k * tangent.y}, Point{center.x + v.x + k * u.x, center.y + v.y + k * u.y}, end);
+    cubicTo(path, Point{middle.x + k * tangent.x, middle.y + k * tangent.y}, Point{center.x + v.x + k * u.x, center.y + v.y + k * u.y}, end, second, reach);
     path.verbs.mutData()[path.verbs.length() - 1] = VerbConicCubic;
 }
 
@@ -20751,7 +20746,9 @@ void Render<M>::ellipsePath(Path& path, R cx, R cy, R rx, R ry) {
     ellipseQuarter(path, center, DPoint{real(0.0), ry}, DPoint{-rx, real(0.0)});
     ellipseQuarter(path, center, DPoint{-rx, real(0.0)}, DPoint{real(0.0), -ry});
     ellipseQuarter(path, center, DPoint{real(0.0), -ry}, DPoint{rx, real(0.0)});
-    closePath(path);
+    // Its last point is its first, of the same numbers in every
+    // precision: its close comes back along none, exactly (D61).
+    closePath(path, Point{real(0.), real(0.)}, real(0.));
 }
 
 template <class M>
@@ -20894,39 +20891,42 @@ bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle&
 
             rx = minf(rx, w / real(2.));
             ry = minf(ry, h / real(2.));
-            resolved(x, w);
-            resolved(y, h);
 
             if (rx > real(0.) && ry > real(0.)) {
-                resolved(x, rx);
-                resolved(y, ry);
-
-                // Each side's ends taken once, the far one no nearer
-                // than the near one: a radius of half the side leaves
-                // the side no length, which two roundings would turn
-                // back on itself, and each quarter ends where the side
-                // after it starts.
+                // Each side's ends taken once, the far one its length
+                // past the near one: a radius of half the side, as the
+                // radius is clamped to, leaves the side no length exactly,
+                // which two roundings would leave a rounding long, its
+                // direction open; and each quarter ends where the side
+                // after it starts. Its sides' steps are of its size, which
+                // rounds as its width and height do, not as its place
+                // does, and keep their directions where the place's
+                // rounding takes its extent away (D61).
+                R sideW = maxf(real(0.), w - real(2.) * rx);
+                R sideH = maxf(real(0.), h - real(2.) * ry);
                 R x0 = x + rx;
-                R x1 = maxf(x0, x + w - rx);
+                R x1 = x0 + sideW;
                 R y0 = y + ry;
-                R y1 = maxf(y0, y + h - ry);
+                R y1 = y0 + sideH;
 
                 moveTo(path, Point{x0, y});
-                lineTo(path, Point{x1, y});
+                lineTo(path, Point{x1, y}, Point{sideW, real(0.)}, w);
                 ellipseQuarter(path, DPoint{x1, y0}, DPoint{real(0.0), -ry}, DPoint{rx, real(0.0)}, Point{x + w, y0});
-                lineTo(path, Point{x + w, y1});
+                lineTo(path, Point{x + w, y1}, Point{real(0.), sideH}, h);
                 ellipseQuarter(path, DPoint{x1, y1}, DPoint{rx, real(0.0)}, DPoint{real(0.0), ry}, Point{x1, y + h});
-                lineTo(path, Point{x0, y + h});
+                lineTo(path, Point{x0, y + h}, Point{-sideW, real(0.)}, w);
                 ellipseQuarter(path, DPoint{x0, y1}, DPoint{real(0.0), ry}, DPoint{-rx, real(0.0)}, Point{x, y1});
-                lineTo(path, Point{x, y0});
+                lineTo(path, Point{x, y0}, Point{real(0.), -sideH}, h);
                 ellipseQuarter(path, DPoint{x0, y0}, DPoint{-rx, real(0.0)}, DPoint{real(0.0), -ry}, Point{x0, y});
-                closePath(path);
+                // Its last point is its first, as an ellipse's is.
+                closePath(path, Point{real(0.), real(0.)}, real(0.));
             } else {
+                // Its sides' steps are its width and height.
                 moveTo(path, Point{x, y});
-                lineTo(path, Point{x + w, y});
-                lineTo(path, Point{x + w, y + h});
-                lineTo(path, Point{x, y + h});
-                closePath(path);
+                lineTo(path, Point{x + w, y}, Point{w, real(0.)}, real(0.));
+                lineTo(path, Point{x + w, y + h}, Point{real(0.), h}, real(0.));
+                lineTo(path, Point{x, y + h}, Point{-w, real(0.)}, real(0.));
+                closePath(path, Point{real(0.), -h}, real(0.));
             }
 
             break;
@@ -20941,8 +20941,6 @@ bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle&
             R cx = shapeLengthOr(l, node, AtomCx, Axis::X, vp, fs, real(0.));
             R cy = shapeLengthOr(l, node, AtomCy, Axis::Y, vp, fs, real(0.));
 
-            resolved(cx, r);
-            resolved(cy, r);
             ellipsePath(path, cx, cy, r, r);
             break;
         }
@@ -20967,8 +20965,6 @@ bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle&
             R cx = shapeLengthOr(l, node, AtomCx, Axis::X, vp, fs, real(0.));
             R cy = shapeLengthOr(l, node, AtomCy, Axis::Y, vp, fs, real(0.));
 
-            resolved(cx, rx);
-            resolved(cy, ry);
             ellipsePath(path, cx, cy, rx, ry);
             break;
         }
@@ -21114,14 +21110,17 @@ bool Render<M>::straightCubic(Point p0, Point p1, Point p2, Point p3, R scale, R
     return off1 == real(0.) && off2 == real(0.) && along1 >= real(0.0) && along2 >= along1 && along2 <= length;
 }
 
-// The points of a cubic after its start, to the tolerance.
+// The points of a cubic after its start, to the tolerance. How many
+// chords it takes is of its second differences, the differences of its
+// steps: of the path's, those of the numbers as read, which the rounding
+// of its points at their magnitude would move (D61).
 template <class M>
-void Render<M>::flattenCubic(Point p0, Point p1, Point p2, Point p3, R tol, Vector<Point>& points) {
-    R ddx = maxf(fabs(p0.x - real(2.) * p1.x + p2.x), fabs(p1.x - real(2.) * p2.x + p3.x));
-    R ddy = maxf(fabs(p0.y - real(2.) * p1.y + p2.y), fabs(p1.y - real(2.) * p2.y + p3.y));
+void Render<M>::flattenCubic(Point p0, Point p1, Point p2, Point p3, const Point* steps, R tol, Vector<Point>& points) {
+    R ddx = maxf(fabs(steps[1].x - steps[0].x), fabs(steps[2].x - steps[1].x));
+    R ddy = maxf(fabs(steps[1].y - steps[0].y), fabs(steps[2].y - steps[1].y));
     R dd = sqrt(ddx * ddx + ddy * ddy);
-    R steps = ceil(sqrt(real(0.75) * dd / tol));
-    int n = steps >= real(1.) ? (steps < real(512.) ? (int)steps : 512) : 1;
+    R chords = ceil(sqrt(real(0.75) * dd / tol));
+    int n = chords >= real(1.) ? (chords < real(512.) ? (int)chords : 512) : 1;
 
     for (int i = 1; i < n; i++) {
         points.pushBack(cubicAt(p0, p1, p2, p3, real(i) / real(n)));
@@ -21613,9 +21612,9 @@ void Render<M>::strokeRange(Flat& out, const Point* p, const Point* steps, R ta,
 }
 
 template <class M>
-void Render<M>::strokeCurve(Flat& out, const Point* p, const Point* steps, R tol, R half, bool capA, bool capB, bool conic, u8 lined) {
+void Render<M>::strokeCurve(Flat& out, const Point* p, const Point* steps, R reach, R tol, R half, bool capA, bool capB, bool conic, u8 lined) {
     if (out.measured) {
-        out.curves.pushBack(FlatCurve{{p[0], p[1], p[2], p[3]}, {steps[0], steps[1], steps[2]}, conic, lined});
+        out.curves.pushBack(FlatCurve{{p[0], p[1], p[2], p[3]}, {steps[0], steps[1], steps[2]}, conic, lined, reach});
     }
 
     strokeRange(out, p, steps, real(0.0), real(1.0), tol, half, capA, capB, conic, lined);
@@ -21629,10 +21628,20 @@ void Render<M>::flatten(const Path& path, const Matrix& m, R tol, R half, Flat& 
     // A stroke's directions from the path's steps, where it has them for
     // every point, mapped by the map's linear part (D61).
     bool stepped = half > real(0.) && path.steps.length() == path.points.length() && path.reaches.length() == path.points.length();
-    auto stepAt = [&](size_t k) {
+    // With the magnitude its rounding goes with beyond its length: its
+    // path's reach, mapped, and what the terms of the map cancel, which
+    // round as they are rather than as their sum (D61).
+    auto stepAt = [&](size_t k, R& reach) {
         Point d = path.steps[k];
+        R x0 = real(m.a) * d.x;
+        R x1 = real(m.c) * d.y;
+        R y0 = real(m.b) * d.x;
+        R y1 = real(m.d) * d.y;
+        Point step{x0 + x1, y0 + y1};
 
-        return Point{real(m.a) * d.x + real(m.c) * d.y, real(m.b) * d.x + real(m.d) * d.y};
+        reach = linearReach(m) * path.reaches[k] + (fabs(x0) + fabs(x1) - fabs(step.x)) + (fabs(y0) + fabs(y1) - fabs(step.y));
+
+        return step;
     };
     // The direction to the point a line adds, given by its step.
     bool given = false;
@@ -21667,9 +21676,10 @@ void Render<M>::flatten(const Path& path, const Matrix& m, R tol, R half, Flat& 
 
             if (half > real(0.)) {
                 bool known = closed && stepped && moveAt < path.steps.length();
+                R reach = -real(1.);
 
-                out.closings.pushBack(known ? stepAt(moveAt) : Point{real(0.), real(0.)});
-                out.closingReaches.pushBack(known ? linearReach(m) * path.reaches[moveAt] : -real(1.));
+                out.closings.pushBack(known ? stepAt(moveAt, reach) : Point{real(0.), real(0.)});
+                out.closingReaches.pushBack(reach);
             }
 
             open = false;
@@ -21695,6 +21705,12 @@ void Render<M>::flatten(const Path& path, const Matrix& m, R tol, R half, Flat& 
             }
 
             out.reaches.pushBack(given ? givenReach : -real(1.));
+
+            while (out.spans.length() < k) {
+                out.spans.pushBack(-real(1.));
+            }
+
+            out.spans.pushBack(given ? length : -real(1.));
         }
 
         given = false;
@@ -21730,8 +21746,7 @@ void Render<M>::flatten(const Path& path, const Matrix& m, R tol, R half, Flat& 
             case VerbLine:
                 if (stepped) {
                     given = true;
-                    givenStep = stepAt(pi);
-                    givenReach = linearReach(m) * path.reaches[pi];
+                    givenStep = stepAt(pi, givenReach);
                 }
 
                 last = apply(m, pts[pi++]);
@@ -21750,11 +21765,14 @@ void Render<M>::flatten(const Path& path, const Matrix& m, R tol, R half, Flat& 
                 R stepReach = maxf(maxf(fabs(p0.x) + fabs(p0.y), fabs(p1.x) + fabs(p1.y)), maxf(fabs(p2.x) + fabs(p2.y), fabs(p3.x) + fabs(p3.y)));
 
                 if (stepped) {
-                    for (int k = 0; k < 3; k++) {
-                        steps[k] = stepAt(pi + (size_t)k);
-                    }
+                    stepReach = real(0.);
 
-                    stepReach = linearReach(m) * maxf(maxf(path.reaches[pi], path.reaches[pi + 1]), path.reaches[pi + 2]);
+                    for (int k = 0; k < 3; k++) {
+                        R reach;
+
+                        steps[k] = stepAt(pi + (size_t)k, reach);
+                        stepReach = maxf(stepReach, reach);
+                    }
                 }
 
                 // A stroked curve's tangents, from its steps, turn by
@@ -21793,7 +21811,7 @@ void Render<M>::flatten(const Path& path, const Matrix& m, R tol, R half, Flat& 
                     size_t first = out.points.length();
                     Point controls[4] = {p0, p1, p2, p3};
 
-                    strokeCurve(out, controls, steps, tol, half, capped && path.verbs[v - 1] == VerbMove, capped && (v + 1 == verbCount || path.verbs[v + 1] == VerbMove), verb != VerbCubic, lined);
+                    strokeCurve(out, controls, steps, stepReach, tol, half, capped && path.verbs[v - 1] == VerbMove, capped && (v + 1 == verbCount || path.verbs[v + 1] == VerbMove), verb != VerbCubic, lined);
 
                     // Its curvature where it leaves its start and comes
                     // to its end, an arc's its own.
@@ -21841,7 +21859,7 @@ void Render<M>::flatten(const Path& path, const Matrix& m, R tol, R half, Flat& 
                         out.reaches.mut(out.points.length() - 1) = stepReach;
                     }
                 } else {
-                    flattenCubic(p0, p1, p2, p3, verb == VerbCubic ? tol : tol * real(0.5), out.points);
+                    flattenCubic(p0, p1, p2, p3, steps, verb == VerbCubic ? tol : tol * real(0.5), out.points);
                 }
 
                 last = p3;
@@ -21929,6 +21947,18 @@ auto Render<M>::pathBox(const Path& path, const Matrix& m) -> Box {
     Point start{real(0.), real(0.)};
     Point last{real(0.), real(0.)};
     bool pendingMove = false;
+    // Whether its steps go along each axis: then it has an extent there
+    // above zero, which its points' rounding at their place may take
+    // away, and a box that has none needs more precision (D61).
+    const Point* steps = path.steps.length() == path.points.length() ? path.steps.data() : nullptr;
+    bool alongX = false;
+    bool alongY = false;
+    auto along = [&](size_t k) {
+        if (steps) {
+            alongX = alongX || m.a * steps[k].x + m.c * steps[k].y != real(0.);
+            alongY = alongY || m.b * steps[k].x + m.d * steps[k].y != real(0.);
+        }
+    };
 
     for (u8 verb : path.verbs) {
         // A move starts a subpath but contributes no segment. Include
@@ -21946,6 +21976,7 @@ auto Render<M>::pathBox(const Path& path, const Matrix& m) -> Box {
                 pendingMove = true;
                 break;
             case VerbLine:
+                along(pi);
                 last = apply(m, pts[pi++]);
                 extend(box, last);
                 break;
@@ -21956,6 +21987,9 @@ auto Render<M>::pathBox(const Path& path, const Matrix& m) -> Box {
                 Point p2 = apply(m, pts[pi + 1]);
                 Point p3 = apply(m, pts[pi + 2]);
 
+                along(pi);
+                along(pi + 1);
+                along(pi + 2);
                 extend(box, p3);
                 cubicExtremes(last.x, p1.x, p2.x, p3.x, box.x0, box.x1);
                 cubicExtremes(last.y, p1.y, p2.y, p3.y, box.y0, box.y1);
@@ -21973,6 +22007,10 @@ auto Render<M>::pathBox(const Path& path, const Matrix& m) -> Box {
     // With no segments, retain the path's last specified position.
     if (!boxValid(box) && pendingMove) {
         extend(box, last);
+    }
+
+    if ((alongX && box.x1 == box.x0) || (alongY && box.y1 == box.y0)) {
+        boxLost = true;
     }
 
     return box;
@@ -22617,9 +22655,14 @@ void Render<M>::strokePolyline(Flat& out, const StrokeParams& s, const Point* po
     }
 
     // A closed polyline comes back to its start along its last segment,
-    // or where its last point is at the start, along that point's own.
-    bool returned = closed && pts.length() > 1 && pts.back().x == pts[0].x && pts.back().y == pts[0].y;
+    // or where its last point is at the start, along that point's own:
+    // where its close's step, as the path gives it, is none, else where
+    // its points are there. A step of some length is a segment of its
+    // own, its direction the step's, though its points' rounding put
+    // them together (D61).
+    bool returned = closed && pts.length() > 1 && (closingStep ? closingStep->x == real(0.) && closingStep->y == real(0.) : pts.back().x == pts[0].x && pts.back().y == pts[0].y);
     Point closing{real(0.), real(0.)};
+    u8 closingKind = PointCorner;
     R closingArm = real(0.);
     R closingLean = real(0.);
     R closingReach = -real(1.);
@@ -22627,7 +22670,7 @@ void Render<M>::strokePolyline(Flat& out, const StrokeParams& s, const Point* po
 
     if (returned) {
         pts.popBack();
-        kind.popBack();
+        closingKind = kind.popBack();
         closing = came.popBack();
         closingArm = armOf.popBack();
         closingLean = leanOf.popBack();
@@ -22983,16 +23026,19 @@ void Render<M>::strokePolyline(Flat& out, const StrokeParams& s, const Point* po
             size_t after = k + 1 == n ? 0 : k + 1;
 
             // A curve's side turns over the arm its end tangent runs
-            // along, a line's over its length.
+            // along, a line's over its length; the close of one come back
+            // to its start, its last segment, over its last point's.
+            bool backOut = k + 1 == n && returned;
+            bool smoothOut = backOut ? closingKind == PointSmooth : kind[after] == PointSmooth;
             R armIn = k == 0 ? closingArm : armOf[k];
-            R armOut = armOf[after];
-            R lean = (kind[before] == PointSmooth ? (k == 0 ? closingLean : leanOf[k]) : real(0.)) + (kind[after] == PointSmooth ? leanOf[after] : real(0.));
+            R armOut = backOut ? closingArm : armOf[after];
+            R lean = (kind[before] == PointSmooth ? (k == 0 ? closingLean : leanOf[k]) : real(0.)) + (smoothOut ? (backOut ? closingLean : leanOf[after]) : real(0.));
             bool closeIn = k == 0 && closed && !returned && closingStep;
             bool closeOut = k + 1 == n && closed && !returned && closingStep;
             R reachIn = closeIn ? closingStepReach : (k == 0 ? closingReach : reachOf[k]);
-            R reachOut = closeOut ? closingStepReach : reachOf[after];
+            R reachOut = closeOut ? closingStepReach : (backOut ? closingReach : reachOf[after]);
             R legacy = real(2.) * (fabs(p.x) + fabs(p.y));
-            R wobble = turnOver(reachIn >= real(0.) ? reachIn : legacy, kind[before] == PointSmooth ? armIn : lengths[k == 0 ? segments - 1 : k - 1]) + turnOver(reachOut >= real(0.) ? reachOut : legacy, kind[after] == PointSmooth ? armOut : lengths[k == segments ? k - 1 : k]);
+            R wobble = turnOver(reachIn >= real(0.) ? reachIn : legacy, kind[before] == PointSmooth ? armIn : lengths[k == 0 ? segments - 1 : k - 1]) + turnOver(reachOut >= real(0.) ? reachOut : legacy, smoothOut ? armOut : lengths[k == segments ? k - 1 : k]);
 
             addJoin(sides[outer], s, p, d0, d1, wobble + lean, k == 0 && returned ? closingBend : inOf[k], outOf[k]);
         }
@@ -23157,12 +23203,17 @@ auto Render<M>::lengthParameter(const Powers& q, R t0, R t1, R length, R whole) 
 }
 
 template <class M>
-void Render<M>::dashPolyline(Flat& out, const StrokeParams& s, const Point* points, const u8* kinds, const Point* into, const u32* curveOf, const R* paramOf, const FlatCurve* curves, size_t count, bool closed, const R* dashes, u32 dashCount, R offset, const Box* cull, const R* bendIn, const R* bendOut) {
+void Render<M>::dashPolyline(Flat& out, const StrokeParams& s, const Point* points, const u8* kinds, const Point* into, const u32* curveOf, const R* paramOf, const FlatCurve* curves, size_t count, bool closed, const R* dashes, u32 dashCount, R dashError, R offset, const Box* cull, const R* bendIn, const R* bendOut, const R* arms, const R* leans, const R* spans, const R* reaches, Point closingStep, R closingSpan, R closingReach) {
     Vector<Point> loop(ctx);
     Vector<u8> kind(ctx);
     Vector<Point> came(ctx);
     Vector<R> inOf(ctx);
     Vector<R> outOf(ctx);
+    // Each point's arm, lean and the reach of the direction that comes
+    // to it, as a stroke's polyline has them (strokePolyline).
+    Vector<R> armOf(ctx);
+    Vector<R> leanOf(ctx);
+    Vector<R> reachOf(ctx);
 
     loop.append(points, count);
     kind.append(kinds, count);
@@ -23171,13 +23222,17 @@ void Render<M>::dashPolyline(Flat& out, const StrokeParams& s, const Point* poin
     for (size_t i = 0; i < count; i++) {
         inOf.pushBack(bendIn ? bendIn[i] : real(0.));
         outOf.pushBack(bendOut ? bendOut[i] : real(0.));
+        armOf.pushBack(arms ? arms[i] : real(0.));
+        leanOf.pushBack(leans ? leans[i] : real(0.));
+        reachOf.pushBack(reaches ? reaches[i] : -real(1.));
     }
 
-    // A closed one comes back along the chord to its start, none where
-    // it ends there.
+    // A closed one comes back to its start, along its step where the
+    // path gives one, else along the chord, none where it ends there.
     if (closed) {
-        R dx = real(points[0].x) - points[count - 1].x;
-        R dy = real(points[0].y) - points[count - 1].y;
+        bool stepped = closingReach >= real(0.);
+        R dx = stepped ? closingStep.x : real(points[0].x) - points[count - 1].x;
+        R dy = stepped ? closingStep.y : real(points[0].y) - points[count - 1].y;
         R length = lengthOf(dx, dy);
 
         loop.pushBack(points[0]);
@@ -23185,7 +23240,32 @@ void Render<M>::dashPolyline(Flat& out, const StrokeParams& s, const Point* poin
         came.pushBack(length > real(0.0) ? Point{real((dx / length)), real((dy / length))} : Point{real(0.), real(0.)});
         inOf.pushBack(length > real(0.0) ? real(0.) : inOf[count - 1]);
         outOf.pushBack(real(0.));
+        armOf.pushBack(real(0.));
+        leanOf.pushBack(real(0.));
+        reachOf.pushBack(stepped ? closingReach : -real(1.));
     }
+
+    // How far the turn at point k of the loop can be off, as a stroke
+    // weighs its corners (strokePolyline): each direction by its reach
+    // over the length it is taken along, a cubic's arm at its end (D61).
+    // The direction come along is the last of a segment of any length.
+    auto turnAt = [&](size_t k) {
+        size_t in = k ? k : loop.length() - 1;
+
+        while (in > 1 && came[in].x == real(0.) && came[in].y == real(0.)) {
+            in--;
+        }
+
+        size_t before = in - 1;
+        size_t after = k + 1;
+        Point p = loop[k];
+        R legacy = real(2.) * (fabs(p.x) + fabs(p.y));
+        R inLength = kind[before] == PointSmooth ? armOf[in] : hypot(p.x - loop[before].x, p.y - loop[before].y);
+        R outLength = kind[after] == PointSmooth ? armOf[after] : hypot(loop[after].x - p.x, loop[after].y - p.y);
+        R lean = (kind[before] == PointSmooth ? leanOf[in] : real(0.)) + (kind[after] == PointSmooth ? leanOf[after] : real(0.));
+
+        return turnOver(reachOf[in] >= real(0.) ? reachOf[in] : legacy, inLength) + turnOver(reachOf[after] >= real(0.) ? reachOf[after] : legacy, outLength) + lean;
+    };
 
     R total = real(0.);
 
@@ -23205,7 +23285,7 @@ void Render<M>::dashPolyline(Flat& out, const StrokeParams& s, const Point* poin
     // Past a million dashes the stroke is drawn solid, instead of an
     // outline that fits in no memory: a bound on work, as D54's.
     if (!(extent / total <= maxDashes)) {
-        strokePolyline(out, s, points, kinds, into, count, closed, nullptr, bendIn, bendOut);
+        strokePolyline(out, s, points, kinds, into, count, closed, arms, bendIn, bendOut, leans, reaches, closingReach >= real(0.) ? &closingStep : nullptr, closingReach);
 
         return;
     }
@@ -23247,16 +23327,26 @@ void Render<M>::dashPolyline(Flat& out, const StrokeParams& s, const Point* poin
         Vector<u8> flags(ctx);
         Vector<Point> ways(ctx);
         // And its points' curvatures, of the segments to and from a
-        // vertex of the polyline, none at a cut.
+        // vertex of the polyline, and their arms, leans and reaches, none
+        // at a cut.
         Vector<R> bin(ctx);
         Vector<R> bout(ctx);
-
-        if (on) {
-            piece.pushBack(loop[0]);
+        Vector<R> pieceArms(ctx);
+        Vector<R> pieceLeans(ctx);
+        Vector<R> pieceReaches(ctx);
+        auto cutPoint = [&](Point p, Point way) {
+            piece.pushBack(p);
             flags.pushBack(PointCorner);
-            ways.pushBack(came[0]);
+            ways.pushBack(way);
             bin.pushBack(real(0.));
             bout.pushBack(real(0.));
+            pieceArms.pushBack(real(0.));
+            pieceLeans.pushBack(real(0.));
+            pieceReaches.pushBack(-real(1.));
+        };
+
+        if (on) {
+            cutPoint(loop[0], came[0]);
         }
 
         // The direction the polyline comes to a point along, past
@@ -23269,11 +23359,18 @@ void Render<M>::dashPolyline(Flat& out, const StrokeParams& s, const Point* poin
         // too sharp for the step after it. run is that cubic, if any.
         u32 run = ~0u;
         R from = real(0.0);
+        // The point of the loop that ends the first chord of the cubic
+        // the polyline is on, which holds its start's arm, lean and reach.
+        size_t runFirst = 0;
         // capped tells whether from is where the dash starts, a cut or
         // the start of an open polyline.
         bool capped = false;
-        auto leave = [&](u32 cubic, R ta, R tb, u8 last, bool capA, bool capB, R lastIn, R lastOut) {
+        // The points of a cubic from ta to tb, at its start and at end, a
+        // point of the loop or none at a cut, with their arms, leans and
+        // reaches there.
+        auto leave = [&](u32 cubic, R ta, R tb, u8 last, bool capA, bool capB, R lastIn, R lastOut, size_t end) {
             Flat span(ctx);
+            size_t start = piece.length();
 
             strokeRange(span, curves[cubic].p, curves[cubic].s, ta, tb, s.tol, s.half, capA, capB, curves[cubic].conic, curves[cubic].lined);
             piece.append(span.points.data(), span.points.length());
@@ -23283,11 +23380,27 @@ void Render<M>::dashPolyline(Flat& out, const StrokeParams& s, const Point* poin
             while (bin.length() < piece.length()) {
                 bin.pushBack(real(0.));
                 bout.pushBack(real(0.));
+                pieceArms.pushBack(real(0.));
+                pieceLeans.pushBack(real(0.));
+                pieceReaches.pushBack(-real(1.));
+            }
+
+            if (ta == real(0.) && start < piece.length()) {
+                pieceArms.mut(start) = armOf[runFirst];
+                pieceLeans.mut(start) = leanOf[runFirst];
+                pieceReaches.mut(start) = reachOf[runFirst];
             }
 
             flags.mutBack() = last;
             bin.mutBack() = lastIn;
             bout.mutBack() = lastOut;
+
+            if (end < loop.length()) {
+                pieceArms.mutBack() = armOf[end];
+                pieceLeans.mutBack() = leanOf[end];
+                pieceReaches.mutBack() = reachOf[end];
+            }
+
             run = ~0u;
         };
 
@@ -23301,10 +23414,27 @@ void Render<M>::dashPolyline(Flat& out, const StrokeParams& s, const Point* poin
             // Keep its distance and the remainder in the path's precision.
             R travelled = real(0.0);
             // What its ends' rounding moves its length by, each end
-            // by as much as a position of its size.
+            // by as much as a position of its size; where its step
+            // measures it, the step's own rounding, none of path data's
+            // beyond its length (D61).
             R ends = slack * (maxf(fabs(a.x), fabs(a.y)) + maxf(fabs(b.x), fabs(b.y)));
-            // The rounding the distance gathers as dashes advance it.
+            R span = i + 1 < count ? (spans ? spans[i + 1] : -real(1.)) : closingSpan;
+            R spanReach = i + 1 < count ? (reaches ? reaches[i + 1] : -real(1.)) : closingReach;
+
+            if (span >= real(0.) && spanReach >= real(0.)) {
+                length = span;
+                ends = slack * spanReach;
+            }
+            // The rounding the distance gathers as dashes advance it: the
+            // sums', exactly, a sum and its rounding being two terms that add
+            // to the terms exactly, so that the roundings add up as they
+            // fall, with the rounding of their own sum; and that of a path
+            // length that scaled the dashes. Their values' own, as the
+            // segment's length's, is of the slack over the length.
             R drift = real(0.);
+            R roundings = real(0.);
+            R roundingSizes = real(0.);
+            R dashRoundings = real(0.);
             // A chord of a cubic is measured along the cubic, from t0,
             // and a dash cut on it there.
             u32 c = i + 1 < count ? curveOf[i + 1] : ~0u;
@@ -23312,10 +23442,16 @@ void Render<M>::dashPolyline(Flat& out, const StrokeParams& s, const Point* poin
             Powers q{};
             R t0 = real(0.0);
 
+            // A cubic is measured on its steps, which round as their reach
+            // does, not as its points' magnitudes: its velocity is off by as
+            // much all along it, and a part of it as much as its share of
+            // the parameter, which its parts add up to.
             if (curve) {
                 q = powers(curve->p[0], curve->p[3], curve->s);
                 t0 = curveOf[i] == c ? paramOf[i] : real(0.0);
                 length = arcLength(q, t0, paramOf[i + 1]);
+                ends = slack * curve->reach * (paramOf[i + 1] - t0);
+                runFirst = curveOf[i] == c ? runFirst : i + 1;
             }
 
             if (came[i].x != real(0.) || came[i].y != real(0.)) {
@@ -23333,8 +23469,15 @@ void Render<M>::dashPolyline(Flat& out, const StrokeParams& s, const Point* poin
             // the next segment (D61): its join there is the same in
             // every precision.
             while (above(length - travelled, remaining + coverageTolerance / scale, slack * (length + remaining) + drift + M::margin * spanned + sqrt(carried) + ends)) {
-                travelled += remaining;
-                drift += M::margin * travelled;
+                R sum = travelled + remaining;
+                R back = sum - travelled;
+                R rounding = (travelled - (sum - back)) + (remaining - back);
+
+                roundings += rounding;
+                roundingSizes += fabs(rounding);
+                dashRoundings += dashError * remaining;
+                drift = fabs(roundings) + slack * roundingSizes + dashRoundings;
+                travelled = sum;
 
                 // A cut its distance's rounding moves past the position
                 // tolerance needs more precision.
@@ -23364,25 +23507,21 @@ void Render<M>::dashPolyline(Flat& out, const StrokeParams& s, const Point* poin
                     bool corner = within(travelled, coverageTolerance / scale, slack * travelled);
 
                     if (curve && (run == c || !corner)) {
-                        leave(c, run == c ? from : t0, at, PointCorner, capped, true, real(0.), real(0.));
+                        leave(c, run == c ? from : t0, at, PointCorner, capped, true, real(0.), real(0.), loop.length());
                     } else if (!corner) {
-                        piece.pushBack(cut);
-                        flags.pushBack(PointCorner);
-                        ways.pushBack(came[i + 1]);
-                        bin.pushBack(real(0.));
-                        bout.pushBack(real(0.));
+                        cutPoint(cut, came[i + 1]);
                     }
 
                     if (!strokeOutside(s, piece.data(), piece.length(), cull)) {
                         if (pass) {
-                            strokePolyline(out, s, piece.data(), flags.data(), ways.data(), piece.length(), false, nullptr, bin.data(), bout.data());
+                            strokePolyline(out, s, piece.data(), flags.data(), ways.data(), piece.length(), false, pieceArms.data(), bin.data(), bout.data(), pieceLeans.data(), pieceReaches.data());
 
                             // The direction come along is never none
                             // past a cut: a subpath with a cut has
                             // length, and its first point the direction
                             // of its first segment that has.
                             if (corner && piece.length() > 1 && kind[i] == PointCorner) {
-                                addJoinShape(out, s, a, incoming, came[i + 1], wobbleAt(a, i ? hypot(a.x - loop[i - 1].x, a.y - loop[i - 1].y) : length, length), inOf[i], outOf[i]);
+                                addJoinShape(out, s, a, incoming, came[i + 1], turnAt(i), inOf[i], outOf[i]);
                             }
                         } else {
                             visible += real(1.0);
@@ -23394,12 +23533,11 @@ void Render<M>::dashPolyline(Flat& out, const StrokeParams& s, const Point* poin
                     ways.clear();
                     bin.clear();
                     bout.clear();
+                    pieceArms.clear();
+                    pieceLeans.clear();
+                    pieceReaches.clear();
                 } else {
-                    piece.pushBack(cut);
-                    flags.pushBack(PointCorner);
-                    ways.pushBack(came[i + 1]);
-                    bin.pushBack(real(0.));
-                    bout.pushBack(real(0.));
+                    cutPoint(cut, came[i + 1]);
                     run = curve ? c : ~0u;
                     from = at;
                     capped = true;
@@ -23419,7 +23557,7 @@ void Render<M>::dashPolyline(Flat& out, const StrokeParams& s, const Point* poin
                 run = c;
 
                 if (paramOf[i + 1] == real(1.0)) {
-                    leave(c, from, real(1.0), kind[i + 1], capped, i + 2 == loop.length(), inOf[i + 1], outOf[i + 1]);
+                    leave(c, from, real(1.0), kind[i + 1], capped, i + 2 == loop.length(), inOf[i + 1], outOf[i + 1], i + 1);
                 }
             } else if (on) {
                 piece.pushBack(b);
@@ -23427,6 +23565,9 @@ void Render<M>::dashPolyline(Flat& out, const StrokeParams& s, const Point* poin
                 ways.pushBack(came[i + 1]);
                 bin.pushBack(inOf[i + 1]);
                 bout.pushBack(outOf[i + 1]);
+                pieceArms.pushBack(armOf[i + 1]);
+                pieceLeans.pushBack(leanOf[i + 1]);
+                pieceReaches.pushBack(reachOf[i + 1]);
             }
         }
 
@@ -23437,10 +23578,10 @@ void Render<M>::dashPolyline(Flat& out, const StrokeParams& s, const Point* poin
             if (pass) {
                 Point last = came[loop.length() - 1];
 
-                strokePolyline(out, s, piece.data(), flags.data(), ways.data(), piece.length(), false, nullptr, bin.data(), bout.data());
+                strokePolyline(out, s, piece.data(), flags.data(), ways.data(), piece.length(), false, pieceArms.data(), bin.data(), bout.data(), pieceLeans.data(), pieceReaches.data());
 
                 if (closed) {
-                    addJoinShape(out, s, loop[0], last.x != real(0.) || last.y != real(0.) ? last : incoming, came[1], wobbleAt(loop[0], hypot(loop[0].x - loop[loop.length() - 2].x, loop[0].y - loop[loop.length() - 2].y), hypot(loop[1].x - loop[0].x, loop[1].y - loop[0].y)), inOf[loop.length() - 1], outOf[0]);
+                    addJoinShape(out, s, loop[0], last.x != real(0.) || last.y != real(0.) ? last : incoming, came[1], turnAt(0), inOf[loop.length() - 1], outOf[0]);
                 }
             } else {
                 visible += real(1.0);
@@ -23448,7 +23589,7 @@ void Render<M>::dashPolyline(Flat& out, const StrokeParams& s, const Point* poin
         }
 
         if (pass == 0 && visible * (real(4.0) + real(2.0) * capPoints) > maxOutline) {
-            strokePolyline(out, s, points, kinds, into, count, closed, nullptr, bendIn, bendOut);
+            strokePolyline(out, s, points, kinds, into, count, closed, arms, bendIn, bendOut, leans, reaches, closingReach >= real(0.) ? &closingStep : nullptr, closingReach);
 
             return;
         }
@@ -23625,6 +23766,10 @@ void Render<M>::strokePath(const Path& path, const ComputedStyle& style, R scale
             flat.reaches.pushBack(-real(1.));
         }
 
+        while (flat.spans.length() < flat.points.length()) {
+            flat.spans.pushBack(-real(1.));
+        }
+
         while (flat.bendIn.length() < flat.points.length()) {
             flat.bendIn.pushBack(real(0.));
             flat.bendOut.pushBack(real(0.));
@@ -23638,7 +23783,12 @@ void Render<M>::strokePath(const Path& path, const ComputedStyle& style, R scale
 
         if (count >= 2) {
             if (style.dashCount) {
-                dashPolyline(out, s, points, kinds, into, flat.curveOf.data() + begin, flat.paramOf.data() + begin, flat.curves.data(), count, flat.closed[i], style.dashes, style.dashCount, phase, cull, bendIn, bendOut);
+                // A close is measured by its step where the path gives one.
+                Point closingStep = i < flat.closings.length() ? flat.closings[i] : Point{real(0.), real(0.)};
+                R closingReach = i < flat.closingReaches.length() ? flat.closingReaches[i] : -real(1.);
+                R closingSpan = closingReach >= real(0.) ? lengthOf(closingStep.x, closingStep.y) : -real(1.);
+
+                dashPolyline(out, s, points, kinds, into, flat.curveOf.data() + begin, flat.paramOf.data() + begin, flat.curves.data(), count, flat.closed[i], style.dashes, style.dashCount, style.dashError, phase, cull, bendIn, bendOut, arms, leans, flat.spans.data() + begin, reaches, closingStep, closingSpan, closingReach);
             } else if (cull && !flat.closed[i]) {
                 // A join wholly beyond the raster cannot contribute to
                 // it. Leave such turns out of the same stroke contour:
@@ -23690,6 +23840,7 @@ auto Render<M>::initialStyle() -> ComputedStyle {
     ComputedStyle style;
 
     memset(&style, 0, sizeof(style));
+    style.dashError = real(0.);
     style.fill.kind = PaintKind::Color;
     style.fill.color = Color{real(0.), real(0.), real(0.), real(1.)};
     style.stroke.kind = PaintKind::None;
@@ -26099,6 +26250,8 @@ auto Render<M>::patternPaint(Lowering& l, Node* pattern, R opacity, Box bbox, co
     R bh = bbox.y1 - bbox.y0;
 
     if ((boxUnits || boxContent) && (!boxValid(bbox) || bw <= real(0.) || bh <= real(0.))) {
+        imprecise = imprecise || boxLost;
+
         return nullptr;
     }
 
@@ -26474,6 +26627,7 @@ auto Render<M>::gradientPaint(Lowering& l, Node* gradient, R opacity, Box bbox, 
         R bh = bbox.y1 - bbox.y0;
 
         if (!boxValid(bbox) || bw <= real(0.) || bh <= real(0.)) {
+            imprecise = imprecise || boxLost;
             invalid = true;
 
             return nullptr;
@@ -26980,6 +27134,8 @@ auto Render<M>::meshPaint(Lowering& l, Node* mesh, R opacity, Box bbox, const Ma
         R bh = bbox.y1 - bbox.y0;
 
         if (!boxValid(bbox) || bw <= real(0.) || bh <= real(0.)) {
+            imprecise = imprecise || boxLost;
+
             return nullptr;
         }
 
@@ -27941,7 +28097,11 @@ bool Render<M>::resolveClip(Lowering& l, Node* element, const ComputedStyle& par
 
     // Bounding box units on an element with no width or height ignore
     // the clip (coords.md, ObjectBoundingBoxUnits).
+    boxLost = false;
+
     if (boxUnits && (!effectBox(l, element, parent, vp, box) || box.x1 <= box.x0 || box.y1 <= box.y0)) {
+        imprecise = imprecise || boxLost;
+
         return false;
     }
 
@@ -28363,7 +28523,11 @@ bool Render<M>::maskElementLayer(Lowering& l, Node* element, const ComputedStyle
     out.count = 0;
     out.region = (u32)l.clips.length();
 
+    boxLost = false;
+
     if ((boxRegion || boxContent) && (!effectBox(l, element, parent, vp, box) || box.x1 <= box.x0 || box.y1 <= box.y0)) {
+        imprecise = imprecise || boxLost;
+
         return false;
     }
 
@@ -29491,6 +29655,8 @@ auto Render<M>::lowerFilter(Lowering& l, Node* element, const ComputedStyle& par
     filter->device = Box{real(0.), real(0.), real(0.), real(0.)};
     filter->user = filter->device;
 
+    boxLost = false;
+
     bool hasBox = effectBox(l, element, parent, vp, bbox) && bbox.x1 > bbox.x0 && bbox.y1 > bbox.y0;
 
     filter->bbox = hasBox ? bbox : Box{real(0.), real(0.), real(0.), real(0.)};
@@ -29498,6 +29664,8 @@ auto Render<M>::lowerFilter(Lowering& l, Node* element, const ComputedStyle& par
     // Bounding box units on an element with no width or height ignore
     // the filter (coords.md, ObjectBoundingBoxUnits).
     if ((boxRegion || filter->boxPrimitives) && !hasBox) {
+        imprecise = imprecise || boxLost;
+
         return nullptr;
     }
 
@@ -29883,10 +30051,18 @@ namespace {
 template <class M>
 void Render<M>::markerVertices(const Path& path, bool completing, Vector<MarkerVertex>& out) {
     const Point* pts = path.points.data();
+    // A segment's direction is its step where the path gives one: the
+    // data's own difference rounded once, which two points this precision
+    // puts together keep (D61). Else, as in a mapped path, its points'.
+    const Point* steps = path.steps.length() == path.points.length() ? path.steps.data() : nullptr;
     size_t pi = 0;
     Point current{real(0.), real(0.)};
     size_t start = 0;
+    size_t startPoint = 0;
     bool arc = false;
+    auto along = [&](size_t k, Point from) {
+        return steps && nonZero(steps[k]) ? steps[k] : direction(from, pts[k]);
+    };
 
     // A path starts with a move, and a segment never follows an arc's
     // own cubics, which the cubic case joins.
@@ -29905,14 +30081,15 @@ void Render<M>::markerVertices(const Path& path, bool completing, Vector<MarkerV
     for (u8 verb : path.verbs) {
         switch (verb) {
             case VerbMove:
+                startPoint = pi;
                 current = pts[pi++];
                 start = out.length();
                 out.pushBack(MarkerVertex{current, Point{real(0.), real(0.)}, Point{real(0.), real(0.)}, false, false});
                 arc = false;
                 break;
             case VerbLine: {
+                Point d = along(pi, current);
                 Point end = pts[pi++];
-                Point d = direction(current, end);
 
                 segment(d, d, end);
                 arc = false;
@@ -29923,8 +30100,8 @@ void Render<M>::markerVertices(const Path& path, bool completing, Vector<MarkerV
                 Point c1 = pts[pi];
                 Point c2 = pts[pi + 1];
                 Point end = pts[pi + 2];
-                Point startDir = direction(current, c1);
-                Point endDir = direction(c2, end);
+                Point startDir = along(pi, current);
+                Point endDir = along(pi + 2, c2);
 
                 pi += 3;
 
@@ -29952,7 +30129,7 @@ void Render<M>::markerVertices(const Path& path, bool completing, Vector<MarkerV
             default: {
                 // VerbClose.
                 MarkerVertex first = out[start];
-                Point d = direction(current, first.p);
+                Point d = steps && nonZero(steps[startPoint]) ? steps[startPoint] : direction(current, first.p);
 
                 if (completing && !nonZero(d)) {
                     MarkerVertex& last = out.mutData()[out.length() - 1];
@@ -30330,14 +30507,30 @@ void Render<M>::markerExtent(Pass& p, Node* node, const Path& path, const Comput
 
 // A path's length as its dashes are measured: a line and a straight
 // cubic by their chords, any other cubic along it, in the steps that
-// keep it within a hundredth of its chords.
+// keep it within a hundredth of its chords. error is how far its
+// rounding may move it (D61): each part's by the magnitudes of the points
+// it is measured from, and the sum's exactly, a sum and its rounding
+// being two terms that add to the terms exactly.
 template <class M>
-auto Render<M>::pathLength(const Path& path) -> R {
+auto Render<M>::pathLength(const Path& path, R& error) -> R {
     const Point* pts = path.points.data();
     size_t pi = 0;
     Point start{real(0.), real(0.)};
     Point last{real(0.), real(0.)};
     R total = real(0.0);
+
+    error = real(0.);
+
+    auto add = [&](R length, R magnitude) {
+        R sum = total + length;
+        R back = sum - total;
+
+        error += fabs((total - (sum - back)) + (length - back)) + slack * (magnitude + length);
+        total = sum;
+    };
+    auto size = [](Point p) {
+        return fabs(p.x) + fabs(p.y);
+    };
 
     for (u8 verb : path.verbs) {
         switch (verb) {
@@ -30346,7 +30539,7 @@ auto Render<M>::pathLength(const Path& path) -> R {
                 last = start;
                 break;
             case VerbLine:
-                total += hypot(real(pts[pi].x) - last.x, real(pts[pi].y) - last.y);
+                add(hypot(real(pts[pi].x) - last.x, real(pts[pi].y) - last.y), size(pts[pi]) + size(last));
                 last = pts[pi++];
                 break;
             case VerbCubic:
@@ -30355,13 +30548,14 @@ auto Render<M>::pathLength(const Path& path) -> R {
                 Point p[4] = {last, pts[pi], pts[pi + 1], pts[pi + 2]};
 
                 if (straightCubic(p[0], p[1], p[2], p[3], real(1.), nullptr)) {
-                    total += hypot(real(p[3].x) - p[0].x, real(p[3].y) - p[0].y);
+                    add(hypot(real(p[3].x) - p[0].x, real(p[3].y) - p[0].y), size(p[0]) + size(p[3]));
                 } else {
                     Powers q = powers(p[0], p[1], p[2], p[3]);
                     int n = 1 + (int)fmin(curveRate(p, real(0.01)), real(1024.0));
+                    R magnitude = (size(p[0]) + size(p[1]) + size(p[2]) + size(p[3])) / real(n);
 
                     for (int k = 0; k < n; k++) {
-                        total += arcLength(q, real(k) / n, real((k + 1)) / n);
+                        add(arcLength(q, real(k) / n, real((k + 1)) / n), magnitude);
                     }
                 }
 
@@ -30371,7 +30565,7 @@ auto Render<M>::pathLength(const Path& path) -> R {
             }
             default:
                 // VerbClose.
-                total += hypot(real(start.x) - last.x, real(start.y) - last.y);
+                add(hypot(real(start.x) - last.x, real(start.y) - last.y), size(start) + size(last));
                 last = start;
                 break;
         }
@@ -30393,8 +30587,8 @@ auto Render<M>::authorDashes(Lowering& l, const Node* node, const Path& path, co
     }
 
     R author = resolveLength(length, Axis::Other, vp, widen(style.fontSize));
-
-    R total = pathLength(path);
+    R error;
+    R total = pathLength(path, error);
 
     if (total > real(0.) && author == real(0.)) {
         dashed.dashes = nullptr;
@@ -30407,6 +30601,9 @@ auto Render<M>::authorDashes(Lowering& l, const Node* node, const Path& path, co
     R scale = total > real(0.) ? total / author : real(0.);
 
     dashed.dashes = (R*)l.pool->allocate(sizeof(R) * style.dashCount);
+    // The scale is off as the length is over it, and as the author's
+    // length, resolved, is.
+    dashed.dashError = total > real(0.) ? error / total + slack : real(0.);
 
     for (u32 k = 0; k < style.dashCount; k++) {
         dashed.dashes[k] = style.dashes[k] * scale;
@@ -30425,6 +30622,8 @@ void Render<M>::lowerShape(Lowering& l, Node* node, const ComputedStyle& style, 
     if (!buildShape(l, node, style, vp, path)) {
         return;
     }
+
+    boxLost = false;
 
     Box box = pathBox(path, identity());
     // How far the shape reaches from its space's origin, for the
@@ -31547,31 +31746,6 @@ auto Render<M>::rasterPaint(Lowering& l, CachedImage* cached, const Matrix& plac
         paint->texels = IntBox{(int)floor(ldexp(part.x0, -(int)kx)), (int)floor(ldexp(part.y0, -(int)ky)), (int)ceil(ldexp(part.x1, -(int)kx)), (int)ceil(ldexp(part.y1, -(int)ky))};
     }
 
-    // The nearest texel of a sample on a texel boundary is the one after
-    // it, within the sampling tolerance (texelCoordinate): a precision
-    // whose samples over the image's footprint can stray further than
-    // that cannot choose it (D61).
-    if (!paint->smooth) {
-        R reach = real(0.);
-
-        Point corners[4] = {Point{part.x0, part.y0}, Point{part.x1, part.y0}, Point{part.x0, part.y1}, Point{part.x1, part.y1}};
-
-        for (Point corner : corners) {
-            Point at = apply(place, corner);
-
-            reach = maxf(reach, maxf(fabs(at.x), fabs(at.y)));
-        }
-
-        R magnitude = (fabs(paint->imageInverse[0]) + fabs(paint->imageInverse[1]) + fabs(paint->imageInverse[2]) + fabs(paint->imageInverse[3])) * reach + fabs(paint->imageInverse[4]) + fabs(paint->imageInverse[5]);
-        // On whole pixels or the native grid, at most a texel a pixel,
-        // the samples fall half a pixel's texels from any boundary.
-        R texels = maxf(fabs(paint->imageInverse[0]) + fabs(paint->imageInverse[2]), fabs(paint->imageInverse[1]) + fabs(paint->imageInverse[3]));
-        bool gridded = onPixels || (!tent && imageNativeGrid(inverse, place, part));
-        R clear = gridded && texels <= real(1.) + samplingTolerance ? real(0.5) * texels : samplingTolerance;
-
-        within(real(0.), clear, slack * magnitude);
-    }
-
     return paint;
 }
 
@@ -32320,12 +32494,24 @@ bool Render<M>::lowerFilteredLayer(Lowering& l, Node* node, const ComputedStyle&
         // Axis permutations can keep device pixel centres exactly on the
         // layer's pixel centres. Retain the element's translation inside
         // the filter instead of resampling its result at a fractional phase.
+        // Its entries are none within a millionth, which their rounding
+        // decides only where the whole test comes out otherwise at either
+        // end of it: an entry past it on either side of a pair decides
+        // the pair (D61).
         R error = slack * (fabs(toLayer.a) + fabs(toLayer.b) + fabs(toLayer.c) + fabs(toLayer.d));
-        auto small = [&](R v) {
-            return !above(fabs(v), real(1e-6), error);
+        auto permutes = [&](R shift) {
+            auto small = [&](R v) {
+                return fabs(v) + shift <= real(1e-6);
+            };
+
+            return (small(toLayer.b) && small(toLayer.c)) || (small(toLayer.a) && small(toLayer.d));
         };
 
-        if ((small(toLayer.b) && small(toLayer.c)) || (small(toLayer.a) && small(toLayer.d))) {
+        if (permutes(-error) != permutes(error)) {
+            imprecise = true;
+        }
+
+        if (permutes(real(0.))) {
             toLayer.a = round(toLayer.a);
             toLayer.b = round(toLayer.b);
             toLayer.c = round(toLayer.c);
@@ -33957,9 +34143,10 @@ auto Render<M>::radialOf(const DevicePaint& paint) -> Radial {
 
 // The t of a radial gradient at pdx, pdy from its focus, not spread;
 // false where it paints nothing. Its choices are selects, so that a row
-// of points takes them in one pass.
+// of points takes them in one pass. rate is how fast the quadratic
+// changes along t at that root, over two.
 template <class M>
-bool Render<M>::radialT(const Radial& g, R pdx, R pdy, R& t, bool& unsure) {
+bool Render<M>::radialT(const Radial& g, R pdx, R pdy, R& t, R& rate, bool& unsure) {
     R b = pdx * g.cdx + pdy * g.cdy + g.fr * g.dr;
     R c = pdx * pdx + pdy * pdy - g.fr * g.fr;
     bool kept;
@@ -33971,6 +34158,7 @@ bool Render<M>::radialT(const Radial& g, R pdx, R pdy, R& t, bool& unsure) {
     // nothing.
     if (g.beyond) {
         t = c / (real(2.) * b);
+        rate = fabs(b);
         kept = b != real(0.);
     } else {
         // The roots from the one whose terms add, and their product
@@ -33992,6 +34180,8 @@ bool Render<M>::radialT(const Radial& g, R pdx, R pdy, R& t, bool& unsure) {
         R q = b + copysign(root, b);
         R t1 = q / g.a;
         R t2 = q != real(0.) ? c / q : t1;
+
+        rate = root;
 
         t = maxf(t1, t2);
         t = g.fr + t * g.dr < real(0.) ? minf(t1, t2) : t;
@@ -34037,7 +34227,8 @@ bool Render<M>::gradientT(const DevicePaint& paint, Point p, R& t) {
     }
 
     bool unsure = false;
-    bool kept = radialT(radialOf(paint), p.x - paint.fx, p.y - paint.fy, t, unsure);
+    R rate;
+    bool kept = radialT(radialOf(paint), p.x - paint.fx, p.y - paint.fy, t, rate, unsure);
 
     if (unsure) {
         imprecise = true;
@@ -34107,10 +34298,28 @@ bool Render<M>::paintAt(const DevicePaint& paint, R x, R y, u16* out) {
 
     if (paint.type == PaintType::Image) {
         const R* inverse = paint.imageInverse;
+        R u = inverse[0] * x + inverse[2] * y + inverse[4];
+        R v = inverse[1] * x + inverse[3] * y + inverse[5];
+
+        // The nearest texel changes a sampling tolerance short of each
+        // whole coordinate (texelCoordinate): a sample within its rounding
+        // of that could take the next texel in another precision (D61).
+        if constexpr (M::fallible) {
+            if (!paint.smooth) {
+                R uError = slack * (fabs(inverse[0] * x) + fabs(inverse[2] * y) + fabs(inverse[4]));
+                R vError = slack * (fabs(inverse[1] * x) + fabs(inverse[3] * y) + fabs(inverse[5]));
+                R uChange = round(u + samplingTolerance) - samplingTolerance;
+                R vChange = round(v + samplingTolerance) - samplingTolerance;
+
+                if (fabs(u - uChange) <= uError || fabs(v - vChange) <= vError) {
+                    imprecise = true;
+                }
+            }
+        }
 
         p = Point{
-            real(texelCoordinate(inverse[0] * x + inverse[2] * y + inverse[4], paint.texels.x0, paint.texels.x1, paint.wraps & 1)),
-            real(texelCoordinate(inverse[1] * x + inverse[3] * y + inverse[5], paint.texels.y0, paint.texels.y1, paint.wraps & 2)),
+            real(texelCoordinate(u, paint.texels.x0, paint.texels.x1, paint.wraps & 1)),
+            real(texelCoordinate(v, paint.texels.y0, paint.texels.y1, paint.wraps & 2)),
         };
     } else {
         p = apply(paint.inverse, Point{x, y});
@@ -36218,10 +36427,44 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
         R fy = paint.fy;
         bool unsure = false;
 
+        // How far each pixel's t may be off (D61). The quadratic of t is
+        // off at the root found by the rounding of its terms, its point's
+        // over the magnitudes they come with, and the root by as much over
+        // twice the rate the quadratic changes there, a line's as it is;
+        // a quadratic's where the root is so close to the other that this
+        // leaves its rounding, by the square root of as much over the
+        // leading term, and by no more than as much over the rate. Not over
+        // the opening of the cone: that is the worst a direction can take,
+        // near the focus's side, and no bound where a focus on the circle
+        // has its circles run off along the tangent through it.
+        rows.error.zero(count);
+
+        R* errors = rows.error.mutData();
+        R along = real(count) + fabs(real(x)) + real(1.);
+        R ex = slack * (fabs(m.a) * along + fabs(rowX) + fabs(m.e) + fabs(fx));
+        R ey = slack * (fabs(m.b) * along + fabs(rowY) + fabs(m.f) + fabs(fy));
+        R ea = g.beyond ? real(0.) : slack * (g.cdx * g.cdx + g.cdy * g.cdy + g.dr * g.dr);
+        R lead = fabs(g.a);
+        bool bounded = slack > real(0.);
+
         for (u32 i = 0; i < count; i++) {
             R px = real((x + (int)i)) + real(0.5);
+            R pdx = m.a * px + rowX + m.e - fx;
+            R pdy = m.b * px + rowY + m.f - fy;
+            R rate = real(0.);
 
-            painted[i] = radialT(g, m.a * px + rowX + m.e - fx, m.b * px + rowY + m.f - fy, ts[i], unsure);
+            painted[i] = radialT(g, pdx, pdy, ts[i], rate, unsure);
+
+            if (bounded) {
+                R t = fabs(ts[i]);
+                R eb = slack * (fabs(pdx * g.cdx) + fabs(pdy * g.cdy) + fabs(g.fr * g.dr)) + fabs(g.cdx) * ex + fabs(g.cdy) * ey;
+                R ec = slack * (pdx * pdx + pdy * pdy + g.fr * g.fr) + real(2.) * (fabs(pdx) * ex + fabs(pdy) * ey) + ex * ex + ey * ey;
+                R off = ea * t * t + real(2.) * eb * t + ec;
+
+                R moved = g.beyond ? off / (real(2.) * rate) : off / maxf(rate, sqrt(lead * off));
+
+                errors[i] = (moved < real(INFINITY) ? moved : real(INFINITY)) + slack * t;
+            }
         }
 
         if (unsure) {
@@ -36287,10 +36530,6 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
 
         if (paint.type == PaintType::Linear) {
             spanError = real(3.) * slack * (fabs(paint.ux) * (far + fabs(paint.x1)) + fabs(paint.uy) * (down + fabs(paint.y1)));
-        } else if (paint.type == PaintType::Radial) {
-            R opening = fabs(paint.dr) - hypot(paint.cdx, paint.cdy);
-
-            spanError = real(4.) * slack * (far + down + fabs(paint.fx) + fabs(paint.fy) + fabs(paint.fr)) / maxf(opening > real(0.) ? opening : fabs(paint.dr), real(M::smallest));
         }
 
         bool unsure = false;
@@ -36300,7 +36539,7 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
                 continue;
             }
 
-            R error = paint.type == PaintType::Conic ? rows.error[i] : spanError;
+            R error = paint.type == PaintType::Linear ? spanError : rows.error[i];
 
             // Its t as the stops take it: a padded one past the ends is
             // clamped there exactly, and needs none of this.
@@ -43440,43 +43679,45 @@ auto Render<M>::lerp(R t, R a, R b) -> R {
     return a + t * (b - a);
 }
 
+// A coordinate's lattice cell, offset by 4096 as the spec's code offsets
+// it, and its place in the cell: the cell below it, from its floor, and
+// what of it is past the floor. The spec's code adds 4096 first, which a
+// float rounds to its 4096's unit, a 2048th of the cell; the floor and
+// what is past it keep the coordinate's own rounding, and the offset is a
+// whole number's. The lattice repeats every 256 cells, so a far coordinate
+// keeps its cell modulo 256; one that is not finite has no cell and
+// takes 0.
+template <class M>
+int Render<M>::latticeCell(R v, R& place) {
+    if (!(v >= -real(2147479551.) && v <= real(2147479424.))) {
+        R t = isfinite(v) ? fmod(v + real(0x1000), real(256.)) : real(0.);
+        int cell = (int)t;
+
+        place = t - real(cell);
+
+        if (place < real(0.)) {
+            cell--;
+            place += real(1.);
+        }
+
+        return cell;
+    }
+
+    R below = floor(v);
+
+    place = v - below;
+
+    return (int)below + 0x1000;
+}
+
 template <class M>
 void Render<M>::noise2(const Turbulence& tb, R vx, R vy, const Stitch* stitch, R* out) {
-    R t = vx + real(0x1000);
-
-    // The lattice repeats every 256 cells, so a far coordinate keeps its
-    // cell modulo 256; one that is not finite has no cell and takes 0.
-    if (!(t >= -real(2147483647.) && t <= real(2147483520.))) {
-        t = isfinite(t) ? fmod(t, real(256.)) : real(0.);
-    }
-
-    int bx0 = (int)t;
-    R rx0 = t - real(bx0);
-
-    if (rx0 < real(0.)) {
-        // Choose the cell below the point, rather than extrapolating from
-        // the next cell when the coordinate is below -4096.
-        bx0--;
-        rx0 += real(1.);
-    }
-
+    R rx0 = real(0.);
+    int bx0 = latticeCell(vx, rx0);
     int bx1 = bx0 + 1;
     R rx1 = rx0 - real(1.);
-
-    t = vy + real(0x1000);
-
-    if (!(t >= -real(2147483647.) && t <= real(2147483520.))) {
-        t = isfinite(t) ? fmod(t, real(256.)) : real(0.);
-    }
-
-    int by0 = (int)t;
-    R ry0 = t - real(by0);
-
-    if (ry0 < real(0.)) {
-        by0--;
-        ry0 += real(1.);
-    }
-
+    R ry0 = real(0.);
+    int by0 = latticeCell(vy, ry0);
     int by1 = by0 + 1;
     R ry1 = ry0 - real(1.);
 
