@@ -52,6 +52,17 @@ namespace {
         using Type = B;
     };
 
+    // Whether A and B are one type.
+    template <typename A, typename B>
+    struct IsSame {
+        static constexpr bool value = false;
+    };
+
+    template <typename A>
+    struct IsSame<A, A> {
+        static constexpr bool value = true;
+    };
+
     template <typename T>
     using rem_ref = typename RemoveReference<T>::Type;
 
@@ -1507,36 +1518,43 @@ namespace {
     static const StringView xmlNamespace = SV("http://www.w3.org/XML/1998/namespace");
     static const StringView xincludeNamespace = SV("http://www.w3.org/2001/XInclude");
 
-    // The unsigned integer as wide as a real type, which holds its bits.
+    // The unsigned integer as wide as a real type, which holds its bits,
+    // and whether those bits are a key: equal numbers have equal bits, and
+    // they sort as the numbers do, their sign apart.
     template <typename T>
     struct BitsOf;
 
     template <>
     struct BitsOf<float> {
         using Type = u32;
+        static constexpr bool keys = true;
     };
 
     template <>
     struct BitsOf<double> {
         using Type = u64;
+        static constexpr bool keys = true;
     };
 
     // A long double's bits: where it is wider than a double, padding past
-    // its own (x87's) or more than one sort key holds, and its sorts
-    // compare instead; this type then only lets their code compile.
+    // its own (x87's) or more than one sort key holds, no key; the type
+    // then only lets the code of its sorts compile.
     template <bool wide>
     struct LongDoubleBits {
         using Type = u64;
+        static constexpr bool keys = true;
     };
 
     template <>
     struct LongDoubleBits<true> {
         using Type = unsigned __int128;
+        static constexpr bool keys = false;
     };
 
     template <>
     struct BitsOf<long double> {
         using Type = typename LongDoubleBits<(sizeof(long double) > sizeof(double))>::Type;
+        static constexpr bool keys = LongDoubleBits<(sizeof(long double) > sizeof(double))>::keys;
     };
 }
 
@@ -6185,6 +6203,7 @@ namespace {
     template <>
     struct BitsOf<Exact> {
         using Type = unsigned __int128;
+        static constexpr bool keys = false;
     };
 
     // pi and e in a number type, for a drawing with its context: the
@@ -6225,33 +6244,53 @@ namespace {
     // roundoff of Real; margin, how much more a value rounds than in the
     // next mode, which for double is long double where that is wider, and
     // the precise mode, which does not round, where it is not (D61, D67).
-    // Smallest is its least normal number.
+    // Smallest is its least normal number. Wide is what a value derived
+    // from the document's computes in, wideRoundoff its unit roundoff.
+    // Narrow, a mode whose reals are coarser than that, keeps those values
+    // beside its own; finer, one finer than the double the document is
+    // parsed in, reads the document's numbers as written, cast to its own,
+    // and computes its constants in them; exact, one that does not round.
     static_assert(LDBL_MANT_DIG == DBL_MANT_DIG || LDBL_MANT_DIG == 64 || LDBL_MANT_DIG == 113, "long double is double, x87's extended or binary128");
     struct Float32 {
         using Real = float;
+        using Wide = double;
         static constexpr u32 index = 0;
         static constexpr bool fallible = true;
         static constexpr Real roundoff = 0x1p-24f;
         static constexpr Real margin = 0x1p-24f - (Real)0x1p-53;
         static constexpr Real smallest = 0x1p-126f;
+        static constexpr Wide wideRoundoff = 0x1p-53;
+        static constexpr bool narrow = true;
+        static constexpr bool finer = false;
+        static constexpr bool exact = false;
     };
 
     struct Float64 {
         using Real = double;
+        using Wide = double;
         static constexpr u32 index = 1;
         static constexpr bool fallible = true;
         static constexpr Real roundoff = 0x1p-53;
         static constexpr Real margin = 0x1p-53 - (LDBL_MANT_DIG > DBL_MANT_DIG ? (Real)(LDBL_EPSILON / 2) : 0.);
         static constexpr Real smallest = 0x1p-1022;
+        static constexpr Wide wideRoundoff = 0x1p-53;
+        static constexpr bool narrow = false;
+        static constexpr bool finer = false;
+        static constexpr bool exact = false;
     };
 
     struct LongDouble {
         using Real = long double;
+        using Wide = long double;
         static constexpr u32 index = 2;
         static constexpr bool fallible = true;
         static constexpr Real roundoff = LDBL_EPSILON / 2;
         static constexpr Real margin = LDBL_EPSILON / 2;
         static constexpr Real smallest = LDBL_MIN;
+        static constexpr Wide wideRoundoff = LDBL_EPSILON / 2;
+        static constexpr bool narrow = false;
+        static constexpr bool finer = LDBL_MANT_DIG > DBL_MANT_DIG;
+        static constexpr bool exact = false;
     };
 
     // The precise mode, the reference the others are measured against: its
@@ -6260,11 +6299,16 @@ namespace {
     // until the drawing comes out alike (D62).
     struct Precise {
         using Real = Exact;
+        using Wide = Exact;
         static constexpr u32 index = 3;
         static constexpr bool fallible = false;
         static constexpr double roundoff = 0.;
         static constexpr double margin = 0.;
         static constexpr double smallest = 0x1p-1074;
+        static constexpr double wideRoundoff = 0.;
+        static constexpr bool narrow = false;
+        static constexpr bool finer = true;
+        static constexpr bool exact = true;
     };
 
     // The mode the parser computes the values it validates in.
@@ -6304,7 +6348,7 @@ namespace {
     struct MorphologyScratch;
     struct NamedColor;
     struct Node;
-    template <typename T>
+    template <class M, typename T>
     struct PathCoordinate;
     struct PathDecimal;
     struct PathNumber;
@@ -6363,26 +6407,6 @@ namespace {
     template <>
     struct IsExact<Exact> {
         static constexpr bool value = true;
-    };
-
-    // Whether a type takes the document's numbers as written, cast to it
-    // once: the precise mode's exactly, and a long double wider than the
-    // double the document is parsed in to its own bits (D62, D67).
-    template <typename T>
-    struct ReadsWritten {
-        static constexpr bool value = IsExact<T>::value || sizeof(T) > sizeof(double);
-    };
-
-    // What a value derived from the document's computes in, by the mode's
-    // reals (D61).
-    template <typename T>
-    struct WideOf {
-        using Type = decltype(T() + 0.);
-    };
-
-    template <>
-    struct WideOf<Exact> {
-        using Type = Exact;
     };
 
     // A number of a drawing's not yet in a type: in the type it is taken
@@ -6660,7 +6684,7 @@ namespace {
         // What a value derived from the document's computes in: double, as
         // the document's values are read in every mode, or this mode's own
         // numbers where they are wider (D61).
-        using Wide = typename WideOf<R>::Type;
+        using Wide = typename M::Wide;
 
         // The context the drawing carries.
         Context& ctx;
@@ -9563,7 +9587,7 @@ auto Render<M>::identity() -> Matrix {
 // precision, which a narrower mode keeps beside its own (Matrix::wide).
 template <class M>
 auto Render<M>::exactly(Matrix m, Wide a, Wide b, Wide c, Wide d, Wide e, Wide f) -> Matrix {
-    if constexpr (sizeof(R) < sizeof(Wide)) {
+    if constexpr (M::narrow) {
         m.wa = a;
         m.wb = b;
         m.wc = c;
@@ -9613,7 +9637,7 @@ auto Render<M>::multiply(const Matrix& m, const Matrix& n) -> Matrix {
     // Of two maps of the document's values, made in those and rounded
     // once: an entry is off by its rounding, and by the wider rounding of
     // the terms it was made of, a mode's rounding of them at most.
-    if constexpr (sizeof(R) < sizeof(Wide)) {
+    if constexpr (M::narrow) {
         if (m.wide && n.wide) {
             Wide a = m.wa * n.wa + m.wc * n.wb;
             Wide b = m.wb * n.wa + m.wd * n.wb;
@@ -9680,7 +9704,7 @@ template <class M>
 bool Render<M>::fromOrigin(Path& path, const Matrix& m, R grow, Matrix& drawn) {
     drawn = m;
 
-    if constexpr (sizeof(R) < sizeof(Wide)) {
+    if constexpr (M::narrow) {
         if (m.wide && path.local.length() && path.local.length() == path.points.length()) {
             auto reach = [&](const Vector<Point>& points) {
                 R x = real(0.);
@@ -9731,7 +9755,7 @@ bool Render<M>::fromOrigin(Path& path, const Matrix& m, R grow, Matrix& drawn) {
 // is of the surface's magnitudes, not of the points'.
 template <class M>
 bool Render<M>::placedOn(const Path& path, const Matrix& m, const Box& surface) {
-    if constexpr (sizeof(R) < sizeof(Wide)) {
+    if constexpr (M::narrow) {
         Matrix t = termsOf(m);
         Box grown{surface.x0 - real(1.), surface.y0 - real(1.), surface.x1 + real(1.), surface.y1 + real(1.)};
         R worst = real(0.);
@@ -9916,7 +9940,7 @@ bool Render<M>::placedOn(const Path& path, const Matrix& m, const Box& surface) 
 // surface's magnitudes (D61).
 template <class M>
 void Render<M>::cutEdge(Lowering& l, Box& bounds, const Box& surface, Point p, Point q) {
-    if constexpr (sizeof(R) < sizeof(Wide)) {
+    if constexpr (M::narrow) {
         Wide x0 = widen(surface.x0) - 1.0;
         Wide y0 = widen(surface.y0) - 1.0;
         Wide x1 = widen(surface.x1) + 1.0;
@@ -10374,7 +10398,7 @@ bool Render<M>::invert(const Matrix& m, Matrix& out) {
 
     // The inverse of a map of the document's values, made in those and
     // rounded once, where this precision found it one.
-    if constexpr (sizeof(R) < sizeof(Wide)) {
+    if constexpr (M::narrow) {
         Wide wideDet = m.wa * m.wd - m.wb * m.wc;
 
         if (m.wide && wideDet != 0.0) {
@@ -10439,14 +10463,15 @@ auto Render<M>::multiply4(const Matrix4& a, const Matrix4& b) -> Matrix4 {
 
 // Whether a 3D transform turns the plane z = 0 to show its back, m33
 // negative (css-transforms-2.md, backface-visibility). One within the
-// rounding of its column in double of none is edge on, as quarter turns
+// rounding of its column in the values derived from the document's, 512
+// of their roundings, of none is edge on, as quarter turns
 // nested in all leave it to the roundings of their sums, and shows its
 // front as at none exactly (D61).
 template <class M>
 bool Render<M>::turnedBack(const Matrix4& t) {
     R column = fabs(t.m[0][2]) + fabs(t.m[1][2]) + fabs(t.m[2][2]);
 
-    return above(-t.m[2][2], real(0x1p-44) * column, slack * real(4.) * column);
+    return above(-t.m[2][2], real(512 * M::wideRoundoff) * column, slack * real(4.) * column);
 }
 
 // The plane z = 0 seen through a 3D transform: the first, second and
@@ -17925,9 +17950,14 @@ bool Render<M>::parseLength(Tokens value, Length& out) {
 }
 
 namespace {
-    // A number as a document writes it, cast to long double by the C
-    // library's strtold, rounded once (D67).
-    static long double writtenLongDouble(Context& ctx, StringView text) {
+    // A number as a document writes it in a finer mode's numbers: the
+    // precise mode's exactly (D62), a long double's cast once by the C
+    // library's strtold (D67).
+    static Exact writtenAs(Context& ctx, StringView text, const Exact&) {
+        return exactStateOf(ctx).exactOfWritten(text);
+    }
+
+    static long double writtenAs(Context& ctx, StringView text, long double) {
         Vector<char> copy(ctx);
 
         copy.append((const char*)text.begin(), text.length());
@@ -17937,32 +17967,21 @@ namespace {
     }
 }
 
-// A number of the document as the mode takes it: the precise mode the
-// decimal the text writes, exactly; a long double wider than double that
-// decimal cast to it; the other modes the double it was read as (D62,
-// D67). A number a reader saturates, as CSS's at 3e38, is the bound past
-// it.
+// A number of the document as the mode takes it: a finer mode the
+// decimal the text writes, in its own numbers; the others the double it
+// was read as (D62, D67). A number a reader saturates, as CSS's at 3e38,
+// is the bound past it.
 template <class M>
 auto Render<M>::written(double binary, StringView text, bool saturates) const -> Wide {
-    if constexpr (IsExact<Wide>::value) {
+    if constexpr (M::finer) {
         if (text.length()) {
-            Exact exact = exactStateOf(ctx).exactOfWritten(text);
+            Wide taken = writtenAs(ctx, text, Wide());
 
-            if (saturates && fabs(exact) > widen(3.0e38)) {
+            if (saturates && fabs(taken) > widen(3.0e38)) {
                 return widen(binary);
             }
 
-            return exact;
-        }
-    } else if constexpr (ReadsWritten<Wide>::value) {
-        if (text.length()) {
-            Wide cast = writtenLongDouble(ctx, text);
-
-            if (saturates && fabs(cast) > widen(3.0e38)) {
-                return widen(binary);
-            }
-
-            return cast;
+            return taken;
         }
     }
 
@@ -18010,8 +18029,8 @@ template <class M>
 auto Render<M>::resolveLength(Length length, Axis axis, Viewport vp, Wide fontSize) -> Wide {
     if (length.unit != Unit::Percent && length.unit != Unit::Calc && length.unit != Unit::CalcPercent) {
         // A math function evaluated where it was read, in double, is
-        // evaluated again in a mode wider (D61).
-        if constexpr (sizeof(Wide) > sizeof(double)) {
+        // evaluated again in a finer mode (D61).
+        if constexpr (M::finer) {
             if (length.calc) {
                 return mathLength(length, num(0.0), vp, fontSize);
             }
@@ -19334,15 +19353,16 @@ namespace {
 // first, exactly, in double: an angle is the document's, and rounded to
 // this precision first a large one would turn by its rounding. Exact at
 // its multiples of 90, as they are exactly: a quarter turn keeps the
-// axes. One within the rounding of the double, as a unit's conversion
-// leaves 100grad, is one (D61).
+// axes. One within 32 roundings of the values derived from the
+// document's, as a unit's conversion leaves 100grad, is one, in the precise
+// mode only one exactly (D61, D62).
 template <class M>
 void Render<M>::sinCosDegrees(Wide degrees, R& sn, R& cs) {
     Wide turn = fmod(degrees, widen(360.));
     Wide quarters = turn / widen(90.);
     Wide nearest = round(quarters);
 
-    if (M::index == Precise::index ? quarters == nearest : fabs(quarters - nearest) <= 0x1p-48) {
+    if (fabs(quarters - nearest) <= widen(32 * M::wideRoundoff)) {
         static const R turns[4][2] = {{real(0.), real(1.)}, {real(1.), real(0.)}, {real(0.), -real(1.)}, {-real(1.), real(0.)}};
         int k = ((int)nearest % 4 + 4) % 4;
 
@@ -19358,11 +19378,11 @@ void Render<M>::sinCosDegrees(Wide degrees, R& sn, R& cs) {
     cs = cos(angle);
 }
 
-// Degrees in radians: in double, rounded once, for a mode as narrow,
-// and in the mode's own precision for a wider one.
+// Degrees in radians: in double, rounded once, for a mode no finer, and
+// in the mode's own precision for a finer one.
 template <class M>
 auto Render<M>::radians(Wide degrees) -> R {
-    if constexpr (sizeof(R) > sizeof(double)) {
+    if constexpr (M::finer) {
         return real(real(degrees)) * pi / real(180.);
     } else {
         return real((degrees * (3.14159265358979323846 / 180.)));
@@ -19390,7 +19410,7 @@ template <typename Number>
 auto Render<M>::numberFrom(Wide v) -> Number {
     if constexpr (IsExact<Number>::value) {
         return real(v);
-    } else if constexpr (Number(0.5) != Number(0) && sizeof(Number) < sizeof(Wide)) {
+    } else if constexpr (M::narrow && IsSame<Number, R>::value) {
         return (Number)narrowed(v);
     } else {
         return (Number)v;
@@ -19442,7 +19462,7 @@ auto Render<M>::matrix4From(const From& m) -> Matrix4 {
 // would set is left as it was.
 template <class M>
 bool Render<M>::parseTransform(Tokens value, Matrix& out, TransformGrammar grammar, Projective* perspective, const TransformBasis* basis, Matrix4* full) {
-    if constexpr (sizeof(R) < sizeof(Wide)) {
+    if constexpr (M::narrow) {
         using Parse = Render<ParseMode>;
         typename Parse::Matrix m;
         typename Parse::Projective kind{};
@@ -19890,7 +19910,7 @@ auto Render<M>::viewBoxTransform(const Document& doc, const Node* node, const Bo
 // would make, which a box's would carry the spread of (D61).
 template <class M>
 auto Render<M>::readViewBoxTransform(const Document& doc, const Node* node, const Wide (&numbers)[4], Wide width, Wide height) -> Matrix {
-    if constexpr (sizeof(R) < sizeof(Wide)) {
+    if constexpr (M::narrow) {
         int alignX = 1;
         int alignY = 1;
         bool slice = false;
@@ -20503,10 +20523,11 @@ namespace {
 
     // A coordinate of path data, the numbers written since its last
     // absolute one summed: as decimals where they fit, and as the mode
-    // reads them, number the value it takes the one written as. The
-    // precise mode sums them exactly (D62); the others sum the doubles
-    // read, the rounding of the sum compensated.
-    template <typename T>
+    // reads them, number the value it takes the one written as. An exact
+    // mode sums them exactly (D62); the others sum the numbers they take,
+    // the rounding of the sum compensated, and where the decimals fit take
+    // their sum as they take a number written (D67).
+    template <class M, typename T>
     struct PathCoordinate {
         PathDecimal exact;
         T origin = T();
@@ -20545,9 +20566,9 @@ namespace {
     }
 }
 
-template <typename T>
-T PathCoordinate<T>::update(PathNumber value, T number, bool relative) {
-    if constexpr (IsExact<T>::value) {
+template <class M, typename T>
+T PathCoordinate<M, T>::update(PathNumber value, T number, bool relative) {
+    if constexpr (M::exact) {
         if (relative) {
             exact.add(value.decimal);
             origin = origin + number;
@@ -20558,11 +20579,11 @@ T PathCoordinate<T>::update(PathNumber value, T number, bool relative) {
 
         return origin;
     } else {
-        // The number as the type takes it: the double read, or a wider
-        // long double's cast of the decimal written (D67).
+        // The number as the mode takes it: the double read, or a finer
+        // mode's cast of the decimal written (D67).
         T taken = number;
 
-        if constexpr (!ReadsWritten<T>::value) {
+        if constexpr (!M::finer) {
             taken = value.binary;
         }
 
@@ -20577,8 +20598,8 @@ T PathCoordinate<T>::update(PathNumber value, T number, bool relative) {
         sum = next;
         exact.add(value.decimal);
 
-        // A wider long double's is its decimal cast once (D67).
-        if constexpr (ReadsWritten<T>::value) {
+        // A finer mode's is its decimal cast once (D67).
+        if constexpr (M::finer) {
             return exact.known ? exact.castLong() : origin + (sum + residual);
         } else {
             return exact.known ? exact.value() : origin + (sum + residual);
@@ -20586,14 +20607,14 @@ T PathCoordinate<T>::update(PathNumber value, T number, bool relative) {
     }
 }
 
-template <typename T>
-void PathCoordinate<T>::rebase(T value) {
+template <class M, typename T>
+void PathCoordinate<M, T>::rebase(T value) {
     origin = value;
     sum = residual = T();
 }
 
-template <typename T>
-T PathCoordinate<T>::at(PathNumber value, T number, bool relative) const {
+template <class M, typename T>
+T PathCoordinate<M, T>::at(PathNumber value, T number, bool relative) const {
     PathCoordinate copy = *this;
     return copy.update(value, number, relative);
 }
@@ -20605,11 +20626,10 @@ T PathCoordinate<T>::at(PathNumber value, T number, bool relative) const {
 // to its end.
 template <class M>
 bool Render<M>::parsePathData(StringView text, Path& path) {
-    // The data's points: in the precise mode its numbers exactly as
-    // written (D62), in a long double wider than double cast to it (D67),
-    // in the others the doubles they are read as.
-    using Coordinate = typename Choose<ReadsWritten<Wide>::value, Wide, double>::Type;
-    using Spot = typename Render<typename Choose<ReadsWritten<Wide>::value, M, ParseMode>::Type>::DPoint;
+    // The data's points: in a finer mode its numbers as written, in its
+    // own (D62, D67), in the others the doubles they are read as.
+    using Coordinate = typename Choose<M::finer, Wide, double>::Type;
+    using Spot = typename Render<typename Choose<M::finer, M, ParseMode>::Type>::DPoint;
     Spot storedSpot{num(0.0), num(0.0)};
     Point storedStep{real(0.), real(0.)};
     // The points as written, decimals beside the doubles read: the
@@ -20635,10 +20655,10 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
     Spot current{num(0.0), num(0.0)};
     Spot start{num(0.0), num(0.0)};
     Spot control{num(0.0), num(0.0)};
-    PathCoordinate<Coordinate> x;
-    PathCoordinate<Coordinate> y;
-    PathCoordinate<Coordinate> startX;
-    PathCoordinate<Coordinate> startY;
+    PathCoordinate<M, Coordinate> x;
+    PathCoordinate<M, Coordinate> y;
+    PathCoordinate<M, Coordinate> startX;
+    PathCoordinate<M, Coordinate> startY;
     u8 command = 0;
     u8 previous = 0;
     bool needMove = false;
@@ -20671,7 +20691,7 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
         u8 upper = relative ? (u8)(command - 32) : command;
         // A number of the data as the mode takes it.
         auto coordinate = [&](const PathNumber& v) -> Coordinate {
-            if constexpr (ReadsWritten<Wide>::value) {
+            if constexpr (M::finer) {
                 return written(v.binary, v.text, false);
             } else {
                 return v.binary;
@@ -20684,8 +20704,8 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
             return Spot{x.at(vx, coordinate(vx), relative), y.at(vy, coordinate(vy), relative)};
         };
         auto decimalAt = [&](PathNumber vx, PathNumber vy) {
-            PathCoordinate<Coordinate> ax = x;
-            PathCoordinate<Coordinate> ay = y;
+            PathCoordinate<M, Coordinate> ax = x;
+            PathCoordinate<M, Coordinate> ay = y;
 
             ax.update(vx, Coordinate(), relative);
             ay.update(vy, Coordinate(), relative);
@@ -20693,10 +20713,10 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
             return PathSpot{ax.exact, ay.exact};
         };
         // Two thirds of the way from a point toward another, a quadratic's
-        // control as its cubic's: in the precise mode exactly, in a wider
-        // long double to its own rounding.
+        // control as its cubic's: in a finer mode in its own numbers,
+        // exactly in the precise mode.
         auto twoThirds = [&](Spot from, Spot toward) {
-            if constexpr (ReadsWritten<Wide>::value) {
+            if constexpr (M::finer) {
                 return Spot{from.x + (toward.x - from.x) * 2.0 / 3.0, from.y + (toward.y - from.y) * 2.0 / 3.0};
             } else {
                 return Spot{from.x + 2.0 / 3.0 * (toward.x - from.x), from.y + 2.0 / 3.0 * (toward.y - from.y)};
@@ -20757,7 +20777,7 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
         };
         // The point the path just took, from its first (Path::local).
         auto keepLocal = [&](Spot q) {
-            if constexpr (sizeof(R) < sizeof(Wide)) {
+            if constexpr (M::narrow) {
                 if (path.points.length() == 1) {
                     path.originX = widen(q.x);
                     path.originY = widen(q.y);
@@ -20779,24 +20799,15 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
             PathSpot spots[4] = {storedDecimal, written[0], written[1], count == 4 ? written[2] : written[1]};
             u8 lined = collinearDecimals(spots, count);
 
-            // Past the decimals, the precise mode decides on its exact
-            // points, a wider long double on its own, the others on the
-            // doubles read.
+            // Past the decimals, a mode decides on the points it takes:
+            // an exact one exactly, the others to their rounding.
             if (!lined) {
-                if constexpr (IsExact<Wide>::value) {
-                    Coordinate xs[4] = {storedSpot.x, c1.x, c2.x, to.x};
-                    Coordinate ys[4] = {storedSpot.y, c1.y, c2.y, to.y};
+                Coordinate xs[4] = {storedSpot.x, c1.x, c2.x, to.x};
+                Coordinate ys[4] = {storedSpot.y, c1.y, c2.y, to.y};
 
+                if constexpr (M::exact) {
                     lined = collinearExact(xs, ys);
-                } else if constexpr (ReadsWritten<Wide>::value) {
-                    Coordinate xs[4] = {storedSpot.x, c1.x, c2.x, to.x};
-                    Coordinate ys[4] = {storedSpot.y, c1.y, c2.y, to.y};
-
-                    lined = collinearPoints(xs, ys);
                 } else {
-                    double xs[4] = {(double)storedSpot.x, (double)c1.x, (double)c2.x, (double)to.x};
-                    double ys[4] = {(double)storedSpot.y, (double)c1.y, (double)c2.y, (double)to.y};
-
                     lined = collinearPoints(xs, ys);
                 }
             }
@@ -21007,7 +21018,7 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
                         imprecise = true;
                     }
 
-                    if constexpr (sizeof(R) < sizeof(Wide)) {
+                    if constexpr (M::narrow) {
                         // Its pieces are the data's too: made in double,
                         // each point rounded once as the others are.
                         typename Render<ParseMode>::Path arc(ctx);
@@ -21026,7 +21037,7 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
                             path.reaches.pushBack(real(0.));
                             before = at;
                         }
-                    } else if constexpr (ReadsWritten<Wide>::value) {
+                    } else if constexpr (M::finer) {
                         arcTo(path, from, narrowed(coordinate(v[0])), narrowed(coordinate(v[1])), coordinate(v[2]), largeArc, sweepArc, end);
                     } else {
                         arcTo(path, from, num((double)v[0]), num((double)v[1]), num((double)v[2]), largeArc, sweepArc, end);
@@ -21126,8 +21137,8 @@ template <class M>
 void Render<M>::ellipseQuarter(Path& path, DPoint center, DPoint u, DPoint v, Point end) {
     // The quarter's middle, at the half of its turn, and the arms of the
     // cubics of its halves, 4/3 tan(pi/16), as this mode has them.
-    const R diagonal = sizeof(R) > sizeof(double) ? sqrt(real(0.5)) : real(0.7071067811865475244);
-    const R k = sizeof(R) > sizeof(double) ? real(real(4.)) / real(3.) * tan(real(pi) / real(16.)) : real(0.2652164898395440093);
+    const R diagonal = M::finer ? sqrt(real(0.5)) : real(0.7071067811865475244);
+    const R k = M::finer ? real(real(4.)) / real(3.) * tan(real(pi) / real(16.)) : real(0.2652164898395440093);
     DPoint middle{center.x + (u.x + v.x) * diagonal, center.y + (u.y + v.y) * diagonal};
     DPoint tangent{(v.x - u.x) * diagonal, (v.y - u.y) * diagonal};
     // Its steps, of its radii alone: the differences of its points above
@@ -21287,7 +21298,7 @@ bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle&
                 d = at ? attribute(at, AtomD) : 0;
             }
 
-            if (d && M::index == Precise::index) {
+            if (d && M::exact) {
                 // The precise mode's numbers live with its drawing at
                 // one precision: its paths are parsed for each drawing.
                 Path fresh(ctx);
@@ -21403,7 +21414,7 @@ bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle&
 
             build(path, x, y);
 
-            if constexpr (sizeof(R) < sizeof(Wide)) {
+            if constexpr (M::narrow) {
                 Path local(ctx);
 
                 build(local, real(0.), real(0.));
@@ -21424,7 +21435,7 @@ bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle&
 
             ellipsePath(path, cx, cy, r, r);
 
-            if constexpr (sizeof(R) < sizeof(Wide)) {
+            if constexpr (M::narrow) {
                 Path local(ctx);
 
                 ellipsePath(local, real(0.), real(0.), r, r);
@@ -21456,7 +21467,7 @@ bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle&
 
             ellipsePath(path, cx, cy, rx, ry);
 
-            if constexpr (sizeof(R) < sizeof(Wide)) {
+            if constexpr (M::narrow) {
                 Path local(ctx);
 
                 ellipsePath(local, real(0.), real(0.), rx, ry);
@@ -21480,7 +21491,7 @@ bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle&
             moveTo(path, Point{narrowed(x1), narrowed(y1)});
             lineTo(path, Point{narrowed(x2), narrowed(y2)}, Point{narrowed(x2 - x1), narrowed(y2 - y1)}, real(0.));
 
-            if constexpr (sizeof(R) < sizeof(Wide)) {
+            if constexpr (M::narrow) {
                 Path local(ctx);
 
                 moveTo(local, Point{real(0.), real(0.)});
@@ -21522,7 +21533,7 @@ bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle&
                 closePath(path, step(0, count - 1), real(0.));
             }
 
-            if constexpr (sizeof(R) < sizeof(Wide)) {
+            if constexpr (M::narrow) {
                 path.originX = numbers[0];
                 path.originY = numbers[1];
 
@@ -21580,7 +21591,7 @@ bool Render<M>::straightCubic(Point p0, Point p1, Point p2, Point p3, R* leans, 
     // summed from the steps once each, and the steps' reach (D61).
     R magnitude = maxf(maxf(maxf(fabs(p0.x), fabs(p0.y)), maxf(fabs(p1.x), fabs(p1.y))), maxf(maxf(fabs(p2.x), fabs(p2.y)), maxf(fabs(p3.x), fabs(p3.y))));
 
-    if constexpr (sizeof(R) < sizeof(Wide)) {
+    if constexpr (M::narrow) {
         if (steps) {
             Wide ax = widen(steps[0].x);
             Wide ay = widen(steps[0].y);
@@ -21961,7 +21972,7 @@ int Render<M>::turnPoints(const Powers& q, R* out, u8& kind, bool& line, u8 line
             R eb = slack * la * lc;
             R ec = slack * la * lb;
 
-            if constexpr (sizeof(R) < sizeof(Wide)) {
+            if constexpr (M::narrow) {
                 ea = slack * steps * (lb + lc);
                 eb = slack * steps * (la + lc);
                 ec = slack * steps * (la + lb);
@@ -22371,7 +22382,7 @@ void Render<M>::flatten(const Path& path, const Matrix& m, R tol, R half, Flat& 
                 if (straightCubic(p0, p1, p2, p3, half > real(0.) ? leans : nullptr, stepped ? steps : nullptr, stepReach, lined)) {
                     // Its chord, the sum of its steps where the mode's
                     // points round coarser than them.
-                    if constexpr (sizeof(R) < sizeof(Wide)) {
+                    if constexpr (M::narrow) {
                         if (stepped) {
                             given = true;
                             givenStep = Point{real(widen(steps[0].x) + widen(steps[1].x) + widen(steps[2].x)), real(widen(steps[0].y) + widen(steps[1].y) + widen(steps[2].y))};
@@ -26704,11 +26715,10 @@ namespace {
     // A key's reals the same: bit for bit, as a cache keeps them; the
     // precise mode's by their values, which numbers made apart hold in
     // fractions of their own, and their nearest doubles, the sign of a
-    // zero with them (D62), as a long double's wider than a double are,
-    // x87's padded past its bits.
+    // zero with them (D62), as a type's whose bits are no key are.
     template <typename T>
     bool sameValues(const T* a, const T* b, size_t count) {
-        if constexpr (IsExact<T>::value || sizeof(T) > sizeof(double)) {
+        if constexpr (!BitsOf<T>::keys) {
             for (size_t k = 0; k < count; k++) {
                 double x = (double)a[k];
                 double y = (double)b[k];
@@ -26724,11 +26734,11 @@ namespace {
         }
     }
 
-    // The hash of a key's reals: of their bits; of the precise mode's
-    // and a wider long double's nearest doubles, which equal numbers share.
+    // The hash of a key's reals: of their bits where those are a key, else
+    // of their nearest doubles, which equal numbers share.
     template <typename T>
     u64 valuesHash(const T* values, size_t count) {
-        if constexpr (IsExact<T>::value || sizeof(T) > sizeof(double)) {
+        if constexpr (!BitsOf<T>::keys) {
             u64 hash = 0;
 
             for (size_t k = 0; k < count; k++) {
@@ -27140,7 +27150,7 @@ bool Render<M>::gradientOwn(Lowering& l, Node* gradient, u32 name, bool fallback
 // document's; else extent (D61).
 template <class M>
 auto Render<M>::surfaceReach(const Lowering& l, const Matrix& inverse, R extent) -> R {
-    if constexpr (sizeof(R) < sizeof(Wide)) {
+    if constexpr (M::narrow) {
         R x = real(0.);
         R y = real(0.);
         Point corners[4] = {{real(0.), real(0.)}, {real(l.width), real(0.)}, {real(0.), real(l.height)}, {real(l.width), real(l.height)}};
@@ -27263,7 +27273,7 @@ bool Render<M>::stopsOff(const Lowering& l, const DevicePaint* paint, const Matr
 // than the document's (D61).
 template <class M>
 bool Render<M>::surfaceMiddle(const Lowering& l, const Matrix& plain, Point& middle, Matrix& moved, Matrix& inverse) {
-    if constexpr (sizeof(R) < sizeof(Wide)) {
+    if constexpr (M::narrow) {
         Matrix back;
 
         if (!plain.wide || !invert(plain, back)) {
@@ -27281,7 +27291,7 @@ bool Render<M>::surfaceMiddle(const Lowering& l, const Matrix& plain, Point& mid
 
 template <class M>
 bool Render<M>::placedFrom(Matrix& space, Wide x, Wide y, R extent, R reach, DevicePaint* paint) {
-    if constexpr (sizeof(R) < sizeof(Wide)) {
+    if constexpr (M::narrow) {
         R own = linearReach(space) * extent + shiftReach(space);
 
         if (!space.wide || slack * own <= positionTolerance) {
@@ -27305,7 +27315,7 @@ bool Render<M>::placedFrom(Matrix& space, Wide x, Wide y, R extent, R reach, Dev
 template <class M>
 bool Render<M>::singularTransform(const Document& doc, Node* server) {
     // As authored, in the parse precision (D61).
-    if constexpr (sizeof(R) < sizeof(Wide)) {
+    if constexpr (M::narrow) {
         return reader().singularTransform(doc, server);
     }
 
@@ -27605,9 +27615,10 @@ auto Render<M>::gradientPaint(Lowering& l, Node* gradient, R opacity, Box bbox, 
 
         // A start circle over the whole end circle draws nothing; a focal
         // circle touching the end circle from inside paints past it. Both
-        // are of the circles as resolved, exactly but for the double's
-        // rounding of their distance (D50, D61).
-        Wide rounding = 0x1p-50 * (apart + r + fr);
+        // are of the circles as resolved, exactly but for 8 roundings of
+        // their distance in the values derived from the document's, none
+        // in the precise mode (D50, D61, D62).
+        Wide rounding = widen(8 * M::wideRoundoff) * (apart + r + fr);
 
         if (apart + r <= fr + rounding) {
             return nullptr;
@@ -31113,9 +31124,10 @@ auto Render<M>::vertexAngle(const MarkerVertex& v) -> R {
         // Which way a turn of over a quarter goes is the sign of the
         // directions' cross product, not of the difference of their
         // angles, whose roundings carry a turn back across the half
-        // circle. One within the rounding of its points in double of a
-        // turn back is one, its bisector a quarter turn short of the
-        // way in, as the angles' halves have it exactly (D61).
+        // circle. One within 32 roundings of its points, values derived
+        // from the document's, of a turn back is one, its bisector a
+        // quarter turn short of the way in, as the angles' halves have it
+        // exactly (D61).
         R cross = v.in.x * v.out.y - v.in.y * v.out.x;
 
         // A turn back of the path's data, exactly as written, is one in
@@ -31126,7 +31138,7 @@ auto Render<M>::vertexAngle(const MarkerVertex& v) -> R {
             R scale = hypot(v.in.x, v.in.y) * hypot(v.out.x, v.out.y);
             R reach = (fabs(v.p.x) + fabs(v.p.y)) * (fabs(v.in.x) + fabs(v.in.y) + fabs(v.out.x) + fabs(v.out.y)) + scale;
 
-            if (!above(fabs(cross), real(0x1p-48) * reach, slack * reach)) {
+            if (!above(fabs(cross), real(32 * M::wideRoundoff) * reach, slack * reach)) {
                 turn = -real(180.);
             } else if ((cross > real(0.)) != (turn > real(0.))) {
                 turn += cross > real(0.) ? real(360.) : -real(360.);
@@ -31865,7 +31877,7 @@ auto Render<M>::rootStretch(const Lowering& l) -> Matrix {
     }
 
     // Of the document's size as read, where it is the root's.
-    if constexpr (sizeof(R) < sizeof(Wide)) {
+    if constexpr (M::narrow) {
         if (l.docRead) {
             Wide sx = Wide(l.width) / l.docWidthRead;
             Wide sy = Wide(l.height) / l.docHeightRead;
@@ -31884,7 +31896,7 @@ auto Render<M>::rootUnstretch(const Lowering& l) -> Matrix {
     }
 
     // Of the document's size as read, where it is the root's.
-    if constexpr (sizeof(R) < sizeof(Wide)) {
+    if constexpr (M::narrow) {
         if (l.docRead) {
             Wide sx = l.docWidthRead / Wide(l.width);
             Wide sy = l.docHeightRead / Wide(l.height);
@@ -33166,7 +33178,7 @@ void Render<M>::elementTransform(const Document& doc, const Node* node, const Tr
 // the mode's once (D61).
 template <class M>
 auto Render<M>::evaluateTransform(const Document& doc, const Node* node, const TransformBasis& basis, Projective* perspective, Matrix4* full) -> Matrix {
-    if constexpr (sizeof(R) < sizeof(Wide)) {
+    if constexpr (M::narrow) {
         using Parse = Render<ParseMode>;
         typename Parse::Projective kind{};
         typename Parse::Matrix4 whole;
@@ -35725,9 +35737,9 @@ void Render<M>::countCrossings(Vector<Crossing>& crossings, R width, Vector<Cros
         data[i].x = data[i].x < real(0.) ? real(0.) : (data[i].x > width ? width : data[i].x);
     }
 
-    // A type wider than a double sorts by x and then by direction,
+    // A type whose bits are no key sorts by x and then by direction,
     // comparing, as the passes of the others' bytes come out.
-    if constexpr (sizeof(R) > sizeof(double)) {
+    if constexpr (!BitsOf<R>::keys) {
         if (count > 1) {
             stableSort(data, other, count, [](const Crossing& a, const Crossing& b) {
                 return a.x < b.x || (a.x == b.x && (a.dir > 0) < (b.dir > 0));
@@ -35737,7 +35749,7 @@ void Render<M>::countCrossings(Vector<Crossing>& crossings, R width, Vector<Cros
         return;
     }
 
-    for (int pass = -1; pass < (sizeof(R) > sizeof(double) ? -1 : (int)sizeof(R)); pass++) {
+    for (int pass = -1; pass < (BitsOf<R>::keys ? (int)sizeof(R) : -1); pass++) {
         auto key = [&](const Crossing& c) {
             if (pass < 0) {
                 return (size_t)(c.dir > 0);
@@ -36078,8 +36090,8 @@ void Render<M>::sortEvents(Vector<SweepEvent>& events, Vector<SweepEvent>& scrat
 
     scratch.zero(n);
 
-    // A type wider than a double sorts by y, comparing.
-    if constexpr (sizeof(R) > sizeof(double)) {
+    // A type whose bits are no key sorts by y, comparing.
+    if constexpr (!BitsOf<R>::keys) {
         stableSort(v, scratch.mutData(), n, [](const SweepEvent& a, const SweepEvent& b) {
             return a.y < b.y;
         });
@@ -36934,13 +36946,22 @@ void Render<M>::rasterizeUnion(u64* acc, u32* reach, u32 stride, u32 w, u32 h, c
 
     for (size_t k = 0; k < edges.length(); k++) {
         const BandEdge& e = edges[k];
-        u32 bits[sizeof(R)];
+        // Of its coordinates' bits where those are a key, else of their
+        // nearest doubles, which equal ones share.
+        u32 bits[BitsOf<R>::keys ? sizeof(R) : 8];
 
-        memcpy(bits, &e, sizeof(bits));
+        if constexpr (BitsOf<R>::keys) {
+            memcpy(bits, &e, sizeof(R) * 4);
+        } else {
+            double near[4] = {(double)e.x0, (double)e.y0, (double)e.x1, (double)e.y1};
 
+            memcpy(bits, near, sizeof(near));
+        }
+
+        size_t words = BitsOf<R>::keys ? sizeof(R) : 8;
         u32 hash = bits[0] * 0x9e3779b1u ^ bits[1] * 0x85ebca77u ^ bits[2] * 0xc2b2ae3du ^ bits[3] * 0x27d4eb2fu;
 
-        for (size_t w = 4; w < sizeof(R); w++) {
+        for (size_t w = 4; w < words; w++) {
             hash = (hash << 13 | hash >> 19) ^ bits[w] * 0x165667b1u;
         }
 
@@ -37256,11 +37277,11 @@ void Render<M>::prepareTile(const Lowering& l, DevicePaint& paint) {
         }
 
         // A sample and a corner each round by a few units in the last
-        // place of the terms of the map.
+        // place of the terms of the map, eight of the mode's roundings.
         R ax = maxf(fabs(s.x0), fabs(s.x1));
         R ay = maxf(fabs(s.y0), fabs(s.y1));
-        R mx = ceil(real(0x1p-21) * (fabs(m.a) * ax + fabs(m.c) * ay + fabs(m.e))) + real(1.);
-        R my = ceil(real(0x1p-21) * (fabs(m.b) * ax + fabs(m.d) * ay + fabs(m.f))) + real(1.);
+        R mx = ceil(real(8 * M::roundoff) * (fabs(m.a) * ax + fabs(m.c) * ay + fabs(m.e))) + real(1.);
+        R my = ceil(real(8 * M::roundoff) * (fabs(m.b) * ax + fabs(m.d) * ay + fabs(m.f))) + real(1.);
         R x0 = floor(b.x0 - real(0.5)) - mx;
         R y0 = floor(b.y0 - real(0.5)) - my;
         R x1 = floor(b.x1 - real(0.5)) + real(2.) + mx;
@@ -42417,9 +42438,9 @@ int Render<M>::integerOf(const Document& doc, const Node* node, u32 name, int fa
         return fallback;
     }
 
-    // The precise mode's whole number is the written one's, exactly, a
-    // wider long double's that of its cast (D67).
-    if constexpr (ReadsWritten<Wide>::value) {
+    // A finer mode's whole number is that of the number written, in its
+    // own (D62, D67).
+    if constexpr (M::finer) {
         Wide whole = written(*p);
 
         return whole > real(2147483647.0) ? 2147483647 : (whole < -real(2147483648.0) ? (int)-2147483648ll : (int)whole);

@@ -738,7 +738,8 @@ with exceptions where that cut ink the normals cover.
 `svg2/pservers.md#RadialGradientNotes` draws a focal circle outside the end
 circle as a cone, areas outside it untouched, and gives a focal point on
 the end circle its own rule. On is exactly on: the circles as resolved,
-within the double's rounding of their distance. A focal point a hair
+within eight roundings of their distance in the values derived from the
+document's, none in the precise mode (D61). A focal point a hair
 outside, as an editor's rounding may leave one, is outside, and draws the
 cone, its later circles sweeping back over the end circle when padded
 (`gradient-radial-focal#focal-rounded`). Before, one within 1/4096 of the
@@ -994,8 +995,9 @@ floats' range, of which the spec asks a viewer for the finite floats at
 least (`svg2/types.md`), is drawn as it is, as is an arc within the range
 though a float's squares of its radii overflow: double holds them, and
 float notes that it lacks the range (`stroke-infinite`,
-`path-arc-infinite`). An angle in degrees within the double's rounding of
-a multiple of 90, as a unit's conversion leaves 100grad, is that multiple,
+`path-arc-infinite`). An angle in degrees within 32 roundings of the
+values derived from the document's of a multiple of 90, as a unit's
+conversion leaves 100grad, is that multiple,
 its sine and cosine exactly 0 and ±1: of a transform, an arc's axis, a
 marker, a distant light, a spot light's cone, a hue rotation and a CSS
 gradient. A marker's direction along an axis is a multiple of 90 exactly. A parsed
@@ -1168,14 +1170,14 @@ cell. An
 arc's centre comes from how far apart its ends are for its radii, past 1
 the chord's middle exactly, within it from 1 - s and 1 + s. A radial
 gradient's roots are taken from the one whose terms add. A marker's
-bisector turns the way the directions' cross product does; one within the
-rounding in double of its points of a turn back is one, a quarter turn
-short of the way in. Whether the steps of path data into a vertex and out
+bisector turns the way the directions' cross product does; one within 32
+roundings of its points of a turn back is one, a quarter turn short of
+the way in. Whether the steps of path data into a vertex and out
 of it, a close's too, turn back on each other, along one line the opposite
 ways, is decided where the data is read, on its decimals as written, and
 so are a polyline's and a polygon's points; every precision takes a turn
-back so found. A plane within the rounding in double of its column
-of edge on shows its front to backface-visibility. An image's inverse and a vector effect's
+back so found. A plane within 512 roundings of its column of edge on
+shows its front to backface-visibility. An image's inverse and a vector effect's
 area take invert's determinant. An edge past the floats' range is cut
 along its line where it leaves it, not clamped at its ends. Thresholds
 of ours that are no mathematics, a stroke's device width of one past which
@@ -1513,6 +1515,20 @@ of a decimal is past long double's own: 45 times the 0.7 of a scale is
 precise has it, where the double nearest 0.7 puts it at
 31.499999999999998 (`mesh-edge-on-centres`). The decimal constants are
 rounded once to it, pi and e are its own.
+
+The renderer asks a mode for its settings, not for its type: the type
+its values derived from the document's compute in, double for float and
+double, and that type's unit roundoff; whether its reals are narrower
+than those, which then keeps them beside its own; whether it is finer
+than the double the document is parsed in, which then reads the
+document's numbers as written and computes its constants in its own;
+and whether it rounds at all. A real type says whether its bits are a
+key, as a sort and a hash take them. A tie recognized within a rounding
+takes the rounding of the numbers it is computed in: of the values
+derived from the document's 32 for a quarter turn and a turn back, 512
+for a plane edge on, 8 for circles that touch, double's in float and
+double, long double's in long double, none in the precise mode; of the
+mode's reals 8 for the margin of a sample's box.
 
 The precision probes draw float, double and long double against
 precise. Over the units long double notes a lack in 34 the double-double
