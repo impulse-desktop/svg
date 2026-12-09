@@ -958,7 +958,9 @@ wrong outcome costs:
 - Coverage, 2^-10 px: whole tile and repeat counts, layer and pixel
   boxes, a layer placed on whole pixels; a dash that ends at a vertex;
   tiles that fill a background or border image area, and one that passes
-  it. Taking the case wrongly moves coverage by under 2^-10 px.
+  it. Taking the case wrongly moves coverage by under 2^-10 px. A pixel
+  box's side is noted only where the two pixels it could take are apart
+  within the limit it is clamped to.
 - Sampling, 2^-20 px: an image on its native grid or placed on whole
   pixels, a pixelated image at a whole multiple, a nearest texel on a
   boundary, a kernel unit of one pixel. These change the filter, and an
@@ -1011,9 +1013,10 @@ its own way within it draw it up to 8/255 apart, so a mode that kept its
 positions closer than that would fail for differences of its own
 approximations. Over the corpus at 256 px, best draws what precise does
 within 4/255 wherever double does not, so double never needs it there. A map keeps the magnitudes of the terms it was
-multiplied from, which a cancellation leaves larger than its entries, and
-a viewBox's scale the magnitudes of the sides its size is the difference
-of; a fill's points, a stroke's reach, an image's texels and a gradient's
+multiplied from, entry by entry, which a cancellation leaves larger than
+its entries: a product's are the product of its factors' magnitudes, so
+that a scale along one axis does not weigh the other, and a viewBox's
+scale the magnitudes of the sides its size is the difference of; a fill's points, a stroke's reach, an image's texels and a gradient's
 or pattern's paint are weighed by them against their reach from their
 origin. A path's points come with their steps, the vectors to them from
 the points before them, made where and in the precision the points were
@@ -1026,7 +1029,8 @@ apart, and one whose step has length is a segment of its own along it,
 though the rounding put them together. A shape's steps are of its own
 size, a rectangle's sides its width and height, a rounded one's less its
 radii, an ellipse's arcs of its radii alone, and round as they do, not as
-the shape's place. A stroke takes its segments' directions, its close's
+the shape's place; a line's, a polyline's and a polygon's are its
+numbers' differences, made as path data's are. A stroke takes its segments' directions, its close's
 and its cubics' arms, powers and chords from them, a marker its
 directions and a dash the lengths it measures; a direction turns by its
 step's own rounding, not by its points' over its length, which in float,
@@ -1098,7 +1102,9 @@ Computations that would lose their digits at any precision are taken
 another way in every mode. A miter's cosine of half the turn is half the
 normals' sum, and an inner corner's cut back over the square of the
 directions' sum, where 1 + dot has no digits left near a turn back. A
-turbulence's lattice cell is its point's floor, and its place in the cell
+vector's length whose square leaves the normal numbers is its larger
+side's, scaled by the root of one and the square of the smaller over it.
+A turbulence's lattice cell is its point's floor, and its place in the cell
 the point less that, the spec's offset of 4096 added to the cell, not to
 the point first, which rounds the place, in float to a 2048th of the
 cell. An
@@ -1117,10 +1123,10 @@ are recognized within a millionth and the coverage tolerance, and taken
 alike in every mode.
 
 Where a value's rounding can still carry a decision, the mode notes it: a
-vector's length whose square leaves the normal numbers; a corner's or an
-end's direction along a cubic's control arm, by the arm's length; a
+vector past the finite numbers; a corner's or an end's direction along a cubic's control arm, by the arm's length; a
 dash's ends by their points' rounding and that of the segments it spans,
-adding as squares; an automatic marker angle, through its turn's reach; a
+adding as squares; an automatic marker angle, through its turn's reach,
+its directions' steps' own where the path gives them; a
 gradient's t within its error of a jump of the colour, or along a stop
 steep enough for it to move by half a level, a conic one's for each pixel
 by its point's rounding over its distance from the centre, its start a

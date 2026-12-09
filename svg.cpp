@@ -7556,6 +7556,8 @@ namespace {
         Matrix multiply(const Matrix& m, const Matrix& n);
         R linearReach(const Matrix& m);
         R shiftReach(const Matrix& m);
+        Matrix termsOf(const Matrix& m);
+        Matrix spreadTerms(const Matrix& m, R by);
         bool positioned(const Matrix& m, R extent);
         void turned(R half, R scale, R amplify, R wobble);
         Point apply(const Matrix& m, Point p);
@@ -7701,7 +7703,7 @@ namespace {
         void closePath(Path& path, Point step, R reach);
         void arcTo(Path& path, Point p0, R rxIn, R ryIn, Wide angle, bool large, bool sweep, Point p1);
         bool parsePathData(StringView text, Path& path);
-        void parsePoints(ObjPool& pool, StringView text, Vector<Point>& out);
+        void parsePoints(ObjPool& pool, StringView text, Vector<Wide>& out);
         void ellipseQuarter(Path& path, DPoint center, DPoint u, DPoint v);
         void ellipseQuarter(Path& path, DPoint center, DPoint u, DPoint v, Point end);
         void ellipsePath(Path& path, R cx, R cy, R rx, R ry);
@@ -8279,11 +8281,15 @@ namespace {
         R d;
         R e;
         R f;
-        // The magnitudes of the terms its linear part and its shift were
-        // made of, where they are larger than its entries': a
-        // cancellation's error goes as those (D61).
-        R reach = R();
-        R shift = R();
+        // The magnitudes of the terms each entry was made of, where they
+        // are larger than the entry: a cancellation's error goes as those
+        // (D61). Of none, the entry's own.
+        R ra = R();
+        R rb = R();
+        R rc = R();
+        R rd = R();
+        R re = R();
+        R rf = R();
     };
 
     // A 3D transform seen on the plane z = 0 in perspective: a point goes to
@@ -10186,11 +10192,15 @@ auto Render<M>::scaling(R x, R y) -> Matrix {
     return Matrix{x, real(0.), real(0.), y, real(0.), real(0.)};
 }
 
-// The product, and the magnitudes of its terms: those of the factors',
-// so that a product whose terms cancel keeps the error they carry.
+// The product, and the magnitudes of its terms, entry by entry: the
+// product of the factors' magnitudes, which bounds both the terms and
+// what the factors' own cancellations carry into them, so that a product
+// whose terms cancel keeps the error they carry, and one of scales along
+// the axes keeps its entries' (D61).
 template <class M>
 auto Render<M>::multiply(const Matrix& m, const Matrix& n) -> Matrix {
-    R reach = linearReach(m);
+    Matrix p = termsOf(m);
+    Matrix q = termsOf(n);
 
     return Matrix{
         (real(m.a) * n.a + real(m.c) * n.b),
@@ -10199,19 +10209,43 @@ auto Render<M>::multiply(const Matrix& m, const Matrix& n) -> Matrix {
         (real(m.b) * n.c + real(m.d) * n.d),
         (real(m.a) * n.e + real(m.c) * n.f + m.e),
         (real(m.b) * n.e + real(m.d) * n.f + m.f),
-        reach * linearReach(n),
-        reach * shiftReach(n) + shiftReach(m),
+        p.a * q.a + p.c * q.b,
+        p.b * q.a + p.d * q.b,
+        p.a * q.c + p.c * q.d,
+        p.b * q.c + p.d * q.d,
+        p.a * q.e + p.c * q.f + p.e,
+        p.b * q.e + p.d * q.f + p.f,
     };
+}
+
+// The magnitudes of the terms of a map's entries, an entry's own where
+// they did not cancel, as a map of their own.
+template <class M>
+auto Render<M>::termsOf(const Matrix& m) -> Matrix {
+    return Matrix{maxf(m.ra, fabs(m.a)), maxf(m.rb, fabs(m.b)), maxf(m.rc, fabs(m.c)), maxf(m.rd, fabs(m.d)), maxf(m.re, fabs(m.e)), maxf(m.rf, fabs(m.f))};
+}
+
+// A map whose entries are as exact as a difference of magnitudes by times
+// their own: its terms' magnitudes by times theirs.
+template <class M>
+auto Render<M>::spreadTerms(const Matrix& m, R by) -> Matrix {
+    Matrix t = termsOf(m);
+
+    return Matrix{m.a, m.b, m.c, m.d, m.e, m.f, t.a * by, t.b * by, t.c * by, t.d * by, t.e * by, t.f * by};
 }
 
 template <class M>
 auto Render<M>::linearReach(const Matrix& m) -> R {
-    return maxf(m.reach, maxf(fabs(m.a) + fabs(m.c), fabs(m.b) + fabs(m.d)));
+    Matrix t = termsOf(m);
+
+    return maxf(t.a + t.c, t.b + t.d);
 }
 
 template <class M>
 auto Render<M>::shiftReach(const Matrix& m) -> R {
-    return maxf(m.shift, maxf(fabs(m.e), fabs(m.f)));
+    Matrix t = termsOf(m);
+
+    return maxf(t.e, t.f);
 }
 
 // Geometry within extent of the origin of its space, mapped by m: its
@@ -10306,8 +10340,12 @@ bool Render<M>::invert(const Matrix& m, Matrix& out) {
     out.d = ldexp(a / det, -k1);
     out.e = -(out.a * m.e + out.c * m.f);
     out.f = -(out.b * m.e + out.d * m.f);
-    out.reach = real(0.);
-    out.shift = real(0.);
+    out.ra = real(0.);
+    out.rb = real(0.);
+    out.rc = real(0.);
+    out.rd = real(0.);
+    out.re = real(0.);
+    out.rf = real(0.);
 
     // An inverse past the range has its infinities, as a sample past
     // the range paints nothing.
@@ -19699,12 +19737,7 @@ auto Render<M>::viewBoxTransform(const Document& doc, const Node* node, const Bo
     R spread = maxf((fabs(viewBox.x0) + fabs(viewBox.x1)) / vw, (fabs(viewBox.y0) + fabs(viewBox.y1)) / vh);
 
     if (none) {
-        Matrix out = multiply(scaling(sx, sy), translation(-viewBox.x0, -viewBox.y0));
-
-        out.reach *= spread;
-        out.shift *= spread;
-
-        return out;
+        return spreadTerms(multiply(scaling(sx, sy), translation(-viewBox.x0, -viewBox.y0)), spread);
     }
 
     // The side that sets the scale is filled exactly; only the other is
@@ -19713,7 +19746,7 @@ auto Render<M>::viewBoxTransform(const Document& doc, const Node* node, const Bo
     R offsetX = s == sx ? real(0.0) : (width - vw * s) * alignX * real(0.5);
     R offsetY = s == sy ? real(0.0) : (height - vh * s) * alignY * real(0.5);
 
-    return Matrix{s, real(0.), real(0.), s, -real(viewBox.x0) * s + offsetX, -real(viewBox.y0) * s + offsetY, s * spread, maxf(fabs(viewBox.x0 * s), fabs(viewBox.y0 * s)) * spread + maxf(fabs(offsetX), fabs(offsetY))};
+    return Matrix{s, real(0.), real(0.), s, -real(viewBox.x0) * s + offsetX, -real(viewBox.y0) * s + offsetY, s * spread, real(0.), real(0.), s * spread, fabs(viewBox.x0 * s) * spread + fabs(offsetX), fabs(viewBox.y0 * s) * spread + fabs(offsetY)};
 }
 
 template <class M>
@@ -20662,12 +20695,14 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
     }
 }
 
+// A points list's numbers, each point's x then its y, as read.
 template <class M>
-void Render<M>::parsePoints(ObjPool& pool, StringView text, Vector<Point>& out) {
+void Render<M>::parsePoints(ObjPool& pool, StringView text, Vector<Wide>& out) {
     Lexer x{&pool, text.begin(), text.end()};
 
     for (;;) {
-        Point point;
+        Wide px;
+        Wide py;
 
         skipBlank(x);
 
@@ -20675,7 +20710,7 @@ void Render<M>::parsePoints(ObjPool& pool, StringView text, Vector<Point>& out) 
             return;
         }
 
-        if (!listNumber(x, point.x)) {
+        if (!listNumber(x, px)) {
             out.clear();
 
             return;
@@ -20687,14 +20722,15 @@ void Render<M>::parsePoints(ObjPool& pool, StringView text, Vector<Point>& out) 
             return;
         }
 
-        if (!listNumber(x, point.y)) {
+        if (!listNumber(x, py)) {
             out.clear();
 
             return;
         }
 
         skipListComma(x);
-        out.pushBack(point);
+        out.pushBack(px);
+        out.pushBack(py);
     }
 }
 
@@ -20968,31 +21004,51 @@ bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle&
             ellipsePath(path, cx, cy, rx, ry);
             break;
         }
-        case AtomLine:
-            moveTo(path, Point{lengthOr(doc, node, AtomX1, Axis::X, vp, fs, real(0.)), lengthOr(doc, node, AtomY1, Axis::Y, vp, fs, real(0.))});
-            lineTo(path, Point{lengthOr(doc, node, AtomX2, Axis::X, vp, fs, real(0.)), lengthOr(doc, node, AtomY2, Axis::Y, vp, fs, real(0.))});
+        case AtomLine: {
+            // Its step is its ends' difference, made as its ends are and
+            // rounded once, as path data's is (D61).
+            Wide x1 = num(0.);
+            Wide y1 = num(0.);
+            Wide x2 = num(0.);
+            Wide y2 = num(0.);
+
+            lengthAttribute(doc, node, AtomX1, Axis::X, vp, fs, x1);
+            lengthAttribute(doc, node, AtomY1, Axis::Y, vp, fs, y1);
+            lengthAttribute(doc, node, AtomX2, Axis::X, vp, fs, x2);
+            lengthAttribute(doc, node, AtomY2, Axis::Y, vp, fs, y2);
+            moveTo(path, Point{narrowed(x1), narrowed(y1)});
+            lineTo(path, Point{narrowed(x2), narrowed(y2)}, Point{narrowed(x2 - x1), narrowed(y2 - y1)}, real(0.));
             break;
+        }
         default: {
             // AtomPolyline or AtomPolygon: the callers build shapes alone.
+            // Its steps are its numbers' differences, made as its points
+            // are and rounded once, as path data's are (D61).
             u32 value = attribute(node, AtomPoints);
-            Vector<Point> points(ctx);
+            Vector<Wide> numbers(ctx);
 
             if (value) {
-                parsePoints(*doc.pool, textOf(doc, value), points);
+                parsePoints(*doc.pool, textOf(doc, value), numbers);
             }
 
-            if (points.length() == 0) {
+            size_t count = numbers.length() / 2;
+
+            if (count == 0) {
                 return false;
             }
 
-            moveTo(path, points[0]);
+            auto step = [&](size_t to, size_t from) {
+                return Point{narrowed(numbers[2 * to] - numbers[2 * from]), narrowed(numbers[2 * to + 1] - numbers[2 * from + 1])};
+            };
 
-            for (size_t i = 1; i < points.length(); i++) {
-                lineTo(path, points[i]);
+            moveTo(path, Point{narrowed(numbers[0]), narrowed(numbers[1])});
+
+            for (size_t i = 1; i < count; i++) {
+                lineTo(path, Point{narrowed(numbers[2 * i]), narrowed(numbers[2 * i + 1])}, step(i, i - 1), real(0.));
             }
 
             if (node->name == AtomPolygon) {
-                closePath(path);
+                closePath(path, step(0, count - 1), real(0.));
             }
 
             break;
@@ -21201,18 +21257,29 @@ auto Render<M>::powerChord(const Powers& q, R t, R h) -> DPoint {
     return DPoint{((q.c.x * h + real(3.0) * wx) * h + real(3.0) * v.x) * h, ((q.c.y * h + real(3.0) * wy) * h + real(3.0) * v.y) * h};
 }
 
-// The length of a vector, whose square this precision is to hold as a
-// normal number: one past its range or below it, of a vector that is
-// not none, needs more (D61).
+// The length of a vector: the square root of its square where this
+// precision holds that as a normal number, else, past its range or
+// below it, of the larger side scaled by the root of one and the
+// smaller's square over its, which holds it (D61). A side past the
+// finite numbers has none this precision holds.
 template <class M>
 auto Render<M>::lengthOf(R dx, R dy) -> R {
     R square = dx * dx + dy * dy;
 
-    if ((dx != real(0.) || dy != real(0.)) && !isnormal(square)) {
-        imprecise = true;
+    if (isnormal(square) || (dx == real(0.) && dy == real(0.))) {
+        return sqrt(square);
     }
 
-    return sqrt(square);
+    if (!isfinite(dx) || !isfinite(dy)) {
+        imprecise = true;
+
+        return sqrt(square);
+    }
+
+    R large = maxf(fabs(dx), fabs(dy));
+    R ratio = minf(fabs(dx), fabs(dy)) / large;
+
+    return large * sqrt(real(1.) + ratio * ratio);
 }
 
 // The control arm a stroke's direction to point k is taken along, at a
@@ -29568,10 +29635,26 @@ auto Render<M>::deviceBox(const Matrix& m, const Box& box) -> Box {
 template <class M>
 IntBox Render<M>::pixelBox(const Box& box, const IntBox& limit) {
     IntBox out;
-    R x0 = wholeFloor(box.x0, coverageTolerance);
-    R y0 = wholeFloor(box.y0, coverageTolerance);
-    R x1 = wholeCeil(box.x1, coverageTolerance);
-    R y1 = wholeCeil(box.y1, coverageTolerance);
+    // A side within the coverage tolerance of a whole pixel is on it,
+    // else the box takes the pixel it reaches into. Its rounding decides
+    // which only where the two are apart within the limit the box is
+    // clamped to (D61).
+    auto side = [&](R v, bool up, int lo, int hi) {
+        R onto = round(v);
+        R into = up ? ceil(v) : floor(v);
+        R first = minf(onto, into);
+        R second = maxf(onto, into);
+
+        if (!(first < second && second > real(lo) && first < real(hi))) {
+            return into;
+        }
+
+        return up ? wholeCeil(v, coverageTolerance) : wholeFloor(v, coverageTolerance);
+    };
+    R x0 = side(box.x0, false, limit.x0, limit.x1);
+    R y0 = side(box.y0, false, limit.y0, limit.y1);
+    R x1 = side(box.x1, true, limit.x0, limit.x1);
+    R y1 = side(box.y1, true, limit.y0, limit.y1);
 
     // A side of no number, which coordinates past the floats' range
     // can make, leaves the box empty.
@@ -30037,6 +30120,11 @@ namespace {
         Point out;
         bool hasIn;
         bool hasOut;
+        // The magnitudes the rounding of in and out goes with beyond their
+        // lengths, as the path's steps give them; below zero where they
+        // are of the points (D61).
+        R inReach;
+        R outReach;
     };
 
     // A rect, circle or ellipse ends its outline with a close that only
@@ -30055,6 +30143,7 @@ void Render<M>::markerVertices(const Path& path, bool completing, Vector<MarkerV
     // data's own difference rounded once, which two points this precision
     // puts together keep (D61). Else, as in a mapped path, its points'.
     const Point* steps = path.steps.length() == path.points.length() ? path.steps.data() : nullptr;
+    const R* reaches = steps && path.reaches.length() == path.points.length() ? path.reaches.data() : nullptr;
     size_t pi = 0;
     Point current{real(0.), real(0.)};
     size_t start = 0;
@@ -30063,18 +30152,23 @@ void Render<M>::markerVertices(const Path& path, bool completing, Vector<MarkerV
     auto along = [&](size_t k, Point from) {
         return steps && nonZero(steps[k]) ? steps[k] : direction(from, pts[k]);
     };
+    // The reach of the direction along takes.
+    auto reachAlong = [&](size_t k) {
+        return reaches && nonZero(steps[k]) ? reaches[k] : -real(1.);
+    };
 
     // A path starts with a move, and a segment never follows an arc's
     // own cubics, which the cubic case joins.
-    auto segment = [&](Point startDir, Point endDir, Point end) {
+    auto segment = [&](Point startDir, R startReach, Point endDir, R endReach, Point end) {
         MarkerVertex& last = out.mutData()[out.length() - 1];
 
         if (!last.hasOut) {
             last.out = startDir;
+            last.outReach = startReach;
             last.hasOut = true;
         }
 
-        out.pushBack(MarkerVertex{end, endDir, Point{real(0.), real(0.)}, true, false});
+        out.pushBack(MarkerVertex{end, endDir, Point{real(0.), real(0.)}, true, false, endReach, -real(1.)});
         current = end;
     };
 
@@ -30084,14 +30178,15 @@ void Render<M>::markerVertices(const Path& path, bool completing, Vector<MarkerV
                 startPoint = pi;
                 current = pts[pi++];
                 start = out.length();
-                out.pushBack(MarkerVertex{current, Point{real(0.), real(0.)}, Point{real(0.), real(0.)}, false, false});
+                out.pushBack(MarkerVertex{current, Point{real(0.), real(0.)}, Point{real(0.), real(0.)}, false, false, -real(1.), -real(1.)});
                 arc = false;
                 break;
             case VerbLine: {
                 Point d = along(pi, current);
+                R reach = reachAlong(pi);
                 Point end = pts[pi++];
 
-                segment(d, d, end);
+                segment(d, reach, d, reach, end);
                 arc = false;
             } break;
             case VerbCubic:
@@ -30102,15 +30197,19 @@ void Render<M>::markerVertices(const Path& path, bool completing, Vector<MarkerV
                 Point end = pts[pi + 2];
                 Point startDir = along(pi, current);
                 Point endDir = along(pi + 2, c2);
+                R startReach = reachAlong(pi);
+                R endReach = reachAlong(pi + 2);
 
                 pi += 3;
 
                 if (!nonZero(startDir)) {
                     startDir = nonZero(direction(current, c2)) ? direction(current, c2) : direction(current, end);
+                    startReach = -real(1.);
                 }
 
                 if (!nonZero(endDir)) {
                     endDir = nonZero(direction(c1, end)) ? direction(c1, end) : direction(current, end);
+                    endReach = -real(1.);
                 }
 
                 if (arc) {
@@ -30118,9 +30217,10 @@ void Render<M>::markerVertices(const Path& path, bool completing, Vector<MarkerV
 
                     last.p = end;
                     last.in = endDir;
+                    last.inReach = endReach;
                     current = end;
                 } else {
-                    segment(startDir, endDir, end);
+                    segment(startDir, startReach, endDir, endReach, end);
                 }
 
                 arc = verb == VerbArcCubic;
@@ -30130,13 +30230,16 @@ void Render<M>::markerVertices(const Path& path, bool completing, Vector<MarkerV
                 // VerbClose.
                 MarkerVertex first = out[start];
                 Point d = steps && nonZero(steps[startPoint]) ? steps[startPoint] : direction(current, first.p);
+                R reach = reachAlong(startPoint);
 
                 if (completing && !nonZero(d)) {
                     MarkerVertex& last = out.mutData()[out.length() - 1];
 
                     last.out = first.out;
+                    last.outReach = first.outReach;
                     last.hasOut = first.hasOut;
                     out.mutData()[start].in = last.in;
+                    out.mutData()[start].inReach = last.inReach;
                     out.mutData()[start].hasIn = true;
                     arc = false;
                     break;
@@ -30145,16 +30248,19 @@ void Render<M>::markerVertices(const Path& path, bool completing, Vector<MarkerV
                 if (!nonZero(d)) {
                     // A zero-length close takes the tangent leaving the subpath start.
                     d = first.out;
+                    reach = first.outReach;
                 }
 
-                segment(d, d, first.p);
+                segment(d, reach, d, reach, first.p);
 
                 MarkerVertex& closing = out.mutData()[out.length() - 1];
                 MarkerVertex& opening = out.mutData()[start];
 
                 closing.out = first.out;
+                closing.outReach = first.outReach;
                 closing.hasOut = first.hasOut;
                 opening.in = d;
+                opening.inReach = reach;
                 opening.hasIn = true;
                 arc = false;
                 break;
@@ -30280,11 +30386,16 @@ bool Render<M>::markerPlacement(Pass& p, Node* marker, const ComputedStyle& shap
 
     if (automatic) {
         R magnitude = real(2.) * (fabs(angled.p.x) + fabs(angled.p.y));
+        R reachIn = angled.inReach >= real(0.) ? angled.inReach : magnitude;
+        R reachOut = angled.outReach >= real(0.) ? angled.outReach : magnitude;
         R in = angled.hasIn ? hypot(angled.in.x, angled.in.y) : real(0.);
         R out = angled.hasOut ? hypot(angled.out.x, angled.out.y) : real(0.);
-        R swing = (in > real(0.) ? (magnitude + in) / in : real(0.)) + (out > real(0.) ? (magnitude + out) / out : real(0.));
+        R swing = (in > real(0.) ? (reachIn + in) / in : real(0.)) + (out > real(0.) ? (reachOut + out) / out : real(0.));
 
-        turn.reach = fabs(cs) + fabs(sn) + swing;
+        turn.ra = fabs(cs) + swing / real(2.);
+        turn.rb = fabs(sn) + swing / real(2.);
+        turn.rc = fabs(sn) + swing / real(2.);
+        turn.rd = fabs(cs) + swing / real(2.);
     }
 
     placed = multiply(placed, turn);
@@ -43888,13 +43999,13 @@ void Render<M>::filterTurbulence(FilterRun& run, const FilterPrimitive& p, const
         stitchTiles(frequencyX, frequencyY, p.user.x0, p.user.y0, tileW, tileH, stitch);
     }
 
-    // A lattice coordinate keeps its fraction to the rounding of its
-    // magnitude past the lattice's offset of 4096. An octave's noise,
-    // of slope 2 at most, at twice the last one's frequency and half
-    // its weight, turns the rounding of its coordinate, twice the
-    // frequency's magnitude plus the offset, into colour: over all the
-    // octaves 4u (octaves reach + 8192), past a level of which the
-    // noise needs more (D61).
+    // A lattice coordinate keeps its fraction to the rounding of its own
+    // magnitude, the lattice's offset of 4096 added to its cell, not to
+    // it (latticeCell). An octave's noise, of slope 2 at most, at twice
+    // the last one's frequency and half its weight, turns the rounding of
+    // its coordinate, twice the frequency's magnitude, into colour: over
+    // all the octaves 4u octaves reach, past a level of which the noise
+    // needs more (D61).
     if (M::margin > real(0.)) {
         R reach = real(0.);
         Point ends[4] = {apply(inverse, Point{real(box.x0), real(box.y0)}), apply(inverse, Point{real(box.x1), real(box.y0)}), apply(inverse, Point{real(box.x0), real(box.y1)}), apply(inverse, Point{real(box.x1), real(box.y1)})};
@@ -43903,7 +44014,7 @@ void Render<M>::filterTurbulence(FilterRun& run, const FilterPrimitive& p, const
             reach = maxf(reach, maxf(fabs(e.x) * frequencyX, fabs(e.y) * frequencyY));
         }
 
-        if (real(4.) * real(M::margin) * (real(octaves) * reach + real(8192.)) > real(1. / 255.)) {
+        if (real(4.) * real(M::margin) * real(octaves) * reach > real(1. / 255.)) {
             imprecise = true;
         }
     }
