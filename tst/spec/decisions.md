@@ -976,7 +976,8 @@ the rounding of zero, or whose inverse is past the range, is noted.
 Values derived from the document's compute in double, or in best's
 numbers in best: CSS math, colours, units and transform functions, and
 path data keeps its points in double until they are stored, so each
-rounds to float once. A length given by a math function is evaluated
+rounds to float once. The precise mode computes them exactly, from the
+decimals as written (D62). A length given by a math function is evaluated
 again where best resolves it. The specs' decimal constants, a filter
 region's -10% and 120%, the ratios of absolute units, the colour spaces'
 matrices and transfer functions, the filters' colour matrices, are their
@@ -1158,11 +1159,12 @@ where they are used.
 
 Every operation is carried out at once and exactly: nothing is put off
 or bounded in doubles, and the mode holds no double. A drawing whose
-exact numbers grow past 2^22 bits is not one it can draw, and fails as
+exact numbers grow past 2^21 bits is not one it can draw, and fails as
 unstable through the fail of its context: the sum of one and
-e^(−5·10^7), which a Gaussian of deviation 10^−4 takes, has 72 million.
-The largest the units make has some 720 thousand, at a deviation of
-10^−3, and products of it twice that.
+e^(−5·10^7), which a Gaussian of deviation 10^−4 takes, has 72 million,
+and that of 4 and the coordinate 10^−1000000 path data may write 3.3
+million. The largest the units make otherwise has some 720 thousand, at
+a deviation of 10^−3, and products of it twice that.
 
 It is slow. A stroke's outline, divided by lengths that are square
 roots, and the sums over it take denominators of thousands of bits, and
@@ -1171,12 +1173,16 @@ lowest terms; left unreduced they grow past any use. The units and
 expected drawings took 2.3 times as long as when operations were put
 off and bounded in doubles.
 
-It reads the document's numbers as the other modes do, in double, and
-takes what the decimals of path data decide of its structure as they do
-(D61). Read as fractions of powers of ten, the positions took the same
-drawings, but a drawing of hundreds of thousands of decimal points, the
-expected drawing of `stroke-linejoin-arcs`, took 265 seconds against one:
-its edges' fractions no longer had the powers of two a double's have.
+It reads the document's numbers as they are written, exactly: the decimal
+of each number a token, a length, path data or a mesh's edges give,
+where the other modes read the double nearest it. A reader that
+saturates, as CSS's does at 3·10^38, saturates it at the same bound. Its
+path data sums relative numbers exactly, and puts a quadratic's controls
+exactly two thirds of the way to its control. What the decimals of path
+data decide of its structure it takes as the other modes do (D61). A
+decimal is k 2^−x 5^−y with n one, no dearer than a double: the expected
+drawing of `stroke-linejoin-arcs`, hundreds of thousands of decimal
+points, takes 2.6 seconds read so, and 2.9 read in double.
 
 ## D63. A clip cuts the pixels its edge crosses exactly
 

@@ -2573,11 +2573,11 @@ namespace {
         size_t used;
     };
 
-    // The limbs a number of the precise mode may take, 2^22 bits: a drawing
+    // The limbs a number of the precise mode may take, 2^21 bits: a drawing
     // whose exact numbers grow past them, as the sum of one and the
     // exponential of a large negative number does, is not one the mode can
     // draw, and fails as unstable (D62).
-    static constexpr u64 exactLimbLimit = (u64)1 << 16;
+    static constexpr u64 exactLimbLimit = (u64)1 << 15;
 
     // An integer: its magnitude's limbs, least significant first, none high
     // of zero, and its sign; zero has no limbs and is not negative.
@@ -3767,6 +3767,7 @@ namespace {
         Exact num(double v) const;
         Exact own(Exact x) const;
         Exact exactOfDecimal(const Decimal& d);
+        Exact exactOfWritten(StringView text);
         bool exactInBucket(uintptr_t p);
         void exactBucketAdd(uintptr_t p);
         ExactPage* exactPageOf(const void* p);
@@ -3979,6 +3980,115 @@ Exact ExactState::exactOfDecimal(const Decimal& d) {
 
     return own(exactKept([&]() -> Exact {
         return exactStripped(bigFromU64(d.digits, false), bigOne(), d.scale, d.scale);
+    }));
+}
+
+// A number as a document writes it, exactly: a sign perhaps, digits with
+// a point perhaps among them, and an exponent perhaps, as the number
+// readers took it (D62). Its digits, 19 at a time, make k; the places
+// past the point less the exponent are x and y, a power of ten.
+Exact ExactState::exactOfWritten(StringView text) {
+    const u8* p = text.begin();
+    const u8* end = text.end();
+    bool negative = false;
+
+    if (p < end && (*p == '+' || *p == '-')) {
+        negative = *p == '-';
+        p++;
+    }
+
+    u64 head = 0;
+    u32 headDigits = 0;
+    i64 places = 0;
+    bool point = false;
+    bool big = false;
+    const u8* digits = p;
+
+    while (p < end && ((*p >= '0' && *p <= '9') || *p == '.')) {
+        if (*p == '.') {
+            point = true;
+        } else {
+            places += point ? 1 : 0;
+
+            if (headDigits < 19) {
+                head = head * 10 + (u64)(*p - '0');
+                headDigits += head != 0 || *p != '0' ? 1 : 0;
+            } else {
+                big = true;
+            }
+        }
+
+        p++;
+    }
+
+    const u8* digitsEnd = p;
+    i64 exponent = 0;
+
+    if (p < end && (*p == 'e' || *p == 'E')) {
+        p++;
+
+        bool below = p < end && *p == '-';
+
+        if (p < end && (*p == '+' || *p == '-')) {
+            p++;
+        }
+
+        while (p < end && *p >= '0' && *p <= '9') {
+            exponent = exponent < 100000000 ? exponent * 10 + (*p - '0') : exponent;
+            p++;
+        }
+
+        exponent = below ? -exponent : exponent;
+    }
+
+    i64 scale = places - exponent;
+
+    if (!big) {
+        if (!head) {
+            return own(negative ? Exact::ofKind(NumberKind::NegativeZero) : Exact());
+        }
+
+        Exact out;
+
+        if (head <= 0x7fffffffffffffffull && exactWritten(negative ? -(ExactWide)head : (ExactWide)head, 1, scale, scale, out)) {
+            return own(out);
+        }
+    }
+
+    return own(exactKept([&]() -> Exact {
+        BigInt k = BigInt{nullptr, 0, false};
+        u64 chunk = 0;
+        u32 count = 0;
+
+        for (const u8* q = digits; q < digitsEnd; q++) {
+            if (*q == '.') {
+                continue;
+            }
+
+            chunk = chunk * 10 + (u64)(*q - '0');
+
+            if (++count == 19) {
+                k = bigAdd(bigMultiply(k, bigFromU64(10000000000000000000ull, false)), bigFromU64(chunk, false), false);
+                chunk = 0;
+                count = 0;
+            }
+        }
+
+        if (count) {
+            u64 power = 1;
+
+            for (u32 i = 0; i < count; i++) {
+                power *= 10;
+            }
+
+            k = bigAdd(bigMultiply(k, bigFromU64(power, false)), bigFromU64(chunk, false), false);
+        }
+
+        if (!k.count) {
+            return negative ? Exact::ofKind(NumberKind::NegativeZero) : Exact();
+        }
+
+        return exactStripped(negative ? bigNegate(k) : k, bigOne(), scale, scale);
     }));
 }
 
@@ -6894,6 +7004,7 @@ namespace {
     struct MorphologyScratch;
     struct NamedColor;
     struct Node;
+    template <typename T>
     struct PathCoordinate;
     struct PathDecimal;
     struct PathNumber;
@@ -7322,6 +7433,9 @@ namespace {
         Wide widen(const T& v) const;
         template <typename T>
         T decimal(const Decimal& d) const;
+        Wide written(double binary, StringView text, bool saturates) const;
+        Wide written(const Token& t) const;
+        Wide written(const Length& length) const;
         bool above(R value, R bound, R error);
         bool within(R distance, R tolerance, R error);
         bool coincident(R a, R b);
@@ -8255,16 +8369,19 @@ namespace {
     // A CSS token: in text the value of an ident, function, at-keyword,
     // hash, string or url token, its escapes undone, the code point of a
     // delim token and the unit of a dimension token; in number the value
-    // of a numeric one. A function token or an opening bracket is span
-    // tokens before the token that closes it, the end of its function or
-    // block; any other token is 0 before itself. So a component value
-    // (css-syntax-3 5.2) at a token ends span tokens on.
+    // of a numeric one, and in written that number as the text writes it,
+    // which the precise mode reads exactly (D62). A function token or an
+    // opening bracket is span tokens before the token that closes it, the
+    // end of its function or block; any other token is 0 before itself.
+    // So a component value (css-syntax-3 5.2) at a token ends span tokens
+    // on.
     struct Token {
         StringView text;
         double number;
         u32 span;
         TokenType type;
         u8 flags;
+        StringView written = StringView();
     };
 
     // A run of tokens, each function and block in it whole: a list of
@@ -8657,6 +8774,8 @@ namespace {
         // A position's offset from the far side of its reference, right or
         // bottom (css-values-4 <position>).
         bool far = false;
+        // The number as the text writes it, where a token gave it.
+        StringView written = StringView();
     };
 
     // A stroke's length that holds a percentage, which its computed value
@@ -12008,6 +12127,7 @@ namespace {
         t.text = StringView();
         t.flags = (u8)((*x.p == '+' || *x.p == '-') ? TokenSigned : 0);
         readDouble(x.p, x.end, t.number);
+        t.written = StringView(start, x.p);
 
         bool integer = true;
 
@@ -14121,7 +14241,7 @@ bool Render<M>::listNumber(Lexer& x, Number& out) {
     Token t = consumeToken(x);
 
     if (t.type == TokenType::Number) {
-        out = numberFrom<Number>(widen(t.number));
+        out = numberFrom<Number>(written(t));
 
         return true;
     }
@@ -14234,7 +14354,7 @@ namespace {
 
 template <class M>
 bool Render<M>::radiusLength(Tokens value, Length& length) {
-    return parseLength(value, length) && !(length.unit == Unit::Number && (length.value != real(0.) || length.calc)) && nonNegative(length);
+    return parseLength(value, length) && !(length.unit == Unit::Number && (written(length) != widen(0.) || length.calc)) && nonNegative(length);
 }
 
 template <class M>
@@ -14600,7 +14720,7 @@ bool Render<M>::mediaValue(Viewport view, StringView name, Tokens value, R& out)
             return false;
         }
 
-        out = real(p->number);
+        out = narrowed(written(*p));
         p++;
         skipWhitespace(p, end);
 
@@ -14608,11 +14728,11 @@ bool Render<M>::mediaValue(Viewport view, StringView name, Tokens value, R& out)
             p++;
             skipWhitespace(p, end);
 
-            if (p >= end || p->type != TokenType::Number || p->number <= real(0.0)) {
+            if (p >= end || p->type != TokenType::Number || written(*p) <= widen(0.0)) {
                 return false;
             }
 
-            below = real(p->number);
+            below = narrowed(written(*p));
             p++;
             skipWhitespace(p, end);
         }
@@ -14634,7 +14754,7 @@ bool Render<M>::mediaValue(Viewport view, StringView name, Tokens value, R& out)
             return false;
         }
 
-        out = real(p->number);
+        out = narrowed(written(*p));
 
         if (equalsIgnoreCase(p->text, SV("dpi"))) {
             out /= real(96.);
@@ -14648,7 +14768,7 @@ bool Render<M>::mediaValue(Viewport view, StringView name, Tokens value, R& out)
     }
 
     if (name == SV("width") || name == SV("height") || name == SV("device-width") || name == SV("device-height")) {
-        if (!parseLength(value, length) || percentLength(length) || (length.unit == Unit::Number && (length.value != real(0.) || length.calc))) {
+        if (!parseLength(value, length) || percentLength(length) || (length.unit == Unit::Number && (written(length) != widen(0.) || length.calc))) {
             return false;
         }
 
@@ -14932,7 +15052,7 @@ auto Render<M>::mediaViewport(const Document& doc) -> Viewport {
         u32 value = attribute(doc.root, names[k]);
         Length length;
 
-        if (value && attributeLength(doc, value, length) && !percentLength(length) && length.value > real(0.)) {
+        if (value && attributeLength(doc, value, length) && !percentLength(length) && written(length) > widen(0.)) {
             sides[k] = resolveLength(length, Axis::X, view, real(16.));
         }
     }
@@ -16122,9 +16242,9 @@ bool Render<M>::validDeclaration(const Document& doc, u32 property, Tokens value
             return isKeyword(value, SV("flat")) || isKeyword(value, SV("preserve-3d"));
         case AtomPerspective:
             // A length of no less than zero, a number only as 0.
-            return isKeyword(value, SV("none")) || (parseLength(value, length) && !percentLength(length) && !(length.unit == Unit::Number && (length.value != real(0.) || length.calc)) && nonNegative(length));
+            return isKeyword(value, SV("none")) || (parseLength(value, length) && !percentLength(length) && !(length.unit == Unit::Number && (written(length) != widen(0.) || length.calc)) && nonNegative(length));
         case AtomOutlineOffset:
-            return parseLength(value, length) && !percentLength(length) && !(length.unit == Unit::Number && (length.value != real(0.) || length.calc));
+            return parseLength(value, length) && !percentLength(length) && !(length.unit == Unit::Number && (written(length) != widen(0.) || length.calc));
         case AtomBorderTopLeftRadius:
         case AtomBorderTopRightRadius:
         case AtomBorderBottomRightRadius:
@@ -16303,7 +16423,7 @@ bool Render<M>::validDeclaration(const Document& doc, u32 property, Tokens value
             return keywordIndex(value, kinds, 7) >= 0;
         }
         case AtomZoom:
-            return isKeyword(value, SV("normal")) || isKeyword(value, SV("reset")) || (parseLength(value, length) && length.value > real(0.) && (length.unit == Unit::Number || length.unit == Unit::Percent));
+            return isKeyword(value, SV("normal")) || isKeyword(value, SV("reset")) || (parseLength(value, length) && written(length) > widen(0.) && (length.unit == Unit::Number || length.unit == Unit::Percent));
         case AtomOutline:
             return validOutline(value);
         default:
@@ -17242,7 +17362,7 @@ bool Render<M>::mathTerm(const Token*& p, const Token* end, MathContext& c, u32 
 
     if (t->type == TokenType::Number || t->type == TokenType::Percentage || t->type == TokenType::Dimension) {
         // -0 is a zero like 0 (css-values-4 10.9.2).
-        out.value = widen(t->number + 0.0);
+        out.value = written(*t) + widen(0.0);
 
         if (t->type == TokenType::Percentage) {
             if (c.percent) {
@@ -17614,7 +17734,7 @@ bool Render<M>::readMathNumber(const Token*& p, const Token* end, Number& out) {
 template <class M>
 bool Render<M>::readNumber(const Token*& p, const Token* end, R& out) {
     if (p < end && p->type == TokenType::Number) {
-        out = narrowed(num(p->number));
+        out = narrowed(written(*p));
         p++;
 
         return true;
@@ -17660,7 +17780,7 @@ bool Render<M>::readFraction(const Token*& p, const Token* end, R& out, bool& ma
     }
 
     if (p < end && p->type == TokenType::Percentage) {
-        out = real(p->number) / real(100.);
+        out = narrowed(written(*p)) / real(100.);
         p++;
 
         return true;
@@ -17721,7 +17841,7 @@ bool Render<M>::readLength(const Token*& p, const Token* end, Length& out) {
         return false;
     }
 
-    out = Length{p->number, unit};
+    out = Length{p->number, unit, false, nullptr, false, p->written};
     p++;
 
     return true;
@@ -17736,12 +17856,43 @@ bool Render<M>::parseLength(Tokens value, Length& out) {
     return readLength(p, v.end, out) && p == v.end;
 }
 
+// A number of the document as the mode takes it: the precise mode the
+// decimal the text writes, exactly; the other modes the double it was
+// read as (D62). A number a reader saturates, as CSS's at 3e38, is the
+// bound past it.
+template <class M>
+auto Render<M>::written(double binary, StringView text, bool saturates) const -> Wide {
+    if constexpr (IsExact<Wide>::value) {
+        if (text.length()) {
+            Exact exact = exactStateOf(ctx).exactOfWritten(text);
+
+            if (saturates && fabs(exact) > widen(3.0e38)) {
+                return widen(binary);
+            }
+
+            return exact;
+        }
+    }
+
+    return widen(binary);
+}
+
+template <class M>
+auto Render<M>::written(const Token& t) const -> Wide {
+    return written(t.number, t.written, true);
+}
+
+template <class M>
+auto Render<M>::written(const Length& length) const -> Wide {
+    return written(length.value, length.written, true);
+}
+
 // Whether a length is in a non-negative range: a math function's
 // result is clamped into it instead (css-values-4 10.12).
 template <class M>
 bool Render<M>::nonNegative(Length& length) {
     if (!length.calc) {
-        return length.value >= real(0.);
+        return written(length) >= widen(0.);
     }
 
     length.value = maxf(length.value, 0.);
@@ -17774,12 +17925,12 @@ auto Render<M>::resolveLength(Length length, Axis axis, Viewport vp, Wide fontSi
             }
         }
 
-        return unitLength(num(length.value), length.unit, vp, fontSize);
+        return unitLength(written(length), length.unit, vp, fontSize);
     }
 
     Wide basis = widen((axis == Axis::X ? vp.width : (axis == Axis::Y ? vp.height : sqrt((vp.width * vp.width + vp.height * vp.height) / 2.0))));
 
-    return length.unit == Unit::Percent ? length.value * basis / 100.0 : mathLength(length, basis, vp, fontSize);
+    return length.unit == Unit::Percent ? written(length) * basis / 100.0 : mathLength(length, basis, vp, fontSize);
 }
 
 // A value in a unit of length, in user units.
@@ -17827,7 +17978,7 @@ auto Render<M>::resolveAgainst(Length length, Wide reference, Viewport vp, Wide 
     Wide value;
 
     if (length.unit == Unit::Percent) {
-        value = widen(length.value) * reference / 100.0;
+        value = written(length) * reference / 100.0;
     } else {
         value = length.unit == Unit::CalcPercent ? mathLength(length, reference, vp, fontSize) : resolveLength(length, Axis::Other, vp, fontSize);
     }
@@ -17854,7 +18005,7 @@ auto Render<M>::boxFraction(Length length, Viewport vp, Wide fontSize) -> Wide {
         return mathLength(length, num(1.0), vp, fontSize);
     }
 
-    return length.unit == Unit::Percent ? widen(length.value) / widen(100.0) : resolveLength(length, Axis::Other, vp, fontSize);
+    return length.unit == Unit::Percent ? written(length) / widen(100.0) : resolveLength(length, Axis::Other, vp, fontSize);
 }
 
 // An attribute's value read as one length (svg2/types.md): of its text,
@@ -18249,7 +18400,7 @@ bool Render<M>::parseFunctionColor(const Token* function, Color& out) {
             continue;
         }
 
-        arg.value = num(p->number);
+        arg.value = written(*p);
 
         if (p->type == TokenType::Number) {
             arg.kind = ColorToken::Number;
@@ -18723,7 +18874,7 @@ bool Render<M>::transformFunction(TransformBuilder& b, StringView name, const To
             return false;
         }
 
-        args[i] = num(t->number);
+        args[i] = written(*t);
         units[i] = t->type == TokenType::Number ? 0 : (t->type == TokenType::Percentage ? 3 : 1);
 
         if (!css && units[i]) {
@@ -18740,7 +18891,7 @@ bool Render<M>::transformFunction(TransformBuilder& b, StringView name, const To
         } else if (lengthUnitOf(t->text, unit)) {
             // A length of any unit, in pixels: font-relative ones of the
             // element's font, viewport ones of the screen.
-            args[i] = resolveLength(Length{t->number, unit}, Axis::Other, box, fontSize);
+            args[i] = resolveLength(Length{t->number, unit, false, nullptr, false, t->written}, Axis::Other, box, fontSize);
         } else {
             return false;
         }
@@ -19307,7 +19458,7 @@ bool Render<M>::individualTransform(TransformBuilder& b, u32 property, Tokens va
     if (property == AtomTranslate) {
         Length z;
         // A length of zero along z; a percentage there fails later.
-        bool flat = count < 3 || (parseLength(words[2], z) && !percentLength(z) && z.unit != Unit::Calc && z.value == real(0.));
+        bool flat = count < 3 || (parseLength(words[2], z) && !percentLength(z) && z.unit != Unit::Calc && written(z) == widen(0.));
 
         args[0] = words[0];
         args[1] = count > 1 ? words[1] : constant("0px");
@@ -19319,7 +19470,7 @@ bool Render<M>::individualTransform(TransformBuilder& b, u32 property, Tokens va
     if (property == AtomScale) {
         Length z;
         // A scale of one along z, as a number or 100%.
-        bool flat = count < 3 || (parseLength(words[2], z) && (z.unit == Unit::Number || z.unit == Unit::Percent) && z.value == (z.unit == Unit::Percent ? real(100.) : real(1.)));
+        bool flat = count < 3 || (parseLength(words[2], z) && (z.unit == Unit::Number || z.unit == Unit::Percent) && written(z) == (z.unit == Unit::Percent ? widen(100.) : widen(1.)));
 
         args[0] = words[0];
         args[1] = count > 1 ? words[1] : words[0];
@@ -20052,6 +20203,9 @@ namespace {
     struct PathNumber {
         double binary;
         PathDecimal decimal;
+        // The number as the data writes it, which the precise mode reads
+        // exactly (D62).
+        StringView text;
 
         operator double() const;
     };
@@ -20070,6 +20224,7 @@ namespace {
         }
 
         out.decimal = pathDecimal(first, p);
+        out.text = StringView(first, p);
 
         if (out.decimal.known) {
             out.binary = out.decimal.value();
@@ -20078,50 +20233,101 @@ namespace {
         return true;
     }
 
+    // A coordinate of path data, the numbers written since its last
+    // absolute one summed: as decimals where they fit, and as the mode
+    // reads them, number the value it takes the one written as. The
+    // precise mode sums them exactly (D62); the others sum the doubles
+    // read, the rounding of the sum compensated.
+    template <typename T>
     struct PathCoordinate {
         PathDecimal exact;
-        double origin = 0.0;
-        double sum = 0.0;
-        double residual = 0.0;
+        T origin = T();
+        T sum = T();
+        T residual = T();
 
-        double update(PathNumber value, bool relative);
-        void rebase(double value);
-        double at(PathNumber value, bool relative) const;
+        T update(PathNumber value, T number, bool relative);
+        void rebase(T value);
+        T at(PathNumber value, T number, bool relative) const;
     };
-}
 
-double PathCoordinate::update(PathNumber value, bool relative) {
-    if (!relative) {
-        exact = value.decimal;
-        origin = value.binary;
-        sum = residual = 0.0;
-        return origin;
+    // Whether a cubic's points, exact, lie on one line: 1 where they do,
+    // 2 where they do not.
+    template <typename T>
+    static u8 collinearExact(const T* x, const T* y) {
+        T dx[3];
+        T dy[3];
+        int along = -1;
+
+        for (int k = 0; k < 3; k++) {
+            dx[k] = x[k + 1] - x[0];
+            dy[k] = y[k + 1] - y[0];
+
+            if (along < 0 && (dx[k] != T() || dy[k] != T())) {
+                along = k;
+            }
+        }
+
+        for (int k = 0; k < 3 && along >= 0; k++) {
+            if (k != along && dy[along] * dx[k] != dx[along] * dy[k]) {
+                return 2;
+            }
+        }
+
+        return 1;
     }
-    double next = sum + value.binary;
-    residual += fabs(sum) >= fabs(value.binary) ? (sum - next) + value.binary : (value.binary - next) + sum;
-    sum = next;
-    exact.add(value.decimal);
-    return exact.known ? exact.value() : origin + (sum + residual);
 }
 
-void PathCoordinate::rebase(double value) {
+template <typename T>
+T PathCoordinate<T>::update(PathNumber value, T number, bool relative) {
+    if constexpr (IsExact<T>::value) {
+        if (relative) {
+            exact.add(value.decimal);
+            origin = origin + number;
+        } else {
+            exact = value.decimal;
+            origin = number;
+        }
+
+        return origin;
+    } else {
+        if (!relative) {
+            exact = value.decimal;
+            origin = value.binary;
+            sum = residual = 0.0;
+            return origin;
+        }
+        double next = sum + value.binary;
+        residual += fabs(sum) >= fabs(value.binary) ? (sum - next) + value.binary : (value.binary - next) + sum;
+        sum = next;
+        exact.add(value.decimal);
+        return exact.known ? exact.value() : origin + (sum + residual);
+    }
+}
+
+template <typename T>
+void PathCoordinate<T>::rebase(T value) {
     origin = value;
-    sum = residual = 0.0;
+    sum = residual = T();
 }
 
-double PathCoordinate::at(PathNumber value, bool relative) const {
+template <typename T>
+T PathCoordinate<T>::at(PathNumber value, T number, bool relative) const {
     PathCoordinate copy = *this;
-    return copy.update(value, relative);
+    return copy.update(value, number, relative);
 }
 
-// Numbers, relative arithmetic and stored points retain doubles until
-// the complete world transform maps them into raster coordinates.
+// Numbers, relative arithmetic and stored points retain doubles, in the
+// precise mode the numbers as written, exactly, until the complete world
+// transform maps them into raster coordinates.
 // Path data into path, as far as it is good; false when it is not good
 // to its end.
 template <class M>
 bool Render<M>::parsePathData(StringView text, Path& path) {
-    using Spot = typename Render<ParseMode>::DPoint;
-    Spot storedSpot{0.0, 0.0};
+    // The data's points: in the precise mode its numbers exactly as
+    // written (D62), in the others the doubles they are read as.
+    using Coordinate = typename Choose<IsExact<Wide>::value, Wide, double>::Type;
+    using Spot = typename Render<typename Choose<IsExact<Wide>::value, M, ParseMode>::Type>::DPoint;
+    Spot storedSpot{num(0.0), num(0.0)};
     Point storedPoint{real(0.), real(0.)};
     Point storedStep{real(0.), real(0.)};
     // The points as written, decimals beside the doubles read: the
@@ -20133,13 +20339,13 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
     PathSpot controlDecimal;
     const u8* p = text.begin();
     const u8* end = text.end();
-    Spot current{0.0, 0.0};
-    Spot start{0.0, 0.0};
-    Spot control{0.0, 0.0};
-    PathCoordinate x;
-    PathCoordinate y;
-    PathCoordinate startX;
-    PathCoordinate startY;
+    Spot current{num(0.0), num(0.0)};
+    Spot start{num(0.0), num(0.0)};
+    Spot control{num(0.0), num(0.0)};
+    PathCoordinate<Coordinate> x;
+    PathCoordinate<Coordinate> y;
+    PathCoordinate<Coordinate> startX;
+    PathCoordinate<Coordinate> startY;
     u8 command = 0;
     u8 previous = 0;
     bool needMove = false;
@@ -20170,20 +20376,37 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
 
         bool relative = command >= 'a';
         u8 upper = relative ? (u8)(command - 32) : command;
+        // A number of the data as the mode takes it.
+        auto coordinate = [&](const PathNumber& v) -> Coordinate {
+            if constexpr (IsExact<Wide>::value) {
+                return written(v.binary, v.text, false);
+            } else {
+                return v.binary;
+            }
+        };
         auto next = [&](PathNumber vx, PathNumber vy) {
-            return Spot{x.update(vx, relative), y.update(vy, relative)};
+            return Spot{x.update(vx, coordinate(vx), relative), y.update(vy, coordinate(vy), relative)};
         };
         auto pointAt = [&](PathNumber vx, PathNumber vy) {
-            return Spot{x.at(vx, relative), y.at(vy, relative)};
+            return Spot{x.at(vx, coordinate(vx), relative), y.at(vy, coordinate(vy), relative)};
         };
         auto decimalAt = [&](PathNumber vx, PathNumber vy) {
-            PathCoordinate ax = x;
-            PathCoordinate ay = y;
+            PathCoordinate<Coordinate> ax = x;
+            PathCoordinate<Coordinate> ay = y;
 
-            ax.update(vx, relative);
-            ay.update(vy, relative);
+            ax.update(vx, Coordinate(), relative);
+            ay.update(vy, Coordinate(), relative);
 
             return PathSpot{ax.exact, ay.exact};
+        };
+        // Two thirds of the way from a point toward another, a quadratic's
+        // control as its cubic's: in the precise mode exactly.
+        auto twoThirds = [&](Spot from, Spot toward) {
+            if constexpr (IsExact<Wide>::value) {
+                return Spot{from.x + (toward.x - from.x) * 2.0 / 3.0, from.y + (toward.y - from.y) * 2.0 / 3.0};
+            } else {
+                return Spot{from.x + 2.0 / 3.0 * (toward.x - from.x), from.y + 2.0 / 3.0 * (toward.y - from.y)};
+            }
         };
         // A control reflected about the current point, twice it less the
         // control.
@@ -20217,10 +20440,25 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
         // A cubic, whether it lies on a line decided on the points of the
         // data as written, or where they do not fit the decimals, as read.
         auto cubicToStored = [&](Spot c1, Spot c2, Spot to, const PathSpot* written, int count) {
-            double xs[4] = {(double)storedSpot.x, (double)c1.x, (double)c2.x, (double)to.x};
-            double ys[4] = {(double)storedSpot.y, (double)c1.y, (double)c2.y, (double)to.y};
             PathSpot spots[4] = {storedDecimal, written[0], written[1], count == 4 ? written[2] : written[1]};
             u8 lined = collinearDecimals(spots, count);
+
+            // Past the decimals, the precise mode decides on its exact
+            // points, the others on the doubles read.
+            if (!lined) {
+                if constexpr (IsExact<Wide>::value) {
+                    Coordinate xs[4] = {storedSpot.x, c1.x, c2.x, to.x};
+                    Coordinate ys[4] = {storedSpot.y, c1.y, c2.y, to.y};
+
+                    lined = collinearExact(xs, ys);
+                } else {
+                    double xs[4] = {(double)storedSpot.x, (double)c1.x, (double)c2.x, (double)to.x};
+                    double ys[4] = {(double)storedSpot.y, (double)c1.y, (double)c2.y, (double)to.y};
+
+                    lined = collinearPoints(xs, ys);
+                }
+            }
+
             PathSpot none{PathDecimal{0, 0, false}, PathDecimal{0, 0, false}};
             Point a = stored(c1, count == 4 ? written[0] : none);
             Point sa = storedStep;
@@ -20229,7 +20467,7 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
             Point c = stored(to, count == 4 ? written[2] : written[1]);
             Point steps[3] = {sa, sb, storedStep};
 
-            cubicTo(path, a, b, c, steps, real(0.), lined ? lined : collinearPoints(xs, ys));
+            cubicTo(path, a, b, c, steps, real(0.), lined);
         };
 
         // A closepath takes no comma after it (paths.md, PathDataBNF):
@@ -20335,12 +20573,12 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
                 lineToStored(current, currentDecimal);
                 break;
             case 'H':
-                current.x = x.update(v[0], relative);
+                current.x = x.update(v[0], coordinate(v[0]), relative);
                 currentDecimal.x = x.exact;
                 lineToStored(current, currentDecimal);
                 break;
             case 'V':
-                current.y = y.update(v[0], relative);
+                current.y = y.update(v[0], coordinate(v[0]), relative);
                 currentDecimal.y = y.exact;
                 lineToStored(current, currentDecimal);
                 break;
@@ -20377,8 +20615,8 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
                 Spot q = upper == 'Q' ? pointAt(v[0], v[1]) : (after ? Spot{2.0 * current.x - control.x, 2.0 * current.y - control.y} : current);
                 PathSpot quadratic = upper == 'Q' ? decimalAt(v[0], v[1]) : (after ? reflected(currentDecimal, controlDecimal) : currentDecimal);
                 Spot to = upper == 'Q' ? next(v[2], v[3]) : next(v[0], v[1]);
-                Spot c1{current.x + 2.0 / 3.0 * (q.x - current.x), current.y + 2.0 / 3.0 * (q.y - current.y)};
-                Spot c2{to.x + 2.0 / 3.0 * (q.x - to.x), to.y + 2.0 / 3.0 * (q.y - to.y)};
+                Spot c1 = twoThirds(current, q);
+                Spot c2 = twoThirds(to, q);
 
                 currentDecimal = PathSpot{x.exact, y.exact};
 
@@ -20427,6 +20665,8 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
                             path.reaches.pushBack(real(0.));
                             before = at;
                         }
+                    } else if constexpr (IsExact<Wide>::value) {
+                        arcTo(path, from, narrowed(coordinate(v[0])), narrowed(coordinate(v[1])), coordinate(v[2]), largeArc, sweepArc, end);
                     } else {
                         arcTo(path, from, num((double)v[0]), num((double)v[1]), num((double)v[2]), largeArc, sweepArc, end);
                     }
@@ -23531,7 +23771,7 @@ bool Render<M>::readAngle(const Token*& p, const Token* end, Wide& out, bool& un
         return true;
     }
 
-    Wide value = num(p->number);
+    Wide value = written(*p);
 
     if (p->type == TokenType::Number) {
         out = value;
@@ -23587,7 +23827,7 @@ bool Render<M>::readFilterLength(Tokens value, bool unitless, const ComputedStyl
 
     // A zero needs no unit, but one a math function gives (css-values-4
     // 5.3).
-    if (length.unit == Unit::Number && !unitless && (length.value != real(0.) || length.calc)) {
+    if (length.unit == Unit::Number && !unitless && (written(length) != widen(0.) || length.calc)) {
         return false;
     }
 
@@ -25140,8 +25380,8 @@ auto Render<M>::computeStyle(Pass& l, const Node* node, const ComputedStyle& par
                 } else {
                     Length length;
 
-                    if (parseLength(value, length) && length.value > real(0.) && (length.unit == Unit::Number || length.unit == Unit::Percent)) {
-                        style.zoom = length.unit == Unit::Percent ? real(length.value) / real(100.) : real(length.value);
+                    if (parseLength(value, length) && written(length) > widen(0.) && (length.unit == Unit::Number || length.unit == Unit::Percent)) {
+                        style.zoom = length.unit == Unit::Percent ? narrowed(written(length)) / real(100.) : narrowed(written(length));
                     }
                 }
 
@@ -26432,11 +26672,15 @@ bool Render<M>::meshEdge(StringView text, const Wide* start, Wide* out) {
 
         skipSeparator(p, end);
 
+        const u8* number = p;
+
         if (!readDouble(p, end, read)) {
             return false;
         }
 
-        v[k] = relative ? start[k % 2] + widen(read) : widen(read);
+        Wide value = written(read, StringView(number, p), true);
+
+        v[k] = relative ? start[k % 2] + value : value;
     }
 
     out[0] = start[0];
@@ -28202,7 +28446,7 @@ void Render<M>::cssStops(const CssGradient& g, R length, Viewport vp, R fs, Vect
         } else if (s.angular) {
             at.mut(i) = real((s.degrees / widen(360.)));
         } else {
-            at.mut(i) = s.at.unit == Unit::Percent ? real(s.at.value) / real(100.) : resolveAgainst(s.at, length, vp, fs) / length;
+            at.mut(i) = s.at.unit == Unit::Percent ? narrowed(written(s.at)) / real(100.) : resolveAgainst(s.at, length, vp, fs) / length;
         }
     }
 
@@ -28846,7 +29090,7 @@ void Render<M>::borderMaskLayer(Lowering& l, Node* element, const ComputedStyle&
         const Length& at = border.slice[k];
         const Length& given = border.width[k];
 
-        exact[k] = fmin(percentLength(at) ? resolveAgainst(at, size[axis], vp, fs) : widen(at.value), widen(size[axis]));
+        exact[k] = fmin(percentLength(at) ? resolveAgainst(at, size[axis], vp, fs) : written(at), widen(size[axis]));
         slice[k] = real(exact[k]);
         width[k] = (border.autos >> k) & 1 ? (natural[axis] > real(0.) ? slice[k] : real(0.)) : (given.unit == Unit::Number ? real(0.) : resolveAgainst(given, span[axis], vp, fs));
     }
@@ -30370,8 +30614,8 @@ void Render<M>::givenSize(const Document& doc, const Node* root, R& width, R& he
     none.rootFontSize = fontSize;
     u32 widthValue = attribute(root, AtomWidth);
     u32 heightValue = attribute(root, AtomHeight);
-    bool hasWidth = widthValue && attributeLength(doc, widthValue, w) && !percentLength(w) && w.value > real(0.);
-    bool hasHeight = heightValue && attributeLength(doc, heightValue, h) && !percentLength(h) && h.value > real(0.);
+    bool hasWidth = widthValue && attributeLength(doc, widthValue, w) && !percentLength(w) && written(w) > widen(0.);
+    bool hasHeight = heightValue && attributeLength(doc, heightValue, h) && !percentLength(h) && written(h) > widen(0.);
     Box viewBox;
     bool hasViewBox = parseViewBox(doc, root, viewBox) && viewBox.x1 > viewBox.x0 && viewBox.y1 > viewBox.y0;
     R ratio = hasViewBox ? (viewBox.x1 - viewBox.x0) / (viewBox.y1 - viewBox.y0) : real(0.);
@@ -30394,7 +30638,7 @@ bool Render<M>::explicitSide(const Document& doc, const Node* root, u32 name) {
     u32 value = attribute(root, name);
     Length length;
 
-    return value && attributeLength(doc, value, length) && !percentLength(length) && length.value > real(0.);
+    return value && attributeLength(doc, value, length) && !percentLength(length) && written(length) > widen(0.);
 }
 
 // Whether an element gives a side as a length of its own, zero too,
@@ -40860,7 +41104,14 @@ int Render<M>::integerOf(const Document& doc, const Node* node, u32 name, int fa
         return fallback;
     }
 
-    return p->number > real(2147483647.0) ? 2147483647 : (p->number < -real(2147483648.0) ? (int)-2147483648ll : (int)p->number);
+    // The precise mode's whole number is the written one's, exactly.
+    if constexpr (IsExact<Wide>::value) {
+        Wide whole = written(*p);
+
+        return whole > real(2147483647.0) ? 2147483647 : (whole < -real(2147483648.0) ? (int)-2147483648ll : (int)whole);
+    } else {
+        return p->number > real(2147483647.0) ? 2147483647 : (p->number < -real(2147483648.0) ? (int)-2147483648ll : (int)p->number);
+    }
 }
 
 template <class M>

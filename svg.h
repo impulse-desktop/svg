@@ -104,7 +104,7 @@ extern "C" {
     // reference the others are measured against, computes in exact
     // fractions, square roots, sines and the like at 64 bits, then at twice
     // as many and on, until the drawing comes out as the one before; where
-    // it does not, or where its exact numbers grow past 2^22 bits, it fails
+    // it does not, or where its exact numbers grow past 2^21 bits, it fails
     // with SVG_RENDER_UNSTABLE. It is slow.
     typedef enum SvgPrecision {
         SVG_PRECISION_FLOAT,
