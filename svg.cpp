@@ -6888,7 +6888,7 @@ namespace {
         Matrix spreadTerms(const Matrix& m, R by);
         Matrix exactly(Matrix m, Wide a, Wide b, Wide c, Wide d, Wide e, Wide f);
         bool positioned(const Matrix& m, R extent);
-        bool fromOrigin(Path& path, const Matrix& m, R grow, Matrix& drawn);
+        bool fromOrigin(Path& path, const Matrix& m, R grow, bool centres, Matrix& drawn);
         bool shapeOwn(const Pass& l, const Node* node, u32 property, Wide& out);
         void shapeFrom(const Pass& l, const Node* node, u32 nameX, u32 nameY, const Path& local, Path& path);
         void cutStroke(const Path& path, const Box& keep, Path& out);
@@ -7284,7 +7284,9 @@ namespace {
         R texelCoordinate(R v, int lo, int hi, bool wrap);
         bool paintAt(const DevicePaint& paint, R x, R y, u16* out);
         R edgeX(R x0, R y0, R x1, R y1, R y);
+        bool centreBetween(R lo, R hi, u32 count);
         void addAliasedEdge(u64* acc, u32 stride, u32 width, u32 height, Edge e, R error);
+        void checkAliasedFlat(u32 width, u32 height, Edge e, R error);
         R bandX(const BandEdge& e, R y);
         void countCrossings(Vector<Crossing>& crossings, R width, Vector<Crossing>& scratch);
         void sortCrossings(Vector<Crossing>& crossings, R width, Vector<Crossing>& scratch);
@@ -7312,7 +7314,7 @@ namespace {
         bool sweepRow(u64* acc, u32* reach, u32 stride, u32 w, const BandEdge* edges, R top, R bottom, u8 rule, RowSweep& s);
         void rowReach(u32* reach, R low, R high, u32 w);
         void rasterizeUnion(u64* acc, u32* reach, u32 stride, u32 w, u32 h, const Lowering& l, u32 first, u32 count, R ox, R oy, u8 rule, u32 bands, bool aliased);
-        bool rasterize(Raster& r, const Lowering& l, u32 first, u32 count, Box bounds, bool aliased, const IntBox& clip, u32& ix0, u32& iy0, u32& w, u32& h, u8 rule, u32 bands = 0);
+        bool rasterize(Raster& r, const Lowering& l, u32 first, u32 count, Box bounds, bool aliased, const IntBox& clip, u32& ix0, u32& iy0, u32& w, u32& h, u8 rule, u32 bands = 0, u32 flatFirst = 0, u32 flatCount = 0, R positionError = R{});
         void prepareTile(const Lowering& l, DevicePaint& paint);
         void overLayer(Raster& r, int x0, int y, const u16* source, int count, bool linear = false);
         void colorLayer(Raster& r, int x0, int y, const u16* color, int count);
@@ -8333,6 +8335,11 @@ namespace {
         // surface it is drawn on has its edges cut to it (D61).
         bool cuts = false;
         Box surface = Box{};
+        // A fill's: how far its positions can be from the next mode's, as
+        // its map and their reach from its origin let them be (D61); none
+        // where its edges are cut to the surface, each then as its own
+        // points' rounding goes.
+        R positionError = R{};
 
         explicit Flat(Context& ctx);
     };
@@ -8805,6 +8812,9 @@ namespace {
         u32 flatCount;
         u32 flatBandStart;
         Box bounds;
+        // Of a fill, how far its positions can be from the next mode's
+        // (D61); none where each edge's own points say.
+        R positionError;
         DevicePaint* paint;
         R opacity;
         bool clipped;
@@ -9686,9 +9696,12 @@ auto Render<M>::shiftReach(const Matrix& m) -> R {
 // that map and their reach from the path's first point, grown by its
 // stroke, let them be. It is where its space's origin leaves them short
 // of the position tolerance and its first point bounds them tighter
-// (D61). Whether it is, and the map it is drawn by.
+// (D61); for an aliased shape, whose pixels go by their centres, which a
+// position anywhere within its rounding can carry across an edge, wherever
+// its first point bounds them tighter. Whether it is, and the map it is
+// drawn by.
 template <class M>
-bool Render<M>::fromOrigin(Path& path, const Matrix& m, R grow, Matrix& drawn) {
+bool Render<M>::fromOrigin(Path& path, const Matrix& m, R grow, bool centres, Matrix& drawn) {
     drawn = m;
 
     if constexpr (M::narrow) {
@@ -9706,7 +9719,7 @@ bool Render<M>::fromOrigin(Path& path, const Matrix& m, R grow, Matrix& drawn) {
             };
             R own = linearReach(m) * (reach(path.points) + grow) + shiftReach(m);
 
-            if (slack * own <= positionTolerance) {
+            if (!centres && slack * own <= positionTolerance) {
                 return false;
             }
 
@@ -22218,7 +22231,9 @@ void Render<M>::flatten(const Path& path, const Matrix& m, R tol, R half, Flat& 
             y = maxf(y, fabs(p.y));
         }
 
-        if (!(slack * (linearReach(m) * (x + y) + shiftReach(m)) <= positionTolerance)) {
+        R error = slack * (linearReach(m) * (x + y) + shiftReach(m));
+
+        if (!(error <= positionTolerance)) {
             if (surface && placedOn(path, m, *surface)) {
                 out.cuts = true;
                 out.surface = *surface;
@@ -22226,6 +22241,8 @@ void Render<M>::flatten(const Path& path, const Matrix& m, R tol, R half, Flat& 
                 imprecise = true;
             }
         }
+
+        out.positionError = out.cuts ? real(0.) : error;
     }
 
     // The point the subpath starts at, whose step a close takes.
@@ -26484,6 +26501,7 @@ void Render<M>::emitFill(Lowering& l, const Flat& flat, u8 rule, DevicePaint* pa
     op.first = (u32)l.edges.length();
     op.flatFirst = (u32)l.flats.length();
     op.bounds = emptyBox();
+    op.positionError = stroked ? real(0.) : flat.positionError;
     emitEdges(l, flat, op.bounds, stroked && !aliased);
 
     if (flat.bands.length()) {
@@ -28959,7 +28977,7 @@ bool Render<M>::resolveClip(Lowering& l, Node* element, const ComputedStyle& par
             if (clipChild(l, child, space, vp, item) && buildShape(l, item.shape, item.style, vp, path)) {
                 Matrix drawn;
 
-                fromOrigin(path, item.space, real(0.), drawn);
+                fromOrigin(path, item.space, real(0.), false, drawn);
                 addClipShape(l, path, drawn, item.style.clipRule);
             }
         }
@@ -29008,7 +29026,7 @@ bool Render<M>::resolveClip(Lowering& l, Node* element, const ComputedStyle& par
 
         Box surface{real(0.), real(0.), real(l.width), real(l.height)};
 
-        fromOrigin(path, item.space, real(0.), drawn);
+        fromOrigin(path, item.space, real(0.), false, drawn);
         flatten(path, drawn, tolerance, flat, &surface);
         emitFill(l, flat, item.style.clipRule, solidPaint(l, Color{real(1.), real(1.), real(1.), real(1.)}, real(1.)), false);
 
@@ -31548,7 +31566,7 @@ void Render<M>::lowerShape(Lowering& l, Node* node, const ComputedStyle& style, 
     // paints keep its space (D61).
     Matrix drawn;
     R grow = style.strokeWidth > real(0.) ? style.strokeWidth * maxf(style.miterLimit, real(1.)) : real(0.);
-    Box from = fromOrigin(path, m, grow, drawn) ? pathBox(path, identity()) : box;
+    Box from = fromOrigin(path, m, grow, style.aliased, drawn) ? pathBox(path, identity()) : box;
     // How far the shape reaches from the origin it is drawn from, for
     // the precision of its device positions (D61).
     R extent = maxf(fabs(from.x0), fabs(from.x1)) + maxf(fabs(from.y0), fabs(from.y1));
@@ -35609,6 +35627,18 @@ auto Render<M>::edgeX(R x0, R y0, R x1, R y1, R y) -> R {
     return real((real(x0) * (to / dy) + real(x1) * (from / dy)));
 }
 
+// Whether the centre of one of count pixels along a row or a column lies
+// within lo to hi, where a crossing or an end between them could move it
+// to the other side: one past the raster takes the raster's edge as its
+// neighbour does. None lies within bounds that are not numbers.
+template <class M>
+bool Render<M>::centreBetween(R lo, R hi, u32 count) {
+    R first = ceil(lo - real(0.5));
+    R last = floor(hi - real(0.5));
+
+    return first <= last && last >= real(0.) && first <= real(count) - real(1.);
+}
+
 template <class M>
 void Render<M>::addAliasedEdge(u64* acc, u32 stride, u32 width, u32 height, Edge e, R error) {
     u64 dir = 0x100000000ull;
@@ -35618,19 +35648,28 @@ void Render<M>::addAliasedEdge(u64* acc, u32 stride, u32 width, u32 height, Edge
         dir = 0ull - 0x100000000ull;
     }
 
-    // A pixel is in or out by its centre: an end within its rounding,
-    // error, of a row's centre, or a crossing within its own of a
-    // column's, could fall either side (D61).
+    // A pixel is in or out by its centre: one within the rounding of the
+    // edge's points, error, of the edge could fall either side (D61).
+    // Along a row it crosses, that is one within the crossing's own of
+    // it. At an end within error of a row's centre, this edge or the one
+    // it meets there may cross that row instead, within error of the
+    // edge's line, which reaches as far along the row as the edge slopes;
+    // a centre there, within the edge's reach, could fall either side.
     bool unsure = false;
-    R across = error * (real(1.) + fabs((e.x1 - e.x0) / (e.y1 - e.y0)));
+    R slope = fabs((e.x1 - e.x0) / (e.y1 - e.y0));
+    R across = error * (real(1.) + slope);
     R top = e.y0 + real(0.5);
     R bottom = e.y1 + real(0.5);
 
     if (error > real(0.)) {
-        bool onTop = fabs(top - round(top)) <= error;
-        bool onBottom = fabs(bottom - round(bottom)) <= error;
+        R reach = error * (real(1.) + real(2.) * slope);
+        R left = minf(e.x0, e.x1) - error;
+        R right = maxf(e.x0, e.x1) + error;
+        auto end = [&](R x, R y) {
+            return centreBetween(y - error, y + error, height) && centreBetween(maxf(x - reach, left), minf(x + reach, right), width);
+        };
 
-        unsure = onTop || onBottom;
+        unsure = end(e.x0, e.y0) || end(e.x1, e.y1);
     }
 
     // Rows and columns clamp to the raster; one that is not a number
@@ -35639,17 +35678,26 @@ void Render<M>::addAliasedEdge(u64* acc, u32 stride, u32 width, u32 height, Edge
     int y1 = (int)minf(maxf(floor(bottom), real(0.)), real(height));
 
     for (int y = y0; y < y1; y++) {
-        R x = edgeX(e.x0, e.y0, e.x1, e.y1, real(y) + real(.5)) + real(0.5);
-        bool onColumn = fabs(x - round(x)) <= across;
+        R x = edgeX(e.x0, e.y0, e.x1, e.y1, real(y) + real(.5));
 
-        unsure |= onColumn;
+        unsure = unsure || centreBetween(x - across, x + across, width);
 
-        int column = (int)minf(maxf(floor(x), real(0.)), real(width));
+        int column = (int)minf(maxf(floor(x + real(0.5)), real(0.)), real(width));
 
         acc[(size_t)y * stride + column] += dir;
     }
 
     if (unsure) {
+        imprecise = true;
+    }
+}
+
+// A level edge of an aliased fill, which crosses no row, could cross the
+// row whose centre is within its points' rounding, error, of it, where a
+// centre along it could then fall either side (D61).
+template <class M>
+void Render<M>::checkAliasedFlat(u32 width, u32 height, Edge e, R error) {
+    if (error > real(0.) && centreBetween(e.y0 - error, e.y0 + error, height) && centreBetween(minf(e.x0, e.x1) - error, maxf(e.x0, e.x1) + error, width)) {
         imprecise = true;
     }
 }
@@ -37169,7 +37217,7 @@ void Render<M>::rasterizeUnion(u64* acc, u32* reach, u32 stride, u32 w, u32 h, c
 
 // Rasterizes the edges within the clip, the pixels the fill can reach.
 template <class M>
-bool Render<M>::rasterize(Raster& r, const Lowering& l, u32 first, u32 count, Box bounds, bool aliased, const IntBox& clip, u32& ix0, u32& iy0, u32& w, u32& h, u8 rule, u32 bands) {
+bool Render<M>::rasterize(Raster& r, const Lowering& l, u32 first, u32 count, Box bounds, bool aliased, const IntBox& clip, u32& ix0, u32& iy0, u32& w, u32& h, u8 rule, u32 bands, u32 flatFirst, u32 flatCount, R positionError) {
     R bx0 = floor(maxf(bounds.x0, real(clip.x0)));
     R by0 = floor(maxf(bounds.y0, real(clip.y0)));
     R bx1 = ceil(minf(bounds.x1, real(clip.x1)));
@@ -37202,10 +37250,22 @@ bool Render<M>::rasterize(Raster& r, const Lowering& l, u32 first, u32 count, Bo
         return true;
     }
 
+    // An edge's points are as far from the next mode's as the fill's
+    // positions can be, where it says; else as their own rounding goes.
+    auto error = [&](const Edge& e) {
+        return positionError > real(0.) ? positionError : slack * (fabs(e.x0) + fabs(e.y0) + fabs(e.x1) + fabs(e.y1));
+    };
+
     for (u32 i = first; i < first + count; i++) {
         Edge e = l.edges[i];
 
-        addAliasedEdge(acc, stride, w, h, Edge{e.x0 - real(ix0), e.y0 - real(iy0), e.x1 - real(ix0), e.y1 - real(iy0)}, slack * (fabs(e.x0) + fabs(e.y0) + fabs(e.x1) + fabs(e.y1)));
+        addAliasedEdge(acc, stride, w, h, Edge{e.x0 - real(ix0), e.y0 - real(iy0), e.x1 - real(ix0), e.y1 - real(iy0)}, error(e));
+    }
+
+    for (u32 i = flatFirst; i < flatFirst + flatCount; i++) {
+        Edge e = l.flats[i];
+
+        checkAliasedFlat(w, h, Edge{e.x0 - real(ix0), e.y0 - real(iy0), e.x1 - real(ix0), e.y1 - real(iy0)}, error(e));
     }
 
     for (u32 y = 0; y < h; y++) {
@@ -37759,7 +37819,7 @@ auto Render<M>::fillOp(Raster& r, const Lowering& l, const Op& op) -> Box {
     // the layer of the group around it, which may pass the base.
     IntBox clip = r.layers.back().box;
 
-    if (!rasterize(r, l, op.first, op.count, op.bounds, op.aliased, clip, ix0, iy0, w, h, op.rule, op.bandStart)) {
+    if (!rasterize(r, l, op.first, op.count, op.bounds, op.aliased, clip, ix0, iy0, w, h, op.rule, op.bandStart, op.flatFirst, op.flatCount, op.positionError)) {
         return emptyBox();
     }
 

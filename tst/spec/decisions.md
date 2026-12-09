@@ -1036,7 +1036,9 @@ ellipse and a line of the document's own place keep theirs from it,
 built there; where its space's origin leaves
 its positions short of the position tolerance and its first point bounds
 them tighter, its fill, stroke, markers and clips are drawn from there, by
-the map moved there exactly. A gradient of the document's lengths is
+the map moved there exactly; an aliased shape's wherever its first point
+bounds them tighter, as its pixels go by their centres, which any rounding
+of its positions can carry across an edge. A gradient of the document's lengths is
 placed so from its start, a radial one from its focus, its pixels' t
 then of their reach from it; where that is still past the tolerance,
 from the middle of the surface in its space, an exact value of the mode
@@ -1203,8 +1205,10 @@ circle has its circles run off along the tangent through it; a radial
 gradient's edge; a nearest texel's sample within its rounding of where
 the texel changes; a filter layer's frame taken as an axis permutation,
 its entries none within a millionth, where the test comes out otherwise
-at either end of their rounding; an
-aliased fill's ends and crossings at pixel centres; a mesh's points and
+at either end of their rounding; a pixel
+centre of an aliased fill within the rounding of its positions of an edge,
+a level one too, which a fill's map and their reach from its origin bound
+and a stroke's outline's own points; a mesh's points and
 the centres along its outside; a spot light's cone; a blur's box size; a
 turbulence's lattice past a level over its octaves; and a 3D cut through
 pixel centres.
