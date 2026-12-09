@@ -1016,7 +1016,9 @@ within 4/255 wherever double does not, so double never needs it there. A map kee
 multiplied from, entry by entry, which a cancellation leaves larger than
 its entries: a product's are the product of its factors' magnitudes, so
 that a scale along one axis does not weigh the other, and a viewBox's
-scale the magnitudes of the sides its size is the difference of; a fill's points, a stroke's reach, an image's texels and a gradient's
+scale, where its size is the difference of its sides, the magnitudes of
+those; the root's viewBox and that of a box of the document's own lengths
+map by the size as read, in every mode, which carries none of them; a fill's points, a stroke's reach, an image's texels and a gradient's
 or pattern's paint are weighed by them against their reach from their
 origin. Where the mode's numbers are narrower than the document's,
 as float's are, a map of the document's values keeps them beside its own:
@@ -1045,7 +1047,13 @@ where no error carries it in across a pixel; a cubic by the most any of
 its controls is off. Its edges are then cut in double to the surface grown
 by a pixel, a part past a side taken onto that side along the rows it
 spans, so that the raster computes with the surface's magnitudes, not the
-points'. A path's points come with their steps, the vectors to them from
+points'; each point of an edge cut so is taken from the end nearer it,
+so that a part next to the surface keeps its place however far the other
+end is. A stroke is not weighed so: past the surface its outline's joins
+are decided on points its rounding moves by more than the stroke is
+wide, which no bound on its positions covers. A gradient's places are
+weighed where they land on the surface, within the reach in its space of
+the surface's corners. A path's points come with their steps, the vectors to them from
 the points before them, made where and in the precision the points were
 and rounded once: path data's from its numbers as read, in double in
 every precision, so the next precision makes the same step from the same
@@ -1110,7 +1118,9 @@ had left its end the way the cubic leaves it, past the end, and turned
 back there in a half circle of the stroke. A box
 with no extent along an axis its path's steps go along, its place's
 rounding having taken it away, is noted where a decision rests on its
-having none: a paint, a clip, a mask or a filter of its bounding box. A
+having none: a paint, a clip, a mask or a filter of its bounding box; and
+so is a viewBox whose size the rounding of the sides it makes takes away,
+which every use of it would take as empty. A
 stroke past the finite numbers and a fill whose bounds are lost are noted
 too. A shape's extent its place's rounding takes away, and two points of
 path data apart that the mode puts together, are not: their steps keep

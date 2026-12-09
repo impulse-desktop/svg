@@ -7557,6 +7557,7 @@ namespace {
         static bool absolute(const Length& length);
         bool gradientOwn(Lowering& l, Node* gradient, u32 name, bool fallback);
         bool placedFrom(Matrix& space, Wide x, Wide y, R extent, R reach, DevicePaint* paint);
+        R surfaceReach(const Lowering& l, const Matrix& inverse, R extent);
         bool ownPlace(const Document& doc, const Node* node, Wide& x, Wide& y);
         Matrix scaling(R x, R y);
         Matrix multiply(const Matrix& m, const Matrix& n);
@@ -10408,28 +10409,31 @@ bool Render<M>::placedOn(const Path& path, const Matrix& m, const Box& surface) 
     if constexpr (sizeof(R) < sizeof(Wide)) {
         Matrix t = termsOf(m);
         Box grown{surface.x0 - real(1.), surface.y0 - real(1.), surface.x1 + real(1.), surface.y1 + real(1.)};
-        const Point* pts = path.points.data();
         R worst = real(0.);
         struct Placed {
             Point at;
             R ex;
             R ey;
         };
+        // Every point and its error within the finite numbers.
+        bool finite = true;
         auto placed = [&](Point p) {
             R x = fabs(p.x);
             R y = fabs(p.y);
+            Placed out{apply(m, p), slack * (t.a * x + t.c * y + t.e), slack * (t.b * x + t.d * y + t.f)};
 
-            return Placed{apply(m, p), slack * (t.a * x + t.c * y + t.e), slack * (t.b * x + t.d * y + t.f)};
+            finite = finite && isfinite(out.at.x) && isfinite(out.at.y) && isfinite(out.ex) && isfinite(out.ey);
+
+            return out;
         };
-        // A line from a to b, as its ends' errors interpolate along it.
-        // Its part across the rows of the grown surface counts: left of
-        // it along y, past its right side not at all where no error
-        // carries it in, else along the normal; its parts above and
-        // below where no error carries them in to the surface.
+        // A line from a to b, as its ends' errors interpolate along it,
+        // each point of it taken from the end nearer it, so that a part
+        // of it next to the surface keeps its place however far the
+        // other end is. Its part across the rows of the grown surface
+        // counts: left of it along y, past its right side not at all where
+        // no error carries it in, else along the normal; its parts above
+        // and below where no error carries them in to the surface.
         auto line = [&](const Placed& a, const Placed& b) {
-            R dx = b.at.x - a.at.x;
-            R dy = b.at.y - a.at.y;
-
             for (const Placed* p : {&a, &b}) {
                 bool above = p->at.y < grown.y0 && !(p->at.y + p->ey < surface.y0);
                 bool below = p->at.y > grown.y1 && !(p->at.y - p->ey > surface.y1);
@@ -10439,36 +10443,28 @@ bool Render<M>::placedOn(const Path& path, const Matrix& m, const Box& surface) 
                 }
             }
 
-            R s0 = real(0.);
-            R s1 = real(1.);
+            R top = maxf(minf(a.at.y, b.at.y), grown.y0);
+            R bottom = minf(maxf(a.at.y, b.at.y), grown.y1);
 
-            if (dy != real(0.)) {
-                R t0 = (grown.y0 - a.at.y) / dy;
-                R t1 = (grown.y1 - a.at.y) / dy;
-
-                s0 = maxf(s0, minf(t0, t1));
-                s1 = minf(s1, maxf(t0, t1));
-            } else if (a.at.y < grown.y0 || a.at.y > grown.y1) {
+            if (!(bottom >= top)) {
                 return;
             }
 
-            if (!(s1 >= s0)) {
-                return;
-            }
-
+            R dx = b.at.x - a.at.x;
+            R dy = b.at.y - a.at.y;
             R length = lengthOf(dx, dy);
             R nx = length > real(0.) ? fabs(dy) / length : real(1.);
             R ny = length > real(0.) ? fabs(dx) / length : real(1.);
-            auto sample = [&](R s, bool side) {
-                R u = real(1.) - s;
-                R x = a.at.x + dx * s;
-                R ex = u * a.ex + s * b.ex;
-                R ey = u * a.ey + s * b.ey;
+            // The point a share of the way from one end toward the other.
+            auto sample = [&](const Placed& from, const Placed& to, R share, bool rim) {
+                R x = from.at.x + (to.at.x - from.at.x) * share;
+                R ex = from.ex + (to.ex - from.ex) * share;
+                R ey = from.ey + (to.ey - from.ey) * share;
                 R normal = nx * ex + ny * ey;
 
                 // On the grown surface's top or bottom, or a side, the
                 // error must not carry the edge across the pixel grown.
-                if ((s == s0 && s0 > real(0.)) || (s == s1 && s1 < real(1.)) || side) {
+                if (rim) {
                     worst = maxf(worst, ex > real(1.) || ey > real(1.) ? maxf(ex, ey) : real(0.));
                 }
 
@@ -10477,19 +10473,38 @@ bool Render<M>::placedOn(const Path& path, const Matrix& m, const Box& surface) 
                 } else if (x + ex < grown.x0) {
                     worst = maxf(worst, ey);
                 } else {
-                    worst = maxf(worst, side ? maxf(normal, ey) : normal);
+                    worst = maxf(worst, rim ? maxf(normal, ey) : normal);
+                }
+            };
+            // At a y of it, and at an x, from the end nearer it.
+            auto atY = [&](R y, bool rim) {
+                if (y == a.at.y || dy == real(0.)) {
+                    sample(a, b, real(0.), rim);
+                } else if (y == b.at.y) {
+                    sample(b, a, real(0.), rim);
+                } else if (fabs(y - a.at.y) <= fabs(y - b.at.y)) {
+                    sample(a, b, (y - a.at.y) / dy, rim);
+                } else {
+                    sample(b, a, (y - b.at.y) / -dy, rim);
                 }
             };
 
-            sample(s0, false);
-            sample(s1, false);
+            if (dy == real(0.)) {
+                sample(a, b, real(0.), false);
+                sample(b, a, real(0.), false);
+            } else {
+                atY(top, top != minf(a.at.y, b.at.y));
+                atY(bottom, bottom != maxf(a.at.y, b.at.y));
+            }
 
-            if (dx != real(0.)) {
-                for (R side : {grown.x0, grown.x1}) {
-                    R s = (side - a.at.x) / dx;
+            for (R side : {grown.x0, grown.x1}) {
+                if ((a.at.x < side) != (b.at.x < side)) {
+                    bool nearA = fabs(side - a.at.x) <= fabs(side - b.at.x);
+                    R share = nearA ? (side - a.at.x) / dx : (side - b.at.x) / -dx;
+                    R y = nearA ? a.at.y + dy * share : b.at.y - dy * share;
 
-                    if (s > s0 && s < s1) {
-                        sample(s, true);
+                    if (y >= top && y <= bottom) {
+                        sample(nearA ? a : b, nearA ? b : a, share, true);
                     }
                 }
             }
@@ -10519,6 +10534,7 @@ bool Render<M>::placedOn(const Path& path, const Matrix& m, const Box& surface) 
         Placed last{};
         bool open = false;
         size_t pi = 0;
+        const Point* pts = path.points.data();
 
         for (u8 verb : path.verbs) {
             switch (verb) {
@@ -10560,7 +10576,7 @@ bool Render<M>::placedOn(const Path& path, const Matrix& m, const Box& surface) 
             line(last, start);
         }
 
-        return worst <= positionTolerance;
+        return finite && worst <= positionTolerance;
     } else {
         return false;
     }
@@ -10569,8 +10585,10 @@ bool Render<M>::placedOn(const Path& path, const Matrix& m, const Box& surface) 
 // An edge of a fill cut to a surface grown by a pixel, in the document's
 // precision: its parts above or below the surface dropped, those past a
 // side taken onto that side along the rows they span, the rest as it is.
-// The rows take the windings they did, and the raster's arithmetic is of
-// the surface's magnitudes (D61).
+// Each point of it is taken from the end nearer it, so that a part next
+// to the surface keeps its place however far the other end is. The rows
+// take the windings they did, and the raster's arithmetic is of the
+// surface's magnitudes (D61).
 template <class M>
 void Render<M>::cutEdge(Lowering& l, Box& bounds, const Box& surface, Point p, Point q) {
     if constexpr (sizeof(R) < sizeof(Wide)) {
@@ -10580,77 +10598,76 @@ void Render<M>::cutEdge(Lowering& l, Box& bounds, const Box& surface, Point p, P
         Wide y1 = widen(surface.y1) + 1.0;
         Wide ax = widen(p.x);
         Wide ay = widen(p.y);
-        Wide dx = widen(q.x) - ax;
-        Wide dy = widen(q.y) - ay;
+        Wide bx = widen(q.x);
+        Wide by = widen(q.y);
 
-        if (dy == 0.0) {
+        if (ay == by) {
             return;
         }
 
-        Wide u0 = (y0 - ay) / dy;
-        Wide u1 = (y1 - ay) / dy;
-        Wide cuts[4] = {u0 < u1 ? u0 : u1, u0 < u1 ? u1 : u0, 0.0, 0.0};
+        auto xAt = [&](Wide y) {
+            if (y == ay || y == by) {
+                return y == ay ? ax : bx;
+            }
+
+            return fabs(y - ay) <= fabs(y - by) ? ax + (bx - ax) * ((y - ay) / (by - ay)) : bx + (ax - bx) * ((y - by) / (ay - by));
+        };
+        auto yAt = [&](Wide x) {
+            return fabs(x - ax) <= fabs(x - bx) ? ay + (by - ay) * ((x - ax) / (bx - ax)) : by + (ay - by) * ((x - bx) / (ax - bx));
+        };
+        Wide top = ay < by ? ay : by;
+        Wide bottom = ay < by ? by : ay;
+        Wide ys[4] = {top > y0 ? top : y0, bottom < y1 ? bottom : y1, 0.0, 0.0};
         int count = 2;
 
-        cuts[0] = cuts[0] > 0.0 ? cuts[0] : num(0.);
-        cuts[1] = cuts[1] < 1.0 ? cuts[1] : num(1.);
-
-        if (!(cuts[1] > cuts[0])) {
+        if (!(ys[1] > ys[0])) {
             return;
         }
 
-        if (dx != 0.0) {
-            for (Wide side : {x0, x1}) {
-                Wide u = (side - ax) / dx;
+        for (Wide side : {x0, x1}) {
+            if ((ax < side) != (bx < side)) {
+                Wide y = yAt(side);
 
-                if (u > cuts[0] && u < cuts[1]) {
-                    cuts[count++] = u;
+                if (y > ys[0] && y < ys[1]) {
+                    ys[count++] = y;
                 }
             }
         }
 
         for (int i = 1; i < count; i++) {
-            for (int j = i; j > 0 && cuts[j] < cuts[j - 1]; j--) {
-                Wide u = cuts[j];
+            for (int j = i; j > 0 && ys[j] < ys[j - 1]; j--) {
+                Wide y = ys[j];
 
-                cuts[j] = cuts[j - 1];
-                cuts[j - 1] = u;
+                ys[j] = ys[j - 1];
+                ys[j - 1] = y;
             }
         }
 
-        // A point along it, its ends exactly.
-        auto at = [&](Wide u, Wide& x, Wide& y) {
-            x = u == 0.0 ? ax : (u == 1.0 ? widen(q.x) : ax + dx * u);
-            y = u == 0.0 ? ay : (u == 1.0 ? widen(q.y) : (u == u0 ? y0 : (u == u1 ? y1 : ay + dy * u)));
-        };
-
         for (int i = 0; i + 1 < count; i++) {
-            Wide ax0;
-            Wide ay0;
-            Wide bx0;
-            Wide by0;
-
-            at(cuts[i], ax0, ay0);
-            at(cuts[i + 1], bx0, by0);
-
-            Wide mid = (ax0 + bx0) * 0.5;
+            Wide xa = xAt(ys[i]);
+            Wide xb = xAt(ys[i + 1]);
+            Wide mid = (xa + xb) * 0.5;
 
             if (mid < x0) {
-                ax0 = x0;
-                bx0 = x0;
+                xa = x0;
+                xb = x0;
             } else if (mid > x1) {
-                ax0 = x1;
-                bx0 = x1;
+                xa = x1;
+                xb = x1;
             }
 
-            Point a{narrowed(ax0), narrowed(ay0)};
-            Point b{narrowed(bx0), narrowed(by0)};
+            Point a{narrowed(xa), narrowed(ys[i])};
+            Point b{narrowed(xb), narrowed(ys[i + 1])};
 
-            if (a.y != b.y) {
-                extend(bounds, a);
-                extend(bounds, b);
-                l.edges.pushBack(Edge{real(a.x), real(a.y), real(b.x), real(b.y)});
+            if (a.y == b.y) {
+                continue;
             }
+
+            extend(bounds, a);
+            extend(bounds, b);
+
+            // Along the edge's own way.
+            l.edges.pushBack(ay < by ? Edge{real(a.x), real(a.y), real(b.x), real(b.y)} : Edge{real(b.x), real(b.y), real(a.x), real(a.y)});
         }
     }
 }
@@ -20153,6 +20170,12 @@ bool Render<M>::parseViewBoxText(ObjPool& pool, StringView text, Box& out) {
 
     out = Box{numbers[0], numbers[1], numbers[0] + numbers[2], numbers[1] + numbers[3]};
 
+    // A size the rounding of the sides it makes takes away leaves the box
+    // none, which it was not: every use of it decides on that (D61).
+    if ((numbers[2] > real(0.) && !(out.x1 > out.x0)) || (numbers[3] > real(0.) && !(out.y1 > out.y0))) {
+        imprecise = true;
+    }
+
     return true;
 }
 
@@ -20242,8 +20265,9 @@ auto Render<M>::viewBoxTransform(const Document& doc, const Node* node, const Bo
 
 // The map of a viewBox of numbers as read, x, y, width and height, onto a
 // box of a size as read: in a mode whose reals are narrower than those,
-// made in them and rounded once, which keeps them (Matrix::wide); else
-// as any viewBox's.
+// made in them and rounded once, which keeps them (Matrix::wide); else in
+// this mode's own. Its scale is of the size as read, not of the sides it
+// would make, which a box's would carry the spread of (D61).
 template <class M>
 auto Render<M>::readViewBoxTransform(const Document& doc, const Node* node, const Wide (&numbers)[4], Wide width, Wide height) -> Matrix {
     if constexpr (sizeof(R) < sizeof(Wide)) {
@@ -20271,7 +20295,22 @@ auto Render<M>::readViewBoxTransform(const Document& doc, const Node* node, cons
 
         return exactly(out, a, num(0.), num(0.), d, e, f);
     } else {
-        return viewBoxTransform(doc, node, Box{real(numbers[0]), real(numbers[1]), real(numbers[0] + numbers[2]), real(numbers[1] + numbers[3])}, real(width), real(height));
+        int alignX = 1;
+        int alignY = 1;
+        bool slice = false;
+        bool none = false;
+
+        aspectOf(doc, node, alignX, alignY, slice, none);
+
+        R sx = width / numbers[2];
+        R sy = height / numbers[3];
+        R s = slice ? (sx > sy ? sx : sy) : (sx < sy ? sx : sy);
+        R a = none ? sx : s;
+        R d = none ? sy : s;
+        R offsetX = none || s == sx ? real(0.) : (width - numbers[2] * s) * alignX * real(0.5);
+        R offsetY = none || s == sy ? real(0.) : (height - numbers[3] * s) * alignY * real(0.5);
+
+        return Matrix{a, real(0.), real(0.), d, -numbers[0] * a + offsetX, -numbers[1] * d + offsetY, fabs(a), real(0.), real(0.), fabs(d), fabs(numbers[0] * a) + fabs(offsetX), fabs(numbers[1] * d) + fabs(offsetY)};
     }
 }
 
@@ -27367,6 +27406,34 @@ bool Render<M>::gradientOwn(Lowering& l, Node* gradient, u32 name, bool fallback
 // short of the position tolerance and the point, reach from them,
 // bounds them tighter. Whether it is; then space is the moved map and
 // the paint's inverse its.
+// How far from its space's origin the points of a paint that land on the
+// surface reach, through the inverse of the map to the device: within
+// its corners' reach, and within extent. Only what lands on the surface
+// is drawn, and its places alone need be within the tolerance; the map's
+// own rounding stays in its terms. In a mode narrower than the
+// document's; else extent (D61).
+template <class M>
+auto Render<M>::surfaceReach(const Lowering& l, const Matrix& inverse, R extent) -> R {
+    if constexpr (sizeof(R) < sizeof(Wide)) {
+        R x = real(0.);
+        R y = real(0.);
+        Point corners[4] = {{real(0.), real(0.)}, {real(l.width), real(0.)}, {real(0.), real(l.height)}, {real(l.width), real(l.height)}};
+
+        for (Point c : corners) {
+            Point g = apply(inverse, c);
+
+            x = maxf(x, fabs(g.x));
+            y = maxf(y, fabs(g.y));
+        }
+
+        // The corners as this precision maps them, by as much again as
+        // their rounding.
+        return minf(extent, (x + y) * (real(1.) + slack));
+    } else {
+        return extent;
+    }
+}
+
 template <class M>
 bool Render<M>::placedFrom(Matrix& space, Wide x, Wide y, R extent, R reach, DevicePaint* paint) {
     if constexpr (sizeof(R) < sizeof(Wide)) {
@@ -27575,7 +27642,7 @@ auto Render<M>::gradientPaint(Lowering& l, Node* gradient, R opacity, Box bbox, 
             imprecise = true;
         }
 
-        paint->placed = positioned(space, extent);
+        paint->placed = positioned(space, surfaceReach(l, paint->inverse, extent));
     } else {
         paint->type = PaintType::Radial;
         Wide cx = gradientLength(l, gradient, AtomCx, boxUnits, Axis::X, vp, boxUnits ? widen(0.5) : widen((vp.width / 2.)));
@@ -27625,7 +27692,7 @@ auto Render<M>::gradientPaint(Lowering& l, Node* gradient, R opacity, Box bbox, 
             extent = reach;
         }
 
-        paint->placed = positioned(space, extent);
+        paint->placed = positioned(space, surfaceReach(l, paint->inverse, extent));
 
         Wide apart = hypot(cx - fx, cy - fy);
 
@@ -31722,12 +31789,13 @@ void Render<M>::lowerViewport(Lowering& l, Node* node, const ComputedStyle& styl
 
         Wide numbers[4];
 
-        if (sizeof(R) < sizeof(Wide) && own && parseViewBoxNumbers(*l.doc->pool, textOf(*l.doc, attribute(node, AtomViewBox)), numbers)) {
+        if (own && parseViewBoxNumbers(*l.doc->pool, textOf(*l.doc, attribute(node, AtomViewBox)), numbers)) {
             boxed = readViewBoxTransform(*l.doc, node, numbers, own[2], own[3]);
+            inside = Viewport{narrowed(numbers[2]), narrowed(numbers[3]), vp.screenWidth, vp.screenHeight, l.rootFontSize};
         } else {
             boxed = viewBoxTransform(*l.doc, node, viewBox, w, h);
+            inside = Viewport{viewBox.x1 - viewBox.x0, viewBox.y1 - viewBox.y0, vp.screenWidth, vp.screenHeight, l.rootFontSize};
         }
-        inside = Viewport{viewBox.x1 - viewBox.x0, viewBox.y1 - viewBox.y0, vp.screenWidth, vp.screenHeight, l.rootFontSize};
     }
 
     // A symbol's refX and refY put that point of its content at x and
@@ -31849,7 +31917,7 @@ auto Render<M>::rootContent(Lowering& l, Node* node) -> Matrix {
         Wide numbers[4];
 
         // The root's viewBox onto the raster, of the numbers as read.
-        if (sizeof(R) < sizeof(Wide) && l.docRead && node == l.doc->root && parseViewBoxNumbers(*l.doc->pool, textOf(*l.doc, attribute(node, AtomViewBox)), numbers)) {
+        if (l.docRead && node == l.doc->root && parseViewBoxNumbers(*l.doc->pool, textOf(*l.doc, attribute(node, AtomViewBox)), numbers)) {
             return readViewBoxTransform(*l.doc, node, numbers, num((double)l.width), num((double)l.height));
         }
 
