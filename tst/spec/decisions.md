@@ -1030,7 +1030,9 @@ the rounding of the products they stand for. A map of a value this
 precision made, a percentage of its viewport, a bounding box, a marker's
 place or a transform's origin, is not one. A path read from data, a
 polyline's and a polygon's points too, keeps its points from its first,
-of the numbers as read and rounded once; where its space's origin leaves
+of the numbers as read and rounded once, and a rectangle, a circle, an
+ellipse and a line of the document's own place keep theirs from it,
+built there; where its space's origin leaves
 its positions short of the position tolerance and its first point bounds
 them tighter, its fill, stroke, markers and clips are drawn from there, by
 the map moved there exactly. A gradient of the document's lengths is

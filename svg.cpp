@@ -7568,6 +7568,8 @@ namespace {
         Matrix exactly(Matrix m, Wide a, Wide b, Wide c, Wide d, Wide e, Wide f);
         bool positioned(const Matrix& m, R extent);
         bool fromOrigin(Path& path, const Matrix& m, R grow, Matrix& drawn);
+        bool shapeOwn(const Pass& l, const Node* node, u32 property, Wide& out);
+        void shapeFrom(const Pass& l, const Node* node, u32 nameX, u32 nameY, const Path& local, Path& path);
         void cutStroke(const Path& path, const Box& keep, Path& out);
         void turned(R half, R scale, R amplify, R wobble);
         Point apply(const Matrix& m, Point p);
@@ -21855,6 +21857,53 @@ auto Render<M>::shapeLengthOr(const Pass& l, const Node* node, u32 property, Axi
     return shapeLengthOf(l, node, property, axis, vp, fontSize, value) ? value : fallback;
 }
 
+// A shape's coordinate as the document gives it, needing nothing of this
+// precision's own: of an absolute unit, or none or an invalid one, which
+// is zero. Of a relative unit, a percentage or a math function, none.
+template <class M>
+bool Render<M>::shapeOwn(const Pass& l, const Node* node, u32 property, Wide& out) {
+    const Node* source = node;
+    u32 bit = shapeGeometryBit(property);
+
+    for (u32 depth = 0; source && (source->inheritedShapeGeometry & bit); depth++) {
+        source = depth < 256 ? geometryParent(l, source) : nullptr;
+    }
+
+    u32 atom = attribute(node, property);
+    u32 value = source == node ? (atom ? atomValue | atom : 0) : inheritedGeometry(*l.doc, source, property);
+    Token one;
+    Length length;
+
+    out = num(0.);
+
+    if (!value || !parseLength(valueTokens(*l.doc, value, one), length)) {
+        return true;
+    }
+
+    if (!absolute(length)) {
+        return false;
+    }
+
+    out = unitLength(written(length), length.unit, Viewport{}, num(0.));
+
+    return true;
+}
+
+// A basic shape of the document's own place, nameX and nameY, keeps its
+// points from there, built there as local, in a mode narrower than the
+// document's (Path::local).
+template <class M>
+void Render<M>::shapeFrom(const Pass& l, const Node* node, u32 nameX, u32 nameY, const Path& local, Path& path) {
+    Wide x = num(0.);
+    Wide y = num(0.);
+
+    if (local.points.length() == path.points.length() && shapeOwn(l, node, nameX, x) && shapeOwn(l, node, nameY, y)) {
+        path.local.append(local.points.data(), local.points.length());
+        path.originX = x;
+        path.originY = y;
+    }
+}
+
 template <class M>
 bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle& style, Viewport vp, Path& path) {
     const Document& doc = *l.doc;
@@ -21945,41 +21994,52 @@ bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle&
             rx = minf(rx, w / real(2.));
             ry = minf(ry, h / real(2.));
 
-            if (rx > real(0.) && ry > real(0.)) {
-                // Each side's ends taken once, the far one its length
-                // past the near one: a radius of half the side, as the
-                // radius is clamped to, leaves the side no length exactly,
-                // which two roundings would leave a rounding long, its
-                // direction open; and each quarter ends where the side
-                // after it starts. Its sides' steps are of its size, which
-                // rounds as its width and height do, not as its place
-                // does, and keep their directions where the place's
-                // rounding takes its extent away (D61).
-                R sideW = maxf(real(0.), w - real(2.) * rx);
-                R sideH = maxf(real(0.), h - real(2.) * ry);
-                R x0 = x + rx;
-                R x1 = x0 + sideW;
-                R y0 = y + ry;
-                R y1 = y0 + sideH;
+            auto build = [&](Path& path, R x, R y) {
+                if (rx > real(0.) && ry > real(0.)) {
+                    // Each side's ends taken once, the far one its length
+                    // past the near one: a radius of half the side, as the
+                    // radius is clamped to, leaves the side no length exactly,
+                    // which two roundings would leave a rounding long, its
+                    // direction open; and each quarter ends where the side
+                    // after it starts. Its sides' steps are of its size, which
+                    // rounds as its width and height do, not as its place
+                    // does, and keep their directions where the place's
+                    // rounding takes its extent away (D61).
+                    R sideW = maxf(real(0.), w - real(2.) * rx);
+                    R sideH = maxf(real(0.), h - real(2.) * ry);
+                    R x0 = x + rx;
+                    R x1 = x0 + sideW;
+                    R y0 = y + ry;
+                    R y1 = y0 + sideH;
 
-                moveTo(path, Point{x0, y});
-                lineTo(path, Point{x1, y}, Point{sideW, real(0.)}, w);
-                ellipseQuarter(path, DPoint{x1, y0}, DPoint{real(0.0), -ry}, DPoint{rx, real(0.0)}, Point{x + w, y0});
-                lineTo(path, Point{x + w, y1}, Point{real(0.), sideH}, h);
-                ellipseQuarter(path, DPoint{x1, y1}, DPoint{rx, real(0.0)}, DPoint{real(0.0), ry}, Point{x1, y + h});
-                lineTo(path, Point{x0, y + h}, Point{-sideW, real(0.)}, w);
-                ellipseQuarter(path, DPoint{x0, y1}, DPoint{real(0.0), ry}, DPoint{-rx, real(0.0)}, Point{x, y1});
-                lineTo(path, Point{x, y0}, Point{real(0.), -sideH}, h);
-                ellipseQuarter(path, DPoint{x0, y0}, DPoint{-rx, real(0.0)}, DPoint{real(0.0), -ry}, Point{x0, y});
-                // Its last point is its first, as an ellipse's is.
-                closePath(path, Point{real(0.), real(0.)}, real(0.));
-            } else {
-                // Its sides' steps are its width and height.
-                moveTo(path, Point{x, y});
-                lineTo(path, Point{x + w, y}, Point{w, real(0.)}, real(0.));
-                lineTo(path, Point{x + w, y + h}, Point{real(0.), h}, real(0.));
-                lineTo(path, Point{x, y + h}, Point{-w, real(0.)}, real(0.));
-                closePath(path, Point{real(0.), -h}, real(0.));
+                    moveTo(path, Point{x0, y});
+                    lineTo(path, Point{x1, y}, Point{sideW, real(0.)}, w);
+                    ellipseQuarter(path, DPoint{x1, y0}, DPoint{real(0.0), -ry}, DPoint{rx, real(0.0)}, Point{x + w, y0});
+                    lineTo(path, Point{x + w, y1}, Point{real(0.), sideH}, h);
+                    ellipseQuarter(path, DPoint{x1, y1}, DPoint{rx, real(0.0)}, DPoint{real(0.0), ry}, Point{x1, y + h});
+                    lineTo(path, Point{x0, y + h}, Point{-sideW, real(0.)}, w);
+                    ellipseQuarter(path, DPoint{x0, y1}, DPoint{real(0.0), ry}, DPoint{-rx, real(0.0)}, Point{x, y1});
+                    lineTo(path, Point{x, y0}, Point{real(0.), -sideH}, h);
+                    ellipseQuarter(path, DPoint{x0, y0}, DPoint{-rx, real(0.0)}, DPoint{real(0.0), -ry}, Point{x0, y});
+                    // Its last point is its first, as an ellipse's is.
+                    closePath(path, Point{real(0.), real(0.)}, real(0.));
+                } else {
+                    // Its sides' steps are its width and height.
+                    moveTo(path, Point{x, y});
+                    lineTo(path, Point{x + w, y}, Point{w, real(0.)}, real(0.));
+                    lineTo(path, Point{x + w, y + h}, Point{real(0.), h}, real(0.));
+                    lineTo(path, Point{x, y + h}, Point{-w, real(0.)}, real(0.));
+                    closePath(path, Point{real(0.), -h}, real(0.));
+                }
+            };
+
+            build(path, x, y);
+
+            if constexpr (sizeof(R) < sizeof(Wide)) {
+                Path local(ctx);
+
+                build(local, real(0.), real(0.));
+                shapeFrom(l, node, AtomX, AtomY, local, path);
             }
 
             break;
@@ -21995,6 +22055,14 @@ bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle&
             R cy = shapeLengthOr(l, node, AtomCy, Axis::Y, vp, fs, real(0.));
 
             ellipsePath(path, cx, cy, r, r);
+
+            if constexpr (sizeof(R) < sizeof(Wide)) {
+                Path local(ctx);
+
+                ellipsePath(local, real(0.), real(0.), r, r);
+                shapeFrom(l, node, AtomCx, AtomCy, local, path);
+            }
+
             break;
         }
         case AtomEllipse: {
@@ -22019,6 +22087,14 @@ bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle&
             R cy = shapeLengthOr(l, node, AtomCy, Axis::Y, vp, fs, real(0.));
 
             ellipsePath(path, cx, cy, rx, ry);
+
+            if constexpr (sizeof(R) < sizeof(Wide)) {
+                Path local(ctx);
+
+                ellipsePath(local, real(0.), real(0.), rx, ry);
+                shapeFrom(l, node, AtomCx, AtomCy, local, path);
+            }
+
             break;
         }
         case AtomLine: {
@@ -22035,6 +22111,15 @@ bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle&
             lengthAttribute(doc, node, AtomY2, Axis::Y, vp, fs, y2);
             moveTo(path, Point{narrowed(x1), narrowed(y1)});
             lineTo(path, Point{narrowed(x2), narrowed(y2)}, Point{narrowed(x2 - x1), narrowed(y2 - y1)}, real(0.));
+
+            if constexpr (sizeof(R) < sizeof(Wide)) {
+                Path local(ctx);
+
+                moveTo(local, Point{real(0.), real(0.)});
+                lineTo(local, Point{narrowed(x2 - x1), narrowed(y2 - y1)}, Point{narrowed(x2 - x1), narrowed(y2 - y1)}, real(0.));
+                shapeFrom(l, node, AtomX1, AtomY1, local, path);
+            }
+
             break;
         }
         default: {
