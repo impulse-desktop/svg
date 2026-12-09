@@ -1121,7 +1121,8 @@ rounding in double of its points of a turn back is one, a quarter turn
 short of the way in. Whether the steps of path data into a vertex and out
 of it, a close's too, turn back on each other, along one line the opposite
 ways, is decided where the data is read, on its decimals as written, and
-every precision takes a turn back so found. A plane within the rounding in double of its column
+so are a polyline's and a polygon's points; every precision takes a turn
+back so found. A plane within the rounding in double of its column
 of edge on shows its front to backface-visibility. An image's inverse and a vector effect's
 area take invert's determinant. An edge past the floats' range is cut
 along its line where it leaves it, not clamped at its ends. Thresholds

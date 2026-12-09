@@ -7703,7 +7703,7 @@ namespace {
         void closePath(Path& path, Point step, R reach);
         void arcTo(Path& path, Point p0, R rxIn, R ryIn, Wide angle, bool large, bool sweep, Point p1);
         bool parsePathData(StringView text, Path& path);
-        void parsePoints(ObjPool& pool, StringView text, Vector<Wide>& out);
+        void parsePoints(ObjPool& pool, StringView text, Vector<Wide>& out, Vector<PathDecimal>& decimals);
         void ellipseQuarter(Path& path, DPoint center, DPoint u, DPoint v);
         void ellipseQuarter(Path& path, DPoint center, DPoint u, DPoint v, Point end);
         void ellipsePath(Path& path, R cx, R cy, R rx, R ry);
@@ -20791,14 +20791,36 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
     }
 }
 
-// A points list's numbers, each point's x then its y, as read.
+// A points list's numbers, each point's x then its y, as read, and as
+// written: a number alone its decimal, a function's none (Path::back).
 template <class M>
-void Render<M>::parsePoints(ObjPool& pool, StringView text, Vector<Wide>& out) {
+void Render<M>::parsePoints(ObjPool& pool, StringView text, Vector<Wide>& out, Vector<PathDecimal>& decimals) {
     Lexer x{&pool, text.begin(), text.end()};
+    auto read = [&](Wide& v, PathDecimal& d) {
+        skipBlank(x);
+
+        const u8* from = x.p;
+
+        if (!listNumber(x, v)) {
+            return false;
+        }
+
+        bool plain = from < x.p;
+
+        for (const u8* q = from; q < x.p && plain; q++) {
+            plain = (*q >= '0' && *q <= '9') || *q == '.' || *q == '-' || *q == '+' || *q == 'e' || *q == 'E';
+        }
+
+        d = plain ? pathDecimal(from, x.p) : PathDecimal{0, 0, false};
+
+        return true;
+    };
 
     for (;;) {
         Wide px;
         Wide py;
+        PathDecimal dx;
+        PathDecimal dy;
 
         skipBlank(x);
 
@@ -20806,8 +20828,9 @@ void Render<M>::parsePoints(ObjPool& pool, StringView text, Vector<Wide>& out) {
             return;
         }
 
-        if (!listNumber(x, px)) {
+        if (!read(px, dx)) {
             out.clear();
+            decimals.clear();
 
             return;
         }
@@ -20818,8 +20841,9 @@ void Render<M>::parsePoints(ObjPool& pool, StringView text, Vector<Wide>& out) {
             return;
         }
 
-        if (!listNumber(x, py)) {
+        if (!read(py, dy)) {
             out.clear();
+            decimals.clear();
 
             return;
         }
@@ -20827,6 +20851,8 @@ void Render<M>::parsePoints(ObjPool& pool, StringView text, Vector<Wide>& out) {
         skipListComma(x);
         out.pushBack(px);
         out.pushBack(py);
+        decimals.pushBack(dx);
+        decimals.pushBack(dy);
     }
 }
 
@@ -21124,9 +21150,10 @@ bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle&
             // are and rounded once, as path data's are (D61).
             u32 value = attribute(node, AtomPoints);
             Vector<Wide> numbers(ctx);
+            Vector<PathDecimal> decimals(ctx);
 
             if (value) {
-                parsePoints(*doc.pool, textOf(doc, value), numbers);
+                parsePoints(*doc.pool, textOf(doc, value), numbers, decimals);
             }
 
             size_t count = numbers.length() / 2;
@@ -21147,6 +21174,24 @@ bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle&
 
             if (node->name == AtomPolygon) {
                 closePath(path, step(0, count - 1), real(0.));
+            }
+
+            // Whether its steps turn back at its points, decided on its
+            // numbers as written, as path data's are; a polygon's close's at
+            // its last point and its first, where its markers take it.
+            auto spot = [&](size_t k) {
+                return PathSpot{decimals[2 * k], decimals[2 * k + 1]};
+            };
+
+            path.back.zero(count);
+
+            for (size_t i = 1; i + 1 < count; i++) {
+                path.back.mut(i) = turnsBackDecimals(spot(i - 1), spot(i), spot(i + 1));
+            }
+
+            if (node->name == AtomPolygon && count > 1) {
+                path.back.mut(count - 1) = turnsBackDecimals(spot(count - 2), spot(count - 1), spot(0));
+                path.back.mut(0) = turnsBackDecimals(spot(count - 1), spot(0), spot(1));
             }
 
             break;
