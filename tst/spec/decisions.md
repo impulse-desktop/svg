@@ -1120,8 +1120,15 @@ defines it.
 ## D62. The precise mode is the reference the others are measured against
 
 `SVG_PRECISION_PRECISE` draws with the same algorithms in a class of its
-own numbers: fractions of integers of any size, exact under addition,
-subtraction, multiplication, division and comparison. Square roots, sines,
+own numbers, exact under addition, subtraction, multiplication, division
+and comparison. A finite one is k·2^−x·5^−y/n, of integers k and n of
+any size with no factor two or five and none in common, n above zero, so
+it is written one way. A double has n one, and so has a decimal; their
+sums and products keep it and need no common divisor found, and a
+quotient makes one. Beside the finite numbers the class has the zeros of
+either sign, the infinities and not-a-number, as the C library's
+functions and CSS's math give them, under IEEE's rules, and pi and e,
+which take their value where they are computed with. Square roots, sines,
 cosines, arc tangents, exponentials, logarithms and powers, pi and e, are
 computed by their plain series, or square and cube roots by integer
 roots, at a precision taken from a context: so many bits past the value's
@@ -1139,23 +1146,30 @@ note, their error zero. Pi and ln 2 are computed once for a precision, at
 Its numbers are held by a state the drawing's context gives each drawing
 at one precision; a number carries the context, which its constructor
 takes, so the compiler finds every place the renderer makes one, and an
-operation reaches the state through its operands. Only zero is made
-without one, as no operation needs memory for it. The numbers an
-operation keeps are taken back by a collector when nothing points to
-them, the drawing's stack and the memory its context has handed out read
+operation reaches the state through its operands. A number whose parts
+fit its own words, k, x and y in 64, 32 and 32 bits and n in 64, is held
+in them, and an operation on such numbers that fits them needs no state;
+only zero is made without a context. A number past its words is a block
+the state keeps, its limbs in it. The numbers an operation keeps are
+taken back by a collector when nothing points to them, the drawing's stack and the memory its context has handed out read
 for what does; an operation's own are taken back when it returns. The
 mode parses a path for each drawing, and its tables of numbers are made
 where they are used.
 
-An operation outside the functions is put off: it holds its operands and
-bounds of its value in doubles, which answer a comparison, a sign or a
-rounding to a whole number that keeps order where they do; where they do
-not, it is carried out as it would have been at once, and the drawing is
-the same, bit for bit, as when every operation is.
+Every operation is carried out at once and exactly: nothing is put off
+or bounded in doubles, and the mode holds no double. A drawing whose
+exact numbers grow past 2^22 bits is not one it can draw, and fails as
+unstable through the fail of its context: the sum of one and
+e^(−5·10^7), which a Gaussian of deviation 10^−4 takes, has 72 million.
+The largest the units make has some 720 thousand, at a deviation of
+10^−3, and products of it twice that.
 
-It is slow where the answers need the values: a stroke's outline, divided
-by lengths that are square roots, and the sums over it take denominators
-of thousands of bits.
+It is slow. A stroke's outline, divided by lengths that are square
+roots, and the sums over it take denominators of thousands of bits, and
+most of its time goes to the greatest common divisors that keep them in
+lowest terms; left unreduced they grow past any use. The units and
+expected drawings took 2.3 times as long as when operations were put
+off and bounded in doubles.
 
 It reads the document's numbers as the other modes do, in double, and
 takes what the decimals of path data decide of its structure as they do
@@ -1309,3 +1323,22 @@ fills, outlines over clipped content. The pixels to cut lie along edges,
 so their share of a drawing falls as it grows: forty files near the
 median take 1.19 times as long at 256 px and 1.10 at 1024 px, forty of
 those that take two to five times as long 2.16 and 1.63.
+
+## D65. An embedded SVG image that cannot be read fails the drawing
+
+`svg.cpp` builds without exceptions: what the library cannot do goes to
+the client's fail, which does not return, and every context the library
+works in carries it, the library's, a document's and a drawing's. The
+precise mode's numbers reach it through their context (D62), and the XML
+parser through its document's.
+
+An SVG image a document embeds, an `<image>` or `<feImage>` of a data URL
+of type `image/svg+xml`, is read when a drawing or the measure of the
+document's size reaches it. Where it is gzip input that does not
+decompress, or no XML document, its reading fails as the document's own
+would, through that context's fail, and the call fails with the error. SVG 2's error processing would leave only that
+image empty (`svg2/conform.md#ErrorProcessing`), as resvg and librsvg do,
+and the library did so until it built without exceptions; going on past
+a failed parse needs a parser that returns from every place it can fail,
+which this one does not. An embedded image whose root is not SVG is no
+failed parse, and still leaves only its image empty.

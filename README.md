@@ -90,8 +90,9 @@ No call returns NULL. What a call cannot do goes to the `fail` given to
 `svg_library_create`, which is never NULL, with an `SvgError` that says why:
 an input file is not XML or its root is not SVG, the output image is empty
 or oversized, or the drawing needs more precision than it was given.
-An invalid SVG used as an image leaves that image empty and preserves the
-rest of the document.
+An SVG used as an image whose root is not SVG leaves that image empty and
+preserves the rest of the document; one that does not decompress or is not
+XML fails as the file would.
 `fail` does not return; a C++ program may throw from it.
 `svg_document_width` and `svg_document_height` give the document's own size
 in CSS pixels: the width and height its root gives, one of them with the

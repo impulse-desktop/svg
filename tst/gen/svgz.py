@@ -70,11 +70,21 @@ broken = [('signature', packed[:2]), ('header', packed[:8]), ('payload', packed[
           ('not-svg', pack(b'<html/>')), ('invalid-xml', pack(b'<svg>')),
           ('double-gzip', pack(packed))]
 background = '<rect width="8" height="4" fill="#123456"/>'
-pair('svgz-errors', [(name, background + image(data), background) for name, data in broken])
+# An embedded image whose root is not SVG leaves its image empty; one that
+# does not decompress, or is no XML document, fails the document as the
+# document would (D65), each in a unit of its own drawn as one transparent
+# pixel, as a failed document is.
+failed = '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>'
+pair('svgz-errors', [(name, background + image(data), background) for name, data in broken if name == 'not-svg'])
+for name, data in broken:
+    if name != 'not-svg':
+        (ROOT / 'tst/unit' / f'svgz-errors.{name}.svg').write_text(f'<svg xmlns="http://www.w3.org/2000/svg" width="8" height="4">{image(data)}</svg>\n')
+        (ROOT / 'tst/expect' / f'svgz-errors.{name}.svg').write_text(failed + '\n')
 pair('svgz.nodecompress', [
-    ('no-decompressor', background + image(packed), background),
     ('plain-without-decompressor', image(DRAWING), PLAIN),
 ])
+(ROOT / 'tst/unit' / 'svgz-image.nodecompress.svg').write_text(f'<svg xmlns="http://www.w3.org/2000/svg" width="8" height="4">{image(packed)}</svg>\n')
+(ROOT / 'tst/expect' / 'svgz-image.nodecompress.svg').write_text(failed + '\n')
 
 # Actual compressed root files exercise svg_library_parse as well as images.
 for name, data, drawing in [

@@ -76,9 +76,10 @@ def main():
         render('nested.svg', embedded(packed, nested=True))
         render('compressed-outer.svgz', gzip.compress(embedded(packed), mtime=0))
         render('feimage.svg', embedded(packed, tag='feImage'))
-        # An image's decompression error must leave the rest of the document intact.
+        # An image's decompression error fails the document, as the
+        # document's own would (D65): nothing of it is drawn.
         broken_image = embedded(packed[:-4]).replace(b'</svg>', b'<rect width="8" height="4" fill="blue"/></svg>')
-        render('bad-image.svg', broken_image, bytes([0, 0, 255, 255]) * 32)
+        render('bad-image.svg', broken_image, bytes(128))
 
         bad_crc = bytearray(packed)
         bad_crc[-8] ^= 1

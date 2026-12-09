@@ -187,6 +187,9 @@ namespace {
     struct ExactState;
 
     struct Context {
+        // The client's fail, which what the context's work cannot do goes
+        // to; it does not return.
+        SvgFail fail = nullptr;
         // The state of the precise mode's numbers while a drawing at it runs.
         ExactState* exact = nullptr;
         TrackedBlock* blocks = nullptr;
@@ -215,6 +218,15 @@ namespace {
 
 Context::~Context() {
     untrackAll();
+}
+
+namespace {
+    // The fail of the library does not return; one that does stops the
+    // program.
+    [[noreturn]] static void fail(SvgFail callback, SvgError error) {
+        callback(error);
+        __builtin_trap();
+    }
 }
 
 void* Context::allocate(size_t len) {
@@ -2473,10 +2485,18 @@ constexpr Decimal::operator DoubleDouble() const {
 }
 
 namespace {
+    // A decimal constant as written, and whether it is one a Decimal holds:
+    // digits only, a point and an exponent aside, up to 19 of them, and a
+    // power of ten from 0 to 22 places.
+    struct DecimalText {
+        Decimal value;
+        bool fits;
+    };
+
     template <char... text>
-    constexpr Decimal decimalOf() {
+    constexpr DecimalText decimalOf() {
         const char s[] = {text...};
-        Decimal out{0, 0};
+        DecimalText out{{0, 0}, true};
         bool point = false;
         int exponent = 0;
         int sign = 1;
@@ -2485,11 +2505,11 @@ namespace {
         for (; k < sizeof(s) && s[k] != 'e' && s[k] != 'E'; k++) {
             if (s[k] == '.') {
                 point = true;
-            } else if (out.digits > 999999999999999999ull || s[k] < '0' || s[k] > '9') {
-                throw "a decimal constant of more than 19 digits";
+            } else if (out.value.digits > 999999999999999999ull || s[k] < '0' || s[k] > '9') {
+                out.fits = false;
             } else {
-                out.digits = out.digits * 10 + (unsigned long long)(s[k] - '0');
-                out.scale += point ? 1 : 0;
+                out.value.digits = out.value.digits * 10 + (unsigned long long)(s[k] - '0');
+                out.value.scale += point ? 1 : 0;
             }
         }
 
@@ -2506,18 +2526,17 @@ namespace {
             }
         }
 
-        out.scale -= sign * exponent;
-
-        if (out.scale < 0 || out.scale > 22) {
-            throw "a decimal constant of a power of ten past 22 places";
-        }
+        out.value.scale -= sign * exponent;
+        out.fits = out.fits && out.value.scale >= 0 && out.value.scale <= 22;
 
         return out;
     }
 
     template <char... text>
     struct DecimalConstant {
-        static constexpr Decimal value = decimalOf<text...>();
+        static_assert(decimalOf<text...>().fits, "a decimal constant of up to 19 digits and a power of ten up to 22 places");
+
+        static constexpr Decimal value = decimalOf<text...>().value;
     };
 
     template <char... text>
@@ -2525,8 +2544,8 @@ namespace {
         return DecimalConstant<text...>::value;
     }
 
-    // Exact numbers of the precise mode (D62): integers of any size and
-    // their fractions, held by the state the drawing's context gives a
+    // Exact numbers of the precise mode (D62): k 2^-x 5^-y / n of integers
+    // k and n of any size, held by the state the drawing's context gives a
     // drawing at one precision, which is let go when it is done.
     // The precise mode's numbers that outlive an operation, each a block of
     // a page of blocks of one size, or a page of its own past 16384 bytes;
@@ -2545,9 +2564,6 @@ namespace {
 
     static constexpr size_t exactClassSizes[exactClasses] = {32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384, 0};
 
-    // The bytes the collector reads of a number put off.
-    static constexpr size_t exactNodeBytes = 96;
-
     // Where an operation's own numbers go, the parts of its sums, products,
     // series and divisions: chunks taken back when the outermost operation
     // returns, its result kept first. A drawing keeps its results alone.
@@ -2556,6 +2572,12 @@ namespace {
         size_t size;
         size_t used;
     };
+
+    // The limbs a number of the precise mode may take, 2^22 bits: a drawing
+    // whose exact numbers grow past them, as the sum of one and the
+    // exponential of a large negative number does, is not one the mode can
+    // draw, and fails as unstable (D62).
+    static constexpr u64 exactLimbLimit = (u64)1 << 16;
 
     // An integer: its magnitude's limbs, least significant first, none high
     // of zero, and its sign; zero has no limbs and is not negative.
@@ -2572,36 +2594,68 @@ namespace {
         BigInt den;
     };
 
-    // The constants that are not fractions, as the precise mode takes them:
-    // their mark, which an exact number carries until it is computed with.
-    static constexpr Rational piMark = {};
+    // The kinds of a number of the precise mode (D62): a finite one; a zero
+    // below zero; the infinities and not-a-number, as the C library's
+    // functions and CSS's math give them; and pi and e, which take their
+    // value where they are computed with.
+    enum class NumberKind : u8 {
+        Finite,
+        NegativeZero,
+        Infinity,
+        NegativeInfinity,
+        NotANumber,
+        Pi,
+        E,
+    };
 
-    static constexpr Rational eMark = {};
+    // The whole numbers a number goes to: the one below it, the one above
+    // it, the one toward zero, the nearest with halves away from zero, and
+    // the nearest with halves to even.
+    enum class ExactRounding : u8 {
+        Floor,
+        Ceil,
+        Trunc,
+        Round,
+        Rint,
+    };
+
+    // A finite number whose parts are past the words of one: k 2^-x 5^-y
+    // / n, k and n of no factor two or five and of none in common, n above
+    // zero.
+    struct Quad {
+        BigInt k;
+        BigInt n;
+        i64 x;
+        i64 y;
+    };
 
     struct Exact;
 
-    // A numerator's count no fraction has: the head of a number put off.
-    static constexpr u32 lazyCount = 0xffffffffu;
+    static Exact exactAddSlow(const Exact& a, const Exact& b, bool subtract);
+    static Exact exactMultiplySlow(const Exact& a, const Exact& b);
+    static Exact exactDivideSlow(const Exact& a, const Exact& b);
+    static int exactCompareSlow(const Exact& a, const Exact& b);
+    static double exactDoubleSlow(const Exact& x);
+    static Exact exactNegateSlow(const Exact& x);
+    static long long exactTruncatedSlow(const Exact& x);
+    static Exact exactIntegerSlow(Context& context, u64 magnitude, bool negative);
 
-    struct Exact;
-
-    static Exact exactAddOf(const Exact& a, const Exact& b, bool subtract);
-    static Exact exactMultiplyOf(const Exact& a, const Exact& b);
-    static Exact exactDivideOf(const Exact& a, const Exact& b);
-    static int exactCompare(const Exact& a, const Exact& b);
-    static double exactResolvedValue(const Exact& x);
-    static bool exactTruth(const Exact& x);
-
-    // A number of the precise mode: a double where it is one exactly, its
-    // zeros, infinities and not-a-number as double's are; else a fraction
-    // kept by its context's state, with its nearest double, or an operation
-    // put off; or pi or e, marked, which take their value where they are
-    // computed with. The context is the drawing's, through which operations
-    // reach the state; a number made of constants alone has none (D62).
+    // A number of the precise mode (D62): of its kind finite, exactly
+    // k 2^-x 5^-y / n, k and n of no factor two or five and of none in
+    // common, n above zero, and zero of k none, x and y none and n one;
+    // held in its words where they hold it, else by big, a block its
+    // context's state keeps. Every finite number is written one way, so two
+    // are equal where their parts are. The context is the drawing's,
+    // through which operations reach the state; a number its words hold
+    // needs none.
     struct Exact {
-        double value;
-        const Rational* exact;
-        Context* ctx = nullptr;
+        i64 k;
+        u64 n;
+        i32 x;
+        i32 y;
+        const Quad* big;
+        Context* ctx;
+        NumberKind kind;
 
         constexpr Exact();
         Exact(Context& context, double v);
@@ -2612,9 +2666,12 @@ namespace {
         Exact(Context& context, unsigned long v);
         Exact(Context& context, long long v);
         Exact(Context& context, unsigned long long v);
-        static constexpr Exact raw(double v, const Rational* q);
-        explicit constexpr operator double() const;
-        explicit constexpr operator float() const;
+        static Exact ofDouble(double v);
+        static Exact ofInteger(i64 v);
+        static constexpr Exact ofKind(NumberKind kind);
+        static constexpr Exact ofParts(i64 k, u64 n, i32 x, i32 y);
+        explicit operator double() const;
+        explicit operator float() const;
         explicit constexpr operator bool() const;
         long long truncated() const;
         explicit operator int() const;
@@ -2625,29 +2682,468 @@ namespace {
         explicit operator unsigned long long() const;
         explicit operator unsigned char() const;
         explicit operator unsigned short() const;
-        constexpr Exact operator-() const;
+        Exact operator-() const;
         constexpr Exact operator+() const;
-        constexpr Exact& operator+=(const Exact& b);
-        constexpr Exact& operator-=(const Exact& b);
-        constexpr Exact& operator*=(const Exact& b);
-        constexpr Exact& operator/=(const Exact& b);
+        Exact& operator+=(const Exact& b);
+        Exact& operator-=(const Exact& b);
+        Exact& operator*=(const Exact& b);
+        Exact& operator/=(const Exact& b);
     };
+
+    using ExactWide = __int128;
+    using ExactUnsigned = unsigned __int128;
+
+    // 5^e for e to 27, the powers a word holds.
+    static constexpr u64 exactFives[28] = {
+        1ull,
+        5ull,
+        25ull,
+        125ull,
+        625ull,
+        3125ull,
+        15625ull,
+        78125ull,
+        390625ull,
+        1953125ull,
+        9765625ull,
+        48828125ull,
+        244140625ull,
+        1220703125ull,
+        6103515625ull,
+        30517578125ull,
+        152587890625ull,
+        762939453125ull,
+        3814697265625ull,
+        19073486328125ull,
+        95367431640625ull,
+        476837158203125ull,
+        2384185791015625ull,
+        11920928955078125ull,
+        59604644775390625ull,
+        298023223876953125ull,
+        1490116119384765625ull,
+        7450580596923828125ull,
+    };
+
+    // log2 5 in fixed point at 32 bits, rounded down: the number is
+    // between it and the next.
+    static constexpr i64 exactFiveBits = 9972605231ll;
+
+    // The twos at the bottom of a magnitude not zero.
+    static int exactZeros(ExactUnsigned v) {
+        u64 low = (u64)v;
+
+        return low ? __builtin_ctzll(low) : 64 + __builtin_ctzll((u64)(v >> 64));
+    }
+
+    // The bits of a magnitude.
+    static int exactLength(ExactUnsigned v) {
+        u64 high = (u64)(v >> 64);
+
+        return high ? 128 - __builtin_clzll(high) : ((u64)v ? 64 - __builtin_clzll((u64)v) : 0);
+    }
+
+    // The fives that divide a magnitude not zero, taken out: how many. A
+    // word's are taken a word's way.
+    static i64 exactFivesOut(ExactUnsigned& v) {
+        i64 count = 0;
+
+        while (v >> 64) {
+            if (v % 5) {
+                return count;
+            }
+
+            v /= 5;
+            count++;
+        }
+
+        u64 w = (u64)v;
+
+        while (w % 5 == 0) {
+            w /= 5;
+            count++;
+        }
+
+        v = w;
+
+        return count;
+    }
+
+    // The greatest common divisor, by Stein's algorithm.
+    static u64 exactDivisor(u64 a, u64 b) {
+        if (!a || !b) {
+            return a | b;
+        }
+
+        int shift = __builtin_ctzll(a | b);
+
+        a >>= __builtin_ctzll(a);
+
+        do {
+            b >>= __builtin_ctzll(b);
+
+            if (a > b) {
+                u64 t = a;
+
+                a = b;
+                b = t;
+            }
+
+            b -= a;
+        } while (b);
+
+        return a << shift;
+    }
+
+    static ExactUnsigned exactDivisorWide(ExactUnsigned a, ExactUnsigned b) {
+        if (!(a >> 64) && !(b >> 64)) {
+            return exactDivisor((u64)a, (u64)b);
+        }
+
+        if (!a || !b) {
+            return a | b;
+        }
+
+        int shift = exactZeros(a | b);
+
+        a >>= exactZeros(a);
+
+        do {
+            b >>= exactZeros(b);
+
+            if (a > b) {
+                ExactUnsigned t = a;
+
+                a = b;
+                b = t;
+            }
+
+            b -= a;
+        } while (b);
+
+        return a << shift;
+    }
+
+    // A magnitude under 2^126 times 2^d 5^e, of d and e not below zero,
+    // where the product stays under 2^126: false where it would not.
+    static bool exactScaled(ExactUnsigned& v, i64 d, i64 e) {
+        if (!v) {
+            return true;
+        }
+
+        if (v >> 126) {
+            return false;
+        }
+
+        while (e > 0) {
+            i64 step = e < 27 ? e : 27;
+            u64 f = exactFives[step];
+
+            if (v > ((((ExactUnsigned)1) << 126) - 1) / f) {
+                return false;
+            }
+
+            v *= f;
+            e -= step;
+        }
+
+        if (d > 0) {
+            if (exactLength(v) + d > 126) {
+                return false;
+            }
+
+            v <<= d;
+        }
+
+        return true;
+    }
+
+    static ExactUnsigned exactMagnitude(i64 k) {
+        return k < 0 ? (ExactUnsigned)(0ull - (u64)k) : (ExactUnsigned)(u64)k;
+    }
+
+    // Whether parts fit a number's words.
+    static bool exactFits(ExactUnsigned m, ExactUnsigned n, i64 x, i64 y) {
+        return m <= (ExactUnsigned)0x7fffffffffffffffull && !(n >> 64) && x >= -0x7fffffff && x <= 0x7fffffff && y >= -0x7fffffff && y <= 0x7fffffff;
+    }
+
+    // k 2^-x 5^-y / n, of k and n of no common factor but twos and fives
+    // and n above zero, as a number its words hold: false where they do
+    // not.
+    static bool exactWritten(ExactWide k, ExactUnsigned n, i64 x, i64 y, Exact& out) {
+        if (k == 0) {
+            out = Exact();
+
+            return true;
+        }
+
+        bool negative = k < 0;
+        ExactUnsigned m = negative ? (ExactUnsigned)0 - (ExactUnsigned)k : (ExactUnsigned)k;
+        int zeros = exactZeros(m);
+
+        m >>= zeros;
+        x -= zeros;
+        y -= exactFivesOut(m);
+        zeros = exactZeros(n);
+        n >>= zeros;
+        x += zeros;
+        y += exactFivesOut(n);
+
+        if (n != 1) {
+            ExactUnsigned g = exactDivisorWide(m, n);
+
+            if (g != 1) {
+                m /= g;
+                n /= g;
+            }
+        }
+
+        if (!exactFits(m, n, x, y)) {
+            return false;
+        }
+
+        out = Exact::ofParts(negative ? -(i64)(u64)m : (i64)(u64)m, (u64)n, (i32)x, (i32)y);
+
+        return true;
+    }
+
+    // Whether a number is finite and in its words.
+    static constexpr bool exactInWords(const Exact& a) {
+        return a.kind == NumberKind::Finite && !a.big;
+    }
+
+    // Bounds of log2 of a magnitude k 2^-x 5^-y / n, of k and n of so many
+    // bits, in fixed point at 32 bits: the lower one below it, the upper
+    // one above it.
+    static void exactSpan(i64 kBits, i64 nBits, i64 x, i64 y, ExactWide& lo, ExactWide& hi) {
+        ExactWide one = (ExactWide)1 << 32;
+        ExactWide fivesLo = y >= 0 ? (ExactWide)y * exactFiveBits : (ExactWide)y * (exactFiveBits + 1);
+        ExactWide fivesHi = y >= 0 ? (ExactWide)y * (exactFiveBits + 1) : (ExactWide)y * exactFiveBits;
+
+        lo = (ExactWide)(kBits - 1 - nBits - x) * one - fivesHi;
+        hi = (ExactWide)(kBits - nBits + 1 - x) * one - fivesLo;
+    }
+
+    // -1, 0 or 1 as a is below, at or above b, of finite numbers in their
+    // words; 3 where their words cannot tell.
+    static int exactCompareWords(const Exact& a, const Exact& b) {
+        if (!exactInWords(a) || !exactInWords(b)) {
+            return 3;
+        }
+
+        if (a.k == b.k && a.n == b.n && a.x == b.x && a.y == b.y) {
+            return 0;
+        }
+
+        int sa = a.k < 0 ? -1 : (a.k > 0 ? 1 : 0);
+        int sb = b.k < 0 ? -1 : (b.k > 0 ? 1 : 0);
+
+        if (sa != sb) {
+            return sa < sb ? -1 : 1;
+        }
+
+        // Of one sign and not equal, so neither is zero.
+        i64 x = a.x > b.x ? a.x : b.x;
+        i64 y = a.y > b.y ? a.y : b.y;
+        ExactUnsigned am = exactMagnitude(a.k) * b.n;
+        ExactUnsigned bm = exactMagnitude(b.k) * a.n;
+        int c = 3;
+
+        if (exactScaled(am, x - a.x, y - a.y) && exactScaled(bm, x - b.x, y - b.y)) {
+            c = am < bm ? -1 : (am > bm ? 1 : 0);
+        } else {
+            ExactWide alo = 0;
+            ExactWide ahi = 0;
+            ExactWide blo = 0;
+            ExactWide bhi = 0;
+
+            exactSpan(exactLength(exactMagnitude(a.k)), exactLength(a.n), a.x, a.y, alo, ahi);
+            exactSpan(exactLength(exactMagnitude(b.k)), exactLength(b.n), b.x, b.y, blo, bhi);
+
+            if (ahi <= blo) {
+                c = -1;
+            } else if (bhi <= alo) {
+                c = 1;
+            } else {
+                return 3;
+            }
+        }
+
+        return sa < 0 ? -c : c;
+    }
+
+    // a + b, or a - b where subtract, of finite numbers in their words, in
+    // the words of one where they hold it: false where they do not.
+    static bool exactAddWords(const Exact& a, const Exact& b, bool subtract, Exact& out) {
+        if (!exactInWords(a) || !exactInWords(b)) {
+            return false;
+        }
+
+        i64 bk = subtract ? -b.k : b.k;
+
+        // A sum with zero is the other number; +0 less +0 is +0.
+        if (bk == 0) {
+            out = a;
+
+            return true;
+        }
+
+        if (a.k == 0) {
+            out = Exact::ofParts(bk, b.n, b.x, b.y);
+
+            return true;
+        }
+
+        i64 x = a.x > b.x ? a.x : b.x;
+        i64 y = a.y > b.y ? a.y : b.y;
+        ExactUnsigned am = exactMagnitude(a.k);
+        ExactUnsigned bm = exactMagnitude(bk);
+        ExactUnsigned n = a.n;
+
+        if (a.n != b.n) {
+            am *= b.n;
+            bm *= a.n;
+            n = (ExactUnsigned)a.n * b.n;
+        }
+
+        if (!exactScaled(am, x - a.x, y - a.y) || !exactScaled(bm, x - b.x, y - b.y)) {
+            return false;
+        }
+
+        ExactWide sum = (a.k < 0 ? -(ExactWide)am : (ExactWide)am) + (bk < 0 ? -(ExactWide)bm : (ExactWide)bm);
+
+        return exactWritten(sum, n, x, y, out);
+    }
+
+    // a b of finite numbers in their words, in the words of one where they
+    // hold it: false where they do not. A product of zero takes the sign of
+    // the factors.
+    static bool exactMultiplyWords(const Exact& a, const Exact& b, Exact& out) {
+        if (!exactInWords(a) || !exactInWords(b)) {
+            return false;
+        }
+
+        if (a.k == 0 || b.k == 0) {
+            out = (a.k == 0 ? b.k < 0 : a.k < 0) ? Exact::ofKind(NumberKind::NegativeZero) : Exact();
+
+            return true;
+        }
+
+        // Each factor's k is prime to its n: only a's k and b's n, and b's
+        // k and a's n, share a factor.
+        u64 am = (u64)exactMagnitude(a.k);
+        u64 bm = (u64)exactMagnitude(b.k);
+        u64 g = b.n == 1 ? 1 : exactDivisor(am, b.n);
+        u64 h = a.n == 1 ? 1 : exactDivisor(bm, a.n);
+        ExactUnsigned k = (ExactUnsigned)(am / g) * (bm / h);
+        ExactUnsigned n = (ExactUnsigned)(a.n / h) * (b.n / g);
+        i64 x = (i64)a.x + b.x;
+        i64 y = (i64)a.y + b.y;
+
+        if (!exactFits(k, n, x, y)) {
+            return false;
+        }
+
+        out = Exact::ofParts((a.k < 0) != (b.k < 0) ? -(i64)(u64)k : (i64)(u64)k, (u64)n, (i32)x, (i32)y);
+
+        return true;
+    }
+
+    // a / b of finite numbers in their words, b not zero, in the words of
+    // one where they hold it: false where they do not.
+    static bool exactDivideWords(const Exact& a, const Exact& b, Exact& out) {
+        if (!exactInWords(a) || !exactInWords(b) || b.k == 0) {
+            return false;
+        }
+
+        if (a.k == 0) {
+            out = b.k < 0 ? Exact::ofKind(NumberKind::NegativeZero) : Exact();
+
+            return true;
+        }
+
+        u64 am = (u64)exactMagnitude(a.k);
+        u64 bm = (u64)exactMagnitude(b.k);
+        u64 g = exactDivisor(am, bm);
+        u64 h = exactDivisor(a.n, b.n);
+        ExactUnsigned k = (ExactUnsigned)(am / g) * (b.n / h);
+        ExactUnsigned n = (ExactUnsigned)(a.n / h) * (bm / g);
+        i64 x = (i64)a.x - b.x;
+        i64 y = (i64)a.y - b.y;
+
+        if (!exactFits(k, n, x, y)) {
+            return false;
+        }
+
+        out = Exact::ofParts((a.k < 0) != (b.k < 0) ? -(i64)(u64)k : (i64)(u64)k, (u64)n, (i32)x, (i32)y);
+
+        return true;
+    }
+
+    // The nearest double, halves to even, of p / q 2^e, p and q not zero
+    // and q of a word: past the doubles an infinity, below them a zero or
+    // a subnormal.
+    static double exactNearest(ExactUnsigned p, u64 q, i64 e, bool negative) {
+        // The quotient to 63 bits or more and whether any is left.
+        int shift = 127 - exactLength(p);
+        ExactUnsigned scaled = p << shift;
+        ExactUnsigned t = scaled / q;
+        bool sticky = scaled % q != 0;
+        i64 bits = exactLength(t);
+        i64 low = e - shift;
+        i64 top = bits - 1 + low;
+        // Below the normal numbers the double keeps fewer bits.
+        i64 keep = top < -1022 ? 53 - (-1022 - top) : 53;
+        i64 drop = bits - keep;
+        u64 kept = 0;
+
+        if (top > 1023) {
+            return negative ? -__builtin_inf() : __builtin_inf();
+        }
+
+        if (drop < 128) {
+            ExactUnsigned head = t >> drop;
+            ExactUnsigned rest = t - (head << drop);
+            ExactUnsigned half = (ExactUnsigned)1 << (drop - 1);
+
+            kept = (u64)head;
+
+            if (rest > half || (rest == half && (sticky || (kept & 1)))) {
+                kept++;
+            }
+        }
+
+        i64 scale = low + drop;
+        double v = __builtin_ldexp((double)kept, (int)(scale > 4000 ? 4000 : (scale < -4000 ? -4000 : scale)));
+
+        return negative ? -v : v;
+    }
+
+    // What an operation gives, with the context an operand carries.
+    static Exact exactCarried(Exact r, const Exact& a, const Exact& b) {
+        r.ctx = a.ctx ? a.ctx : b.ctx;
+
+        return r;
+    }
 }
 
 constexpr Exact::Exact()
-    : value(0.)
-    , exact(nullptr)
+    : k(0)
+    , n(1)
+    , x(0)
+    , y(0)
+    , big(nullptr)
+    , ctx(nullptr)
+    , kind(NumberKind::Finite)
 {
 }
 
-// A number of a drawing's, made with its context, which goes with
-// it; only zero, which no operation needs memory for, is made
-// without one (D62).
+// A number of a drawing's, made with its context, which goes with it;
+// one its words hold needs none (D62).
 Exact::Exact(Context& context, double v)
-    : value(v)
-    , exact(nullptr)
-    , ctx(&context)
+    : Exact(ofDouble(v))
 {
+    ctx = &context;
 }
 
 Exact::Exact(Context& context, float v)
@@ -2656,13 +3152,43 @@ Exact::Exact(Context& context, float v)
 }
 
 Exact::Exact(Context& context, int v)
-    : Exact(context, (double)v)
+    : Exact(context, (long)v)
 {
 }
 
 Exact::Exact(Context& context, unsigned v)
-    : Exact(context, (double)v)
+    : Exact(context, (long)v)
 {
+}
+
+Exact::Exact(Context& context, long v)
+    : Exact(ofInteger(v))
+{
+    ctx = &context;
+}
+
+// An integer past a word's signed range whose odd part is too takes a
+// block of the state.
+Exact::Exact(Context& context, unsigned long v)
+    : Exact()
+{
+    ExactUnsigned m = v;
+
+    if (m) {
+        int zeros = exactZeros(m);
+
+        m >>= zeros;
+
+        i64 fives = exactFivesOut(m);
+
+        if (m > (ExactUnsigned)0x7fffffffffffffffull) {
+            *this = exactIntegerSlow(context, v, false);
+        } else {
+            *this = ofParts((i64)(u64)m, 1, -zeros, (i32)-fives);
+        }
+    }
+
+    ctx = &context;
 }
 
 Exact::Exact(Context& context, long long v)
@@ -2675,25 +3201,148 @@ Exact::Exact(Context& context, unsigned long long v)
 {
 }
 
-constexpr Exact Exact::raw(double v, const Rational* q) {
+// A double exactly: its 53 bits times its power of two, the twos and
+// fives of the bits taken out; its zeros, infinities and not-a-number as
+// themselves.
+Exact Exact::ofDouble(double v) {
+    if (v != v) {
+        return ofKind(NumberKind::NotANumber);
+    }
+
+    if (v == 0.) {
+        return __builtin_signbit(v) ? ofKind(NumberKind::NegativeZero) : Exact();
+    }
+
+    if (!__builtin_isfinite(v)) {
+        return ofKind(v > 0. ? NumberKind::Infinity : NumberKind::NegativeInfinity);
+    }
+
+    int exponent = 0;
+    double fraction = __builtin_frexp(__builtin_fabs(v), &exponent);
+    ExactUnsigned m = (u64)__builtin_ldexp(fraction, 53);
+    int zeros = exactZeros(m);
+
+    m >>= zeros;
+
+    i64 fives = exactFivesOut(m);
+
+    return ofParts(v < 0. ? -(i64)(u64)m : (i64)(u64)m, 1, -(zeros + exponent - 53), (i32)-fives);
+}
+
+// An integer exactly, its twos and fives taken out.
+Exact Exact::ofInteger(i64 v) {
+    if (!v) {
+        return Exact();
+    }
+
+    ExactUnsigned m = exactMagnitude(v);
+    int zeros = exactZeros(m);
+
+    m >>= zeros;
+
+    i64 fives = exactFivesOut(m);
+
+    return ofParts(v < 0 ? -(i64)(u64)m : (i64)(u64)m, 1, -zeros, (i32)-fives);
+}
+
+constexpr Exact Exact::ofKind(NumberKind kind) {
     Exact out;
 
-    out.value = v;
-    out.exact = q;
+    out.kind = kind;
 
     return out;
 }
 
-constexpr Exact::operator double() const {
-    return exact && exact->num.count == lazyCount ? exactResolvedValue(*this) : value;
+constexpr Exact Exact::ofParts(i64 k, u64 n, i32 x, i32 y) {
+    Exact out;
+
+    out.k = k;
+    out.n = n;
+    out.x = x;
+    out.y = y;
+
+    return out;
 }
 
-constexpr Exact::operator float() const {
-    return (float)(exact && exact->num.count == lazyCount ? exactResolvedValue(*this) : value);
+// The nearest double, halves to even: of a number in its words where its
+// fives fit 128 bits, else as the state rounds it; pi's and e's are
+// those of their values.
+Exact::operator double() const {
+    switch (kind) {
+        case NumberKind::NegativeZero:
+            return -0.;
+        case NumberKind::Infinity:
+            return __builtin_inf();
+        case NumberKind::NegativeInfinity:
+            return -__builtin_inf();
+        case NumberKind::NotANumber:
+            return __builtin_nan("");
+        case NumberKind::Pi:
+            return 3.141592653589793;
+        case NumberKind::E:
+            return 2.718281828459045;
+        case NumberKind::Finite:
+            break;
+    }
+
+    if (!big) {
+        if (k == 0) {
+            return 0.;
+        }
+
+        ExactUnsigned p = exactMagnitude(k);
+        ExactUnsigned q = n;
+
+        if (exactScaled(p, 0, y < 0 ? -(i64)y : 0) && exactScaled(q, 0, y > 0 ? y : 0) && !(q >> 64)) {
+            return exactNearest(p, (u64)q, -(i64)x, k < 0);
+        }
+    }
+
+    return exactDoubleSlow(*this);
+}
+
+Exact::operator float() const {
+    return (float)(double)*this;
 }
 
 constexpr Exact::operator bool() const {
-    return exact && exact->num.count == lazyCount ? exactTruth(*this) : value != 0. || exact != nullptr;
+    return kind == NumberKind::Finite ? big != nullptr || k != 0 : kind != NumberKind::NegativeZero;
+}
+
+// The whole number toward zero, saturated; not-a-number's none.
+long long Exact::truncated() const {
+    if (exactInWords(*this)) {
+        ExactUnsigned p = exactMagnitude(k);
+        ExactUnsigned q = n;
+
+        if (exactScaled(p, x < 0 ? -(i64)x : 0, y < 0 ? -(i64)y : 0) && exactScaled(q, x > 0 ? x : 0, y > 0 ? y : 0)) {
+            ExactUnsigned t = p / q;
+
+            if (t > (ExactUnsigned)0x7fffffffffffffffull) {
+                return k < 0 ? -0x7fffffffffffffffll - 1 : 0x7fffffffffffffffll;
+            }
+
+            return k < 0 ? -(long long)(u64)t : (long long)(u64)t;
+        }
+    }
+
+    switch (kind) {
+        case NumberKind::NegativeZero:
+        case NumberKind::NotANumber:
+            return 0;
+        case NumberKind::Infinity:
+            return 0x7fffffffffffffffll;
+        case NumberKind::NegativeInfinity:
+            return -0x7fffffffffffffffll - 1;
+        case NumberKind::Pi:
+            return 3;
+        case NumberKind::E:
+            return 2;
+        case NumberKind::Finite:
+            break;
+    }
+
+    return exactTruncatedSlow(*this);
 }
 
 Exact::operator int() const {
@@ -2728,327 +3377,332 @@ Exact::operator unsigned short() const {
     return (unsigned short)truncated();
 }
 
+// The number less than nothing: a finite one's k turned, a zero's sign,
+// an infinity's way; of parts past the words and of pi and e as the state
+// has them.
+Exact Exact::operator-() const {
+    Exact r = *this;
+
+    switch (kind) {
+        case NumberKind::Finite:
+            if (big) {
+                return exactNegateSlow(*this);
+            }
+
+            if (k == 0) {
+                r.kind = NumberKind::NegativeZero;
+            }
+
+            r.k = -k;
+
+            return r;
+        case NumberKind::NegativeZero:
+            r.kind = NumberKind::Finite;
+
+            return r;
+        case NumberKind::Infinity:
+            r.kind = NumberKind::NegativeInfinity;
+
+            return r;
+        case NumberKind::NegativeInfinity:
+            r.kind = NumberKind::Infinity;
+
+            return r;
+        case NumberKind::NotANumber:
+            return r;
+        default:
+            return exactNegateSlow(*this);
+    }
+}
+
 constexpr Exact Exact::operator+() const {
     return *this;
 }
 
 namespace {
-    // A number of the precise mode put off (D62): an operation on two
-    // numbers that the mode carries out only where an answer needs its
-    // value, with bounds of that value in doubles, which give the other
-    // answers. Carried out, it is what the operation would have given at
-    // once, which a then holds, and its operands are let go. It begins with
-    // a fraction's head whose count tells it from one.
-    enum class LazyOp : u8 {
-        Add,
-        Subtract,
-        Multiply,
-        Divide,
-    };
-
-    struct ExactNode {
-        Rational head;
-        double lo;
-        double hi;
-        Exact a;
-        Exact b;
-        u32 depth;
-        LazyOp op;
-        bool done;
-    };
-
-    // How many operations deep a number is put off before it is carried
-    // out: its bounds stay near it, and what it holds from before stays
-    // small.
-    static constexpr u32 lazyDepth = 32;
-
-    // s + e = a + b exactly, and p + e = a b, of finite doubles whose
-    // products stay within the double's range.
-    static constexpr void exactTwoSum(double a, double b, double& s, double& e) {
-        s = a + b;
-
-        double bb = s - a;
-
-        e = (a - (s - bb)) + (b - bb);
-    }
-
-    static constexpr void exactSplit(double a, double& hi, double& lo) {
-        double t = 134217729. * a;
-
-        hi = t - (t - a);
-        lo = a - hi;
-    }
-
-    static constexpr void exactTwoProduct(double a, double b, double& p, double& e) {
-        double ah = 0.;
-        double al = 0.;
-        double bh = 0.;
-        double bl = 0.;
-
-        p = a * b;
-        exactSplit(a, ah, al);
-        exactSplit(b, bh, bl);
-        e = ((ah * bh - p) + ah * bl + al * bh) + al * bl;
-    }
-
-    // Whether a finite double's magnitude keeps Dekker's split and product
-    // exact: none of their parts over- or underflows.
-    static constexpr bool exactSafe(double v) {
-        return v == 0. || ((v < 0x1p500 && v > -0x1p500) && (v > 0x1p-500 || v < -0x1p-500));
-    }
-
-    static bool exactIsLazy(const Exact& x) {
-        return x.exact && x.exact->num.count == lazyCount;
-    }
-
-    static ExactNode* exactNodeOf(const Exact& x) {
-        return (ExactNode*)x.exact;
-    }
-
-    // The doubles next above and next below one.
-    static double exactNextUp(double x) {
-        if (x != x || x == __builtin_inf()) {
-            return x;
-        }
-
-        if (x == 0.) {
-            return 0x1p-1074;
-        }
-
-        u64 bits = 0;
-
-        memcpy(&bits, &x, sizeof(bits));
-        bits = x > 0. ? bits + 1 : bits - 1;
-        memcpy(&x, &bits, sizeof(bits));
-
-        return x;
-    }
-
-    static double exactNextDown(double x) {
-        return -exactNextUp(-x);
-    }
-
-    // Bounds of a number's value: a double's own; of a fraction, pi or e the
-    // doubles either side of the nearest it keeps; of one put off its own, or
-    // those of what it came to.
-    static void exactBounds(const Exact& x, double& lo, double& hi) {
-        if (!x.exact) {
-            lo = x.value;
-            hi = x.value;
-
-            return;
-        }
-
-        if (exactIsLazy(x)) {
-            const ExactNode* node = exactNodeOf(x);
-
-            if (node->done) {
-                exactBounds(node->a, lo, hi);
-            } else {
-                lo = node->lo;
-                hi = node->hi;
-            }
-
-            return;
-        }
-
-        lo = exactNextDown(x.value);
-        hi = exactNextUp(x.value);
-    }
-
-    static u32 exactLazyDepth(const Exact& x) {
-        return exactIsLazy(x) && !exactNodeOf(x)->done ? exactNodeOf(x)->depth : 0;
-    }
-
-    static bool exactSpecial(const Exact& x) {
-        return !x.exact && !__builtin_isfinite(x.value);
-    }
-
-    // The functions of the C library on the precise mode's numbers: the
-    // simple ones exact; the others by their series at its bits, their
-    // arguments not finite as the C library takes them.
-    static constexpr Exact exactPi() {
-        return Exact::raw(3.141592653589793, &piMark);
-    }
-
     static inline bool isfinite(const Exact& a) {
-        return a.exact || __builtin_isfinite(a.value);
+        return a.kind == NumberKind::Finite || a.kind == NumberKind::NegativeZero || a.kind == NumberKind::Pi || a.kind == NumberKind::E;
     }
 
     static inline bool isnan(const Exact& a) {
-        return !a.exact && __builtin_isnan(a.value);
+        return a.kind == NumberKind::NotANumber;
     }
 
     static inline bool isinf(const Exact& a) {
-        return !a.exact && __builtin_isinf(a.value);
+        return a.kind == NumberKind::Infinity || a.kind == NumberKind::NegativeInfinity;
     }
 
-    // A double a function gives, with its operand's context.
-    static constexpr Exact exactDouble(double v, Context* ctx) {
-        Exact r = Exact::raw(v, nullptr);
-
-        r.ctx = ctx;
-
-        return r;
+    // Whether a number is a zero of either sign.
+    static constexpr bool exactIsZero(const Exact& a) {
+        return a.kind == NumberKind::NegativeZero || (a.kind == NumberKind::Finite && !a.big && a.k == 0);
     }
 
-    // A double the operation gave, with the context an operand carries.
-    static constexpr Exact exactCarried(Exact r, const Exact& a, const Exact& b) {
-        r.ctx = a.ctx ? a.ctx : b.ctx;
+    // Whether a number's sign is below zero, a zero's and an infinity's
+    // included; not-a-number's is not.
+    static constexpr bool exactSignBit(const Exact& a) {
+        return a.kind == NumberKind::NegativeZero || a.kind == NumberKind::NegativeInfinity || (a.kind == NumberKind::Finite && (a.big ? a.big->k.negative : a.k < 0));
+    }
 
-        return r;
+    // Where a number lies: -2 below every finite one, -1 a finite one
+    // below zero, 0 a zero, 1 a finite one above zero, 2 above every
+    // finite one.
+    static constexpr int exactRank(const Exact& a) {
+        switch (a.kind) {
+            case NumberKind::NegativeInfinity:
+                return -2;
+            case NumberKind::Infinity:
+                return 2;
+            case NumberKind::Pi:
+            case NumberKind::E:
+                return 1;
+            case NumberKind::Finite:
+                return a.big ? (a.big->k.negative ? -1 : 1) : (a.k < 0 ? -1 : (a.k > 0 ? 1 : 0));
+            default:
+                return 0;
+        }
+    }
+
+    // An infinity or a zero of a sign.
+    static constexpr Exact exactInfinity(bool below) {
+        return Exact::ofKind(below ? NumberKind::NegativeInfinity : NumberKind::Infinity);
+    }
+
+    static constexpr Exact exactZero(bool below) {
+        return below ? Exact::ofKind(NumberKind::NegativeZero) : Exact();
+    }
+
+    // a + b, or a - b where subtract, where either is not-a-number, an
+    // infinity or a zero: as IEEE has it, of no state; a sum of none is
+    // +0, but -0 and -0's -0. False where both are other numbers, or a
+    // zero less one the state turns.
+    static bool exactAddKinds(const Exact& a, const Exact& b, bool subtract, Exact& out) {
+        if (isnan(a) || isnan(b)) {
+            out = Exact::ofKind(NumberKind::NotANumber);
+
+            return true;
+        }
+
+        // The sign b is added with.
+        bool below = exactSignBit(b) != subtract;
+
+        if (isinf(a) || isinf(b)) {
+            out = isinf(a) && isinf(b) && exactSignBit(a) != below ? Exact::ofKind(NumberKind::NotANumber) : (isinf(a) ? a : exactInfinity(below));
+
+            return true;
+        }
+
+        bool az = exactIsZero(a);
+        bool bz = exactIsZero(b);
+
+        if (az && bz) {
+            out = exactZero(exactSignBit(a) && below);
+
+            return true;
+        }
+
+        if (bz) {
+            out = a;
+
+            return true;
+        }
+
+        if (az && !subtract) {
+            out = b;
+
+            return true;
+        }
+
+        if (az && exactInWords(b)) {
+            out = Exact::ofParts(-b.k, b.n, b.x, b.y);
+
+            return true;
+        }
+
+        return false;
+    }
+
+    // a b where either is not-a-number, an infinity or a zero: as IEEE has
+    // it, signed as its factors are. False where both are other numbers.
+    static bool exactMultiplyKinds(const Exact& a, const Exact& b, Exact& out) {
+        if (isnan(a) || isnan(b)) {
+            out = Exact::ofKind(NumberKind::NotANumber);
+
+            return true;
+        }
+
+        bool below = exactSignBit(a) != exactSignBit(b);
+        bool zero = exactIsZero(a) || exactIsZero(b);
+
+        if (isinf(a) || isinf(b)) {
+            out = zero ? Exact::ofKind(NumberKind::NotANumber) : exactInfinity(below);
+
+            return true;
+        }
+
+        if (zero) {
+            out = exactZero(below);
+
+            return true;
+        }
+
+        return false;
+    }
+
+    // a / b where either is not-a-number, an infinity or a zero: as IEEE
+    // has it. False where both are other numbers.
+    static bool exactDivideKinds(const Exact& a, const Exact& b, Exact& out) {
+        if (isnan(a) || isnan(b)) {
+            out = Exact::ofKind(NumberKind::NotANumber);
+
+            return true;
+        }
+
+        bool below = exactSignBit(a) != exactSignBit(b);
+        bool az = exactIsZero(a);
+        bool bz = exactIsZero(b);
+
+        if (isinf(a)) {
+            out = isinf(b) ? Exact::ofKind(NumberKind::NotANumber) : exactInfinity(below);
+
+            return true;
+        }
+
+        if (isinf(b)) {
+            out = exactZero(below);
+
+            return true;
+        }
+
+        if (bz) {
+            out = az ? Exact::ofKind(NumberKind::NotANumber) : exactInfinity(below);
+
+            return true;
+        }
+
+        if (az) {
+            out = exactZero(below);
+
+            return true;
+        }
+
+        return false;
+    }
+
+    // -1, 0 or 1 as a is below, at or above b, 2 where either is
+    // not-a-number, where their kinds and signs tell; 3 where they do not:
+    // both finite, not zero and of one sign. The zeros are one.
+    static int exactCompareKinds(const Exact& a, const Exact& b) {
+        if (isnan(a) || isnan(b)) {
+            return 2;
+        }
+
+        int ra = exactRank(a);
+        int rb = exactRank(b);
+
+        if (ra != rb) {
+            return ra < rb ? -1 : 1;
+        }
+
+        return ra == 1 || ra == -1 ? 3 : 0;
+    }
+
+    static Exact operator+(const Exact& a, const Exact& b) {
+        Exact r;
+
+        if (exactAddWords(a, b, false, r) || exactAddKinds(a, b, false, r)) {
+            return exactCarried(r, a, b);
+        }
+
+        return exactAddSlow(a, b, false);
+    }
+
+    static Exact operator-(const Exact& a, const Exact& b) {
+        Exact r;
+
+        if (exactAddWords(a, b, true, r) || exactAddKinds(a, b, true, r)) {
+            return exactCarried(r, a, b);
+        }
+
+        return exactAddSlow(a, b, true);
+    }
+
+    static Exact operator*(const Exact& a, const Exact& b) {
+        Exact r;
+
+        if (exactMultiplyWords(a, b, r) || exactMultiplyKinds(a, b, r)) {
+            return exactCarried(r, a, b);
+        }
+
+        return exactMultiplySlow(a, b);
+    }
+
+    static Exact operator/(const Exact& a, const Exact& b) {
+        Exact r;
+
+        if (exactDivideWords(a, b, r) || exactDivideKinds(a, b, r)) {
+            return exactCarried(r, a, b);
+        }
+
+        return exactDivideSlow(a, b);
     }
 }
 
-constexpr Exact Exact::operator-() const {
-    if (!exact) {
-        Exact r = Exact::raw(-value, nullptr);
-
-        r.ctx = ctx;
-
-        return r;
-    }
-
-    return exactMultiplyOf(*this, exactDouble(-1., ctx));
-}
-
-namespace {
-    static constexpr Exact operator+(const Exact& a, const Exact& b) {
-        if (!a.exact && !b.exact) {
-            double s = 0.;
-            double e = 0.;
-
-            exactTwoSum(a.value, b.value, s, e);
-
-            // Within the range, a sum that rounds nothing, or past the
-            // finite numbers double's own.
-            if (!(a.value - a.value == 0.) || !(b.value - b.value == 0.) || (e == 0. && s - s == 0.)) {
-                return exactCarried(Exact::raw(a.value + b.value, nullptr), a, b);
-            }
-        }
-
-        return exactAddOf(a, b, false);
-    }
-
-    static constexpr Exact operator-(const Exact& a, const Exact& b) {
-        if (!a.exact && !b.exact) {
-            double s = 0.;
-            double e = 0.;
-
-            exactTwoSum(a.value, -b.value, s, e);
-
-            if (!(a.value - a.value == 0.) || !(b.value - b.value == 0.) || (e == 0. && s - s == 0.)) {
-                return exactCarried(Exact::raw(a.value - b.value, nullptr), a, b);
-            }
-        }
-
-        return exactAddOf(a, b, true);
-    }
-
-    static constexpr Exact operator*(const Exact& a, const Exact& b) {
-        if (!a.exact && !b.exact) {
-            if (!(a.value - a.value == 0.) || !(b.value - b.value == 0.) || a.value == 0. || b.value == 0.) {
-                return exactCarried(Exact::raw(a.value * b.value, nullptr), a, b);
-            }
-
-            if (exactSafe(a.value) && exactSafe(b.value)) {
-                double p = 0.;
-                double e = 0.;
-
-                exactTwoProduct(a.value, b.value, p, e);
-
-                if (e == 0. && exactSafe(p)) {
-                    return exactCarried(Exact::raw(p, nullptr), a, b);
-                }
-            }
-        }
-
-        return exactMultiplyOf(a, b);
-    }
-
-    static constexpr Exact operator/(const Exact& a, const Exact& b) {
-        if (!a.exact && !b.exact) {
-            if (!(a.value - a.value == 0.) || !(b.value - b.value == 0.) || a.value == 0. || b.value == 0.) {
-                return exactCarried(Exact::raw(a.value / b.value, nullptr), a, b);
-            }
-
-            double q = a.value / b.value;
-
-            // Exact where the quotient times the divisor gives the dividend
-            // back with nothing over.
-            if (exactSafe(a.value) && exactSafe(b.value) && exactSafe(q)) {
-                double p = 0.;
-                double e = 0.;
-
-                exactTwoProduct(q, b.value, p, e);
-
-                if (p == a.value && e == 0.) {
-                    return exactCarried(Exact::raw(q, nullptr), a, b);
-                }
-            }
-        }
-
-        return exactDivideOf(a, b);
-    }
-}
-
-constexpr Exact& Exact::operator+=(const Exact& b) {
+Exact& Exact::operator+=(const Exact& b) {
     return *this = *this + b;
 }
 
-constexpr Exact& Exact::operator-=(const Exact& b) {
+Exact& Exact::operator-=(const Exact& b) {
     return *this = *this - b;
 }
 
-constexpr Exact& Exact::operator*=(const Exact& b) {
+Exact& Exact::operator*=(const Exact& b) {
     return *this = *this * b;
 }
 
-constexpr Exact& Exact::operator/=(const Exact& b) {
+Exact& Exact::operator/=(const Exact& b) {
     return *this = *this / b;
 }
 
 namespace {
-    static constexpr bool operator==(const Exact& a, const Exact& b) {
-        if (!a.exact && !b.exact) {
-            return a.value == b.value;
+    // -1, 0 or 1 as a is below, at or above b, 2 where either is
+    // not-a-number: by their words or kinds where they tell, else by the
+    // state.
+    static int exactCompare(const Exact& a, const Exact& b) {
+        int c = exactCompareWords(a, b);
+
+        if (c == 3) {
+            c = exactCompareKinds(a, b);
         }
 
+        return c == 3 ? exactCompareSlow(a, b) : c;
+    }
+
+    static bool operator==(const Exact& a, const Exact& b) {
         return exactCompare(a, b) == 0;
     }
 
-    static constexpr bool operator!=(const Exact& a, const Exact& b) {
-        if (!a.exact && !b.exact) {
-            return a.value != b.value;
-        }
-
+    static bool operator!=(const Exact& a, const Exact& b) {
         return exactCompare(a, b) != 0;
     }
 
-    static constexpr bool operator<(const Exact& a, const Exact& b) {
-        if (!a.exact && !b.exact) {
-            return a.value < b.value;
-        }
-
+    static bool operator<(const Exact& a, const Exact& b) {
         return exactCompare(a, b) == -1;
     }
 
-    static constexpr bool operator>(const Exact& a, const Exact& b) {
-        return b < a;
+    static bool operator>(const Exact& a, const Exact& b) {
+        return exactCompare(a, b) == 1;
     }
 
-    static constexpr bool operator<=(const Exact& a, const Exact& b) {
-        if (!a.exact && !b.exact) {
-            return a.value <= b.value;
-        }
-
+    static bool operator<=(const Exact& a, const Exact& b) {
         int c = exactCompare(a, b);
 
         return c == -1 || c == 0;
     }
 
-    static constexpr bool operator>=(const Exact& a, const Exact& b) {
-        return b <= a;
+    static bool operator>=(const Exact& a, const Exact& b) {
+        int c = exactCompare(a, b);
+
+        return c == 1 || c == 0;
     }
 
     // The functions of the C library on the precise mode's numbers, made
@@ -3089,12 +3743,9 @@ namespace {
         // addressing, which tells most words that are no page's at once.
         u64* exactBuckets = nullptr;
         size_t exactBucketCapacity = 0;
-        // Blocks marked whose words are yet to be read: numbers put off, which
-        // hold others.
-        const u8** exactMarkStack = nullptr;
-        size_t exactMarkCount = 0;
-        size_t exactMarkCapacity = 0;
         ExactChunk* exactScratch = nullptr;
+        // A number's parts being kept, which a collection then marks.
+        const Quad* exactPending = nullptr;
         u32 exactDepth = 0;
         // The precision of the precise mode's functions: so many bits past their
         // value's leading one, and some more (D62).
@@ -3106,8 +3757,8 @@ namespace {
         u32 constantCount[2] = {0, 0};
         u64 constantPlaces[2] = {0, 0};
         // pi and e as the mode takes them at its bits, kept for the drawing.
-        const Rational* exactPiValue = nullptr;
-        const Rational* exactEValue = nullptr;
+        Exact exactConstants[2];
+        bool exactConstantsMade[2] = {false, false};
 
         ExactState(Context& context, u64 bits, void* stackBase);
         ExactState(const ExactState&) = delete;
@@ -3120,12 +3771,11 @@ namespace {
         void exactBucketAdd(uintptr_t p);
         ExactPage* exactPageOf(const void* p);
         ExactPage* exactNewPage(u32 sizeClass, size_t blockSize, u32 blockCount);
-        void exactMarkPush(const u8* block);
         void exactMark(const void* p);
         void exactMarkRange(const void* from, const void* to);
         void exactBucketsBuild();
         [[gnu::noinline]] void exactCollect();
-        void* exactKeep(size_t bytes, bool read = false);
+        void* exactKeep(size_t bytes);
         void exactCollectorClear();
         void* exactScratchAllocate(size_t bytes);
         void exactScratchRelease(ExactChunk* chunk, size_t used);
@@ -3167,8 +3817,10 @@ namespace {
         BigInt bigPower(BigInt base, u64 exponent);
         BigInt bigRoot(const BigInt& a, u64 k);
         double bigToDouble(const BigInt& a);
+        BigInt bigOfWide(ExactUnsigned v, bool negative);
+        BigInt bigTimesFive(const BigInt& a, u64 e);
+        i64 bigFivesOut(BigInt& a);
         const Rational* rationalOf(BigInt num, BigInt den);
-        const Rational* rationalOfDouble(double v);
         const Rational* rationalOfInteger(BigInt v);
         int rationalSign(const Rational& a);
         bool rationalIsZero(const Rational& a);
@@ -3186,9 +3838,11 @@ namespace {
         BigInt rationalTrunc(const Rational& a);
         i64 rationalExponent(const Rational& a);
         double rationalToDouble(const Rational& a);
-        bool rationalAsDouble(const Rational& a, double& out);
-        const Rational* rationalPersist(const Rational* q);
-        Exact exactLazy(LazyOp op, const Exact& a, const Exact& b);
+        Quad quadOf(const Exact& a);
+        Exact exactCanonical(BigInt k, BigInt n, i64 x, i64 y);
+        Exact exactStripped(BigInt k, BigInt n, i64 x, i64 y);
+        Exact exactNormal(BigInt k, BigInt n, i64 x, i64 y);
+        const Quad* quadPersist(const Quad* q);
         Exact exactOfRational(const Rational* q);
         Exact exactOfInteger(BigInt v);
 
@@ -3208,13 +3862,18 @@ namespace {
         Exact exactKept(F f);
         template <typename F>
         auto exactScoped(F f) -> decltype(f());
-        Exact exactOfIntegerKept(u64 magnitude, bool negative);
+        Exact exactConstant(NumberKind kind);
+        Exact exactFinite(const Exact& x);
         int exactSign(const Exact& x);
         Exact exactAdd(const Exact& a0, const Exact& b0, bool subtract);
-        double exactStandIn(const Exact& x0);
         Exact exactMultiply(const Exact& a0, const Exact& b0);
         Exact exactDivide(const Exact& a0, const Exact& b0);
-        int exactCompare(const Exact& a, const Exact& b);
+        int quadCompare(const Quad& p, const Quad& q);
+        int exactCompare(const Exact& a0, const Exact& b0);
+        Exact exactNegate(const Exact& x);
+        double exactToDouble(const Exact& x);
+        long long exactTruncated(const Exact& x);
+        Exact exactInteger(u64 magnitude, bool negative);
         BigInt bigOne();
         BigInt fixedOf(const Rational& q, i64 s);
         BigInt fixedMultiply(const BigInt& a, const BigInt& b, u64 p);
@@ -3236,24 +3895,10 @@ namespace {
         const Rational* atanOf(const Rational& q);
         const Rational* rootOf(const Rational& q, u64 n);
         const Rational* exactRational(const Exact& x0);
-        bool exactNonzero(const Exact& x);
-        Exact exactAddOf(const Exact& a, const Exact& b, bool subtract);
-        Exact exactMultiplyOf(const Exact& a, const Exact& b);
-        Exact exactDivideOf(const Exact& a, const Exact& b);
-        Exact exactResolve(const Exact& x);
-        double exactResolvedValue(const Exact& x);
-        bool exactTruth(const Exact& x);
-        template <typename F>
-        bool exactWholeOf(const Exact& a, F f, double& out);
+        Exact exactHalfPi(bool below);
+        Exact exactWhole(const Exact& a0, ExactRounding mode);
         Exact fabsOf(const Exact& a0);
-        bool isnormalOf(const Exact& a0);
-        bool signbitOf(const Exact& a0);
-        Exact floorOf(const Exact& a0);
-        Exact ceilOf(const Exact& a0);
-        Exact truncOf(const Exact& a0);
-        Exact roundOf(const Exact& a0);
         Exact fmodOf(const Exact& a0, const Exact& b0);
-        Exact rintOf(const Exact& a0);
         Exact ldexpOf(const Exact& a0, int e);
         int ilogbOf(const Exact& a0);
         Exact sqrtOf(const Exact& a0);
@@ -3270,7 +3915,6 @@ namespace {
         Exact logOf(const Exact& a0);
         Exact log2Of(const Exact& a0);
         Exact powOf(const Exact& x0, const Exact& y0);
-        long long truncatedOf(const Exact& x);
     };
 }
 
@@ -3289,8 +3933,8 @@ ExactState::ExactOperation::~ExactOperation() {
 }
 
 Exact ExactState::ExactOperation::keep(Exact x) const {
-    if (s.exactDepth == 1 && x.exact && x.exact != &piMark && x.exact != &eMark && !exactIsLazy(x)) {
-        x.exact = s.rationalPersist(x.exact);
+    if (s.exactDepth == 1 && x.big) {
+        x.big = s.quadPersist(x.big);
     }
 
     return x;
@@ -3314,9 +3958,7 @@ ExactState::~ExactState() {
     exactScratchFree();
 }
 
-// A number marked with the context, which operations on it reach the
-// state by.
-// A double in the context.
+// A double in the context, which operations on it reach the state by.
 Exact ExactState::num(double v) const {
     return Exact(*ctx, v);
 }
@@ -3329,8 +3971,14 @@ Exact ExactState::own(Exact x) const {
 
 // A decimal constant exactly: its digits over its power of ten.
 Exact ExactState::exactOfDecimal(const Decimal& d) {
+    Exact out;
+
+    if (d.digits <= 0x7fffffffffffffffull && exactWritten((ExactWide)d.digits, 1, d.scale, d.scale, out)) {
+        return own(out);
+    }
+
     return own(exactKept([&]() -> Exact {
-        return exactOfRational(rationalOf(bigFromU64(d.digits, false), bigPower(bigFromU64(10, false), (u64)d.scale)));
+        return exactStripped(bigFromU64(d.digits, false), bigOne(), d.scale, d.scale);
     }));
 }
 
@@ -3425,40 +4073,16 @@ ExactPage* ExactState::exactNewPage(u32 sizeClass, size_t blockSize, u32 blockCo
     return page;
 }
 
-void ExactState::exactMarkPush(const u8* block) {
-    if (exactMarkCount == exactMarkCapacity) {
-        size_t capacity = exactMarkCapacity ? exactMarkCapacity * 2 : 1024;
-        const u8** stack = (const u8**)::operator new(sizeof(u8*) * capacity);
-
-        for (size_t i = 0; i < exactMarkCount; i++) {
-            stack[i] = exactMarkStack[i];
-        }
-
-        if (exactMarkStack) {
-            ::operator delete(exactMarkStack);
-        }
-
-        exactMarkStack = stack;
-        exactMarkCapacity = capacity;
-    }
-
-    exactMarkStack[exactMarkCount++] = block;
-}
-
-// Of a block: 1 allocated, 2 marked, 4 read when marked.
+// Of a block: 1 allocated, 2 marked. A number's block holds its limbs,
+// so marking it marks all the number needs.
 void ExactState::exactMark(const void* p) {
     ExactPage* page = exactPageOf(p);
 
     if (page) {
         size_t i = (size_t)((const u8*)p - page->blocks) / page->blockSize;
-        u8 state = page->state[i];
 
-        if ((state & 3) == 1) {
-            page->state[i] = (u8)(state | 2);
-
-            if (state & 4) {
-                exactMarkPush(page->blocks + page->blockSize * i);
-            }
+        if (page->state[i] == 1) {
+            page->state[i] = 3;
         }
     }
 }
@@ -3534,16 +4158,16 @@ void ExactState::exactCollect() {
         }
     }
 
-    for (const Rational* root : {exactPiValue, exactEValue}) {
-        if (root) {
-            exactMark(root);
+    for (u32 i = 0; i < 2; i++) {
+        if (exactConstantsMade[i] && exactConstants[i].big) {
+            exactMark(exactConstants[i].big);
         }
     }
 
-    while (exactMarkCount) {
-        const u8* block = exactMarkStack[--exactMarkCount];
-
-        exactMarkRange(block, block + exactNodeBytes);
+    if (exactPending) {
+        exactMark(exactPending);
+        exactMark(exactPending->k.limbs);
+        exactMark(exactPending->n.limbs);
     }
 
     for (u32 c = 0; c < exactClasses; c++) {
@@ -3559,7 +4183,7 @@ void ExactState::exactCollect() {
 
         for (u32 i = 0; i < page->blockCount; i++) {
             if (page->state[i] & 2) {
-                page->state[i] = (u8)(1 | (page->state[i] & 4));
+                page->state[i] = 1;
                 used++;
             } else {
                 page->state[i] = 0;
@@ -3593,7 +4217,7 @@ void ExactState::exactCollect() {
     exactCollectAt = exactCollectAt > tracked ? exactCollectAt : tracked;
 }
 
-void* ExactState::exactKeep(size_t bytes, bool read) {
+void* ExactState::exactKeep(size_t bytes) {
     if (exactSinceCollect > exactCollectAt) {
         exactCollect();
     }
@@ -3607,7 +4231,7 @@ void* ExactState::exactKeep(size_t bytes, bool read) {
     if (!exactClassSizes[c]) {
         ExactPage* page = exactNewPage(c, (bytes + 15) & ~(size_t)15, 1);
 
-        page->state[0] = read ? 5 : 1;
+        page->state[0] = 1;
         exactSinceCollect += page->blockSize;
 
         return page->blocks;
@@ -3631,7 +4255,7 @@ void* ExactState::exactKeep(size_t bytes, bool read) {
     ExactPage* page = (ExactPage*)block[1];
 
     exactFree[c] = block[0];
-    page->state[(size_t)((u8*)block - page->blocks) / page->blockSize] = read ? 5 : 1;
+    page->state[(size_t)((u8*)block - page->blocks) / page->blockSize] = 1;
     exactSinceCollect += exactClassSizes[c];
 
     return block;
@@ -3645,14 +4269,6 @@ void ExactState::exactCollectorClear() {
 
     exactBuckets = nullptr;
     exactBucketCapacity = 0;
-
-    if (exactMarkStack) {
-        ::operator delete(exactMarkStack);
-    }
-
-    exactMarkStack = nullptr;
-    exactMarkCount = 0;
-    exactMarkCapacity = 0;
 
     for (size_t k = 0; k < exactPageCount; k++) {
         ::operator delete(exactPages[k]->memory);
@@ -3730,6 +4346,10 @@ void* ExactState::exactAllocate(size_t bytes) {
 }
 
 u64* ExactState::exactLimbs(u64 count) {
+    if (count > exactLimbLimit) {
+        fail(ctx->fail, SVG_RENDER_UNSTABLE);
+    }
+
     return (u64*)exactAllocate(sizeof(u64) * (count ? count : 1));
 }
 
@@ -4473,25 +5093,6 @@ const Rational* ExactState::rationalOf(BigInt num, BigInt den) {
     return out;
 }
 
-// A finite double's value exactly.
-const Rational* ExactState::rationalOfDouble(double v) {
-    if (v == 0.) {
-        return rationalOf(BigInt{nullptr, 0, false}, bigFromU64(1, false));
-    }
-
-    int exponent = 0;
-    double fraction = __builtin_frexp(__builtin_fabs(v), &exponent);
-    u64 mantissa = (u64)__builtin_ldexp(fraction, 53);
-    int shift = exponent - 53;
-    BigInt num = bigFromU64(mantissa, v < 0.);
-
-    if (shift >= 0) {
-        return rationalOf(bigShiftLeft(num, (u64)shift), bigFromU64(1, false));
-    }
-
-    return rationalOf(num, bigShiftLeft(bigFromU64(1, false), (u64)-shift));
-}
-
 const Rational* ExactState::rationalOfInteger(BigInt v) {
     return rationalOf(v, bigFromU64(1, false));
 }
@@ -4699,140 +5300,184 @@ double ExactState::rationalToDouble(const Rational& a) {
     return a.num.negative ? -v : v;
 }
 
-// Whether a fraction is a double, and which.
-bool ExactState::rationalAsDouble(const Rational& a, double& out) {
-    if (!a.num.count) {
-        out = 0.;
-
-        return true;
+// A magnitude of 128 bits as an integer.
+BigInt ExactState::bigOfWide(ExactUnsigned v, bool negative) {
+    if (!v) {
+        return BigInt{nullptr, 0, false};
     }
 
-    u64 denBits = bigBitLength(a.den);
+    u64* limbs = exactLimbs(2);
 
-    if (denBits - 1 != bigTrailingZeros(a.den)) {
-        return false;
-    }
+    limbs[0] = (u64)v;
+    limbs[1] = (u64)(v >> 64);
 
-    u64 numBits = bigBitLength(a.num);
-    u64 numTwos = bigTrailingZeros(a.num);
-
-    if (numBits - numTwos > 53) {
-        return false;
-    }
-
-    // Its value is an odd number of so many bits times 2^e.
-    i64 e = (i64)numTwos - (i64)(denBits - 1);
-    i64 top = e + (i64)(numBits - numTwos) - 1;
-
-    if (top > 1023 || e < -1074) {
-        return false;
-    }
-
-    out = rationalToDouble(a);
-
-    return true;
+    return bigOf(limbs, limbs[1] ? 2 : 1, negative);
 }
 
-// A fraction kept for the drawing, out of an operation's scratch.
-const Rational* ExactState::rationalPersist(const Rational* q) {
-    Rational* out = (Rational*)exactKeep(sizeof(Rational) + sizeof(u64) * ((size_t)q->num.count + q->den.count));
-    u64* num = (u64*)(out + 1);
-    u64* den = num + q->num.count;
-
-    for (u32 i = 0; i < q->num.count; i++) {
-        num[i] = q->num.limbs[i];
+// a 5^e: 5^27 a limb's worth of it at a time.
+BigInt ExactState::bigTimesFive(const BigInt& a, u64 e) {
+    if (a.count && e / 28 > exactLimbLimit) {
+        fail(ctx->fail, SVG_RENDER_UNSTABLE);
     }
 
-    for (u32 i = 0; i < q->den.count; i++) {
-        den[i] = q->den.limbs[i];
-    }
+    BigInt out = a;
 
-    out->num = BigInt{num, q->num.count, q->num.negative};
-    out->den = BigInt{den, q->den.count, q->den.negative};
+    while (e && out.count) {
+        u64 step = e < 27 ? e : 27;
+
+        out = bigMultiply(out, bigFromU64(exactFives[step], false));
+        e -= step;
+    }
 
     return out;
 }
 
-// An operation put off, its bounds those its operands' bounds give,
-// a double further out, which any rounding of them stays within.
-Exact ExactState::exactLazy(LazyOp op, const Exact& a, const Exact& b) {
-    double alo = 0.;
-    double ahi = 0.;
-    double blo = 0.;
-    double bhi = 0.;
-    double lo = -__builtin_inf();
-    double hi = __builtin_inf();
-    double value = 0.;
+// The fives that divide an integer not zero, taken out: how many. Below
+// 5^27 its remainder by 5^27 has the fives it has.
+i64 ExactState::bigFivesOut(BigInt& a) {
+    i64 count = 0;
 
-    exactBounds(a, alo, ahi);
-    exactBounds(b, blo, bhi);
+    for (;;) {
+        u64 r = magnitudeRemainderWord(a.limbs, a.count, exactFives[27]);
+        u64 c = 27;
 
-    if (op == LazyOp::Add) {
-        lo = alo + blo;
-        hi = ahi + bhi;
-        value = a.value + b.value;
-    } else if (op == LazyOp::Subtract) {
-        lo = alo - bhi;
-        hi = ahi - blo;
-        value = a.value - b.value;
-    } else if (op == LazyOp::Multiply || !(blo <= 0. && bhi >= 0.)) {
-        bool product = op == LazyOp::Multiply;
-        double p[4] = {product ? alo * blo : alo / blo, product ? alo * bhi : alo / bhi, product ? ahi * blo : ahi / blo, product ? ahi * bhi : ahi / bhi};
-        bool unknown = false;
+        if (r) {
+            c = 0;
 
-        lo = p[0];
-        hi = p[0];
-
-        for (int k = 0; k < 4; k++) {
-            unknown = unknown || p[k] != p[k];
-            lo = p[k] < lo ? p[k] : lo;
-            hi = p[k] > hi ? p[k] : hi;
+            while (r % 5 == 0) {
+                r /= 5;
+                c++;
+            }
         }
 
-        if (unknown) {
-            lo = -__builtin_inf();
-            hi = __builtin_inf();
+        if (!c) {
+            return count;
         }
 
-        value = product ? a.value * b.value : a.value / b.value;
+        u64* q = exactLimbs(a.count);
+
+        magnitudeDivideWord(q, a.limbs, a.count, exactFives[c]);
+        a = bigOf(q, trimmed(q, a.count), a.negative);
+        count += (i64)c;
+
+        if (c < 27) {
+            return count;
+        }
     }
-
-    lo = lo == lo ? exactNextDown(lo) : -__builtin_inf();
-    hi = hi == hi ? exactNextUp(hi) : __builtin_inf();
-
-    if (!(value >= lo && value <= hi)) {
-        value = lo > -__builtin_inf() ? lo : (hi < __builtin_inf() ? hi : 0.);
-    }
-
-    ExactNode* node = (ExactNode*)exactKeep(sizeof(ExactNode), true);
-    u32 depth = exactLazyDepth(a) > exactLazyDepth(b) ? exactLazyDepth(a) : exactLazyDepth(b);
-
-    node->head = Rational{BigInt{nullptr, lazyCount, false}, BigInt{nullptr, 0, false}};
-    node->lo = lo;
-    node->hi = hi;
-    node->a = a;
-    node->b = b;
-    node->depth = depth + 1;
-    node->op = op;
-    node->done = false;
-
-    Exact out = Exact::raw(value, &node->head);
-
-    return node->depth >= lazyDepth ? exactResolve(out) : out;
 }
 
-Exact ExactState::exactOfRational(const Rational* q) {
-    double d = 0.;
-
-    if (rationalAsDouble(*q, d)) {
-        return Exact::raw(d, nullptr);
+// A finite number's parts as integers of any size.
+Quad ExactState::quadOf(const Exact& a) {
+    if (a.big) {
+        return *a.big;
     }
 
-    return Exact::raw(rationalToDouble(*q), q);
+    return Quad{bigOfWide(exactMagnitude(a.k), a.k < 0), bigFromU64(a.n, false), a.x, a.y};
+}
+
+// k 2^-x 5^-y / n written as they are, k and n of no factor two or five
+// and of none in common, n above zero: in the number's words where they
+// hold them, else in a block of the operation's scratch, which the
+// outermost operation keeps where it returns it.
+Exact ExactState::exactCanonical(BigInt k, BigInt n, i64 x, i64 y) {
+    if (!k.count) {
+        return own(Exact());
+    }
+
+    if (k.count == 1 && k.limbs[0] <= 0x7fffffffffffffffull && n.count == 1 && x >= -0x7fffffff && x <= 0x7fffffff && y >= -0x7fffffff && y <= 0x7fffffff) {
+        return own(Exact::ofParts(k.negative ? -(i64)k.limbs[0] : (i64)k.limbs[0], n.limbs[0], (i32)x, (i32)y));
+    }
+
+    Quad* q = (Quad*)exactAllocate(sizeof(Quad));
+
+    *q = Quad{k, n, x, y};
+
+    Exact out = own(Exact());
+
+    out.big = q;
+
+    return out;
+}
+
+// The same, of a k whose twos and fives are yet to go to x and y.
+Exact ExactState::exactStripped(BigInt k, BigInt n, i64 x, i64 y) {
+    if (!k.count) {
+        return own(Exact());
+    }
+
+    u64 zeros = bigTrailingZeros(k);
+
+    k = bigShiftRight(k, zeros);
+    x -= (i64)zeros;
+    y -= bigFivesOut(k);
+
+    return exactCanonical(k, n, x, y);
+}
+
+// The same, of any k and n above zero: their twos and fives to x and y,
+// their common factor out.
+Exact ExactState::exactNormal(BigInt k, BigInt n, i64 x, i64 y) {
+    if (!k.count) {
+        return own(Exact());
+    }
+
+    u64 zeros = bigTrailingZeros(n);
+
+    n = bigShiftRight(n, zeros);
+    x += (i64)zeros;
+    y += bigFivesOut(n);
+    zeros = bigTrailingZeros(k);
+    k = bigShiftRight(k, zeros);
+    x -= (i64)zeros;
+    y -= bigFivesOut(k);
+
+    if (!bigIsOne(n)) {
+        BigInt g = bigGcd(k, n);
+
+        if (!bigIsOne(g)) {
+            k = bigExactDivide(k, g);
+            n = bigExactDivide(n, g);
+        }
+    }
+
+    return exactCanonical(k, n, x, y);
+}
+
+// A number's parts kept for the drawing, out of an operation's scratch:
+// one block, its limbs after it. The parts copied stay marked while the
+// block is taken.
+const Quad* ExactState::quadPersist(const Quad* q) {
+    exactPending = q;
+
+    Quad* out = (Quad*)exactKeep(sizeof(Quad) + sizeof(u64) * ((size_t)q->k.count + q->n.count));
+    u64* k = (u64*)(out + 1);
+    u64* n = k + q->k.count;
+
+    exactPending = nullptr;
+
+    for (u32 i = 0; i < q->k.count; i++) {
+        k[i] = q->k.limbs[i];
+    }
+
+    for (u32 i = 0; i < q->n.count; i++) {
+        n[i] = q->n.limbs[i];
+    }
+
+    out->k = BigInt{k, q->k.count, q->k.negative};
+    out->n = BigInt{n, q->n.count, false};
+    out->x = q->x;
+    out->y = q->y;
+
+    return out;
+}
+
+// A fraction in lowest terms as a number.
+Exact ExactState::exactOfRational(const Rational* q) {
+    return exactNormal(q->num, q->den, 0, 0);
 }
 
 Exact ExactState::exactOfInteger(BigInt v) {
-    return exactOfRational(rationalOfInteger(v));
+    return exactStripped(v, bigFromU64(1, false), 0, 0);
 }
 
 template <typename F>
@@ -4849,149 +5494,233 @@ auto ExactState::exactScoped(F f) -> decltype(f()) {
     return f();
 }
 
-Exact ExactState::exactOfIntegerKept(u64 magnitude, bool negative) {
+// An integer of a word's magnitude and a sign, kept.
+Exact ExactState::exactInteger(u64 magnitude, bool negative) {
     return exactKept([&]() -> Exact {
         return exactOfInteger(bigFromU64(magnitude, negative));
     });
 }
 
-// A finite number's sign, -1, 0 or 1; a zero's is 0 whatever its sign.
+// pi or e at the drawing's bits and 32 more, made once a drawing.
+Exact ExactState::exactConstant(NumberKind kind) {
+    u32 which = kind == NumberKind::Pi ? 0 : 1;
+
+    if (!exactConstantsMade[which]) {
+        ExactOperation operation(*this);
+        u64 p = exactBits + 32;
+        Exact value = exactOfRational(which == 0 ? rationalOfFixed(piFixed(p), (i64)p) : expOf(*rationalOfInteger(bigOne())));
+
+        if (value.big) {
+            value.big = quadPersist(value.big);
+        }
+
+        exactConstants[which] = value;
+        exactConstantsMade[which] = true;
+    }
+
+    return own(exactConstants[which]);
+}
+
+// A number with pi and e taken at their value.
+Exact ExactState::exactFinite(const Exact& x) {
+    return x.kind == NumberKind::Pi || x.kind == NumberKind::E ? exactConstant(x.kind) : own(x);
+}
+
+// A number's sign, -1, 0 or 1; a zero's is 0 whatever its sign, and
+// not-a-number's 0.
 int ExactState::exactSign(const Exact& x) {
-    if (!x.exact) {
-        return x.value > 0. ? 1 : (x.value < 0. ? -1 : 0);
-    }
+    int rank = exactRank(x);
 
-    if (exactIsLazy(x)) {
-        double lo = 0.;
-        double hi = 0.;
-
-        exactBounds(x, lo, hi);
-
-        return lo > 0. ? 1 : (hi < 0. ? -1 : exactSign(exactResolve(x)));
-    }
-
-    if (x.exact == &piMark || x.exact == &eMark) {
-        return 1;
-    }
-
-    return rationalSign(*x.exact);
+    return rank < 0 ? -1 : (rank > 0 ? 1 : 0);
 }
 
+// a + b, or a - b where subtract.
 Exact ExactState::exactAdd(const Exact& a0, const Exact& b0, bool subtract) {
-    const Exact a = own(exactResolve(a0));
-    const Exact b = own(exactResolve(b0));
+    const Exact a = exactFinite(a0);
+    const Exact b = exactFinite(b0);
+    Exact r;
+
+    if (exactAddWords(a, b, subtract, r) || exactAddKinds(a, b, subtract, r)) {
+        return own(r);
+    }
 
     return exactKept([&]() -> Exact {
-        if (exactSpecial(a) || exactSpecial(b)) {
-            double av = exactSpecial(a) ? a.value : 0.;
-            double bv = exactSpecial(b) ? b.value : 0.;
+        Quad p = quadOf(a);
+        Quad q = quadOf(b);
+        i64 x = p.x > q.x ? p.x : q.x;
+        i64 y = p.y > q.y ? p.y : q.y;
+        BigInt pk = bigTimesFive(bigShiftLeft(p.k, (u64)(x - p.x)), (u64)(y - p.y));
+        BigInt qk = bigTimesFive(bigShiftLeft(subtract ? bigNegate(q.k) : q.k, (u64)(x - q.x)), (u64)(y - q.y));
 
-            return Exact::raw(subtract ? av - bv : av + bv, nullptr);
+        // One denominator, one included: only its factors can be common
+        // with the sum.
+        if (bigCompare(p.n, q.n) == 0) {
+            return exactNormal(bigAdd(pk, qk, false), p.n, x, y);
         }
 
-        const Rational* sum = rationalAdd(*exactRational(a), *exactRational(b), subtract);
+        // Henrici's: of g the greatest common divisor of the denominators,
+        // the sum's denominator divides theirs over g, and only g's part of
+        // it can be common with the sum.
+        BigInt g = bigGcd(p.n, q.n);
+        BigInt pg = bigExactDivide(p.n, g);
+        BigInt qg = bigExactDivide(q.n, g);
+        BigInt t = bigAdd(bigMultiply(pk, qg), bigMultiply(qk, pg), false);
 
-        // A sum of none is +0, as double's x - x is.
-        return rationalIsZero(*sum) ? Exact::raw(0., nullptr) : exactOfRational(sum);
+        if (!t.count) {
+            return own(Exact());
+        }
+
+        if (bigIsOne(g)) {
+            return exactStripped(t, bigMultiply(p.n, q.n), x, y);
+        }
+
+        BigInt h = bigGcd(t, g);
+
+        return exactStripped(bigExactDivide(t, h), bigMultiply(pg, bigExactDivide(q.n, h)), x, y);
     });
 }
 
-// A number's stand-in where a product or quotient's other factor is not
-// finite: its sign and whether it is zero.
-double ExactState::exactStandIn(const Exact& x0) {
-    if (exactIsLazy(x0)) {
-        double lo = 0.;
-        double hi = 0.;
-
-        exactBounds(x0, lo, hi);
-
-        if (lo > 0. || hi < 0.) {
-            return lo > 0. ? 1. : -1.;
-        }
-    }
-
-    const Exact x = own(exactResolve(x0));
-
-    if (exactSpecial(x) || !x.exact) {
-        return x.value;
-    }
-
-    return exactSign(x) < 0 ? -1. : 1.;
-}
-
+// a b: each factor's k is prime to its n, so only a's k and b's n, and
+// b's k and a's n, can share a factor; the product's k and n have no two
+// or five.
 Exact ExactState::exactMultiply(const Exact& a0, const Exact& b0) {
-    const Exact a = own(exactResolve(a0));
-    const Exact b = own(exactResolve(b0));
+    const Exact a = exactFinite(a0);
+    const Exact b = exactFinite(b0);
+    Exact r;
+
+    if (exactMultiplyWords(a, b, r) || exactMultiplyKinds(a, b, r)) {
+        return own(r);
+    }
 
     return exactKept([&]() -> Exact {
-        if (exactSpecial(a) || exactSpecial(b) || (!a.exact && a.value == 0.) || (!b.exact && b.value == 0.)) {
-            double av = exactStandIn(a);
-            double bv = exactStandIn(b);
+        Quad p = quadOf(a);
+        Quad q = quadOf(b);
+        BigInt g = bigIsOne(q.n) ? q.n : bigGcd(p.k, q.n);
+        BigInt h = bigIsOne(p.n) ? p.n : bigGcd(q.k, p.n);
+        BigInt n = bigIsOne(p.n) && bigIsOne(q.n) ? p.n : bigMultiply(bigExactDivide(p.n, h), bigExactDivide(q.n, g));
 
-            return Exact::raw(av * bv, nullptr);
-        }
-
-        return exactOfRational(rationalMultiply(*exactRational(a), *exactRational(b)));
+        return exactCanonical(bigMultiply(bigExactDivide(p.k, g), bigExactDivide(q.k, h)), n, p.x + q.x, p.y + q.y);
     });
 }
 
+// a / b: a times b turned over, b's k to the denominator.
 Exact ExactState::exactDivide(const Exact& a0, const Exact& b0) {
-    const Exact a = own(exactResolve(a0));
-    const Exact b = own(exactResolve(b0));
+    const Exact a = exactFinite(a0);
+    const Exact b = exactFinite(b0);
+    Exact r;
+
+    if (exactDivideWords(a, b, r) || exactDivideKinds(a, b, r)) {
+        return own(r);
+    }
 
     return exactKept([&]() -> Exact {
-        if (exactSpecial(a) || exactSpecial(b) || (!a.exact && a.value == 0.) || (!b.exact && b.value == 0.)) {
-            double av = exactStandIn(a);
-            double bv = exactStandIn(b);
+        Quad p = quadOf(a);
+        Quad q = quadOf(b);
+        BigInt g = bigGcd(p.k, q.k);
+        BigInt h = bigIsOne(p.n) || bigIsOne(q.n) ? bigOne() : bigGcd(p.n, q.n);
+        BigInt k = bigMultiply(bigExactDivide(p.k, g), bigExactDivide(q.n, h));
+        BigInt n = bigMultiply(bigExactDivide(p.n, h), bigAbs(bigExactDivide(q.k, g)));
 
-            return Exact::raw(av / bv, nullptr);
-        }
-
-        return exactOfRational(rationalDivide(*exactRational(a), *exactRational(b)));
+        return exactCanonical(q.k.negative ? bigNegate(k) : k, n, p.x - q.x, p.y - q.y);
     });
 }
 
-// -1, 0 or 1 as a is below, at or above b; 2 where either is not a
-// number. Bounds apart order two numbers; else their values do.
-int ExactState::exactCompare(const Exact& a, const Exact& b) {
-    if ((!a.exact && a.value != a.value) || (!b.exact && b.value != b.value)) {
-        return 2;
-    }
+// -1, 0 or 1 as |p| is below, at or above |q|: by the bounds of their
+// logarithms where those are apart, else by their products.
+int ExactState::quadCompare(const Quad& p, const Quad& q) {
+    ExactWide plo = 0;
+    ExactWide phi = 0;
+    ExactWide qlo = 0;
+    ExactWide qhi = 0;
 
-    if (exactSpecial(a) || exactSpecial(b)) {
-        double av = exactSpecial(a) ? a.value : 0.;
-        double bv = exactSpecial(b) ? b.value : 0.;
+    exactSpan((i64)bigBitLength(p.k), (i64)bigBitLength(p.n), p.x, p.y, plo, phi);
+    exactSpan((i64)bigBitLength(q.k), (i64)bigBitLength(q.n), q.x, q.y, qlo, qhi);
 
-        return av < bv ? -1 : (av > bv ? 1 : 0);
-    }
-
-    if (!a.exact && !b.exact) {
-        return a.value < b.value ? -1 : (a.value > b.value ? 1 : 0);
-    }
-
-    // One fraction, one constant or one operation.
-    if (a.exact == b.exact) {
-        return 0;
-    }
-
-    double alo = 0.;
-    double ahi = 0.;
-    double blo = 0.;
-    double bhi = 0.;
-
-    exactBounds(a, alo, ahi);
-    exactBounds(b, blo, bhi);
-
-    if (ahi < blo) {
+    if (phi <= qlo) {
         return -1;
     }
 
-    if (alo > bhi) {
+    if (qhi <= plo) {
         return 1;
     }
 
+    i64 x = p.x > q.x ? p.x : q.x;
+    i64 y = p.y > q.y ? p.y : q.y;
+    BigInt pm = bigTimesFive(bigShiftLeft(bigMultiply(bigAbs(p.k), q.n), (u64)(x - p.x)), (u64)(y - p.y));
+    BigInt qm = bigTimesFive(bigShiftLeft(bigMultiply(bigAbs(q.k), p.n), (u64)(x - q.x)), (u64)(y - q.y));
+
+    return magnitudeCompare(pm.limbs, pm.count, qm.limbs, qm.count);
+}
+
+// -1, 0 or 1 as a is below, at or above b; 2 where either is
+// not-a-number. The zeros are one; the infinities beyond every number.
+int ExactState::exactCompare(const Exact& a0, const Exact& b0) {
+    const Exact a = exactFinite(a0);
+    const Exact b = exactFinite(b0);
+    int c = exactCompareWords(a, b);
+
+    if (c == 3) {
+        c = exactCompareKinds(a, b);
+    }
+
+    if (c != 3) {
+        return c;
+    }
+
+    // Of one sign, finite and not zero.
+    int sign = exactSign(a);
+
     return exactScoped([&]() -> int {
-        return rationalCompare(*exactRational(a), *exactRational(b));
+        int m = quadCompare(quadOf(a), quadOf(b));
+
+        return sign < 0 ? -m : m;
+    });
+}
+
+// The number less than nothing, its kind's way.
+Exact ExactState::exactNegate(const Exact& x0) {
+    const Exact x = exactFinite(x0);
+
+    if (x.kind != NumberKind::Finite || !x.big) {
+        return own(-x);
+    }
+
+    return exactKept([&]() -> Exact {
+        return exactCanonical(bigNegate(x.big->k), x.big->n, x.big->x, x.big->y);
+    });
+}
+
+// The nearest double, halves to even.
+double ExactState::exactToDouble(const Exact& x0) {
+    const Exact x = exactFinite(x0);
+
+    if (x.kind != NumberKind::Finite) {
+        return (double)x;
+    }
+
+    return exactScoped([&]() -> double {
+        return rationalToDouble(*exactRational(x));
+    });
+}
+
+// The whole number toward zero, saturated.
+long long ExactState::exactTruncated(const Exact& x0) {
+    const Exact x = exactFinite(x0);
+
+    if (x.kind != NumberKind::Finite) {
+        return x.truncated();
+    }
+
+    return exactScoped([&]() -> long long {
+        BigInt q = rationalTrunc(*exactRational(x));
+
+        if (bigBitLength(q) > 63) {
+            return q.negative ? -0x7fffffffffffffffll - 1 : 0x7fffffffffffffffll;
+        }
+
+        long long v = q.count ? (long long)q.limbs[0] : 0;
+
+        return q.negative ? -v : v;
     });
 }
 
@@ -5254,463 +5983,149 @@ const Rational* ExactState::rootOf(const Rational& q, u64 n) {
     return rationalOfFixed(negative ? bigNegate(r) : r, s);
 }
 
+// A finite number as a fraction in lowest terms, for the functions'
+// series: k and n with x's twos and y's fives on the side they divide;
+// pi and e as the state takes them, a zero as zero.
 const Rational* ExactState::exactRational(const Exact& x0) {
-    const Exact x = own(exactResolve(x0));
+    const Exact x = exactFinite(x0);
 
-    if (x.exact == &piMark || x.exact == &eMark) {
-        const Rational*& slot = x.exact == &piMark ? exactPiValue : exactEValue;
-
-        if (!slot) {
-            ExactOperation operation(*this);
-            u64 p = exactBits + 32;
-
-            slot = rationalPersist(x.exact == &piMark ? rationalOfFixed(piFixed(p), (i64)p) : expOf(*rationalOfInteger(bigOne())));
-        }
-
-        return slot;
+    if (x.kind != NumberKind::Finite) {
+        return rationalReduced(BigInt{nullptr, 0, false}, bigOne());
     }
 
-    if (x.exact) {
-        return x.exact;
+    Quad q = quadOf(x);
+    BigInt num = q.k;
+    BigInt den = q.n;
+
+    if (q.x < 0) {
+        num = bigShiftLeft(num, (u64)-q.x);
+    } else {
+        den = bigShiftLeft(den, (u64)q.x);
     }
 
-    return rationalOfDouble(x.value);
+    if (q.y < 0) {
+        num = bigTimesFive(num, (u64)-q.y);
+    } else {
+        den = bigTimesFive(den, (u64)q.y);
+    }
+
+    return rationalReduced(num, den);
 }
 
-// The operations outside the functions put off; inside them, and with a
-// number that is not finite or a zero, carried out at once.
-// Whether a number is not zero, by what it is or its bounds: fractions,
-// pi and e never are.
-bool ExactState::exactNonzero(const Exact& x) {
-    if (!x.exact) {
-        return x.value != 0.;
-    }
-
-    if (!exactIsLazy(x)) {
-        return true;
-    }
-
-    double lo = 0.;
-    double hi = 0.;
-
-    exactBounds(x, lo, hi);
-
-    return lo > 0. || hi < 0.;
+// pi / 2 of a sign.
+Exact ExactState::exactHalfPi(bool below) {
+    return exactMultiply(exactConstant(NumberKind::Pi), own(Exact::ofParts(below ? -1 : 1, 1, 1, 0)));
 }
 
-Exact ExactState::exactAddOf(const Exact& a, const Exact& b, bool subtract) {
-    if (exactDepth || exactSpecial(a) || exactSpecial(b)) {
-        return exactAdd(a, b, subtract);
+// The whole number a mode takes a finite number to, not zero: the
+// quotient toward zero, one further from zero where the mode goes there.
+// A zero it comes to takes the number's sign, as IEEE's does.
+Exact ExactState::exactWhole(const Exact& a0, ExactRounding mode) {
+    const Exact a = exactFinite(a0);
+
+    if (!isfinite(a) || exactIsZero(a)) {
+        return own(a);
     }
-
-    // What the operation gives at once where it is plain: a number less
-    // itself is +0, as double's x - x is; adding -0, or +0 to a number
-    // that is not zero, leaves it.
-    if (subtract && a.exact && a.exact == b.exact) {
-        return num(0.);
-    }
-
-    if (!b.exact && b.value == 0. && (__builtin_signbit(b.value) != subtract || exactNonzero(a))) {
-        return a;
-    }
-
-    if (!subtract && !a.exact && a.value == 0. && (__builtin_signbit(a.value) || exactNonzero(b))) {
-        return b;
-    }
-
-    return exactLazy(subtract ? LazyOp::Subtract : LazyOp::Add, a, b);
-}
-
-Exact ExactState::exactMultiplyOf(const Exact& a, const Exact& b) {
-    if (exactDepth || exactSpecial(a) || exactSpecial(b) || (!a.exact && a.value == 0.) || (!b.exact && b.value == 0.)) {
-        return exactMultiply(a, b);
-    }
-
-    // One times a number is that number.
-    if (!a.exact && a.value == 1.) {
-        return b;
-    }
-
-    if (!b.exact && b.value == 1.) {
-        return a;
-    }
-
-    return exactLazy(LazyOp::Multiply, a, b);
-}
-
-// A divisor whose bounds hold zero is carried out first: a quotient put
-// off has a divisor that is not zero.
-Exact ExactState::exactDivideOf(const Exact& a, const Exact& b) {
-    if (exactDepth || exactSpecial(a) || exactSpecial(b) || (!a.exact && a.value == 0.) || (!b.exact && b.value == 0.)) {
-        return exactDivide(a, b);
-    }
-
-    if (!b.exact && b.value == 1.) {
-        return a;
-    }
-
-    double lo = 0.;
-    double hi = 0.;
-
-    exactBounds(b, lo, hi);
-
-    if (lo <= 0. && hi >= 0.) {
-        Exact divisor = exactResolve(b);
-
-        return !divisor.exact && divisor.value == 0. ? exactDivide(a, divisor) : exactLazy(LazyOp::Divide, a, divisor);
-    }
-
-    return exactLazy(LazyOp::Divide, a, b);
-}
-
-// What a number put off comes to: the operations under it carried out,
-// deepest first, each as the mode would have at once, and kept.
-Exact ExactState::exactResolve(const Exact& x) {
-    if (!exactIsLazy(x)) {
-        return x;
-    }
-
-    ExactNode* root = exactNodeOf(x);
-
-    if (root->done) {
-        return root->a;
-    }
-
-    ExactOperation operation(*this);
-    // An operation waits above at most its two operands, so the stack
-    // holds at most two a level.
-    ExactNode* stack[2 * lazyDepth + 2];
-    u32 count = 0;
-
-    stack[count++] = root;
-
-    while (count) {
-        ExactNode* node = stack[count - 1];
-
-        if (node->done) {
-            count--;
-            continue;
-        }
-
-        bool ready = true;
-
-        if (exactIsLazy(node->a) && !exactNodeOf(node->a)->done) {
-            stack[count++] = exactNodeOf(node->a);
-            ready = false;
-        }
-
-        if (exactIsLazy(node->b) && !exactNodeOf(node->b)->done) {
-            stack[count++] = exactNodeOf(node->b);
-            ready = false;
-        }
-
-        if (!ready) {
-            continue;
-        }
-
-        Exact a = own(exactIsLazy(node->a) ? exactNodeOf(node->a)->a : node->a);
-        Exact b = own(exactIsLazy(node->b) ? exactNodeOf(node->b)->a : node->b);
-        Exact r = node->op == LazyOp::Add ? a + b : (node->op == LazyOp::Subtract ? a - b : (node->op == LazyOp::Multiply ? a * b : a / b));
-
-        if (r.exact && r.exact != &piMark && r.exact != &eMark) {
-            r.exact = rationalPersist(r.exact);
-        }
-
-        node->a = r;
-        node->b = Exact();
-        node->done = true;
-        count--;
-    }
-
-    return root->a;
-}
-
-double ExactState::exactResolvedValue(const Exact& x) {
-    return exactResolve(x).value;
-}
-
-bool ExactState::exactTruth(const Exact& x) {
-    Exact r = exactResolve(x);
-
-    return r.value != 0. || r.exact != nullptr;
-}
-
-// A function that keeps order, of a number put off: the whole number its
-// bounds both give, where it is one and not zero, whose sign the value
-// gives.
-template <typename F>
-bool ExactState::exactWholeOf(const Exact& a, F f, double& out) {
-    if (!exactIsLazy(a)) {
-        return false;
-    }
-
-    double lo = 0.;
-    double hi = 0.;
-
-    exactBounds(a, lo, hi);
-
-    double l = f(lo);
-
-    if (l != f(hi) || l == 0. || !__builtin_isfinite(l)) {
-        return false;
-    }
-
-    out = l;
-
-    return true;
-}
-
-Exact ExactState::fabsOf(const Exact& a0) {
-    if (exactIsLazy(a0)) {
-        double lo = 0.;
-        double hi = 0.;
-
-        exactBounds(a0, lo, hi);
-
-        if (lo > 0.) {
-            return a0;
-        }
-
-        if (hi < 0.) {
-            return -a0;
-        }
-    }
-
-    const Exact a = own(exactResolve(a0));
-
-    return exactSign(a) < 0 || (!a.exact && __builtin_signbit(a.value)) ? -a : a;
-}
-
-// Every finite number but zero: no exact one leaves the range.
-bool ExactState::isnormalOf(const Exact& a0) {
-    if (exactIsLazy(a0)) {
-        double lo = 0.;
-        double hi = 0.;
-
-        exactBounds(a0, lo, hi);
-
-        if (lo > 0. || hi < 0.) {
-            return true;
-        }
-    }
-
-    const Exact a = own(exactResolve(a0));
-
-    return a.exact || (__builtin_isfinite(a.value) && a.value != 0.);
-}
-
-bool ExactState::signbitOf(const Exact& a0) {
-    if (exactIsLazy(a0)) {
-        double lo = 0.;
-        double hi = 0.;
-
-        exactBounds(a0, lo, hi);
-
-        if (lo > 0. || hi < 0.) {
-            return hi < 0.;
-        }
-    }
-
-    const Exact a = own(exactResolve(a0));
-
-    return a.exact ? exactSign(a) < 0 : __builtin_signbit(a.value);
-}
-
-Exact ExactState::floorOf(const Exact& a0) {
-    double whole = 0.;
-
-    if (exactWholeOf(a0, [](double v) {
-        return __builtin_floor(v);
-    }, whole)) {
-        return num(whole);
-    }
-
-    const Exact a = own(exactResolve(a0));
 
     return exactKept([&]() -> Exact {
-        if (!a.exact) {
-            return num(__builtin_floor(a.value));
-        }
+        const Rational* q = exactRational(a);
+        bool below = q->num.negative;
+        BigInt t;
+        BigInt r;
 
-        return exactOfInteger(rationalFloor(*exactRational(a)));
-    });
-}
+        bigDivide(q->num, q->den, t, r);
 
-Exact ExactState::ceilOf(const Exact& a0) {
-    double whole = 0.;
+        if (r.count) {
+            bool away = false;
 
-    if (exactWholeOf(a0, [](double v) {
-        return __builtin_ceil(v);
-    }, whole)) {
-        return num(whole);
-    }
+            if (mode == ExactRounding::Floor) {
+                away = below;
+            } else if (mode == ExactRounding::Ceil) {
+                away = !below;
+            } else if (mode != ExactRounding::Trunc) {
+                // Against a half: twice the rest against the denominator.
+                BigInt twice = bigShiftLeft(bigAbs(r), 1);
+                int c = magnitudeCompare(twice.limbs, twice.count, q->den.limbs, q->den.count);
 
-    const Exact a = own(exactResolve(a0));
+                away = c > 0 || (c == 0 && (mode == ExactRounding::Round || (t.count && (t.limbs[0] & 1))));
+            }
 
-    return exactKept([&]() -> Exact {
-        if (!a.exact) {
-            return num(__builtin_ceil(a.value));
-        }
-
-        return exactOfInteger(rationalCeil(*exactRational(a)));
-    });
-}
-
-Exact ExactState::truncOf(const Exact& a0) {
-    double whole = 0.;
-
-    if (exactWholeOf(a0, [](double v) {
-        return __builtin_trunc(v);
-    }, whole)) {
-        return num(whole);
-    }
-
-    const Exact a = own(exactResolve(a0));
-
-    return exactKept([&]() -> Exact {
-        if (!a.exact) {
-            return num(__builtin_trunc(a.value));
-        }
-
-        return exactOfInteger(rationalTrunc(*exactRational(a)));
-    });
-}
-
-// Halves away from zero, as round does.
-Exact ExactState::roundOf(const Exact& a0) {
-    double whole = 0.;
-
-    if (exactWholeOf(a0, [](double v) {
-        return __builtin_round(v);
-    }, whole)) {
-        return num(whole);
-    }
-
-    const Exact a = own(exactResolve(a0));
-
-    return exactKept([&]() -> Exact {
-        if (!a.exact) {
-            return num(__builtin_round(a.value));
-        }
-
-        Exact half = num(0.5);
-
-        return exactSign(a) < 0 ? -floor(-a + half) : floor(a + half);
-    });
-}
-
-Exact ExactState::fmodOf(const Exact& a0, const Exact& b0) {
-    const Exact a = own(exactResolve(a0));
-    const Exact b = own(exactResolve(b0));
-    return exactKept([&]() -> Exact {
-        if (!a.exact && !b.exact) {
-            return num(__builtin_fmod(a.value, b.value));
-        }
-
-        if (exactSpecial(a) || isnan(b) || (!b.exact && b.value == 0.)) {
-            return num(__builtin_nan(""));
-        }
-
-        if (isinf(b) || (!a.exact && a.value == 0.)) {
-            return a;
-        }
-
-        Exact r = a - b * trunc(a / b);
-
-        // A remainder of zero keeps the dividend's sign, as C's does.
-        return r == num(0.) ? num(signbit(a) ? -0. : 0.) : r;
-    });
-}
-
-// Halves to even.
-Exact ExactState::rintOf(const Exact& a0) {
-    double whole = 0.;
-
-    if (exactWholeOf(a0, [](double v) {
-        return __builtin_rint(v);
-    }, whole)) {
-        return num(whole);
-    }
-
-    const Exact a = own(exactResolve(a0));
-
-    return exactKept([&]() -> Exact {
-        if (!a.exact) {
-            return num(__builtin_rint(a.value));
-        }
-
-        Exact f = floor(a);
-        Exact rest = a - f;
-
-        if (rest == num(0.5)) {
-            return fmod(f, num(2.)) == num(0.) ? f : f + num(1.);
-        }
-
-        return rest < num(0.5) ? f : f + num(1.);
-    });
-}
-
-Exact ExactState::ldexpOf(const Exact& a0, int e) {
-    const Exact a = own(exactResolve(a0));
-    return exactKept([&]() -> Exact {
-        if (!a.exact) {
-            double v = __builtin_ldexp(a.value, e);
-
-            // Exact where it scales back.
-            if (!__builtin_isfinite(a.value) || a.value == 0. || (__builtin_isfinite(v) && v != 0. && __builtin_ldexp(v, -e) == a.value)) {
-                return num(v);
+            if (away) {
+                t = bigAdd(t, bigFromU64(1, below), false);
             }
         }
 
-        return exactOfRational(rationalScale(*exactRational(a), e));
+        if (!t.count) {
+            return own(exactZero(below));
+        }
+
+        return exactOfInteger(t);
     });
 }
 
+Exact ExactState::fabsOf(const Exact& a0) {
+    const Exact a = exactFinite(a0);
+
+    return exactSignBit(a) ? exactNegate(a) : own(a);
+}
+
+// a less b's whole multiple toward zero of a / b, of a and b finite and
+// not zero; a remainder of zero keeps the dividend's sign, as C's does.
+Exact ExactState::fmodOf(const Exact& a0, const Exact& b0) {
+    const Exact a = exactFinite(a0);
+    const Exact b = exactFinite(b0);
+
+    return exactKept([&]() -> Exact {
+        Exact r = exactAdd(a, exactMultiply(b, exactWhole(exactDivide(a, b), ExactRounding::Trunc)), true);
+
+        return exactIsZero(r) ? own(exactZero(exactSignBit(a))) : r;
+    });
+}
+
+// a 2^e, of a finite and not zero: its x less e.
+Exact ExactState::ldexpOf(const Exact& a0, int e) {
+    const Exact a = exactFinite(a0);
+
+    return exactKept([&]() -> Exact {
+        Quad q = quadOf(a);
+
+        return exactCanonical(q.k, q.n, q.x - e, q.y);
+    });
+}
+
+// floor(log2 |a|), of a finite and not zero.
 int ExactState::ilogbOf(const Exact& a0) {
-    if (exactIsLazy(a0)) {
-        double lo = 0.;
-        double hi = 0.;
-
-        exactBounds(a0, lo, hi);
-
-        if ((lo > 0. || hi < 0.) && __builtin_isfinite(lo) && __builtin_isfinite(hi) && __builtin_ilogb(lo) == __builtin_ilogb(hi)) {
-            return __builtin_ilogb(lo);
-        }
-    }
-
-    const Exact a = own(exactResolve(a0));
+    const Exact a = exactFinite(a0);
 
     return exactScoped([&]() -> int {
-        if (!a.exact) {
-            return __builtin_ilogb(a.value);
-        }
-
         return (int)rationalExponent(*exactRational(a));
     });
 }
 
 Exact ExactState::sqrtOf(const Exact& a0) {
-    const Exact a = own(exactResolve(a0));
+    const Exact a = exactFinite(a0);
+
+    if (isnan(a) || (!exactIsZero(a) && exactSign(a) < 0)) {
+        return own(Exact::ofKind(NumberKind::NotANumber));
+    }
+
+    if (isinf(a) || exactIsZero(a)) {
+        return own(a);
+    }
+
     return exactKept([&]() -> Exact {
-        if (!a.exact && (!__builtin_isfinite(a.value) || a.value <= 0.)) {
-            return num(__builtin_sqrt(a.value));
-        }
-
-        if (exactSign(a) < 0) {
-            return num(__builtin_nan(""));
-        }
-
         return exactOfRational(rootOf(*exactRational(a), 2));
     });
 }
 
 Exact ExactState::cbrtOf(const Exact& a0) {
-    const Exact a = own(exactResolve(a0));
-    return exactKept([&]() -> Exact {
-        if (!a.exact && (!__builtin_isfinite(a.value) || a.value == 0.)) {
-            return a;
-        }
+    const Exact a = exactFinite(a0);
 
+    if (!isfinite(a) || exactIsZero(a)) {
+        return own(a);
+    }
+
+    return exactKept([&]() -> Exact {
         return exactOfRational(rootOf(*exactRational(a), 3));
     });
 }
@@ -5720,45 +6135,56 @@ Exact ExactState::hypotOf(const Exact& a0, const Exact& b0) {
     const Exact b = own(b0);
 
     if (isinf(a) || isinf(b)) {
-        return num(__builtin_inf());
+        return own(exactInfinity(false));
     }
 
     if (isnan(a) || isnan(b)) {
-        return num(__builtin_nan(""));
+        return own(Exact::ofKind(NumberKind::NotANumber));
     }
 
     return sqrtOf(a * a + b * b);
 }
 
 Exact ExactState::sinOf(const Exact& a0) {
-    const Exact a = own(exactResolve(a0));
-    return exactKept([&]() -> Exact {
-        if (!a.exact && (!__builtin_isfinite(a.value) || a.value == 0.)) {
-            return num(__builtin_isfinite(a.value) ? a.value : __builtin_nan(""));
-        }
+    const Exact a = exactFinite(a0);
 
+    if (!isfinite(a)) {
+        return own(Exact::ofKind(NumberKind::NotANumber));
+    }
+
+    if (exactIsZero(a)) {
+        return own(a);
+    }
+
+    return exactKept([&]() -> Exact {
         return exactOfRational(sinCosOf(*exactRational(a), false));
     });
 }
 
 Exact ExactState::cosOf(const Exact& a0) {
-    const Exact a = own(exactResolve(a0));
-    return exactKept([&]() -> Exact {
-        if (!a.exact && !__builtin_isfinite(a.value)) {
-            return num(__builtin_nan(""));
-        }
+    const Exact a = exactFinite(a0);
 
+    if (!isfinite(a)) {
+        return own(Exact::ofKind(NumberKind::NotANumber));
+    }
+
+    return exactKept([&]() -> Exact {
         return exactOfRational(sinCosOf(*exactRational(a), true));
     });
 }
 
 Exact ExactState::tanOf(const Exact& a0) {
-    const Exact a = own(exactResolve(a0));
-    return exactKept([&]() -> Exact {
-        if (!a.exact && (!__builtin_isfinite(a.value) || a.value == 0.)) {
-            return num(__builtin_isfinite(a.value) ? a.value : __builtin_nan(""));
-        }
+    const Exact a = exactFinite(a0);
 
+    if (!isfinite(a)) {
+        return own(Exact::ofKind(NumberKind::NotANumber));
+    }
+
+    if (exactIsZero(a)) {
+        return own(a);
+    }
+
+    return exactKept([&]() -> Exact {
         const Rational* q = exactRational(a);
 
         // As the mode divides, past a cosine that is zero at the bits it
@@ -5768,130 +6194,206 @@ Exact ExactState::tanOf(const Exact& a0) {
 }
 
 Exact ExactState::atanOf(const Exact& a0) {
-    const Exact a = own(exactResolve(a0));
+    const Exact a = exactFinite(a0);
+
+    if (isnan(a) || exactIsZero(a)) {
+        return own(a);
+    }
+
+    if (isinf(a)) {
+        return exactHalfPi(a.kind == NumberKind::NegativeInfinity);
+    }
+
     return exactKept([&]() -> Exact {
-        if (!a.exact && (!__builtin_isfinite(a.value) || a.value == 0.)) {
-            if (__builtin_isinf(a.value)) {
-                return own(exactPi()) * num(a.value > 0. ? 0.5 : -0.5);
-            }
-
-            return a;
-        }
-
         return exactOfRational(atanOf(*exactRational(a)));
     });
 }
 
 // atan of the quotient, a half turn past it where x is below zero;
-// along the axes and past the finite numbers the turns C's gives.
+// along the axes and past the finite numbers the quarter turns C's
+// gives, signed as y.
 Exact ExactState::atan2Of(const Exact& y0, const Exact& x0) {
-    const Exact y = own(exactResolve(y0));
-    const Exact x = own(exactResolve(x0));
+    const Exact y = exactFinite(y0);
+    const Exact x = exactFinite(x0);
+
+    if (isnan(y) || isnan(x)) {
+        return own(Exact::ofKind(NumberKind::NotANumber));
+    }
+
+    if (exactIsZero(y) || exactIsZero(x) || isinf(y) || isinf(x)) {
+        bool back = exactSignBit(x);
+        i64 quarters = 0;
+
+        if (exactIsZero(y)) {
+            quarters = back ? 4 : 0;
+        } else if (exactIsZero(x)) {
+            quarters = 2;
+        } else if (isinf(y)) {
+            quarters = isinf(x) ? (back ? 3 : 1) : 2;
+        } else {
+            quarters = back ? 4 : 0;
+        }
+
+        if (!quarters) {
+            return own(exactZero(exactSignBit(y)));
+        }
+
+        Exact turn = Exact::ofInteger(exactSignBit(y) ? -quarters : quarters);
+
+        turn.x += 2;
+
+        return exactMultiply(exactConstant(NumberKind::Pi), own(turn));
+    }
+
     return exactKept([&]() -> Exact {
-        if (isnan(y) || isnan(x)) {
-            return num(__builtin_nan(""));
-        }
-
-        if (exactSpecial(y) || exactSpecial(x) || (!y.exact && y.value == 0.) || (!x.exact && x.value == 0.)) {
-            double d = __builtin_atan2(y.exact ? (exactSign(y) < 0 ? -1. : 1.) : y.value, x.exact ? (exactSign(x) < 0 ? -1. : 1.) : x.value);
-
-            // Zero, or a multiple of a quarter of a half turn: pi's.
-            return d == 0. ? num(d) : own(exactPi()) * num(d / 3.141592653589793);
-        }
-
-        Exact t = atanOf(y / x);
+        Exact t = atanOf(exactDivide(y, x));
 
         if (exactSign(x) > 0) {
             return t;
         }
 
-        return exactSign(y) < 0 ? t - own(exactPi()) : t + own(exactPi());
+        return exactAdd(t, exactConstant(NumberKind::Pi), exactSign(y) < 0);
     });
 }
 
 Exact ExactState::asinOf(const Exact& a0) {
-    const Exact a = own(exactResolve(a0));
+    const Exact a = exactFinite(a0);
+    const Exact one = own(Exact::ofInteger(1));
+
+    if (!isfinite(a)) {
+        return own(Exact::ofKind(NumberKind::NotANumber));
+    }
+
+    if (exactIsZero(a)) {
+        return own(a);
+    }
+
+    int c = exactCompare(fabsOf(a), one);
+
+    if (c > 0) {
+        return own(Exact::ofKind(NumberKind::NotANumber));
+    }
+
+    if (c == 0) {
+        return exactHalfPi(exactSignBit(a));
+    }
+
     return exactKept([&]() -> Exact {
-        if (isnan(a) || exactSpecial(a) || fabs(a) > num(1.)) {
-            return num(__builtin_nan(""));
-        }
-
-        if (!a.exact && a.value == 0.) {
-            return a;
-        }
-
-        if (fabs(a) == num(1.)) {
-            return own(exactPi()) * num(exactSign(a) < 0 ? -0.5 : 0.5);
-        }
-
-        return atanOf(a / sqrtOf((num(1.) - a) * (num(1.) + a)));
+        return atanOf(exactDivide(a, sqrtOf(exactMultiply(exactAdd(one, a, true), exactAdd(one, a, false)))));
     });
 }
 
 Exact ExactState::acosOf(const Exact& a0) {
-    const Exact a = own(exactResolve(a0));
-    return exactKept([&]() -> Exact {
-        if (isnan(a) || exactSpecial(a) || fabs(a) > num(1.)) {
-            return num(__builtin_nan(""));
-        }
+    const Exact a = exactFinite(a0);
 
-        return own(exactPi()) * num(0.5) - asinOf(a);
+    if (!isfinite(a) || exactCompare(fabsOf(a), own(Exact::ofInteger(1))) > 0) {
+        return own(Exact::ofKind(NumberKind::NotANumber));
+    }
+
+    return exactKept([&]() -> Exact {
+        return exactAdd(exactHalfPi(false), asinOf(a), true);
     });
 }
 
 Exact ExactState::expOf(const Exact& a0) {
-    const Exact a = own(exactResolve(a0));
-    return exactKept([&]() -> Exact {
-        if (!a.exact && !__builtin_isfinite(a.value)) {
-            return num(__builtin_exp(a.value));
-        }
+    const Exact a = exactFinite(a0);
 
+    if (isnan(a) || a.kind == NumberKind::Infinity) {
+        return own(a);
+    }
+
+    if (a.kind == NumberKind::NegativeInfinity) {
+        return own(Exact());
+    }
+
+    return exactKept([&]() -> Exact {
         return exactOfRational(expOf(*exactRational(a)));
     });
 }
 
 Exact ExactState::logOf(const Exact& a0) {
-    const Exact a = own(exactResolve(a0));
+    const Exact a = exactFinite(a0);
+
+    if (a.kind == NumberKind::Infinity) {
+        return own(a);
+    }
+
+    if (exactIsZero(a)) {
+        return own(exactInfinity(true));
+    }
+
+    if (isnan(a) || exactSign(a) < 0) {
+        return own(Exact::ofKind(NumberKind::NotANumber));
+    }
+
     return exactKept([&]() -> Exact {
-        if (!a.exact && (!__builtin_isfinite(a.value) || a.value <= 0.)) {
-            return num(__builtin_log(a.value));
-        }
-
-        if (exactSign(a) < 0) {
-            return num(__builtin_nan(""));
-        }
-
         return exactOfRational(logOf(*exactRational(a)));
     });
 }
 
 Exact ExactState::log2Of(const Exact& a0) {
-    const Exact a = own(exactResolve(a0));
+    const Exact a = exactFinite(a0);
+
+    if (a.kind == NumberKind::Infinity) {
+        return own(a);
+    }
+
+    if (exactIsZero(a)) {
+        return own(exactInfinity(true));
+    }
+
+    if (isnan(a) || exactSign(a) < 0) {
+        return own(Exact::ofKind(NumberKind::NotANumber));
+    }
+
     return exactKept([&]() -> Exact {
-        if (!a.exact && (!__builtin_isfinite(a.value) || a.value <= 0.)) {
-            return num(__builtin_log2(a.value));
-        }
-
-        if (exactSign(a) < 0) {
-            return num(__builtin_nan(""));
-        }
-
         u64 p = exactBits + 32;
 
         return exactOfRational(rationalDivide(*logOf(*exactRational(a)), *rationalOfFixed(log2Fixed(p), (i64)p)));
     });
 }
 
-// pow: a whole exponent of bounded size by its products, else
-// expOf(y log x).
+// pow: past the finite numbers, of a zero and of one as C's gives it; a
+// whole exponent of bounded size by its products, else expOf(y log x).
 Exact ExactState::powOf(const Exact& x0, const Exact& y0) {
-    const Exact x = own(exactResolve(x0));
-    const Exact y = own(exactResolve(y0));
-    return exactKept([&]() -> Exact {
-        if (exactSpecial(x) || exactSpecial(y) || (!x.exact && x.value == 0.) || (!y.exact && y.value == 0.)) {
-            return num(__builtin_pow(x.value, y.value));
+    const Exact x = exactFinite(x0);
+    const Exact y = exactFinite(y0);
+    const Exact one = own(Exact::ofInteger(1));
+
+    if (exactIsZero(y) || (exactInWords(x) && x.k == 1 && x.n == 1 && x.x == 0 && x.y == 0)) {
+        return one;
+    }
+
+    if (isnan(x) || isnan(y)) {
+        return own(Exact::ofKind(NumberKind::NotANumber));
+    }
+
+    if (isinf(y)) {
+        int c = exactCompare(fabsOf(x), one);
+
+        if (c == 0) {
+            return one;
         }
 
+        return (c < 0) == (y.kind == NumberKind::NegativeInfinity) ? own(exactInfinity(false)) : own(Exact());
+    }
+
+    // y finite and not zero: an odd whole number has no twos and no
+    // fraction.
+    bool odd = y.big ? bigIsOne(y.big->n) && y.big->x == 0 && y.big->y <= 0 : y.n == 1 && y.x == 0 && y.y <= 0;
+    bool below = exactSign(y) < 0;
+
+    if (exactIsZero(x)) {
+        return own(below ? exactInfinity(odd && exactSignBit(x)) : exactZero(odd && exactSignBit(x)));
+    }
+
+    if (isinf(x)) {
+        bool turned = odd && x.kind == NumberKind::NegativeInfinity;
+
+        return own(below ? exactZero(turned) : exactInfinity(turned));
+    }
+
+    return exactKept([&]() -> Exact {
         const Rational* b = exactRational(x);
         const Rational* e = exactRational(y);
 
@@ -5905,268 +6407,210 @@ Exact ExactState::powOf(const Exact& x0, const Exact& y0) {
 
         if (rationalSign(*b) < 0) {
             if (!rationalIsInteger(*e)) {
-                return num(__builtin_nan(""));
+                return own(Exact::ofKind(NumberKind::NotANumber));
             }
 
-            Exact magnitude = expOf(y * logOf(-x));
+            Exact magnitude = expOf(exactMultiply(y, logOf(exactNegate(x))));
 
-            return bigTrailingZeros(e->num) ? magnitude : -magnitude;
+            return bigTrailingZeros(e->num) ? magnitude : exactNegate(magnitude);
         }
 
-        return expOf(y * logOf(x));
-    });
-}
-
-// The whole number toward zero of a number, saturated.
-long long ExactState::truncatedOf(const Exact& x) {
-    if (exactIsLazy(x)) {
-        double lo = 0.;
-        double hi = 0.;
-
-        exactBounds(x, lo, hi);
-
-        double t = __builtin_trunc(lo);
-
-        if (t == __builtin_trunc(hi) && t > -0x1p63 && t < 0x1p63) {
-            return (long long)t;
-        }
-
-        return exactResolve(x).truncated();
-    }
-
-    return exactScoped([&]() -> long long {
-        if (!x.exact) {
-            if (!(x.value - x.value == 0.)) {
-                return x.value != x.value ? 0 : (x.value > 0. ? 0x7fffffffffffffffll : -0x7fffffffffffffffll - 1);
-            }
-
-            double t = __builtin_trunc(x.value);
-
-            return t >= 0x1p63 ? 0x7fffffffffffffffll : (t <= -0x1p63 ? -0x7fffffffffffffffll - 1 : (long long)t);
-        }
-
-        BigInt q = rationalTrunc(*exactRational(x));
-
-        if (bigBitLength(q) > 63) {
-            return q.negative ? -0x7fffffffffffffffll - 1 : 0x7fffffffffffffffll;
-        }
-
-        long long v = q.count ? (long long)q.limbs[0] : 0;
-
-        return q.negative ? -v : v;
+        return expOf(exactMultiply(y, logOf(x)));
     });
 }
 
 namespace {
-    // An operation that needs the precise mode's state where no operand
-    // carries a context to reach it by: the drawing gave one of its numbers
-    // none (D62).
-    struct ExactWithoutContext {};
-
-    static ExactState& exactStateOf(const Exact& a) {
-        if (!a.ctx || !a.ctx->exact) {
-            throw ExactWithoutContext();
-        }
-
-        return *a.ctx->exact;
-    }
-
-    static ExactState& exactStateOf(const Exact& a, const Exact& b) {
-        return exactStateOf(a.ctx ? a : b);
-    }
-
+    // The precise mode's state, which a drawing at it gives its context: a
+    // context without one fails the drawing (D62).
     static ExactState& exactStateOf(Context& ctx) {
         if (!ctx.exact) {
-            throw ExactWithoutContext();
+            fail(ctx.fail, SVG_RENDER_UNSTABLE);
         }
 
         return *ctx.exact;
     }
 
-    static Exact exactAddOf(const Exact& a, const Exact& b, bool subtract) {
-        ExactState& s = exactStateOf(a, b);
+    // The state through an operand's context. Every number past its words,
+    // and pi and e, is made with one, and another type's number an exact
+    // one is compared or multiplied with takes the exact one's: an
+    // operation that needs the state has one.
+    static ExactState& exactStateOf(const Exact& a, const Exact& b) {
+        Context* ctx = a.ctx ? a.ctx : b.ctx;
 
-        return s.own(s.exactAddOf(a, b, subtract));
+        if (!ctx) {
+            __builtin_trap();
+        }
+
+        return exactStateOf(*ctx);
     }
 
-    static Exact exactMultiplyOf(const Exact& a, const Exact& b) {
-        ExactState& s = exactStateOf(a, b);
-
-        return s.own(s.exactMultiplyOf(a, b));
+    static ExactState& exactStateOf(const Exact& a) {
+        return exactStateOf(a, a);
     }
 
-    static Exact exactDivideOf(const Exact& a, const Exact& b) {
+    // What the words of the numbers and their kinds do not give: by the
+    // state an operand's context reaches.
+    static Exact exactAddSlow(const Exact& a, const Exact& b, bool subtract) {
         ExactState& s = exactStateOf(a, b);
 
-        return s.own(s.exactDivideOf(a, b));
+        return s.own(s.exactAdd(a, b, subtract));
     }
 
-    // Bounds apart and one number need no state; else the values do.
-    static int exactCompare(const Exact& a, const Exact& b) {
-        if ((!a.exact && a.value != a.value) || (!b.exact && b.value != b.value)) {
-            return 2;
-        }
+    static Exact exactMultiplySlow(const Exact& a, const Exact& b) {
+        ExactState& s = exactStateOf(a, b);
 
-        if (exactSpecial(a) || exactSpecial(b)) {
-            double av = exactSpecial(a) ? a.value : 0.;
-            double bv = exactSpecial(b) ? b.value : 0.;
+        return s.own(s.exactMultiply(a, b));
+    }
 
-            return av < bv ? -1 : (av > bv ? 1 : 0);
-        }
+    static Exact exactDivideSlow(const Exact& a, const Exact& b) {
+        ExactState& s = exactStateOf(a, b);
 
-        if (!a.exact && !b.exact) {
-            return a.value < b.value ? -1 : (a.value > b.value ? 1 : 0);
-        }
+        return s.own(s.exactDivide(a, b));
+    }
 
-        if (a.exact == b.exact) {
-            return 0;
-        }
-
-        double alo = 0.;
-        double ahi = 0.;
-        double blo = 0.;
-        double bhi = 0.;
-
-        exactBounds(a, alo, ahi);
-        exactBounds(b, blo, bhi);
-
-        if (ahi < blo) {
-            return -1;
-        }
-
-        if (alo > bhi) {
-            return 1;
-        }
-
+    static int exactCompareSlow(const Exact& a, const Exact& b) {
         return exactStateOf(a, b).exactCompare(a, b);
     }
 
-    static double exactResolvedValue(const Exact& x) {
-        return exactStateOf(x).exactResolvedValue(x);
+    static double exactDoubleSlow(const Exact& x) {
+        return exactStateOf(x).exactToDouble(x);
     }
 
-    static bool exactTruth(const Exact& x) {
-        return exactStateOf(x).exactTruth(x);
-    }
-}
+    static Exact exactNegateSlow(const Exact& x) {
+        ExactState& s = exactStateOf(x);
 
-// An integer no double holds: a fraction kept by the context's state.
-Exact::Exact(Context& context, long v)
-    : Exact(context, (double)v)
-{
-    if (value >= 0x1p63 || value < -0x1p63 || (long)value != v) {
+        return s.own(s.exactNegate(x));
+    }
+
+    static long long exactTruncatedSlow(const Exact& x) {
+        return exactStateOf(x).exactTruncated(x);
+    }
+
+    static Exact exactIntegerSlow(Context& context, u64 magnitude, bool negative) {
         ExactState& s = exactStateOf(context);
 
-        *this = s.own(s.exactOfIntegerKept(v < 0 ? 0ull - (u64)v : (u64)v, v < 0));
+        return s.own(s.exactInteger(magnitude, negative));
     }
-}
 
-Exact::Exact(Context& context, unsigned long v)
-    : Exact(context, (double)v)
-{
-    if (value >= 0x1p64 || (unsigned long)value != v) {
-        ExactState& s = exactStateOf(context);
-
-        *this = s.own(s.exactOfIntegerKept(v, false));
-    }
-}
-
-long long Exact::truncated() const {
-    if (!exact) {
-        if (!(value - value == 0.)) {
-            return value != value ? 0 : (value > 0. ? 0x7fffffffffffffffll : -0x7fffffffffffffffll - 1);
+    // The whole number a mode takes a number in its words to, where its
+    // parts fit 128 bits and the whole number a word: false where they do
+    // not. A zero it comes to takes the number's sign.
+    static bool exactWholeWords(const Exact& a, ExactRounding mode, Exact& out) {
+        if (!exactInWords(a)) {
+            return false;
         }
 
-        double t = __builtin_trunc(value);
+        if (a.k == 0) {
+            out = a;
 
-        return t >= 0x1p63 ? 0x7fffffffffffffffll : (t <= -0x1p63 ? -0x7fffffffffffffffll - 1 : (long long)t);
+            return true;
+        }
+
+        ExactUnsigned p = exactMagnitude(a.k);
+        ExactUnsigned q = a.n;
+
+        if (!exactScaled(p, a.x < 0 ? -(i64)a.x : 0, a.y < 0 ? -(i64)a.y : 0) || !exactScaled(q, a.x > 0 ? a.x : 0, a.y > 0 ? a.y : 0)) {
+            return false;
+        }
+
+        bool below = a.k < 0;
+        ExactUnsigned t = p / q;
+        ExactUnsigned r = p - t * q;
+
+        if (r) {
+            bool away = false;
+
+            if (mode == ExactRounding::Floor) {
+                away = below;
+            } else if (mode == ExactRounding::Ceil) {
+                away = !below;
+            } else if (mode != ExactRounding::Trunc) {
+                // Against a half: twice the rest against the divisor.
+                away = 2 * r > q || (2 * r == q && (mode == ExactRounding::Round || (t & 1)));
+            }
+
+            t += away ? 1 : 0;
+        }
+
+        if (t > (ExactUnsigned)0x7fffffffffffffffull) {
+            return false;
+        }
+
+        out = t ? Exact::ofInteger(below ? -(i64)(u64)t : (i64)(u64)t) : exactZero(below);
+
+        return true;
     }
 
-    return exactStateOf(*this).truncatedOf(*this);
-}
+    // The whole number a mode takes a number to: in its words where they
+    // give it, not finite numbers and zeros themselves, else by the state.
+    static Exact exactWholeOf(const Exact& a, ExactRounding mode) {
+        Exact r;
 
-namespace {
-    // The functions of the C library on the precise mode's numbers: on a
-    // double what they need no state for, else what the state gives (D62).
-    static inline Exact fabs(const Exact& a) {
-        if (!a.exact) {
-            return exactDouble(__builtin_fabs(a.value), a.ctx);
+        if (exactWholeWords(a, mode, r)) {
+            return exactCarried(r, a, a);
+        }
+
+        if (!isfinite(a) || exactIsZero(a)) {
+            return a;
         }
 
         ExactState& s = exactStateOf(a);
 
-        return s.own(s.fabsOf(a));
+        return s.own(s.exactWhole(a, mode));
+    }
+
+    // The functions of the C library on the precise mode's numbers: on
+    // their words and kinds what they need no state for, else what the
+    // state gives (D62).
+    static inline Exact fabs(const Exact& a) {
+        if (exactSignBit(a)) {
+            return -a;
+        }
+
+        return a;
     }
 
     static inline bool isnormal(const Exact& a) {
-        if (!a.exact) {
-            return __builtin_isfinite(a.value) && a.value != 0.;
-        }
+        int rank = exactRank(a);
 
-        return exactStateOf(a).isnormalOf(a);
+        return rank == 1 || rank == -1;
     }
 
     [[maybe_unused]] static inline bool signbit(const Exact& a) {
-        if (!a.exact) {
-            return __builtin_signbit(a.value);
-        }
-
-        return exactStateOf(a).signbitOf(a);
+        return exactSignBit(a);
     }
 
     static inline Exact floor(const Exact& a) {
-        if (!a.exact) {
-            return exactDouble(__builtin_floor(a.value), a.ctx);
-        }
-
-        ExactState& s = exactStateOf(a);
-
-        return s.own(s.floorOf(a));
+        return exactWholeOf(a, ExactRounding::Floor);
     }
 
     static inline Exact ceil(const Exact& a) {
-        if (!a.exact) {
-            return exactDouble(__builtin_ceil(a.value), a.ctx);
-        }
-
-        ExactState& s = exactStateOf(a);
-
-        return s.own(s.ceilOf(a));
+        return exactWholeOf(a, ExactRounding::Ceil);
     }
 
     static inline Exact trunc(const Exact& a) {
-        if (!a.exact) {
-            return exactDouble(__builtin_trunc(a.value), a.ctx);
-        }
-
-        ExactState& s = exactStateOf(a);
-
-        return s.own(s.truncOf(a));
+        return exactWholeOf(a, ExactRounding::Trunc);
     }
 
+    // Halves away from zero, as round does.
     static inline Exact round(const Exact& a) {
-        if (!a.exact) {
-            return exactDouble(__builtin_round(a.value), a.ctx);
-        }
-
-        ExactState& s = exactStateOf(a);
-
-        return s.own(s.roundOf(a));
+        return exactWholeOf(a, ExactRounding::Round);
     }
 
+    // Halves to even.
     static inline Exact rint(const Exact& a) {
-        if (!a.exact) {
-            return exactDouble(__builtin_rint(a.value), a.ctx);
-        }
-
-        ExactState& s = exactStateOf(a);
-
-        return s.own(s.rintOf(a));
+        return exactWholeOf(a, ExactRounding::Rint);
     }
 
+    // As C's: not-a-number of an infinity or of a zero divisor, a dividend
+    // that is a zero or finite against an infinity itself.
     static inline Exact fmod(const Exact& a, const Exact& b) {
-        if (!a.exact && !b.exact) {
-            return exactDouble(__builtin_fmod(a.value, b.value), a.ctx ? a.ctx : b.ctx);
+        if (isnan(a) || isnan(b) || isinf(a) || exactIsZero(b)) {
+            return exactCarried(Exact::ofKind(NumberKind::NotANumber), a, b);
+        }
+
+        if (isinf(b) || exactIsZero(a)) {
+            return a;
         }
 
         ExactState& s = exactStateOf(a, b);
@@ -6174,12 +6618,21 @@ namespace {
         return s.own(s.fmodOf(a, b));
     }
 
+    // Exact: a number's x less e.
     static inline Exact ldexp(const Exact& a, int e) {
-        if (!a.exact) {
-            double v = __builtin_ldexp(a.value, e);
+        if (!isfinite(a) || exactIsZero(a)) {
+            return a;
+        }
 
-            if (!__builtin_isfinite(a.value) || a.value == 0. || (__builtin_isfinite(v) && v != 0. && __builtin_ldexp(v, -e) == a.value)) {
-                return exactDouble(v, a.ctx);
+        if (exactInWords(a)) {
+            i64 x = (i64)a.x - e;
+
+            if (x >= -0x7fffffff && x <= 0x7fffffff) {
+                Exact r = a;
+
+                r.x = (i32)x;
+
+                return r;
             }
         }
 
@@ -6188,9 +6641,27 @@ namespace {
         return s.own(s.ldexpOf(a, e));
     }
 
+    // floor(log2 |a|); of a zero, an infinity and not-a-number what C's
+    // gives.
     static inline int ilogb(const Exact& a) {
-        if (!a.exact) {
-            return __builtin_ilogb(a.value);
+        if (isnan(a)) {
+            return FP_ILOGBNAN;
+        }
+
+        if (isinf(a)) {
+            return 0x7fffffff;
+        }
+
+        if (exactIsZero(a)) {
+            return FP_ILOGB0;
+        }
+
+        if (exactInWords(a) && a.n == 1 && a.y <= 0) {
+            ExactUnsigned p = exactMagnitude(a.k);
+
+            if (exactScaled(p, 0, -(i64)a.y)) {
+                return exactLength(p) - 1 - a.x;
+            }
         }
 
         return exactStateOf(a).ilogbOf(a);
@@ -6321,7 +6792,7 @@ namespace {
 
     template <>
     Exact piIn<Exact>(Context& ctx) {
-        Exact x = exactPi();
+        Exact x = Exact::ofKind(NumberKind::Pi);
 
         x.ctx = &ctx;
 
@@ -6330,7 +6801,7 @@ namespace {
 
     template <>
     Exact eIn<Exact>(Context& ctx) {
-        Exact x = Exact::raw(2.718281828459045, &eMark);
+        Exact x = Exact::ofKind(NumberKind::E);
 
         x.ctx = &ctx;
 
@@ -6374,9 +6845,9 @@ namespace {
     };
 
     // The precise mode, the reference the others are measured against: its
-    // numbers exact fractions, its functions' values at exactBits bits. It
-    // never fails for want of precision; it draws at more bits until the
-    // drawing comes out alike (D62).
+    // numbers exact, k 2^-x 5^-y / n, its functions' values at exactBits
+    // bits. It never fails for want of precision; it draws at more bits
+    // until the drawing comes out alike (D62).
     struct Precise {
         using Real = Exact;
         static constexpr u32 index = 3;
@@ -6536,7 +7007,7 @@ namespace {
     // of no context, and the constant must be made in one.
     template <typename T>
     Exact exactFactor(const Exact& a, const T& v) {
-        Exact r = Exact::raw((double)v, nullptr);
+        Exact r = Exact::ofDouble((double)v);
 
         r.ctx = a.ctx;
 
@@ -6564,70 +7035,74 @@ namespace {
     }
 
     // Another type's number compared with an exact one: as the double it
-    // is, which nothing keeps.
+    // is, with the exact one's context.
     template <typename T>
-    Exact exactCompared(const T& v) {
-        return Exact::raw((double)v, nullptr);
+    Exact exactCompared(const Exact& a, const T& v) {
+        Exact r = Exact::ofDouble((double)v);
+
+        r.ctx = a.ctx;
+
+        return r;
     }
 
     template <typename T>
     bool operator<(const Exact& a, const T& b) {
-        return a < exactCompared(b);
+        return a < exactCompared(a, b);
     }
 
     template <typename T>
     bool operator<(const T& a, const Exact& b) {
-        return exactCompared(a) < b;
+        return exactCompared(b, a) < b;
     }
 
     template <typename T>
     bool operator>(const Exact& a, const T& b) {
-        return a > exactCompared(b);
+        return a > exactCompared(a, b);
     }
 
     template <typename T>
     bool operator>(const T& a, const Exact& b) {
-        return exactCompared(a) > b;
+        return exactCompared(b, a) > b;
     }
 
     template <typename T>
     bool operator<=(const Exact& a, const T& b) {
-        return a <= exactCompared(b);
+        return a <= exactCompared(a, b);
     }
 
     template <typename T>
     bool operator<=(const T& a, const Exact& b) {
-        return exactCompared(a) <= b;
+        return exactCompared(b, a) <= b;
     }
 
     template <typename T>
     bool operator>=(const Exact& a, const T& b) {
-        return a >= exactCompared(b);
+        return a >= exactCompared(a, b);
     }
 
     template <typename T>
     bool operator>=(const T& a, const Exact& b) {
-        return exactCompared(a) >= b;
+        return exactCompared(b, a) >= b;
     }
 
     template <typename T>
     bool operator==(const Exact& a, const T& b) {
-        return a == exactCompared(b);
+        return a == exactCompared(a, b);
     }
 
     template <typename T>
     bool operator==(const T& a, const Exact& b) {
-        return exactCompared(a) == b;
+        return exactCompared(b, a) == b;
     }
 
     template <typename T>
     bool operator!=(const Exact& a, const T& b) {
-        return a != exactCompared(b);
+        return a != exactCompared(a, b);
     }
 
     template <typename T>
     bool operator!=(const T& a, const Exact& b) {
-        return exactCompared(a) != b;
+        return exactCompared(b, a) != b;
     }
 
     // The functions of the C library at a drawing's precision: the precise
@@ -8026,7 +8501,6 @@ namespace {
 
     struct Xml {
         Document* doc;
-        SvgFail fail;
         Vector<Entity> entities;
         Vector<Scope> scopes;
         Vector<RawAttribute> raw;
@@ -10179,19 +10653,6 @@ namespace {
         return elementById(doc, fragmentAtom(doc, StringView(text.begin() + 1, text.end())));
     }
 
-    // The fail of the library does not return; one that does stops the
-    // program.
-    [[noreturn]] static void fail(SvgFail callback, SvgError error) {
-        callback(error);
-        __builtin_trap();
-    }
-
-    struct InvalidImageXml {};
-
-    [[noreturn]] static void invalidImageXml(SvgError) {
-        throw InvalidImageXml{};
-    }
-
     static bool startsWith(const Cursor& c, StringView text) {
         return (size_t)(c.end - c.p) >= text.length() && memcmp(c.p, text.data(), text.length()) == 0;
     }
@@ -10218,7 +10679,7 @@ namespace {
         const u8* start = c.p;
 
         if (c.p >= c.end || !isNameStart(*c.p)) {
-            fail(xml.fail, SVG_XML_NAME);
+            fail(xml.doc->ctx->fail, SVG_XML_NAME);
         }
 
         while (c.p < c.end && isNameChar(*c.p)) {
@@ -10239,12 +10700,12 @@ namespace {
             c.p++;
         }
 
-        fail(xml.fail, unterminated);
+        fail(xml.doc->ctx->fail, unterminated);
     }
 
     static StringView readQuoted(const Xml& xml, Cursor& c) {
         if (c.p >= c.end || (*c.p != '"' && *c.p != '\'')) {
-            fail(xml.fail, SVG_XML_QUOTE_EXPECTED);
+            fail(xml.doc->ctx->fail, SVG_XML_QUOTE_EXPECTED);
         }
 
         u8 quote = *c.p++;
@@ -10255,7 +10716,7 @@ namespace {
         }
 
         if (c.p >= c.end) {
-            fail(xml.fail, SVG_XML_UNTERMINATED_LITERAL);
+            fail(xml.doc->ctx->fail, SVG_XML_UNTERMINATED_LITERAL);
         }
 
         return StringView(start, c.p++);
@@ -10271,7 +10732,7 @@ namespace {
         }
 
         if (c.p >= c.end) {
-            fail(xml.fail, SVG_XML_UNTERMINATED_DECLARATION);
+            fail(xml.doc->ctx->fail, SVG_XML_UNTERMINATED_DECLARATION);
         }
 
         c.p++;
@@ -10314,7 +10775,7 @@ namespace {
         }
 
         if (i >= body.length()) {
-            fail(xml.fail, SVG_XML_REFERENCE_EMPTY);
+            fail(xml.doc->ctx->fail, SVG_XML_REFERENCE_EMPTY);
         }
 
         for (; i < body.length(); i++) {
@@ -10326,18 +10787,18 @@ namespace {
             } else if (hex && lowerAscii(c) >= 'a' && lowerAscii(c) <= 'f') {
                 digit = lowerAscii(c) - 'a' + 10;
             } else {
-                fail(xml.fail, SVG_XML_REFERENCE_DIGIT);
+                fail(xml.doc->ctx->fail, SVG_XML_REFERENCE_DIGIT);
             }
 
             code = code * (hex ? 16 : 10) + digit;
 
             if (code > 0x10ffff) {
-                fail(xml.fail, SVG_XML_REFERENCE_CHARACTER);
+                fail(xml.doc->ctx->fail, SVG_XML_REFERENCE_CHARACTER);
             }
         }
 
         if (code == 0 || (code >= 0xd800 && code <= 0xdfff)) {
-            fail(xml.fail, SVG_XML_REFERENCE_CHARACTER);
+            fail(xml.doc->ctx->fail, SVG_XML_REFERENCE_CHARACTER);
         }
 
         return code;
@@ -10386,7 +10847,7 @@ namespace {
             }
         }
 
-        fail(xml.fail, SVG_XML_UNTERMINATED_REFERENCE);
+        fail(xml.doc->ctx->fail, SVG_XML_UNTERMINATED_REFERENCE);
     }
 
     static void enterEntity(Xml& xml, const Entity& entity) {
@@ -10394,7 +10855,7 @@ namespace {
         xml.entityDepth++;
 
         if (xml.expanded > maxExpansion || xml.entityDepth > maxEntityDepth) {
-            fail(xml.fail, SVG_XML_ENTITY_LIMIT);
+            fail(xml.doc->ctx->fail, SVG_XML_ENTITY_LIMIT);
         }
     }
 
@@ -10406,7 +10867,7 @@ namespace {
             u8 c = *p;
 
             if (c == '<') {
-                fail(xml.fail, SVG_XML_ATTRIBUTE_LT);
+                fail(xml.doc->ctx->fail, SVG_XML_ATTRIBUTE_LT);
             }
 
             if (c == '&') {
@@ -10423,11 +10884,11 @@ namespace {
                     const Entity* entity = findEntity(xml, name);
 
                     if (!entity) {
-                        fail(xml.fail, SVG_XML_UNKNOWN_ENTITY);
+                        fail(xml.doc->ctx->fail, SVG_XML_UNKNOWN_ENTITY);
                     }
 
                     if (entity->external) {
-                        fail(xml.fail, SVG_XML_EXTERNAL_ENTITY);
+                        fail(xml.doc->ctx->fail, SVG_XML_EXTERNAL_ENTITY);
                     }
 
                     enterEntity(xml, *entity);
@@ -10562,7 +11023,7 @@ namespace {
                 skipSpaces(c);
 
                 if (c.p >= c.end) {
-                    fail(xml.fail, SVG_XML_UNTERMINATED_DOCTYPE);
+                    fail(xml.doc->ctx->fail, SVG_XML_UNTERMINATED_DOCTYPE);
                 }
 
                 if (*c.p == ']') {
@@ -10583,7 +11044,7 @@ namespace {
                 } else if (*c.p == '%') {
                     skipPast(xml, c, SV(";"), SVG_XML_UNTERMINATED_REFERENCE);
                 } else {
-                    fail(xml.fail, SVG_XML_DOCTYPE_MARKUP);
+                    fail(xml.doc->ctx->fail, SVG_XML_DOCTYPE_MARKUP);
                 }
             }
 
@@ -10591,7 +11052,7 @@ namespace {
         }
 
         if (c.p >= c.end || *c.p != '>') {
-            fail(xml.fail, SVG_XML_DOCTYPE_CLOSE);
+            fail(xml.doc->ctx->fail, SVG_XML_DOCTYPE_CLOSE);
         }
 
         c.p++;
@@ -10670,7 +11131,7 @@ namespace {
                     return;
                 }
 
-                fail(xml.fail, SVG_XML_UNTERMINATED_ELEMENT);
+                fail(xml.doc->ctx->fail, SVG_XML_UNTERMINATED_ELEMENT);
             }
 
             u8 ch = *c.p;
@@ -10678,7 +11139,7 @@ namespace {
             if (ch == '<') {
                 if (startsWith(c, SV("</"))) {
                     if (inEntity) {
-                        fail(xml.fail, SVG_XML_ENTITY_END_TAG);
+                        fail(xml.doc->ctx->fail, SVG_XML_ENTITY_END_TAG);
                     }
 
                     return;
@@ -10712,7 +11173,7 @@ namespace {
                 }
 
                 if (startsWith(c, SV("<!"))) {
-                    fail(xml.fail, SVG_XML_CONTENT_DECLARATION);
+                    fail(xml.doc->ctx->fail, SVG_XML_CONTENT_DECLARATION);
                 }
 
                 markFilled(parent, true);
@@ -10744,7 +11205,7 @@ namespace {
                     const Entity* entity = findEntity(xml, name);
 
                     if (!entity) {
-                        fail(xml.fail, SVG_XML_UNKNOWN_ENTITY);
+                        fail(xml.doc->ctx->fail, SVG_XML_UNKNOWN_ENTITY);
                     }
 
                     if (!entity->external) {
@@ -10800,7 +11261,7 @@ namespace {
 
     static void parseElement(Xml& xml, Cursor& c, Node* parent, bool foreign, u32 depth, Buffer* text, const Fallback* fallback) {
         if (depth > maxDepth) {
-            fail(xml.fail, SVG_XML_DEPTH);
+            fail(xml.doc->ctx->fail, SVG_XML_DEPTH);
         }
 
         c.p++;
@@ -10813,14 +11274,14 @@ namespace {
             bool spaced = skipSpaces(c);
 
             if (c.p >= c.end) {
-                fail(xml.fail, SVG_XML_UNTERMINATED_TAG);
+                fail(xml.doc->ctx->fail, SVG_XML_UNTERMINATED_TAG);
             }
 
             if (*c.p == '/') {
                 c.p++;
 
                 if (c.p >= c.end || *c.p != '>') {
-                    fail(xml.fail, SVG_XML_SLASH);
+                    fail(xml.doc->ctx->fail, SVG_XML_SLASH);
                 }
 
                 c.p++;
@@ -10834,7 +11295,7 @@ namespace {
             }
 
             if (!spaced) {
-                fail(xml.fail, SVG_XML_ATTRIBUTE_SPACE);
+                fail(xml.doc->ctx->fail, SVG_XML_ATTRIBUTE_SPACE);
             }
 
             StringView attributeName = readName(xml, c);
@@ -10842,7 +11303,7 @@ namespace {
             skipSpaces(c);
 
             if (c.p >= c.end || *c.p != '=') {
-                fail(xml.fail, SVG_XML_ATTRIBUTE_EQUALS);
+                fail(xml.doc->ctx->fail, SVG_XML_ATTRIBUTE_EQUALS);
             }
 
             c.p++;
@@ -10852,7 +11313,7 @@ namespace {
 
             for (size_t i = rawBase; i < xml.raw.length(); i++) {
                 if (xml.raw[i].name == attributeName) {
-                    fail(xml.fail, SVG_XML_ATTRIBUTE_DUPLICATE);
+                    fail(xml.doc->ctx->fail, SVG_XML_ATTRIBUTE_DUPLICATE);
                 }
             }
 
@@ -10878,7 +11339,7 @@ namespace {
         splitName(name, prefix, local);
 
         if (!resolvePrefix(xml, prefix, uri)) {
-            fail(xml.fail, SVG_XML_UNDECLARED_PREFIX);
+            fail(xml.doc->ctx->fail, SVG_XML_UNDECLARED_PREFIX);
         }
 
         // An xi:include stands for what it includes, put in its place; its own
@@ -10929,7 +11390,7 @@ namespace {
                     atom = intern(xml.doc->atoms, attributeLocal);
                 } else {
                     if (!resolvePrefix(xml, attributePrefix, attributeUri)) {
-                        fail(xml.fail, SVG_XML_UNDECLARED_PREFIX);
+                        fail(xml.doc->ctx->fail, SVG_XML_UNDECLARED_PREFIX);
                     }
 
                     if (attributeUri == xmlNamespace && attributeLocal == SV("lang")) {
@@ -11022,13 +11483,13 @@ namespace {
             StringView endName = readName(xml, c);
 
             if (endName != name) {
-                fail(xml.fail, SVG_XML_END_TAG_MISMATCH);
+                fail(xml.doc->ctx->fail, SVG_XML_END_TAG_MISMATCH);
             }
 
             skipSpaces(c);
 
             if (c.p >= c.end || *c.p != '>') {
-                fail(xml.fail, SVG_XML_END_TAG_CLOSE);
+                fail(xml.doc->ctx->fail, SVG_XML_END_TAG_CLOSE);
             }
 
             c.p++;
@@ -11259,14 +11720,14 @@ namespace {
         }
 
         if (c.p >= c.end || *c.p != '<') {
-            fail(xml.fail, SVG_XML_NO_ROOT);
+            fail(xml.doc->ctx->fail, SVG_XML_NO_ROOT);
         }
 
         parseElement(xml, c, parent, false, depth, nullptr, nullptr);
         skipMisc(xml, c);
 
         if (c.p != c.end) {
-            fail(xml.fail, SVG_XML_TRAILING);
+            fail(xml.doc->ctx->fail, SVG_XML_TRAILING);
         }
     }
 
@@ -11295,7 +11756,7 @@ namespace {
         }
 
         if (parse != SV("xml") && parse != SV("text")) {
-            fail(xml.fail, SVG_XML_INCLUDE_PARSE);
+            fail(xml.doc->ctx->fail, SVG_XML_INCLUDE_PARSE);
         }
 
         StringView mime;
@@ -11324,7 +11785,6 @@ namespace {
         Cursor c{data.begin(), data.end()};
 
         inner.doc = xml.doc;
-        inner.fail = xml.fail;
         inner.expanded = 0;
         inner.entityDepth = 0;
         parseDocument(inner, c, parent, depth + 1);
@@ -11332,11 +11792,12 @@ namespace {
         return true;
     }
 
-    static void parseXml(Document& doc, StringView text, SvgFail callback) {
+    // A document's text parsed; what it cannot be goes to the fail of the
+    // document's context.
+    static void parseXml(Document& doc, StringView text) {
         Xml xml(*doc.ctx);
 
         xml.doc = &doc;
-        xml.fail = callback;
         xml.expanded = 0;
         xml.entityDepth = 0;
 
@@ -27619,7 +28080,7 @@ void Render<M>::shapeClip(Lowering& l, Node* element, const ComputedStyle& paren
 }
 
 namespace {
-    static void loadDocument(Document& doc, ObjPool& pool, StringView source, SvgDecompress decompress, SvgFail fail, void* context);
+    static void loadDocument(Document& doc, ObjPool& pool, StringView source, SvgDecompress decompress, void* context);
 }
 
 template <class M>
@@ -30497,15 +30958,12 @@ bool Render<M>::loadImageFrom(Pass& l, const void* key, StringView reference, Im
 
         Document* nested = self ? l.doc : l.pool->template make<Document>(ctx);
 
+        // An embedded SVG image that does not decompress or is no XML
+        // document fails the drawing as the document would, through the
+        // fail of the drawing's context: the library unwinds only by that
+        // fail (D65).
         if (!self) {
-            // An invalid image resource leaves the referring document
-            // intact (SVG 2 error processing); an invalid root document
-            // still reaches the library's fail callback.
-            try {
-                loadDocument(*nested, *l.pool, data, l.decompress, invalidImageXml, l.context);
-            } catch (const InvalidImageXml&) {
-                return false;
-            }
+            loadDocument(*nested, *l.pool, data, l.decompress, l.context);
         }
 
         if (nested->root && nested->root->name == AtomSvg) {
@@ -44390,14 +44848,14 @@ namespace {
         return 1;
     }
 
-    static void loadDocument(Document& doc, ObjPool& pool, StringView source, SvgDecompress decompress, SvgFail fail, void* context) {
+    static void loadDocument(Document& doc, ObjPool& pool, StringView source, SvgDecompress decompress, void* context) {
         if (source.length() >= 2 && source[0] == 0x1f && source[1] == 0x8b) {
             Buffer output(*doc.ctx);
 
             // SvgDecompress supplies byte spans and propagates a rejected
             // write by stopping and returning zero, as its contract requires.
             if (!decompress || !decompress(context, source.data(), source.length(), writeDecompressed, &output)) {
-                ::fail(fail, SVG_DECOMPRESS);
+                fail(doc.ctx->fail, SVG_DECOMPRESS);
             }
 
             source = keep(pool, output.data(), output.length());
@@ -44408,7 +44866,7 @@ namespace {
         doc.nodeCount = 0;
         doc.edgeBudget = ((size_t)1 << 14) + 32 * source.length();
         initAtoms(doc.atoms);
-        parseXml(doc, source, fail);
+        parseXml(doc, source);
         doc.workBudget = ((size_t)1 << 19) + 2 * (size_t)doc.nodeCount;
     }
 }
@@ -44710,6 +45168,7 @@ uint32_t svg_image_height(const SvgImage* image) {
 SvgLibrary* svg_library_create(SvgDecode decode, SvgDecompress decompress, SvgFail fail, void* context) {
     PoolGuard guard{new Context(), nullptr};
 
+    guard.ctx->fail = fail;
     guard.pool = newPool(*guard.ctx);
 
     SvgLibrary* library = guard.pool->make<SvgLibrary>(guard.ctx, guard.pool, decode, decompress, fail, context);
@@ -44752,15 +45211,13 @@ namespace {
         u16* previous = (u16*)scratch.allocate(sizeof(u16) * count);
 
         for (u64 bits = 64; bits <= 4096; bits *= 2) {
-            try {
+            {
                 // The stack below this frame holds the drawing's numbers.
                 ExactState state(context, bits, __builtin_frame_address(0));
                 ObjPool pool(context);
 
                 memset(base, 0, sizeof(u16) * count);
                 Render<Precise>(context).draw(document, pool, base, width, height);
-            } catch (const ExactWithoutContext&) {
-                fail(document.fail, SVG_RENDER_UNSTABLE);
             }
 
             if (bits > 64 && memcmp(base, previous, sizeof(u16) * count) == 0) {
@@ -44780,6 +45237,9 @@ SvgImage* svg_document_render(SvgDocument* document, uint32_t width, uint32_t he
     }
 
     Context context;
+
+    context.fail = document->fail;
+
     ObjPool scratch(context);
     size_t size = (size_t)width * height;
     u16* base = (u16*)scratch.allocate(sizeof(u16) * size * 4);
@@ -44871,13 +45331,14 @@ SvgImage* svg_document_render(SvgDocument* document, uint32_t width, uint32_t he
 SvgDocument* svg_library_parse(SvgLibrary* library, const void* file, size_t length) {
     PoolGuard guard{new Context(), nullptr};
 
+    guard.ctx->fail = library->fail;
     guard.pool = newPool(*guard.ctx);
 
     ObjPool& pool = *guard.pool;
     Document* doc = pool.make<Document>(*guard.ctx);
 
     // The file, kept with the document that refers into it.
-    loadDocument(*doc, pool, keep(pool, file, length), library->decompress, library->fail, library->context);
+    loadDocument(*doc, pool, keep(pool, file, length), library->decompress, library->context);
 
     if (!doc->root || doc->root->name != AtomSvg) {
         fail(library->fail, SVG_NOT_SVG);

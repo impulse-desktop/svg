@@ -51,7 +51,9 @@ extern "C" {
     // Why a call cannot do what it is asked: its gzip input cannot be
     // decompressed, its file is no XML document or no SVG one, or the
     // image it draws is empty or too large.
-    // Invalid SVG images embedded in a document leave only that image empty.
+    // An SVG image embedded in a document whose root is not SVG leaves only
+    // that image empty; one that does not decompress or is no XML document
+    // fails as the document would.
     typedef enum SvgError {
         SVG_XML_NO_ROOT,                  // no element begins the document
         SVG_XML_TRAILING,                 // more than space after the root element
@@ -90,7 +92,7 @@ extern "C" {
         SVG_XML_INCLUDE_PARSE,            // an xi:include to parse neither as xml nor as text
         SVG_DECOMPRESS,                   // gzip input without a decompressor, or decompression failed
         SVG_RENDER_PRECISION,             // a drawing that needs more precision than it was given
-        SVG_RENDER_UNSTABLE,              // a drawing PRECISE does not draw alike at more bits
+        SVG_RENDER_UNSTABLE,              // a drawing PRECISE does not draw alike at more bits, or cannot hold
     } SvgError;
 
     // How precisely a document is drawn. FLOAT computes in float throughout
@@ -102,7 +104,8 @@ extern "C" {
     // reference the others are measured against, computes in exact
     // fractions, square roots, sines and the like at 64 bits, then at twice
     // as many and on, until the drawing comes out as the one before; where
-    // it does not, it fails with SVG_RENDER_UNSTABLE. It is slow.
+    // it does not, or where its exact numbers grow past 2^22 bits, it fails
+    // with SVG_RENDER_UNSTABLE. It is slow.
     typedef enum SvgPrecision {
         SVG_PRECISION_FLOAT,
         SVG_PRECISION_DOUBLE,

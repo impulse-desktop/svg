@@ -7,7 +7,7 @@ svg-stack/1b__1b06440b8841ca44: SVG 2 objectBoundingBox units ignore a filter on
 svg-stack/7b__7b18e21de44aa510: SVG 2 leaves the root SVG's overflow visible, so its transform can bring outside graphics into the image viewport; Chromium clips the original viewport before the transform (root-viewport-visible#visible-overflow).
 resvg/structure__image__embedded-svgz: an SVG image that is no XML document, here svgz, leaves its image empty per SVG 2 error processing; Firefox and resvg agree, Chromium paints its broken-image icon
 w3c/svg__conform-viewers-02-f: an SVG image that is no XML document, here svgz, leaves its image empty per SVG 2 error processing; Firefox and resvg agree, Chromium paints its broken-image icon
-svg-diagrams/9c__9c6ecc45020a9035: a malformed data URL for its embedded SVG leaves that image empty per SVG 2 error processing; resvg and librsvg agree, Chromium paints its broken-image icon
+svg-diagrams/9c__9c6ecc45020a9035: a malformed data URL for its embedded SVG, which is no XML document, fails the drawing (D65); SVG 2 error processing leaves that image empty, as resvg and librsvg do, and Chromium paints its broken-image icon
 inkscape/share__examples__blend_modes: D26; BackgroundImage is the isolation-group backdrop under the filter, while Chromium and resvg use SourceGraphic in these blends
 svg-diagrams/06__067fb0b88c3083d0: D26; multiply uses the isolation-group backdrop, while Chromium and resvg use SourceGraphic and darken the green shape
 svg-stack/99__996e0eb1d1771e82: D26; darken uses the isolation-group backdrop, while Chromium and resvg use SourceGraphic in the GO! lettering
