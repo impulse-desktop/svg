@@ -7951,6 +7951,7 @@ namespace {
         void addLine(u64* acc, u32* reach, u32 stride, u32 width, R x0, R y0, R x1, R y1);
         void addEdge(u64* acc, u32* reach, u32 stride, u32 width, Edge e);
         R spreadT(R t, u8 spread);
+        R stopsRise(const DevicePaint& paint, R from, R to);
         void gradientColor(const DevicePaint& paint, R t, u16* out);
         void gradientMean(const DevicePaint& paint, u16* out);
         void prepareGradient(const Lowering& l, DevicePaint& paint);
@@ -35533,6 +35534,32 @@ auto Render<M>::spreadT(R t, u8 spread) -> R {
     return clampUnit(t);
 }
 
+// How far a gradient's colour can move in a channel as its t goes from
+// one value to another, its jumps apart: the rise of every stop the span
+// covers, by the share of it covered (D61).
+template <class M>
+auto Render<M>::stopsRise(const DevicePaint& paint, R from, R to) -> R {
+    R sum = real(0.);
+
+    for (u32 k = 1; k < paint.stopCount; k++) {
+        const GradientStop& a = paint.stops[k - 1];
+        const GradientStop& b = paint.stops[k];
+        R covered = minf(to, b.offset) - maxf(from, a.offset);
+
+        if (b.offset > a.offset && covered > real(0.)) {
+            R rise = real(0.);
+
+            for (int c = 0; c < 4; c++) {
+                rise = maxf(rise, fabs(real(b.stored[c]) - real(a.stored[c])));
+            }
+
+            sum += rise * minf(covered / (b.offset - a.offset), real(1.));
+        }
+    }
+
+    return sum;
+}
+
 // The colour of the gradient at t, premultiplied: the stored stops are
 // blended straight in fixed point and the result multiplied by its alpha.
 template <class M>
@@ -38226,8 +38253,8 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
 
     // How far a gradient's t may be off, from the magnitudes it is
     // computed from over the span, a conic's for each pixel: a pixel it
-    // could carry across a jump of the colour, or that moves its colour
-    // by half a level along its steepest stops, needs more (D61).
+    // could carry across a jump of the colour, or whose colour it could
+    // move past the limit along the stops it reaches, needs more (D61).
     R spanError = real(0.);
 
     if (slack > real(0.)) {
@@ -38240,6 +38267,11 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
         }
 
         bool unsure = false;
+        // A colour moved by as much as a pixel at an edge moves when the
+        // edge moves by the position tolerance: that share of the whole,
+        // a stop between two colours being an edge between them where it
+        // is that steep (D61).
+        R steepLimit = positionTolerance * real(65535.);
 
         for (u32 i = 0; i < count; i++) {
             if (!painted[i]) {
@@ -38266,12 +38298,16 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
             }
 
             // And at a jump, the jump nearest: t moved by as much as t
-            // as the stops take it is off.
+            // as the stops take it is off, a repeat's across its restart.
             R nearestJump = real(0.);
             R nearestOff = real(INFINITY);
 
             for (u32 k = 0; k < paint.jumpCount; k++) {
                 R off = fabs(t - paint.jumps[k]);
+
+                if (paint.spread == SpreadRepeat) {
+                    off = minf(off, real(1.) - off);
+                }
 
                 if (off <= error && off < nearestOff) {
                     nearestJump = paint.jumps[k];
@@ -38290,23 +38326,20 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
                 }
             }
 
-            // Along a stop steep enough for the error to move its
-            // colour by half a level.
-            if (error * paint.steep > real(128.)) {
-                for (u32 k = 1; k < paint.stopCount; k++) {
-                    const GradientStop& a = paint.stops[k - 1];
-                    const GradientStop& b = paint.stops[k];
+            // And where the error could move its colour by more than the
+            // limit along the stops it reaches on either side, as a pad or
+            // a reflection takes t no further than it moves, a repeat on
+            // across its restart, its jump there above.
+            if (error * paint.steep > steepLimit) {
+                R below = stopsRise(paint, t - error, t);
+                R above = stopsRise(paint, t, t + error);
 
-                    if (b.offset > a.offset && t >= a.offset && t <= b.offset) {
-                        R rise = real(0.);
-
-                        for (int c = 0; c < 4; c++) {
-                            rise = maxf(rise, fabs(real(b.stored[c]) - real(a.stored[c])));
-                        }
-
-                        unsure |= error * rise > real(128.) * (b.offset - a.offset);
-                    }
+                if (paint.spread == SpreadRepeat) {
+                    below += t - error < real(0.) ? stopsRise(paint, real(1.) + (t - error), real(1.)) : real(0.);
+                    above += t + error > real(1.) ? stopsRise(paint, real(0.), t + error - real(1.)) : real(0.);
                 }
+
+                unsure |= maxf(below, above) > steepLimit;
             }
         }
 

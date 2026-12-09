@@ -1190,8 +1190,11 @@ vector past the finite numbers; a corner's or an end's direction along a cubic's
 dash's ends by their points' rounding and that of the segments it spans,
 adding as squares; an automatic marker angle, through its turn's reach,
 its directions' steps' own where the path gives them; a
-gradient's t within its error of a jump of the colour, or along a stop
-steep enough for it to move by half a level, a conic one's for each pixel
+gradient's t within its error of a jump of the colour, a repeat's across
+its restart, or where the error could move its colour, along the stops
+it reaches either way, by more than a pixel at an edge moves when the
+edge moves by the position tolerance, 0.025 of the whole, as a stop that
+steep is an edge between its colours, a conic one's for each pixel
 by its point's rounding over its distance from the centre, its start a
 seam, a radial one's for each pixel by its quadratic's rounding over the
 rate the quadratic changes at the root, not over the cone's opening, the
