@@ -1,7 +1,7 @@
 #include "svg.h"
 
-#include <float.h>
 #include <math.h>
+#include <float.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,17 +50,6 @@ namespace {
     template <typename A, typename B>
     struct Choose<false, A, B> {
         using Type = B;
-    };
-
-    // Whether A and B are one type.
-    template <typename A, typename B>
-    struct IsSame {
-        static constexpr bool value = false;
-    };
-
-    template <typename A>
-    struct IsSame<A, A> {
-        static constexpr bool value = true;
     };
 
     template <typename T>
@@ -1518,44 +1507,94 @@ namespace {
     static const StringView xmlNamespace = SV("http://www.w3.org/XML/1998/namespace");
     static const StringView xincludeNamespace = SV("http://www.w3.org/2001/XInclude");
 
-    // The unsigned integer as wide as a real type, which holds its bits,
-    // and whether those bits are a key: equal numbers have equal bits, and
-    // they sort as the numbers do, their sign apart.
+    // What the renderer asks of a type a drawing's numbers are in, or are
+    // taken as: whether one is made, and computed with, in the drawing's
+    // context, as the precise mode's are (D62); an integer's is not. A real
+    // type says too the bits of its significand; whether its bits are a
+    // key, equal numbers having equal bits that sort as the numbers do,
+    // their sign apart, and if so Bits, the unsigned integer that holds
+    // them; pi and e in it, rounded once; and, where a mode in it reads the
+    // document's numbers as written, such a number cast to it once (D67).
     template <typename T>
-    struct BitsOf;
-
-    template <>
-    struct BitsOf<float> {
-        using Type = u32;
-        static constexpr bool keys = true;
+    struct RealOf {
+        static constexpr bool contextual = false;
     };
 
     template <>
-    struct BitsOf<double> {
-        using Type = u64;
+    struct RealOf<float> {
+        using Bits = u32;
+        static constexpr int bits = FLT_MANT_DIG;
         static constexpr bool keys = true;
+        static constexpr bool contextual = false;
+        static float pi(Context& ctx);
+        static float e(Context& ctx);
     };
 
-    // A long double's bits: where it is wider than a double, padding past
-    // its own (x87's) or more than one sort key holds, no key; the type
-    // then only lets the code of its sorts compile.
+    template <>
+    struct RealOf<double> {
+        using Bits = u64;
+        static constexpr int bits = DBL_MANT_DIG;
+        static constexpr bool keys = true;
+        static constexpr bool contextual = false;
+        static double pi(Context& ctx);
+        static double e(Context& ctx);
+    };
+
+    // A long double's bits: a double's where it is one, else no key, with
+    // padding past its own on x87.
     template <bool wide>
     struct LongDoubleBits {
-        using Type = u64;
+        using Bits = u64;
         static constexpr bool keys = true;
     };
 
     template <>
     struct LongDoubleBits<true> {
-        using Type = unsigned __int128;
         static constexpr bool keys = false;
     };
 
     template <>
-    struct BitsOf<long double> {
-        using Type = typename LongDoubleBits<(sizeof(long double) > sizeof(double))>::Type;
-        static constexpr bool keys = LongDoubleBits<(sizeof(long double) > sizeof(double))>::keys;
+    struct RealOf<long double>: public LongDoubleBits<(LDBL_MANT_DIG > DBL_MANT_DIG)> {
+        static constexpr int bits = LDBL_MANT_DIG;
+        static constexpr bool contextual = false;
+        static long double pi(Context& ctx);
+        static long double e(Context& ctx);
+        static long double written(Context& ctx, StringView text);
     };
+}
+
+float RealOf<float>::pi(Context&) {
+    return 3.14159265358979323846264338327950288f;
+}
+
+float RealOf<float>::e(Context&) {
+    return 2.71828182845904523536028747135266250f;
+}
+
+double RealOf<double>::pi(Context&) {
+    return 3.14159265358979323846264338327950288;
+}
+
+double RealOf<double>::e(Context&) {
+    return 2.71828182845904523536028747135266250;
+}
+
+long double RealOf<long double>::pi(Context&) {
+    return 3.14159265358979323846264338327950288L;
+}
+
+long double RealOf<long double>::e(Context&) {
+    return 2.71828182845904523536028747135266250L;
+}
+
+// By the C library's strtold, of a copy ending in a zero.
+long double RealOf<long double>::written(Context& ctx, StringView text) {
+    Vector<char> copy(ctx);
+
+    copy.append((const char*)text.begin(), text.length());
+    copy.pushBack(0);
+
+    return strtold(copy.data(), nullptr);
 }
 
 namespace {
@@ -1655,46 +1694,6 @@ namespace {
         return 1;
     }
 
-    // pi and e in a real type, rounded once to it.
-    template <typename T>
-    constexpr T piOf() {
-        return T(3.14159265358979323846);
-    }
-
-    template <>
-    constexpr long double piOf<long double>() {
-        return 3.14159265358979323846264338327950288L;
-    }
-
-    template <typename T>
-    constexpr T eOf() {
-        return T(2.71828182845904523536);
-    }
-
-    template <>
-    constexpr long double eOf<long double>() {
-        return 2.71828182845904523536028747135266250L;
-    }
-
-    // A real type's format: the bits of its significand.
-    template <typename T>
-    struct FormatOf;
-
-    template <>
-    struct FormatOf<float> {
-        static constexpr int bits = FLT_MANT_DIG;
-    };
-
-    template <>
-    struct FormatOf<double> {
-        static constexpr int bits = DBL_MANT_DIG;
-    };
-
-    template <>
-    struct FormatOf<long double> {
-        static constexpr int bits = LDBL_MANT_DIG;
-    };
-
     // A decimal constant as written, its digits over a power of ten, which
     // each mode takes rounded once to its own numbers, to the nearest and
     // to the even one at a tie, as a literal of its type is (D61). Written
@@ -1757,7 +1756,7 @@ constexpr T Decimal::rounded() const {
             rest -= bit ? five : 0;
         }
 
-        if (kept == FormatOf<T>::bits) {
+        if (kept == RealOf<T>::bits) {
             half = bit;
             more = rest != 0 || (next > 0 && (whole & ((1ull << next) - 1)) != 0);
 
@@ -6200,42 +6199,40 @@ namespace {
         return s.own(s.powOf(a, b));
     }
 
+    // The precise mode's numbers: their bits no key, holding where their
+    // fractions are; made in a drawing's context, which their marks for
+    // pi and e carry; a number as the document writes it, exactly.
     template <>
-    struct BitsOf<Exact> {
-        using Type = unsigned __int128;
+    struct RealOf<Exact> {
         static constexpr bool keys = false;
+        static constexpr bool contextual = true;
+        static Exact pi(Context& ctx);
+        static Exact e(Context& ctx);
+        static Exact written(Context& ctx, StringView text);
     };
+}
 
-    // pi and e in a number type, for a drawing with its context: the
-    // precise mode's marks carry it.
-    template <typename T>
-    T piIn(Context&) {
-        return piOf<T>();
-    }
+Exact RealOf<Exact>::pi(Context& ctx) {
+    Exact x = Exact::ofKind(NumberKind::Pi);
 
-    template <typename T>
-    T eIn(Context&) {
-        return eOf<T>();
-    }
+    x.ctx = &ctx;
 
-    template <>
-    Exact piIn<Exact>(Context& ctx) {
-        Exact x = Exact::ofKind(NumberKind::Pi);
+    return x;
+}
 
-        x.ctx = &ctx;
+Exact RealOf<Exact>::e(Context& ctx) {
+    Exact x = Exact::ofKind(NumberKind::E);
 
-        return x;
-    }
+    x.ctx = &ctx;
 
-    template <>
-    Exact eIn<Exact>(Context& ctx) {
-        Exact x = Exact::ofKind(NumberKind::E);
+    return x;
+}
 
-        x.ctx = &ctx;
+Exact RealOf<Exact>::written(Context& ctx, StringView text) {
+    return exactStateOf(ctx).exactOfWritten(text);
+}
 
-        return x;
-    }
-
+namespace {
     // The modes a drawing computes in, each in one real type throughout:
     // float, double and long double, with the same algorithms. Their index
     // keeps what a document caches for each apart. Each fails a drawing
@@ -6251,6 +6248,7 @@ namespace {
     // parsed in, reads the document's numbers as written, cast to its own,
     // and computes its constants in them; exact, one that does not round.
     static_assert(LDBL_MANT_DIG == DBL_MANT_DIG || LDBL_MANT_DIG == 64 || LDBL_MANT_DIG == 113, "long double is double, x87's extended or binary128");
+
     struct Float32 {
         using Real = float;
         using Wide = double;
@@ -6398,17 +6396,6 @@ namespace {
     enum class ColorToken : u8;
     enum class EdgeMode : u8;
 
-    // Whether a type is the precise mode's numbers.
-    template <typename T>
-    struct IsExact {
-        static constexpr bool value = false;
-    };
-
-    template <>
-    struct IsExact<Exact> {
-        static constexpr bool value = true;
-    };
-
     // A number of a drawing's not yet in a type: in the type it is taken
     // as, as another type's number converts to it, in the precise mode with
     // the drawing's context (D62).
@@ -6424,7 +6411,7 @@ namespace {
     // A number in the precise mode's numbers with the context.
     template <typename T>
     Exact exactIn(Context& ctx, const T& v) {
-        if constexpr (IsExact<T>::value) {
+        if constexpr (RealOf<T>::contextual) {
             return v;
         } else {
             return Exact(ctx, v);
@@ -6435,7 +6422,7 @@ namespace {
 template <typename T>
 template <typename U>
 DrawingNumber<T>::operator U() const {
-    if constexpr (IsExact<U>::value) {
+    if constexpr (RealOf<U>::contextual) {
         return exactIn(*ctx, v);
     } else {
         return U(v);
@@ -6552,7 +6539,7 @@ namespace {
     // mode's at its context's, the others' as they are (D62).
     template <typename A>
     auto contextSqrt(Context& ctx, const A& a) {
-        if constexpr (IsExact<A>::value) {
+        if constexpr (RealOf<A>::contextual) {
             return sqrt(ctx, a);
         } else {
             return sqrt(a);
@@ -6561,7 +6548,7 @@ namespace {
 
     template <typename A>
     auto contextCbrt(Context& ctx, const A& a) {
-        if constexpr (IsExact<A>::value) {
+        if constexpr (RealOf<A>::contextual) {
             return cbrt(ctx, a);
         } else {
             return cbrt(a);
@@ -6570,7 +6557,7 @@ namespace {
 
     template <typename A>
     auto contextSin(Context& ctx, const A& a) {
-        if constexpr (IsExact<A>::value) {
+        if constexpr (RealOf<A>::contextual) {
             return sin(ctx, a);
         } else {
             return sin(a);
@@ -6579,7 +6566,7 @@ namespace {
 
     template <typename A>
     auto contextCos(Context& ctx, const A& a) {
-        if constexpr (IsExact<A>::value) {
+        if constexpr (RealOf<A>::contextual) {
             return cos(ctx, a);
         } else {
             return cos(a);
@@ -6588,7 +6575,7 @@ namespace {
 
     template <typename A>
     auto contextTan(Context& ctx, const A& a) {
-        if constexpr (IsExact<A>::value) {
+        if constexpr (RealOf<A>::contextual) {
             return tan(ctx, a);
         } else {
             return tan(a);
@@ -6597,7 +6584,7 @@ namespace {
 
     template <typename A>
     auto contextAtan(Context& ctx, const A& a) {
-        if constexpr (IsExact<A>::value) {
+        if constexpr (RealOf<A>::contextual) {
             return atan(ctx, a);
         } else {
             return atan(a);
@@ -6606,7 +6593,7 @@ namespace {
 
     template <typename A>
     auto contextAsin(Context& ctx, const A& a) {
-        if constexpr (IsExact<A>::value) {
+        if constexpr (RealOf<A>::contextual) {
             return asin(ctx, a);
         } else {
             return asin(a);
@@ -6615,7 +6602,7 @@ namespace {
 
     template <typename A>
     auto contextAcos(Context& ctx, const A& a) {
-        if constexpr (IsExact<A>::value) {
+        if constexpr (RealOf<A>::contextual) {
             return acos(ctx, a);
         } else {
             return acos(a);
@@ -6624,7 +6611,7 @@ namespace {
 
     template <typename A>
     auto contextExp(Context& ctx, const A& a) {
-        if constexpr (IsExact<A>::value) {
+        if constexpr (RealOf<A>::contextual) {
             return exp(ctx, a);
         } else {
             return exp(a);
@@ -6633,7 +6620,7 @@ namespace {
 
     template <typename A>
     auto contextLog(Context& ctx, const A& a) {
-        if constexpr (IsExact<A>::value) {
+        if constexpr (RealOf<A>::contextual) {
             return log(ctx, a);
         } else {
             return log(a);
@@ -6642,7 +6629,7 @@ namespace {
 
     template <typename A>
     auto contextLog2(Context& ctx, const A& a) {
-        if constexpr (IsExact<A>::value) {
+        if constexpr (RealOf<A>::contextual) {
             return log2(ctx, a);
         } else {
             return log2(a);
@@ -6651,7 +6638,7 @@ namespace {
 
     template <typename A, typename B>
     auto contextHypot(Context& ctx, const A& a, const B& b) {
-        if constexpr (IsExact<A>::value || IsExact<B>::value) {
+        if constexpr (RealOf<A>::contextual || RealOf<B>::contextual) {
             return hypot(ctx, exactIn(ctx, a), exactIn(ctx, b));
         } else {
             return hypot(a, b);
@@ -6660,7 +6647,7 @@ namespace {
 
     template <typename A, typename B>
     auto contextAtan2(Context& ctx, const A& a, const B& b) {
-        if constexpr (IsExact<A>::value || IsExact<B>::value) {
+        if constexpr (RealOf<A>::contextual || RealOf<B>::contextual) {
             return atan2(ctx, exactIn(ctx, a), exactIn(ctx, b));
         } else {
             return atan2(a, b);
@@ -6669,7 +6656,7 @@ namespace {
 
     template <typename A, typename B>
     auto contextPow(Context& ctx, const A& a, const B& b) {
-        if constexpr (IsExact<A>::value || IsExact<B>::value) {
+        if constexpr (RealOf<A>::contextual || RealOf<B>::contextual) {
             return pow(ctx, exactIn(ctx, a), exactIn(ctx, b));
         } else {
             return pow(a, b);
@@ -7463,7 +7450,7 @@ Render<M>::SelfReader::SelfReader(Context&) {
 template <class M>
 Render<M>::Render(Context& context)
     : ctx(context)
-    , pi(piIn<R>(context))
+    , pi(RealOf<R>::pi(context))
     , tolerance(real(0.025))
     , maxDashes(real(1 << 20))
     , maxOutline(real(1 << 23))
@@ -7565,7 +7552,7 @@ auto Render<M>::pow(const A& a, const B& b) {
 template <class M>
 template <typename T>
 auto Render<M>::real(const T& v) const -> R {
-    if constexpr (IsExact<R>::value) {
+    if constexpr (RealOf<R>::contextual) {
         return exactIn(ctx, v);
     } else {
         return R(v);
@@ -7582,7 +7569,7 @@ auto Render<M>::num(const T& v) const -> DrawingNumber<T> {
 template <class M>
 template <typename T>
 auto Render<M>::widen(const T& v) const -> Wide {
-    if constexpr (IsExact<Wide>::value) {
+    if constexpr (RealOf<Wide>::contextual) {
         return exactIn(ctx, v);
     } else {
         return Wide(v);
@@ -7594,7 +7581,7 @@ auto Render<M>::widen(const T& v) const -> Wide {
 template <class M>
 template <typename T>
 auto Render<M>::decimal(const Decimal& d) const -> T {
-    if constexpr (IsExact<T>::value) {
+    if constexpr (RealOf<T>::contextual) {
         return exactStateOf(ctx).exactOfDecimal(d);
     } else {
         return T(d);
@@ -9759,11 +9746,13 @@ bool Render<M>::placedOn(const Path& path, const Matrix& m, const Box& surface) 
         Matrix t = termsOf(m);
         Box grown{surface.x0 - real(1.), surface.y0 - real(1.), surface.x1 + real(1.), surface.y1 + real(1.)};
         R worst = real(0.);
+
         struct Placed {
             Point at;
             R ex;
             R ey;
         };
+
         // Every point and its error within the finite numbers.
         bool finite = true;
         auto placed = [&](Point p) {
@@ -10144,6 +10133,7 @@ void Render<M>::cutStroke(const Path& path, const Box& keep, Path& out) {
                 size_t end;
                 size_t from;
             };
+
             Vector<Piece> pieces(ctx);
             size_t at = start;
 
@@ -17405,7 +17395,7 @@ bool Render<M>::mathTerm(const Token*& p, const Token* end, MathContext& c, u32 
     } units[] = {
         {"deg", MathAngle, widen(1.0)},
         {"grad", MathAngle, decimal<Wide>(0.9_d)},
-        {"rad", MathAngle, 180.0 / piIn<Wide>(ctx)},
+        {"rad", MathAngle, 180.0 / RealOf<Wide>::pi(ctx)},
         {"turn", MathAngle, widen(360.0)},
         {"s", MathTime, widen(1.0)},
         {"ms", MathTime, decimal<Wide>(0.001_d)},
@@ -17421,8 +17411,8 @@ bool Render<M>::mathTerm(const Token*& p, const Token* end, MathContext& c, u32 
         const char* name;
         Wide value;
     } constants[] = {
-        {"e", eIn<Wide>(ctx)},
-        {"pi", piIn<Wide>(ctx)},
+        {"e", RealOf<Wide>::e(ctx)},
+        {"pi", RealOf<Wide>::pi(ctx)},
         {"infinity", num(INFINITY)},
         {"-infinity", num(-INFINITY)},
         {"nan", num(NAN)},
@@ -17608,7 +17598,7 @@ bool Render<M>::mathCall(StringView name, Tokens args, MathContext& c, u32 depth
 
     static const char* const names[] = {"calc", "min", "max", "clamp", "round", "mod", "rem", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "pow", "sqrt", "hypot", "log", "exp", "abs", "sign"};
     static const char* const strategies[] = {"nearest", "up", "down", "to-zero", "line-width"};
-    const Wide degree = piIn<Wide>(ctx) / 180.0;
+    const Wide degree = RealOf<Wide>::pi(ctx) / 180.0;
     int f = 0;
     int strategy = 0;
 
@@ -17732,7 +17722,7 @@ bool Render<M>::mathCall(StringView name, Tokens args, MathContext& c, u32 depth
                 return false;
             }
 
-            out = MathValue{f == Pow ? mathPow(a.value, b.value) : mathLog(a.value, single ? eIn<Wide>(ctx) : b.value), a.type};
+            out = MathValue{f == Pow ? mathPow(a.value, b.value) : mathLog(a.value, single ? RealOf<Wide>::e(ctx) : b.value), a.type};
 
             return true;
         case Sin:
@@ -17949,24 +17939,6 @@ bool Render<M>::parseLength(Tokens value, Length& out) {
     return readLength(p, v.end, out) && p == v.end;
 }
 
-namespace {
-    // A number as a document writes it in a finer mode's numbers: the
-    // precise mode's exactly (D62), a long double's cast once by the C
-    // library's strtold (D67).
-    static Exact writtenAs(Context& ctx, StringView text, const Exact&) {
-        return exactStateOf(ctx).exactOfWritten(text);
-    }
-
-    static long double writtenAs(Context& ctx, StringView text, long double) {
-        Vector<char> copy(ctx);
-
-        copy.append((const char*)text.begin(), text.length());
-        copy.pushBack(0);
-
-        return strtold(copy.data(), nullptr);
-    }
-}
-
 // A number of the document as the mode takes it: a finer mode the
 // decimal the text writes, in its own numbers; the others the double it
 // was read as (D62, D67). A number a reader saturates, as CSS's at 3e38,
@@ -17975,7 +17947,7 @@ template <class M>
 auto Render<M>::written(double binary, StringView text, bool saturates) const -> Wide {
     if constexpr (M::finer) {
         if (text.length()) {
-            Wide taken = writtenAs(ctx, text, Wide());
+            Wide taken = RealOf<Wide>::written(ctx, text);
 
             if (saturates && fabs(taken) > widen(3.0e38)) {
                 return widen(binary);
@@ -18580,7 +18552,7 @@ bool Render<M>::parseFunctionColor(const Token* function, Color& out) {
             arg.kind = ColorToken::Angle;
         } else if (p->type == TokenType::Dimension && (equalsIgnoreCase(p->text, SV("rad")) || equalsIgnoreCase(p->text, SV("grad")) || equalsIgnoreCase(p->text, SV("turn")))) {
             arg.kind = ColorToken::Angle;
-            arg.value *= equalsIgnoreCase(p->text, SV("rad")) ? 180.0 / piIn<Wide>(ctx) : (equalsIgnoreCase(p->text, SV("grad")) ? decimal<Wide>(0.9_d) : widen(360.0));
+            arg.value *= equalsIgnoreCase(p->text, SV("rad")) ? 180.0 / RealOf<Wide>::pi(ctx) : (equalsIgnoreCase(p->text, SV("grad")) ? decimal<Wide>(0.9_d) : widen(360.0));
         } else {
             return false;
         }
@@ -19408,9 +19380,9 @@ auto Render<M>::narrowed(Wide v) -> R {
 template <class M>
 template <typename Number>
 auto Render<M>::numberFrom(Wide v) -> Number {
-    if constexpr (IsExact<Number>::value) {
+    if constexpr (RealOf<Number>::contextual) {
         return real(v);
-    } else if constexpr (M::narrow && IsSame<Number, R>::value) {
+    } else if constexpr (M::narrow && RealOf<Number>::bits < RealOf<Wide>::bits) {
         return (Number)narrowed(v);
     } else {
         return (Number)v;
@@ -24526,7 +24498,7 @@ bool Render<M>::readAngle(const Token*& p, const Token* end, Wide& out, bool& un
     }
 
     if (equalsIgnoreCase(p->text, SV("rad"))) {
-        value *= 180. / piIn<Wide>(ctx);
+        value *= 180. / RealOf<Wide>::pi(ctx);
     } else if (equalsIgnoreCase(p->text, SV("grad"))) {
         value *= decimal<Wide>(0.9_d);
     } else if (equalsIgnoreCase(p->text, SV("turn"))) {
@@ -26718,7 +26690,7 @@ namespace {
     // zero with them (D62), as a type's whose bits are no key are.
     template <typename T>
     bool sameValues(const T* a, const T* b, size_t count) {
-        if constexpr (!BitsOf<T>::keys) {
+        if constexpr (!RealOf<T>::keys) {
             for (size_t k = 0; k < count; k++) {
                 double x = (double)a[k];
                 double y = (double)b[k];
@@ -26738,7 +26710,7 @@ namespace {
     // of their nearest doubles, which equal numbers share.
     template <typename T>
     u64 valuesHash(const T* values, size_t count) {
-        if constexpr (!BitsOf<T>::keys) {
+        if constexpr (!RealOf<T>::keys) {
             u64 hash = 0;
 
             for (size_t k = 0; k < count; k++) {
@@ -35731,7 +35703,6 @@ void Render<M>::countCrossings(Vector<Crossing>& crossings, R width, Vector<Cros
     scratch.zero(count);
 
     Crossing* other = scratch.mutData();
-    size_t counts[256];
 
     for (size_t i = 0; i < count; i++) {
         data[i].x = data[i].x < real(0.) ? real(0.) : (data[i].x > width ? width : data[i].x);
@@ -35739,55 +35710,55 @@ void Render<M>::countCrossings(Vector<Crossing>& crossings, R width, Vector<Cros
 
     // A type whose bits are no key sorts by x and then by direction,
     // comparing, as the passes of the others' bytes come out.
-    if constexpr (!BitsOf<R>::keys) {
+    if constexpr (!RealOf<R>::keys) {
         if (count > 1) {
             stableSort(data, other, count, [](const Crossing& a, const Crossing& b) {
                 return a.x < b.x || (a.x == b.x && (a.dir > 0) < (b.dir > 0));
             });
         }
+    } else {
+        size_t counts[256];
 
-        return;
-    }
+        for (int pass = -1; pass < (int)sizeof(R); pass++) {
+            auto key = [&](const Crossing& c) {
+                if (pass < 0) {
+                    return (size_t)(c.dir > 0);
+                }
 
-    for (int pass = -1; pass < (BitsOf<R>::keys ? (int)sizeof(R) : -1); pass++) {
-        auto key = [&](const Crossing& c) {
-            if (pass < 0) {
-                return (size_t)(c.dir > 0);
+                typename RealOf<R>::Bits bits;
+
+                memcpy(&bits, &c.x, sizeof(bits));
+
+                return (size_t)((bits >> (8 * pass)) & 0xff);
+            };
+
+            memset(counts, 0, sizeof(counts));
+
+            for (size_t i = 0; i < count; i++) {
+                counts[key(data[i])]++;
             }
 
-            typename BitsOf<R>::Type bits;
+            size_t start = 0;
 
-            memcpy(&bits, &c.x, sizeof(bits));
+            for (size_t k = 0; k < 256; k++) {
+                size_t n = counts[k];
 
-            return (size_t)((bits >> (8 * pass)) & 0xff);
-        };
+                counts[k] = start;
+                start += n;
+            }
 
-        memset(counts, 0, sizeof(counts));
+            for (size_t i = 0; i < count; i++) {
+                other[counts[key(data[i])]++] = data[i];
+            }
 
-        for (size_t i = 0; i < count; i++) {
-            counts[key(data[i])]++;
+            Crossing* t = data;
+
+            data = other;
+            other = t;
         }
 
-        size_t start = 0;
-
-        for (size_t k = 0; k < 256; k++) {
-            size_t n = counts[k];
-
-            counts[k] = start;
-            start += n;
-        }
-
-        for (size_t i = 0; i < count; i++) {
-            other[counts[key(data[i])]++] = data[i];
-        }
-
-        Crossing* t = data;
-
-        data = other;
-        other = t;
+        crossings.xchg(scratch);
     }
-
-    crossings.xchg(scratch);
 }
 
 // Sorts the crossings by x, equal ones by direction. Those of a scanline
@@ -36091,66 +36062,64 @@ void Render<M>::sortEvents(Vector<SweepEvent>& events, Vector<SweepEvent>& scrat
     scratch.zero(n);
 
     // A type whose bits are no key sorts by y, comparing.
-    if constexpr (!BitsOf<R>::keys) {
+    if constexpr (!RealOf<R>::keys) {
         stableSort(v, scratch.mutData(), n, [](const SweepEvent& a, const SweepEvent& b) {
             return a.y < b.y;
         });
+    } else {
+        SweepEvent* from = v;
+        SweepEvent* to = scratch.mutData();
+        using Bits = typename RealOf<R>::Bits;
+        constexpr Bits sign = (Bits)1 << (8 * sizeof(Bits) - 1);
+        auto key = [](const SweepEvent& e) {
+            Bits bits;
 
-        return;
-    }
+            memcpy(&bits, &e.y, sizeof(bits));
 
-    SweepEvent* from = v;
-    SweepEvent* to = scratch.mutData();
-    using Bits = typename BitsOf<R>::Type;
-    constexpr Bits sign = (Bits)1 << (8 * sizeof(Bits) - 1);
-    auto key = [](const SweepEvent& e) {
-        Bits bits;
-
-        memcpy(&bits, &e.y, sizeof(bits));
-
-        return bits ^ ((Bits)0 - (bits >> (8 * sizeof(Bits) - 1)) | sign);
-    };
-    size_t histogram[sizeof(Bits)][256] = {};
-
-    for (size_t i = 0; i < n; i++) {
-        Bits k = key(v[i]);
-
-        for (size_t b = 0; b < sizeof(Bits); b++) {
-            histogram[b][(k >> (8 * b)) & 0xff]++;
-        }
-    }
-
-    for (u32 shift = 0; shift < 8 * sizeof(Bits); shift += 8) {
-        size_t* counts = histogram[shift / 8];
-        auto byte = [&](const SweepEvent& e) {
-            return (key(e) >> shift) & 0xff;
+            return bits ^ ((Bits)0 - (bits >> (8 * sizeof(Bits) - 1)) | sign);
         };
-
-        if (counts[byte(from[0])] == n) {
-            continue;
-        }
-
-        size_t start = 0;
-
-        for (size_t k = 0; k < 256; k++) {
-            size_t c = counts[k];
-
-            counts[k] = start;
-            start += c;
-        }
+        size_t histogram[sizeof(Bits)][256] = {};
 
         for (size_t i = 0; i < n; i++) {
-            to[counts[byte(from[i])]++] = from[i];
+            Bits k = key(v[i]);
+
+            for (size_t b = 0; b < sizeof(Bits); b++) {
+                histogram[b][(k >> (8 * b)) & 0xff]++;
+            }
         }
 
-        SweepEvent* t = from;
+        for (u32 shift = 0; shift < 8 * sizeof(Bits); shift += 8) {
+            size_t* counts = histogram[shift / 8];
+            auto byte = [&](const SweepEvent& e) {
+                return (key(e) >> shift) & 0xff;
+            };
 
-        from = to;
-        to = t;
-    }
+            if (counts[byte(from[0])] == n) {
+                continue;
+            }
 
-    if (from != v) {
-        memcpy(v, from, n * sizeof(SweepEvent));
+            size_t start = 0;
+
+            for (size_t k = 0; k < 256; k++) {
+                size_t c = counts[k];
+
+                counts[k] = start;
+                start += c;
+            }
+
+            for (size_t i = 0; i < n; i++) {
+                to[counts[byte(from[i])]++] = from[i];
+            }
+
+            SweepEvent* t = from;
+
+            from = to;
+            to = t;
+        }
+
+        if (from != v) {
+            memcpy(v, from, n * sizeof(SweepEvent));
+        }
     }
 }
 
@@ -36948,9 +36917,9 @@ void Render<M>::rasterizeUnion(u64* acc, u32* reach, u32 stride, u32 w, u32 h, c
         const BandEdge& e = edges[k];
         // Of its coordinates' bits where those are a key, else of their
         // nearest doubles, which equal ones share.
-        u32 bits[BitsOf<R>::keys ? sizeof(R) : 8];
+        u32 bits[RealOf<R>::keys ? sizeof(R) : 8];
 
-        if constexpr (BitsOf<R>::keys) {
+        if constexpr (RealOf<R>::keys) {
             memcpy(bits, &e, sizeof(R) * 4);
         } else {
             double near[4] = {(double)e.x0, (double)e.y0, (double)e.x1, (double)e.y1};
@@ -36958,7 +36927,7 @@ void Render<M>::rasterizeUnion(u64* acc, u32* reach, u32 stride, u32 w, u32 h, c
             memcpy(bits, near, sizeof(near));
         }
 
-        size_t words = BitsOf<R>::keys ? sizeof(R) : 8;
+        size_t words = RealOf<R>::keys ? sizeof(R) : 8;
         u32 hash = bits[0] * 0x9e3779b1u ^ bits[1] * 0x85ebca77u ^ bits[2] * 0xc2b2ae3du ^ bits[3] * 0x27d4eb2fu;
 
         for (size_t w = 4; w < words; w++) {

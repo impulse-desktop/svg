@@ -1522,8 +1522,12 @@ double, and that type's unit roundoff; whether its reals are narrower
 than those, which then keeps them beside its own; whether it is finer
 than the double the document is parsed in, which then reads the
 document's numbers as written and computes its constants in its own;
-and whether it rounds at all. A real type says whether its bits are a
-key, as a sort and a hash take them. A tie recognized within a rounding
+and whether it rounds at all. A real type says in one place the bits of
+its significand, whether its bits are a key, as a sort and a hash take
+them, pi and e in it, a number as the document writes it cast to it, and
+whether its numbers are made in a drawing's context, as the precise
+mode's are; a number is taken as a type by what it says, not by which
+type it is. A tie recognized within a rounding
 takes the rounding of the numbers it is computed in: of the values
 derived from the document's 32 for a quarter turn and a turn back, 512
 for a plane edge on, 8 for circles that touch, double's in float and
