@@ -28148,14 +28148,31 @@ auto Render<M>::meshPaint(Lowering& l, Node* mesh, R opacity, Box bbox, const Ma
     }
 
     Box device = emptyBox();
+    R magnitude = real(0.);
 
     for (Point point : horizontal) {
         extend(device, apply(space, point));
+        magnitude = maxf(magnitude, fabs(point.x) + fabs(point.y));
     }
 
     for (Point point : vertical) {
         extend(device, apply(space, point));
+        magnitude = maxf(magnitude, fabs(point.x) + fabs(point.y));
     }
+
+    R error = slack * (linearReach(space) * magnitude + shiftReach(space));
+
+    // A mesh whose device box and rounding are finite and strictly past the
+    // surface paints nothing on it; otherwise weigh its points before
+    // culling, so an overflowed map (whose 0 * inf drops out of the box) or
+    // a mesh within its rounding of the surface notes its lack (D61).
+    if (isfinite(error) && isfinite(device.x0) && isfinite(device.y0) && isfinite(device.x1) && isfinite(device.y1) && (device.x1 + error <= real(0.) || device.x0 - error >= real(l.width) || device.y1 + error <= real(0.) || device.y0 - error >= real(l.height))) {
+        return nullptr;
+    }
+
+    // Where its points land, as every paint's (D61), and the rounding
+    // they carry there.
+    positioned(space, magnitude);
 
     int x0 = (int)floor(minf(maxf(device.x0, real(0.)), real(l.width)));
     int y0 = (int)floor(minf(maxf(device.y0, real(0.)), real(l.height)));
@@ -28170,17 +28187,6 @@ auto Render<M>::meshPaint(Lowering& l, Node* mesh, R opacity, Box bbox, const Ma
     int height = y1 - y0;
     u16* buffer = (u16*)l.pool->allocate(sizeof(u16) * (size_t)width * height * 4);
     Matrix local = multiply(translation(-real(x0), -real(y0)), space);
-    R magnitude = real(0.);
-
-    for (const Point& p : corners) {
-        magnitude = maxf(magnitude, fabs(p.x) + fabs(p.y));
-    }
-
-    // Where its points land, as every paint's (D61), and the rounding
-    // they carry there.
-    positioned(space, magnitude);
-
-    R error = slack * (linearReach(space) * magnitude + shiftReach(space));
 
     memset(buffer, 0, sizeof(u16) * (size_t)width * height * 4);
 
