@@ -44169,8 +44169,61 @@ namespace {
         // A window of up to 65536 stored values sums within 32 bits, so the
         // middle stretch fuses output and window update with 32-bit lanes.
         if (window > 1 && window <= 65536 && left < count - right - 1) {
-            u32* __restrict sum32 = (u32*)sum;
             u64 mul = multiplier;
+            int midEnd = count - right - 1;
+
+            if (lanes == 32) {
+                u32 s[32] = {};
+
+                for (int i = 0; i <= right; i++) {
+                    const u32* __restrict row = in + (size_t)i * 32;
+
+                    for (size_t c = 0; c < 32; c++) {
+                        s[c] += row[c];
+                    }
+                }
+
+                for (int i = 0; i < left; i++) {
+                    u32* __restrict outRow = out + (size_t)i * 32;
+                    const u32* __restrict nextRow = in + (size_t)(i + right + 1) * 32;
+
+                    for (size_t c = 0; c < 32; c++) {
+                        u32 v = s[c];
+
+                        outRow[c] = (u32)(((u64)v * mul + (1ull << 31)) >> 32);
+                        s[c] = v + nextRow[c];
+                    }
+                }
+
+                for (int i = left; i < midEnd; i++) {
+                    u32* __restrict outRow = out + (size_t)i * 32;
+                    const u32* __restrict goneRow = in + (size_t)(i - left) * 32;
+                    const u32* __restrict nextRow = in + (size_t)(i + right + 1) * 32;
+
+                    for (size_t c = 0; c < 32; c++) {
+                        u32 v = s[c];
+
+                        outRow[c] = (u32)(((u64)v * mul + (1ull << 31)) >> 32);
+                        s[c] = (v - goneRow[c]) + nextRow[c];
+                    }
+                }
+
+                for (int i = midEnd; i < count; i++) {
+                    u32* __restrict outRow = out + (size_t)i * 32;
+                    const u32* __restrict goneRow = in + (size_t)(i - left) * 32;
+
+                    for (size_t c = 0; c < 32; c++) {
+                        u32 v = s[c];
+
+                        outRow[c] = (u32)(((u64)v * mul + (1ull << 31)) >> 32);
+                        s[c] = v - goneRow[c];
+                    }
+                }
+
+                return;
+            }
+
+            u32* __restrict sum32 = (u32*)sum;
 
             for (size_t c = 0; c < lanes; c++) {
                 sum32[c] = 0;
@@ -44183,8 +44236,6 @@ namespace {
                     sum32[c] += row[c];
                 }
             }
-
-            int midEnd = count - right - 1;
 
             for (int i = 0; i < left; i++) {
                 u32* __restrict outRow = out + (size_t)i * lanes;
@@ -44377,27 +44428,40 @@ void Render<M>::blurLine(const u16* src, LineLayout from, u16* dst, LineLayout t
     if (boxes) {
         scratch.second.reserve((size_t)total * lanes);
         scratch.sum.reserve(lanes);
-    } else if (sigma < real(2.)) {
-        scratch.second.zero((size_t)total * lanes);
+    } else if (sigma < real(2.) && lanes > 32) {
+        scratch.second.reserve(lanes);
     }
 
-    u32* first = scratch.first.mutData();
-    u32* second = scratch.second.mutData();
+    u32* __restrict first = scratch.first.mutData();
+    u32* __restrict second = scratch.second.mutData();
 
     if (pad > 0) {
         memset(first, 0, sizeof(u32) * (size_t)pad * lanes);
         memset(first + (size_t)(pad + count) * lanes, 0, sizeof(u32) * (size_t)pad * lanes);
     }
 
-    for (int i = 0; i < count; i++) {
-        for (int g = 0; g < groups; g++) {
-            const u16* in = src + i * from.position + g * from.group;
-            u32* lane = first + (size_t)(i + pad) * lanes + (size_t)g * 4;
+    if (from.group == 4) {
+        for (int i = 0; i < count; i++) {
+            const u16* __restrict inRow = src + i * from.position;
+            u32* __restrict outRow = first + (size_t)(i + pad) * lanes;
 
-            lane[0] = in[0];
-            lane[1] = in[1];
-            lane[2] = in[2];
-            lane[3] = in[3];
+            for (size_t c = 0; c < lanes; c++) {
+                outRow[c] = inRow[c];
+            }
+        }
+    } else {
+        for (int i = 0; i < count; i++) {
+            u32* __restrict outRow = first + (size_t)(i + pad) * lanes;
+
+            for (int g = 0; g < groups; g++) {
+                const u16* in = src + i * from.position + g * from.group;
+                u32* lane = outRow + (size_t)g * 4;
+
+                lane[0] = in[0];
+                lane[1] = in[1];
+                lane[2] = in[2];
+                lane[3] = in[3];
+            }
         }
     }
 
@@ -44406,14 +44470,54 @@ void Render<M>::blurLine(const u16* src, LineLayout from, u16* dst, LineLayout t
         u32 weights[13];
         int radius = gaussianWeights(sigma, weights);
 
+        if (lanes == 32) {
+            for (int i = 0; i < count; i++) {
+                int k0 = i < radius ? -i : -radius;
+                int k1 = i + radius < count ? radius : count - 1 - i;
+                u32 acc[32] = {};
+
+                for (int k = k0; k <= k1; k++) {
+                    const u32* __restrict tap = first + (size_t)(i + k) * 32;
+                    u32 w = weights[k + radius];
+
+                    for (size_t c = 0; c < 32; c++) {
+                        acc[c] += tap[c] * w;
+                    }
+                }
+
+                if (to.group == 4) {
+                    u16* __restrict dstRow = dst + i * to.position;
+
+                    for (size_t c = 0; c < 32; c++) {
+                        dstRow[c] = (u16)((acc[c] + 32768u) >> 16);
+                    }
+                } else {
+                    for (int g = 0; g < 8; g++) {
+                        u16* __restrict dstG = dst + i * to.position + g * to.group;
+
+                        for (int ch = 0; ch < 4; ch++) {
+                            dstG[ch] = (u16)((acc[(size_t)g * 4 + (size_t)ch] + 32768u) >> 16);
+                        }
+                    }
+                }
+            }
+
+            return;
+        }
+
+        u32 accBuf[32];
+        u32* __restrict acc = lanes <= 32 ? accBuf : second;
+
         for (int i = 0; i < count; i++) {
-            // The taps within the line.
             int k0 = i < radius ? -i : -radius;
             int k1 = i + radius < count ? radius : count - 1 - i;
-            u32* acc = second + (size_t)i * lanes;
+
+            for (size_t c = 0; c < lanes; c++) {
+                acc[c] = 0;
+            }
 
             for (int k = k0; k <= k1; k++) {
-                const u32* tap = first + (size_t)(i + k) * lanes;
+                const u32* __restrict tap = first + (size_t)(i + k) * lanes;
                 u32 w = weights[k + radius];
 
                 for (size_t c = 0; c < lanes; c++) {
@@ -44421,8 +44525,20 @@ void Render<M>::blurLine(const u16* src, LineLayout from, u16* dst, LineLayout t
                 }
             }
 
-            for (size_t c = 0; c < lanes; c++) {
-                store(i, c, (acc[c] + 32768u) >> 16);
+            if (to.group == 4) {
+                u16* __restrict dstRow = dst + i * to.position;
+
+                for (size_t c = 0; c < lanes; c++) {
+                    dstRow[c] = (u16)((acc[c] + 32768u) >> 16);
+                }
+            } else {
+                for (int g = 0; g < groups; g++) {
+                    u16* __restrict dstG = dst + i * to.position + g * to.group;
+
+                    for (int ch = 0; ch < 4; ch++) {
+                        dstG[ch] = (u16)((acc[(size_t)g * 4 + (size_t)ch] + 32768u) >> 16);
+                    }
+                }
             }
         }
 
@@ -44471,9 +44587,28 @@ void Render<M>::blurLine(const u16* src, LineLayout from, u16* dst, LineLayout t
         boxPass(first, second, total, lanes, d / 2, d / 2, sum);
     }
 
-    for (int i = 0; i < count; i++) {
-        for (size_t c = 0; c < lanes; c++) {
-            store(i, c, second[(size_t)(i + pad) * lanes + c]);
+    if (to.group == 4) {
+        for (int i = 0; i < count; i++) {
+            u16* __restrict dstRow = dst + i * to.position;
+            const u32* __restrict srcRow = second + (size_t)(i + pad) * lanes;
+
+            for (size_t c = 0; c < lanes; c++) {
+                dstRow[c] = (u16)srcRow[c];
+            }
+        }
+    } else {
+        for (int i = 0; i < count; i++) {
+            const u32* __restrict srcRow = second + (size_t)(i + pad) * lanes;
+
+            for (int g = 0; g < groups; g++) {
+                u16* __restrict dstG = dst + i * to.position + g * to.group;
+                const u32* srcG = srcRow + (size_t)g * 4;
+
+                dstG[0] = (u16)srcG[0];
+                dstG[1] = (u16)srcG[1];
+                dstG[2] = (u16)srcG[2];
+                dstG[3] = (u16)srcG[3];
+            }
         }
     }
 }
@@ -44534,47 +44669,54 @@ void Render<M>::blurBuffer(FilterRun& run, const Plane& in, const Plane& out, co
     size_t rowLength = (size_t)(x1 - x0) * 4;
     ptrdiff_t across = (ptrdiff_t)planeWidth(horizontal) * 4;
 
-    rows.zero(rowLength * 8);
-    columns.zero((size_t)(y1 - y0) * 32);
+    if (sigmaX > real(0.) || !inPlace) {
+        rows.reserve(rowLength * 8);
 
-    // The rows are read first: the horizontal plane may be the input.
-    for (int y = y0; y < y1; y += 8) {
-        int group = y1 - y < 8 ? y1 - y : 8;
+        // The rows are read first: the horizontal plane may be the input.
+        for (int y = y0; y < y1; y += 8) {
+            int group = y1 - y < 8 ? y1 - y : 8;
 
-        for (int g = 0; g < group; g++) {
-            u16* row = rows.mutData() + rowLength * (size_t)g;
-            int sy = edgeFold(y + g, src.y0, src.y1, edge);
+            for (int g = 0; g < group; g++) {
+                u16* row = rows.mutData() + rowLength * (size_t)g;
+                int sy = edgeFold(y + g, src.y0, src.y1, edge);
 
-            if (!edged) {
-                readStored(in, x0, x1, y + g, row);
-                continue;
-            }
+                if (!edged) {
+                    readStored(in, x0, x1, y + g, row);
+                    continue;
+                }
 
-            for (int x = x0; x < x1; x++) {
-                u16* t = row + (size_t)(x - x0) * 4;
-                int fx = edgeFold(x, src.x0, src.x1, edge);
+                for (int x = x0; x < x1; x++) {
+                    u16* t = row + (size_t)(x - x0) * 4;
+                    int fx = edgeFold(x, src.x0, src.x1, edge);
 
-                if (edge == EdgeMode::Duplicate) {
-                    // An identity axis keeps its stored fractional edge;
-                    // only axes which blur extend the held colour.
-                    readHeld(in, fx, sy, support, t, (sigmaX > real(0.) ? 1 : 0) | (sigmaY > real(0.) ? 2 : 0));
-                } else {
-                    memcpy(t, planeRead(in, fx, sy), sizeof(u16) * 4);
+                    if (edge == EdgeMode::Duplicate) {
+                        // An identity axis keeps its stored fractional edge;
+                        // only axes which blur extend the held colour.
+                        readHeld(in, fx, sy, support, t, (sigmaX > real(0.) ? 1 : 0) | (sigmaY > real(0.) ? 2 : 0));
+                    } else {
+                        memcpy(t, planeRead(in, fx, sy), sizeof(u16) * 4);
+                    }
                 }
             }
-        }
 
-        blurLine(rows.data(), LineLayout{4, (ptrdiff_t)rowLength}, planeAt(horizontal, x0, y), LineLayout{4, across}, x1 - x0, group, sigmaX, scratch);
+            blurLine(rows.data(), LineLayout{4, (ptrdiff_t)rowLength}, planeAt(horizontal, x0, y), LineLayout{4, across}, x1 - x0, group, sigmaX, scratch);
+        }
     }
 
-    for (int x = box.x0; x < box.x1; x += 8) {
-        int group = box.x1 - x < 8 ? box.x1 - x : 8;
-        size_t lanes = (size_t)group * 4;
+    if (!(sigmaY > real(0.))) {
+        copyBox(horizontal, out, box);
+    } else {
+        columns.reserve((size_t)(y1 - y0) * 32);
 
-        blurLine(planeAt(horizontal, x, y0), LineLayout{across, 4}, columns.mutData(), LineLayout{(ptrdiff_t)lanes, 4}, y1 - y0, group, sigmaY, scratch);
+        for (int x = box.x0; x < box.x1; x += 8) {
+            int group = box.x1 - x < 8 ? box.x1 - x : 8;
+            size_t lanes = (size_t)group * 4;
 
-        for (int y = box.y0; y < box.y1; y++) {
-            memcpy(planeAt(out, x, y), columns.data() + (size_t)(y - y0) * lanes, sizeof(u16) * lanes);
+            blurLine(planeAt(horizontal, x, y0), LineLayout{across, 4}, columns.mutData(), LineLayout{(ptrdiff_t)lanes, 4}, y1 - y0, group, sigmaY, scratch);
+
+            for (int y = box.y0; y < box.y1; y++) {
+                memcpy(planeAt(out, x, y), columns.data() + (size_t)(y - y0) * lanes, sizeof(u16) * lanes);
+            }
         }
     }
 
