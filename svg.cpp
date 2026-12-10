@@ -7147,7 +7147,6 @@ namespace {
         R reachAt(const Flat& flat, size_t k, Point p);
         R turnOver(R reach, R length);
         R leanAt(const Flat& flat, size_t k);
-        R deviation(DPoint a, DPoint b);
         DPoint leaving(const Powers& q, R t, R side, bool cusp);
         int refinements(const Powers& q, R t, R step, R side, bool cusp, R turn, R tol);
         void bendParameters(const Powers& q, R t0, R t1, R bend, const PieceEnds& ends, int depth, Vector<R>& out);
@@ -22088,11 +22087,6 @@ auto Render<M>::unitOf(DPoint d) -> Point {
     return Point{(d.x / length), (d.y / length)};
 }
 
-template <class M>
-auto Render<M>::deviation(DPoint a, DPoint b) -> R {
-    return fabs(atan2(a.x * b.y - a.y * b.x, a.x * b.x + a.y * b.y));
-}
-
 // The way a cubic leaves t on toward side, 1 or -1: along its velocity,
 // or where it rests, at a cusp or at an end on its control, along its
 // acceleration, which it leaves by either way.
@@ -22120,9 +22114,14 @@ int Render<M>::refinements(const Powers& q, R t, R step, R side, bool cusp, R tu
 
     while (k < 40) {
         DPoint chord = powerChord(q, t, side * step);
+        R cross = way.x * chord.y - way.y * chord.x;
 
-        if (!(deviation(way, chord) > turn || fabs(way.x * chord.y - way.y * chord.x) > real(4.0) * tol * length)) {
-            break;
+        if (!(fabs(cross) > real(4.0) * tol * length)) {
+            R dot = way.x * chord.x + way.y * chord.y;
+
+            if ((dot > real(0.0) && fabs(cross) < dot * turn * real(0.999)) || !(fabs(atan2(cross, dot)) > turn)) {
+                break;
+            }
         }
 
         step *= real(0.5);
@@ -22166,17 +22165,39 @@ namespace {
 // bound turn, where a stroke too wide for its tolerance stops.
 template <class M>
 void Render<M>::bendParameters(const Powers& q, R t0, R t1, R bend, const PieceEnds& ends, int depth, Vector<R>& out) {
-    R angle = deviation(powerVelocity(q, t0), powerVelocity(q, t1));
-    DPoint from = powerAt(q, t0);
-    DPoint to = powerAt(q, t1);
-    R toA = ends.capA ? hypot(from.x - ends.a.x, from.y - ends.a.y) : real(INFINITY);
-    R toB = ends.capB ? hypot(to.x - ends.b.x, to.y - ends.b.y) : real(INFINITY);
-    bool tight = real(2.0) * ends.half * angle > hypot(to.x - from.x, to.y - from.y);
-    R room = tight ? real(INFINITY) : fmin(ends.openA * toA, ends.openB * toB);
+    if (depth == 0) {
+        return;
+    }
+
+    DPoint v0 = powerVelocity(q, t0);
+    DPoint v1 = powerVelocity(q, t1);
+    R cross = v0.x * v1.y - v0.y * v1.x;
+    R dot = v0.x * v1.x + v0.y * v1.y;
+    bool capped = ends.capA || ends.capB;
+    R limit = capped ? fmin(bend, ends.turn) : bend;
+
+    if (dot > real(0.0) && fabs(cross) < dot * limit * real(0.999)) {
+        return;
+    }
+
+    R angle = fabs(atan2(cross, dot));
 
     // A bend past the numbers is no bend to halve.
-    if (depth == 0 || !(angle > bend || (angle > ends.turn && ends.half * angle > room + ends.tol))) {
-        return;
+    if (!(angle > bend)) {
+        if (!capped || !(angle > ends.turn)) {
+            return;
+        }
+
+        DPoint from = powerAt(q, t0);
+        DPoint to = powerAt(q, t1);
+        R toA = ends.capA ? hypot(from.x - ends.a.x, from.y - ends.a.y) : real(INFINITY);
+        R toB = ends.capB ? hypot(to.x - ends.b.x, to.y - ends.b.y) : real(INFINITY);
+        bool tight = real(2.0) * ends.half * angle > hypot(to.x - from.x, to.y - from.y);
+        R room = tight ? real(INFINITY) : fmin(ends.openA * toA, ends.openB * toB);
+
+        if (!(ends.half * angle > room + ends.tol)) {
+            return;
+        }
     }
 
     R t = (t0 + t1) / real(2.0);
@@ -23612,13 +23633,23 @@ void Render<M>::strokePolyline(Flat& out, const StrokeParams& s, const Point* po
         R twice = sumX * sumX + sumY * sumY;
         R back = twice > real(2e-6) ? real(2.) * s.half * fabs(cross) / twice : lengths[in] + real(1.);
 
+        if (!(back <= lengths[in] && back <= lengths[next])) {
+            return -real(1.);
+        }
+
         // Inside a curve tighter than the half width, h times the turn
         // past a segment's length, the crossing lies beyond the centre of
         // the curve and the inner side would turn inside out: it runs
         // through the point, and the sector covers what it leaves.
-        bool inverted = kind[k] == PointSmooth && s.half * fabs(atan2(cross, dot)) > fmin(lengths[in], lengths[next]);
+        if (kind[k] == PointSmooth) {
+            R minLen = fmin(lengths[in], lengths[next]);
 
-        return !inverted && back <= lengths[in] && back <= lengths[next] ? back : -real(1.);
+            if (!(dot > real(0.) && s.half * fabs(cross) < dot * minLen * real(0.999)) && s.half * fabs(atan2(cross, dot)) > minLen) {
+                return -real(1.);
+            }
+        }
+
+        return back;
     };
 
     // The right side is outer where the turn at k is to the left. An
@@ -23869,20 +23900,19 @@ void Render<M>::strokePolyline(Flat& out, const StrokeParams& s, const Point* po
         }
 
         R side = outer ? -real(1.) : real(1.);
-        R from = real(0.);
-        R sweep = real(0.);
-        bool arc = false;
 
         if (kind[k] == PointSmooth) {
-            sweep = normalSweep(Point{-d0.y * side, d0.x * side}, d0, d1, from);
-
             // The chord between the offset edges' ends does where it
             // keeps to the tolerance of the arc, as the bends of a
-            // curve's points mostly keep it.
-            arc = s.half * (real(1.) - cos(sweep / real(2.))) > s.tol;
+            // curve's points mostly keep it. For dot > 0, 1 - cos(t / 2)
+            // <= t^2 / 8 <= tan(t)^2 / 8 = cross^2 / (8 dot^2).
+            if (!(dot > real(0.) && s.half * (cross * cross) * real(0.1251) < (dot * dot) * s.tol)) {
+                Point n0{-d0.y * side, d0.x * side};
+                R sweep = cross == real(0.0) && dot < real(0.0) ? copysign(pi, real((d0.y * n0.x - d0.x * n0.y))) : real(atan2(cross, dot));
 
-            if (arc) {
-                addArcPoints(sides[outer], p, s.half, from, sweep, s.tol);
+                if (s.half * (real(1.) - cos(sweep / real(2.))) > s.tol) {
+                    addArcPoints(sides[outer], p, s.half, atan2(n0.y, n0.x), sweep, s.tol);
+                }
             }
         } else if (kind[k] == PointCorner) {
             size_t before = k == 0 ? n - 1 : k - 1;
