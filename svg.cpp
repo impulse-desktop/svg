@@ -7402,6 +7402,7 @@ namespace {
         void overLayer(Raster& r, int x0, int y, const u16* source, int count, bool linear = false);
         void colorLayer(Raster& r, int x0, int y, const u16* color, int count);
         void solidLayer(Raster& r, int x0, int y, const u16* color, const u16* factor, int count);
+        void paintMitchellSpan(const DevicePaint& paint, int x, int y, u32 count, u16* out);
         void paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16* cover, u16* out, PaintRows& rows);
         void prepareImage(const Lowering& l, DevicePaint& paint);
         void preparePaint(const Lowering& l, DevicePaint& paint);
@@ -35663,10 +35664,13 @@ auto Render<M>::texelCoordinate(R v, int lo, int hi, bool wrap) -> R {
 
     v = fabs(v - knot) <= samplingTolerance ? knot : v;
 
-    R period = fmax(real((hi - lo)), real(1.0));
-    R wrapped = v - period * floor((v - real(lo)) / period);
+    if (wrap) {
+        R period = fmax(real((hi - lo)), real(1.0));
 
-    return fmin(fmax(wrap ? wrapped : v, -real(1073741824.0)), real(1073741824.0));
+        v = v - period * floor((v - real(lo)) / period);
+    }
+
+    return fmin(fmax(v, -real(1073741824.0)), real(1073741824.0));
 }
 
 // The paint at x, y stored premultiplied; false where it has none.
@@ -35875,16 +35879,21 @@ bool Render<M>::paintAt(const DevicePaint& paint, R x, R y, u16* out) {
             ys[i] = y < 0 ? 0 : (y >= (int)paint.imageHeight ? (int)paint.imageHeight - 1 : y);
         }
 
+        i32 wx255[4] = {255 * wx[0], 255 * wx[1], 255 * wx[2], 255 * wx[3]};
         i32 sum[4] = {0, 0, 0, 0};
 
         for (int j = 0; j < 4; j++) {
+            if (wy[j] == 0) {
+                continue;
+            }
+
             const u8* row = paint.image + (size_t)ys[j] * paint.imageWidth * 4;
             i32 line[4] = {0, 0, 0, 0};
 
             for (int i = 0; i < 4; i++) {
                 const u8* t = row + (size_t)xs[i] * 4;
                 i32 weight = t[3] * wx[i];
-                i32 by[4] = {weight, weight, weight, 255 * wx[i]};
+                i32 by[4] = {weight, weight, weight, wx255[i]};
 
                 for (int k = 0; k < 4; k++) {
                     line[k] += t[k] * by[k];
@@ -37953,6 +37962,162 @@ void Render<M>::solidLayer(Raster& r, int x0, int y, const u16* color, const u16
     solidOverSpan(planeAt(r.layers.back(), x0, y), color, factor, (size_t)count);
 }
 
+// Axis-aligned Mitchell image span: vertical weights and clamped row
+// pointers are invariant along the scanline.
+template <class M>
+void Render<M>::paintMitchellSpan(const DevicePaint& paint, int x, int y, u32 count, u16* out) {
+    const R* inverse = paint.imageInverse;
+    R py = real(y) + real(0.5);
+    R rowU = inverse[2] * py;
+    R v = inverse[3] * py + inverse[5];
+    R pyTex = real(texelCoordinate(v, paint.texels.y0, paint.texels.y1, paint.wraps & 2));
+    R fy = pyTex - real(0.5);
+    R y0 = floor(fy);
+    i32 wy[4];
+
+    mitchellWeights((i64)((fy - y0) * real(65536.) + real(0.5)), wy);
+
+    int imgW = (int)paint.imageWidth;
+    int imgH = (int)paint.imageHeight;
+    size_t rowBytes = (size_t)paint.imageWidth * 4;
+    const u8* activeRows[4];
+    i32 activeWy[4];
+    int activeCount = 0;
+
+    for (int j = 0; j < 4; j++) {
+        if (wy[j] == 0) {
+            continue;
+        }
+
+        int iy = (int)y0 - 1 + j;
+        int cy = iy < 0 ? 0 : (iy >= imgH ? imgH - 1 : iy);
+
+        activeRows[activeCount] = paint.image + (size_t)cy * rowBytes;
+        activeWy[activeCount] = wy[j];
+        activeCount++;
+    }
+
+    bool wrapX = (paint.wraps & 1) != 0;
+
+    for (u32 col = 0; col < count; col++) {
+        R px = real((x + (int)col)) + real(0.5);
+        R u = inverse[0] * px + rowU + inverse[4];
+        R pxTex = real(texelCoordinate(u, paint.texels.x0, paint.texels.x1, wrapX));
+        R fx = pxTex - real(0.5);
+        R x0 = floor(fx);
+        int ix = (int)x0;
+        u16* dst = out + (size_t)col * 4;
+        i32 sum[4] = {0, 0, 0, 0};
+
+        if (ix >= 1 && ix + 2 < imgW) {
+            size_t xOff = (size_t)(ix - 1) * 4;
+            u8 alphaAnd = 255;
+            u8 alphaOr = 0;
+
+            for (int j = 0; j < activeCount; j++) {
+                const u8* r = activeRows[j] + xOff;
+
+                alphaAnd &= r[3] & r[7] & r[11] & r[15];
+                alphaOr |= r[3] | r[7] | r[11] | r[15];
+            }
+
+            if (alphaOr == 0) {
+                memset(dst, 0, sizeof(u16) * 4);
+                continue;
+            }
+
+            i32 wx[4];
+
+            mitchellWeights((i64)((fx - x0) * real(65536.) + real(0.5)), wx);
+
+            i32 wx255[4] = {255 * wx[0], 255 * wx[1], 255 * wx[2], 255 * wx[3]};
+
+            if (alphaAnd == 255) {
+                for (int j = 0; j < activeCount; j++) {
+                    const u8* r = activeRows[j] + xOff;
+                    i32 line[4] = {0, 0, 0, 0};
+
+                    for (int i = 0; i < 4; i++) {
+                        const u8* t = r + (size_t)i * 4;
+                        i32 w = wx255[i];
+
+                        for (int k = 0; k < 4; k++) {
+                            line[k] += t[k] * w;
+                        }
+                    }
+
+                    for (int k = 0; k < 4; k++) {
+                        sum[k] += ((line[k] + 8192) >> 14) * activeWy[j];
+                    }
+                }
+            } else {
+                for (int j = 0; j < activeCount; j++) {
+                    const u8* r = activeRows[j] + xOff;
+                    i32 line[4] = {0, 0, 0, 0};
+
+                    for (int i = 0; i < 4; i++) {
+                        const u8* t = r + (size_t)i * 4;
+                        i32 weight = t[3] * wx[i];
+                        i32 by[4] = {weight, weight, weight, wx255[i]};
+
+                        for (int k = 0; k < 4; k++) {
+                            line[k] += t[k] * by[k];
+                        }
+                    }
+
+                    for (int k = 0; k < 4; k++) {
+                        sum[k] += ((line[k] + 8192) >> 14) * activeWy[j];
+                    }
+                }
+            }
+        } else {
+            i32 wx[4];
+
+            mitchellWeights((i64)((fx - x0) * real(65536.) + real(0.5)), wx);
+
+            i32 wx255[4] = {255 * wx[0], 255 * wx[1], 255 * wx[2], 255 * wx[3]};
+            int xs[4];
+
+            for (int i = 0; i < 4; i++) {
+                int cx = ix - 1 + i;
+
+                xs[i] = cx < 0 ? 0 : (cx >= imgW ? imgW - 1 : cx);
+            }
+
+            for (int j = 0; j < activeCount; j++) {
+                const u8* r = activeRows[j];
+                i32 line[4] = {0, 0, 0, 0};
+
+                for (int i = 0; i < 4; i++) {
+                    const u8* t = r + (size_t)xs[i] * 4;
+                    i32 weight = t[3] * wx[i];
+                    i32 by[4] = {weight, weight, weight, wx255[i]};
+
+                    for (int k = 0; k < 4; k++) {
+                        line[k] += t[k] * by[k];
+                    }
+                }
+
+                for (int k = 0; k < 4; k++) {
+                    sum[k] += ((line[k] + 8192) >> 14) * activeWy[j];
+                }
+            }
+        }
+
+        u32 c[4];
+
+        for (int k = 0; k < 4; k++) {
+            c[k] = clampStored((((sum[k] + 8192) >> 14) * 257 + 127) / 255);
+        }
+
+        for (int k = 0; k < 3; k++) {
+            dst[k] = (u16)(c[k] < c[3] ? c[k] : c[3]);
+        }
+
+        dst[3] = (u16)c[3];
+    }
+}
+
 // The paint of count pixels from x on row y, stored premultiplied; a
 // pixel the paint leaves out gets no cover. A gradient takes the t of
 // each pixel, a linear one's in a pass the compiler vectorizes, then
@@ -37960,6 +38125,12 @@ void Render<M>::solidLayer(Raster& r, int x0, int y, const u16* color, const u16
 template <class M>
 void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16* cover, u16* out, PaintRows& rows) {
     if (paint.type != PaintType::Linear && paint.type != PaintType::Radial && paint.type != PaintType::Conic) {
+        if (paint.type == PaintType::Image && !(paint.sharpX > real(0.)) && paint.smooth && !paint.tent && paint.imageInverse[1] == real(0.)) {
+            paintMitchellSpan(paint, x, y, count, out);
+
+            return;
+        }
+
         for (u32 i = 0; i < count; i++) {
             if (!paintAt(paint, real((x + (int)i)) + real(0.5), real(y) + real(0.5), out + (size_t)i * 4)) {
                 memset(out + (size_t)i * 4, 0, sizeof(u16) * 4);
