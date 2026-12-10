@@ -7150,7 +7150,7 @@ namespace {
         void labToXyz(Wide (&v)[3]);
         void xyzToSrgb(Wide (&v)[3]);
         void srgbToOklab(Wide (&v)[3]);
-        void gamutMap(Wide (&rgb)[3]);
+        void gamutMap(Wide (&rgb)[3], const Wide* knownOklab = nullptr);
         Wide hueDegrees(Wide h);
         bool parseFunctionColor(const Token* function, Color& out);
         bool parseColor(Tokens value, Color& out);
@@ -7399,7 +7399,7 @@ namespace {
         bool preservesThreeD(const Lowering& l, const ComputedStyle& style);
         void lowerPlane(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Matrix4& acc, Viewport vp);
         void polygonPlane(const Piece3D& piece, R* n);
-        void sortPieces(Lowering& l, const Piece3D* pieces, u32 count, R eps, Vector<Piece3D>& out);
+        void sortPieces(Lowering& l, const Piece3D* pieces, u32 count, Vector<Piece3D>& out);
         void emitContext(Lowering& l, const Context3D& context);
         void lowerContext(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& ctm, const Matrix4& own, Viewport vp);
         Matrix vectorEffectMatrix(const Matrix& host, const Matrix& m, const Matrix& own, u8 effects);
@@ -18766,7 +18766,7 @@ void Render<M>::srgbToOklab(Wide (&v)[3]) {
 // lightness and hue with local MINDE, a JND of 0.02 and an epsilon of
 // 0.0001 (css-color-4.md, GMA-Binary-local-MINDE).
 template <class M>
-void Render<M>::gamutMap(Wide (&rgb)[3]) {
+void Render<M>::gamutMap(Wide (&rgb)[3], const Wide* knownOklab) {
     auto inside = [&](const Wide(&c)[3]) {
         const Wide slack = num(1e-9);
 
@@ -18784,9 +18784,18 @@ void Render<M>::gamutMap(Wide (&rgb)[3]) {
         return;
     }
 
-    Wide lab[3] = {rgb[0], rgb[1], rgb[2]};
+    Wide lab[3];
 
-    srgbToOklab(lab);
+    if (knownOklab) {
+        lab[0] = knownOklab[0];
+        lab[1] = knownOklab[1];
+        lab[2] = knownOklab[2];
+    } else {
+        lab[0] = rgb[0];
+        lab[1] = rgb[1];
+        lab[2] = rgb[2];
+        srgbToOklab(lab);
+    }
 
     if (lab[0] >= 1.0 || lab[0] <= 0.0) {
         Wide grey = num(lab[0] >= 1.0 ? 1.0 : 0.0);
@@ -18796,25 +18805,29 @@ void Render<M>::gamutMap(Wide (&rgb)[3]) {
         return;
     }
 
-    Wide chroma = sqrt(lab[1] * lab[1] + lab[2] * lab[2]);
+    Wide chroma = hypot(lab[1], lab[2]);
     Wide hue = atan2(lab[2], lab[1]);
     // The colour at a chroma, in sRGB as it is, and clipped; the distance
     // between them in Oklab.
     Wide current[3];
     Wide clipped[3];
     auto distanceAt = [&](Wide c) {
-        Wide v[3] = {lab[0], c * cos(hue), c * sin(hue)};
+        Wide a[3] = {lab[0], c * cos(hue), c * sin(hue)};
+        Wide v[3] = {a[0], a[1], a[2]};
 
         oklabToXyz(v);
         xyzToSrgb(v);
         memcpy(current, v, sizeof(v));
+
+        if (!isfinite(v[0]) || !isfinite(v[1]) || !isfinite(v[2])) {
+            return widen(INFINITY);
+        }
+
         memcpy(clipped, v, sizeof(v));
         clip(clipped);
 
-        Wide a[3] = {current[0], current[1], current[2]};
         Wide b[3] = {clipped[0], clipped[1], clipped[2]};
 
-        srgbToOklab(a);
         srgbToOklab(b);
 
         return sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
@@ -18825,7 +18838,7 @@ void Render<M>::gamutMap(Wide (&rgb)[3]) {
     Wide high = chroma;
     bool lowInside = true;
 
-    if (distanceAt(chroma) >= jnd) {
+    if (!(distanceAt(chroma) < jnd)) {
         while (high - low > epsilon) {
             Wide middle = (low + high) / 2.0;
             Wide e = distanceAt(middle);
@@ -19019,6 +19032,8 @@ bool Render<M>::parseFunctionColor(const Token* function, Color& out) {
     };
     Wide alpha = n == 4 ? component(3, widen(1.0)) : widen(1.0);
     Wide c[3];
+    Wide oklab[3] = {widen(0.0), widen(0.0), widen(0.0)};
+    bool hasOklab = false;
 
     alpha = alpha < 0.0 ? widen(0.0) : (alpha > 1.0 ? widen(1.0) : alpha);
 
@@ -19074,6 +19089,10 @@ bool Render<M>::parseFunctionColor(const Token* function, Color& out) {
         }
 
         if (ok) {
+            oklab[0] = c[0];
+            oklab[1] = c[1];
+            oklab[2] = c[2];
+            hasOklab = true;
             oklabToXyz(c);
         } else {
             labToXyz(c);
@@ -19133,7 +19152,7 @@ bool Render<M>::parseFunctionColor(const Token* function, Color& out) {
         xyzToSrgb(c);
     }
 
-    gamutMap(c);
+    gamutMap(c, hasOklab ? oklab : nullptr);
     out = Color{real(c[0]), real(c[1]), real(c[2]), real(alpha)};
 
     return true;
@@ -24458,12 +24477,36 @@ auto Render<M>::arcLength(const Powers& q, R t0, R t1) -> R {
 // steps along the speed, kept between the two.
 template <class M>
 auto Render<M>::lengthParameter(const Powers& q, R t0, R t1, R length, R whole) -> R {
+    R lo = t0;
+    R hi = t1;
     R t = t0 + (t1 - t0) * (length / whole);
+    R eps = maxf(real(M::roundoff), real(1e-12));
+    R lengthTol = eps * real(4.) * whole;
+    R paramTol = eps * real(4.) * (t1 - t0);
 
-    for (int k = 0; k < 4; k++) {
+    for (int k = 0; k < 48; k++) {
+        R at = arcLength(q, t0, t);
+        R diff = at - length;
+
+        if (diff < real(0.)) {
+            lo = t;
+        } else {
+            hi = t;
+        }
+
+        if (fabs(diff) <= lengthTol || hi - lo <= paramTol) {
+            break;
+        }
+
         DPoint v = powerVelocity(q, t);
+        R speed = real(3.0) * lengthOf(v.x, v.y);
+        R next = speed > real(0.) ? t - diff / speed : (lo + hi) * real(0.5);
 
-        t = fmin(fmax(t - (arcLength(q, t0, t) - length) / (real(3.0) * sqrt(v.x * v.x + v.y * v.y)), t0), t1);
+        if (!(next > lo && next < hi)) {
+            next = (lo + hi) * real(0.5);
+        }
+
+        t = next;
     }
 
     return t;
@@ -30780,19 +30823,22 @@ void Render<M>::imageMaskLayer(Lowering& l, Node* element, const ComputedStyle& 
     auto boxOf = [&](u8 kind) {
         return kind == (u8)GeometryBox::View ? (root ? fill : Box{real(0.), real(0.), vp.width, vp.height}) : (kind == (u8)GeometryBox::Fill ? fill : stroke);
     };
-    Box painted = layer.clip == 255 ? Box{-real(3e7), -real(3e7), real(3e7), real(3e7)} : boxOf(layer.clip);
+    Box painted;
 
     // A layer clipped to nothing is clipped to the raster, two pixels
-    // round it, as its paint shows nowhere else: its far box would
-    // otherwise weigh its positions at 3e7 (D61).
+    // round it, as its paint shows nowhere else (D61).
     if (layer.clip == 255) {
         Matrix inverse;
 
-        if (invert(m, inverse)) {
-            Box seen = deviceBox(inverse, Box{-real(2.), -real(2.), real(l.width) + real(2.), real(l.height) + real(2.)});
+        if (!invert(m, inverse)) {
+            addRectClip(l, m, real(0.), real(0.), real(0.), real(0.));
 
-            painted = Box{maxf(painted.x0, seen.x0), maxf(painted.y0, seen.y0), minf(painted.x1, seen.x1), minf(painted.y1, seen.y1)};
+            return;
         }
+
+        painted = deviceBox(inverse, Box{-real(2.), -real(2.), real(l.width) + real(2.), real(l.height) + real(2.)});
+    } else {
+        painted = boxOf(layer.clip);
     }
 
     Vector<Op> program(ctx);
@@ -30897,7 +30943,29 @@ void Render<M>::borderMaskLayer(Lowering& l, Node* element, const ComputedStyle&
         width[k] = (border.autos >> k) & 1 ? (natural[axis] > real(0.) ? slice[k] : real(0.)) : (given.unit == Unit::Number ? real(0.) : resolveAgainst(given, span[axis], vp, fs));
     }
 
-    R shrink = minf(real(1.), minf(span[0] / maxf(width[1] + width[3], real(1e-30)), span[1] / maxf(width[0] + width[2], real(1e-30))));
+    R shrink = real(1.);
+    R horiz = width[1] + width[3];
+    R vert = width[0] + width[2];
+
+    if (horiz > span[0]) {
+        R ratio = span[0] / horiz;
+
+        if (span[0] > real(0.) && !(ratio > real(0.))) {
+            imprecise = true;
+        }
+
+        shrink = minf(shrink, ratio);
+    }
+
+    if (vert > span[1]) {
+        R ratio = span[1] / vert;
+
+        if (span[1] > real(0.) && !(ratio > real(0.))) {
+            imprecise = true;
+        }
+
+        shrink = minf(shrink, ratio);
+    }
 
     for (R& w : width) {
         w *= shrink;
@@ -30917,11 +30985,15 @@ void Render<M>::borderMaskLayer(Lowering& l, Node* element, const ComputedStyle&
     R scale[4];
 
     for (int k = 0; k < 4; k++) {
-        scale[k] = width[k] / slice[k];
+        scale[k] = slice[k] > real(0.) ? width[k] / slice[k] : real(0.);
+
+        if (width[k] > real(0.) && slice[k] > real(0.) && (!isfinite(scale[k]) || !(scale[k] > real(0.)))) {
+            imprecise = true;
+        }
     }
 
     auto usable = [&](R k) {
-        return k > real(0.) && k < real(1e30);
+        return k > real(0.) && isfinite(k);
     };
     // A part of the image scaled onto a tile of w by h the matrix
     // places.
@@ -31220,7 +31292,7 @@ IntBox Render<M>::pixelBox(const Box& box, const IntBox& limit) {
             return into;
         }
 
-        return up ? wholeCeil(v, coverageTolerance) : wholeFloor(v, coverageTolerance);
+        return up ? wholeCeil(v, real(0x1p-17)) : wholeFloor(v, real(0x1p-17));
     };
     R x0 = side(box.x0, false, limit.x0, limit.x1);
     R y0 = side(box.y0, false, limit.y0, limit.y1);
@@ -34796,7 +34868,7 @@ void Render<M>::polygonPlane(const Piece3D& piece, R* n) {
 // (css-transforms-2.md, 3d-rendering-contexts: intersection by Newell's
 // algorithm); pieces in one plane keep their paint order.
 template <class M>
-void Render<M>::sortPieces(Lowering& l, const Piece3D* pieces, u32 count, R eps, Vector<Piece3D>& out) {
+void Render<M>::sortPieces(Lowering& l, const Piece3D* pieces, u32 count, Vector<Piece3D>& out) {
     if (!count) {
         return;
     }
@@ -34815,6 +34887,15 @@ void Render<M>::sortPieces(Lowering& l, const Piece3D* pieces, u32 count, R eps,
         const Piece3D& piece = pieces[k];
         int sides[2] = {0, 0};
         R* s = (R*)l.pool->allocate(sizeof(R) * piece.count);
+        R pairScale = real(1.0);
+
+        for (u32 i = 0; i < piece.count; i++) {
+            const R* p = piece.points[i];
+
+            pairScale = fmax(pairScale, fabs(n[0] * p[0]) + fabs(n[1] * p[1]) + fabs(n[2] * p[2]) + fabs(n[3]));
+        }
+
+        R eps = pairScale * real(1e-6);
 
         for (u32 i = 0; i < piece.count; i++) {
             const R* p = piece.points[i];
@@ -34880,9 +34961,9 @@ void Render<M>::sortPieces(Lowering& l, const Piece3D* pieces, u32 count, R eps,
     // and before those in front, as the eye sees the plane's sides.
     bool eyeInFront = n[2] > real(0.0);
 
-    sortPieces(l, eyeInFront ? back : front, eyeInFront ? backs : fronts, eps, out);
+    sortPieces(l, eyeInFront ? back : front, eyeInFront ? backs : fronts, out);
     out.append(on, ons);
-    sortPieces(l, eyeInFront ? front : back, eyeInFront ? fronts : backs, eps, out);
+    sortPieces(l, eyeInFront ? front : back, eyeInFront ? fronts : backs, out);
 }
 
 // Lays the planes of a context over, from the back: each piece of a
@@ -34890,7 +34971,6 @@ void Render<M>::sortPieces(Lowering& l, const Piece3D* pieces, u32 count, R eps,
 template <class M>
 void Render<M>::emitContext(Lowering& l, const Context3D& context) {
     Vector<Piece3D> pieces(ctx);
-    R scale = real(1.0);
 
     for (u32 i = 0; i < context.planes.length(); i++) {
         const Plane3D& plane = context.planes[i];
@@ -34952,20 +35032,13 @@ void Render<M>::emitContext(Lowering& l, const Context3D& context) {
         }
 
         polygonPlane(piece, piece.n);
-
-        for (u32 k = 0; k < piece.count; k++) {
-            for (int c = 0; c < 3; c++) {
-                scale = fmax(scale, fabs(piece.points[k][c]));
-            }
-        }
-
         pieces.pushBack(piece);
     }
 
     Vector<Piece3D> sorted(ctx);
     Matrix fromTarget;
 
-    sortPieces(l, pieces.data(), (u32)pieces.length(), scale * real(1e-6), sorted);
+    sortPieces(l, pieces.data(), (u32)pieces.length(), sorted);
     invert(context.target, fromTarget);
 
     for (const Piece3D& piece : sorted) {
@@ -45215,11 +45288,45 @@ void Render<M>::readHeld(const Plane& in, int x, int y, const Box& support, u16*
 // extended input is about as flat.
 template <class M>
 void Render<M>::blurBuffer(FilterRun& run, const Plane& in, const Plane& out, const IntBox& box, R sigmaX, R sigmaY, bool consume, EdgeMode edge, const IntBox& src, const Box& support) {
-    bool edged = edge != EdgeMode::None;
-    R limit = real(2.) * real((src.x1 - src.x0 > src.y1 - src.y0 ? src.x1 - src.x0 : src.y1 - src.y0));
+    // An empty box is empty by its x, as boxInside leaves it.
+    if (box.x1 <= box.x0 || box.y1 <= box.y0) {
+        return;
+    }
 
-    sigmaX = edged ? minf(sigmaX, limit) : sigmaX;
-    sigmaY = edged ? minf(sigmaY, limit) : sigmaY;
+    bool edged = edge != EdgeMode::None;
+
+    if (edge == EdgeMode::Wrap) {
+        sigmaX = minf(sigmaX, real(2.) * real(src.x1 - src.x0));
+        sigmaY = minf(sigmaY, real(2.) * real(src.y1 - src.y0));
+    } else if (edge == EdgeMode::Duplicate) {
+        // Bound the padded intermediate plane by memory budget without
+        // clipping finite duplicate-edge deviations on small inputs.
+        constexpr u64 pixelBudget = 16ull << 20;
+        u64 boxW = (u64)(box.x1 - box.x0);
+        u64 boxH = (u64)(box.y1 - box.y0);
+        auto capAxis = [&](R sigma, u64 span, u64 other) {
+            if (!(sigma > real(0.))) {
+                return sigma;
+            }
+
+            u64 maxSpan = pixelBudget / (other > 0 ? other : 1);
+            u64 maxReach = maxSpan > span ? (maxSpan - span) / 2 : 0;
+            R maxSigma = real((double)maxReach) / real(3.);
+
+            return minf(sigma, maxSigma);
+        };
+
+        if (sigmaX > real(0.) && sigmaY > real(0.)) {
+            constexpr u64 side = 4096ull;
+
+            sigmaX = capAxis(sigmaX, boxW, boxH > side ? boxH : side);
+            sigmaY = capAxis(sigmaY, boxH, boxW > side ? boxW : side);
+        } else if (sigmaX > real(0.)) {
+            sigmaX = capAxis(sigmaX, boxW, boxH);
+        } else if (sigmaY > real(0.)) {
+            sigmaY = capAxis(sigmaY, boxH, boxW);
+        }
+    }
 
     int reachX = blurReach(sigmaX);
     int reachY = blurReach(sigmaY);
@@ -45231,11 +45338,6 @@ void Render<M>::blurBuffer(FilterRun& run, const Plane& in, const Plane& out, co
     BlurScratch scratch(ctx);
     Vector<u16> rows(ctx);
     Vector<u16> columns(ctx);
-
-    // An empty box is empty by its x, as boxInside leaves it.
-    if (box.x1 <= box.x0) {
-        return;
-    }
 
     // The horizontal pass goes over the input itself when the input is
     // dead after the blur: a row is read whole before it is written.
@@ -45577,14 +45679,41 @@ bool Render<M>::filterColorMatrix(FilterRun& run, const FilterPrimitive& p, cons
     }
 
     // A row at a time: each pixel not premultiplied, each row of the
-    // matrix a fixed sum over it, the colours premultiplied again by the
-    // alpha they come to.
+    // matrix a fixed sum over it when all coefficients fit in the fast
+    // integer range, else evaluated in R without clamping coefficients.
+    bool wideMatrix = false;
+
+    for (int i = 0; i < 20; i++) {
+        if (!(fabs(m[i]) <= real(0x1p13))) {
+            wideMatrix = true;
+            break;
+        }
+    }
+
     i32 factors[4][4];
     FixedSum sums[4];
 
-    for (int k = 0; k < 4; k++) {
-        sums[k] = fixSum(m + k * 5, 4, m[k * 5 + 4], factors[k]);
+    if (!wideMatrix) {
+        for (int k = 0; k < 4; k++) {
+            sums[k] = fixSum(m + k * 5, 4, m[k * 5 + 4], factors[k]);
+        }
     }
+
+    auto evalRow = [&](int k, const u32* c) {
+        R r0 = m[k * 5 + 0] * real(c[0]) / real(65535.);
+        R r1 = m[k * 5 + 1] * real(c[1]) / real(65535.);
+        R r2 = m[k * 5 + 2] * real(c[2]) / real(65535.);
+        R r3 = m[k * 5 + 3] * real(c[3]) / real(65535.);
+        R r4 = m[k * 5 + 4];
+        R total = r0 + r1 + r2 + r3 + r4;
+        R mag = fabs(r0) + fabs(r1) + fabs(r2) + fabs(r3) + fabs(r4);
+
+        if (!isfinite(total) || (total > -slack * mag && total < real(1.) + slack * mag && slack * mag > real(0.5) / real(65535.))) {
+            imprecise = true;
+        }
+
+        return toUnit16(total);
+    };
 
     const IntBox& b = p.box;
     size_t n = (size_t)(b.x1 - b.x0);
@@ -45593,9 +45722,10 @@ bool Render<M>::filterColorMatrix(FilterRun& run, const FilterPrimitive& p, cons
     row.reserve(n * 4);
 
     u32 zv[4];
+    u32 zeros[4] = {0, 0, 0, 0};
 
     for (int k = 0; k < 4; k++) {
-        zv[k] = fixedValue(sums[k], sums[k].constant);
+        zv[k] = wideMatrix ? evalRow(k, zeros) : fixedValue(sums[k], sums[k].constant);
     }
 
     u16 zeroOut[4] = {(u16)div65535(zv[0] * zv[3]), (u16)div65535(zv[1] * zv[3]), (u16)div65535(zv[2] * zv[3]), (u16)zv[3]};
@@ -45628,11 +45758,17 @@ bool Render<M>::filterColorMatrix(FilterRun& run, const FilterPrimitive& p, cons
                 unpremultiplyStored(sp, c);
             }
 
-            for (int k = 0; k < 4; k++) {
-                const i32* q = factors[k];
-                u32 drop = sums[k].drop;
+            if (wideMatrix) {
+                for (int k = 0; k < 4; k++) {
+                    v[k] = evalRow(k, c);
+                }
+            } else {
+                for (int k = 0; k < 4; k++) {
+                    const i32* q = factors[k];
+                    u32 drop = sums[k].drop;
 
-                v[k] = fixedValue(sums[k], sums[k].constant + q[0] * (i32)(c[0] >> drop) + q[1] * (i32)(c[1] >> drop) + q[2] * (i32)(c[2] >> drop) + q[3] * (i32)(c[3] >> drop));
+                    v[k] = fixedValue(sums[k], sums[k].constant + q[0] * (i32)(c[0] >> drop) + q[1] * (i32)(c[1] >> drop) + q[2] * (i32)(c[2] >> drop) + q[3] * (i32)(c[3] >> drop));
+                }
             }
 
             if (v[3] == 65535u) {
@@ -46762,26 +46898,24 @@ bool Render<M>::filterConvolve(FilterRun& run, const FilterPrimitive& p, const P
         return true;
     }
 
-    // A kernel sums to zero, and its divisor is then one, when its sum is
-    // lost in the rounding of its values to binary: within a millionth
-    // of their magnitude. The sum and the divisor are those parsed, in
-    // the parse precision in every mode (D61).
-    Vector<double> parsed(ctx);
-    Wide total = num(0.0);
-    Wide magnitude = num(0.0);
+    // Sum the kernel in the drawing's precision; when a near-zero sum
+    // lies within the rounding error of its terms, ask for more precision
+    // so decimal-zero kernels cancel exactly while genuine tiny sums keep
+    // their divisor (D61).
+    R total = real(0.);
+    R magnitude = real(0.);
 
-    reader().numberList(doc, p.node, AtomKernelMatrix, parsed);
-
-    for (double each : parsed) {
-        Wide k = widen(each);
-
+    for (R k : kernel) {
         total += k;
         magnitude += fabs(k);
     }
 
-    Wide whole = fabs(total) <= magnitude * widen(0x1p-20) ? widen(0.0) : total;
-    Wide given = num(reader().numberOf(doc, p.node, AtomDivisor, NAN));
-    R divisor = narrowed(given == given && given != 0.0 ? given : (whole == 0.0 ? widen(1.0) : whole));
+    if (!isfinite(total) || (total != real(0.) && fabs(total) <= magnitude * slack * real(kernel.length()))) {
+        imprecise = true;
+    }
+
+    R given = numberOf(doc, p.node, AtomDivisor, real(NAN));
+    R divisor = given == given && given != real(0.) ? given : (total == real(0.) ? real(1.) : total);
 
     R bias = numberOf(doc, p.node, AtomBias, real(0.));
     int targetX = (int)numberOf(doc, p.node, AtomTargetX, real((orderX / 2)));
@@ -46836,17 +46970,25 @@ bool Render<M>::filterConvolve(FilterRun& run, const FilterPrimitive& p, const P
     spacedTaps.zero((size_t)n * 4);
 
     bool pointwise = true;
+    bool wideWeights = !(fabs(bias) <= real(0x1p13));
 
     for (int j = 0; j < orderY; j++) {
         for (int i = 0; i < orderX; i++) {
             R k = kernel[(size_t)((orderY - 1 - j) * orderX + (orderX - 1 - i))];
+            R weight = k / divisor;
 
             pointwise = pointwise && (k == real(0.) || (i == targetX && j == targetY));
-            weights.mut((size_t)(j * orderX + i)) = k / divisor;
+            weights.mut((size_t)(j * orderX + i)) = weight;
+            wideWeights = wideWeights || !(fabs(weight) <= real(0x1p13));
         }
     }
 
-    FixedSum fixed = fixSum(weights.data(), weights.length(), bias, factors.mutData());
+    FixedSum fixed = wideWeights ? FixedSum{0, 0, 0, 0, 0} : fixSum(weights.data(), weights.length(), bias, factors.mutData());
+    Vector<R> accWide(ctx);
+
+    if (wideWeights) {
+        accWide.zero((size_t)n * 4);
+    }
 
     // The edge mode maps a coordinate past the input back into it, or
     // leaves it out.
@@ -46924,22 +47066,86 @@ bool Render<M>::filterConvolve(FilterRun& run, const FilterPrimitive& p, const P
         return (const u16*)out;
     };
 
-    // Taps a kernel unit apart read between pixels: the four around a
-    // tap, each by the edge mode, mixed by their distance, the bilinear
-    // interpolation filter-effects-1.md recommends for the resampling.
+    // Taps a kernel unit apart read between pixels: fold coordinates in R
+    // before converting to int so large offsets do not overflow int, then
+    // mix the four neighbouring pixels bilinearly.
+    auto spacedAxis = [&](R coord, int lo, int hi, int& i0, int& i1, R& w) {
+        int extent = hi - lo;
+
+        if (extent <= 0) {
+            i0 = i1 = -1;
+            w = real(0.);
+
+            return;
+        }
+
+        if (edge == EdgeMode::Duplicate) {
+            if (coord <= real(lo)) {
+                i0 = i1 = lo;
+                w = real(0.);
+            } else if (coord >= real(hi - 1)) {
+                i0 = i1 = hi - 1;
+                w = real(0.);
+            } else {
+                R f = floor(coord);
+
+                i0 = (int)f;
+                i1 = i0 + 1;
+                w = coord - f;
+            }
+        } else if (edge == EdgeMode::None) {
+            if (coord <= real(lo - 1) || coord >= real(hi)) {
+                i0 = i1 = -1;
+                w = real(0.);
+            } else {
+                R f = floor(coord);
+                int base = (int)f;
+
+                w = coord - f;
+                i0 = base >= lo && base < hi ? base : -1;
+                i1 = base + 1 >= lo && base + 1 < hi ? base + 1 : -1;
+            }
+        } else {
+            R spanR = real(extent);
+            R rel = fmod(coord - real(lo), spanR);
+
+            if (!isfinite(rel) || !(fabs(coord) * slack <= samplingTolerance)) {
+                imprecise = true;
+            }
+
+            if (rel < real(0.)) {
+                rel += spanR;
+            }
+
+            R f = floor(rel);
+            int b0 = (int)f;
+
+            if (b0 < 0 || b0 >= extent) {
+                b0 = 0;
+            }
+
+            i0 = lo + b0;
+            i1 = lo + (b0 + 1 == extent ? 0 : b0 + 1);
+            w = rel - f;
+        }
+    };
     auto spacedRow = [&](R tx, R ty) {
-        int y0 = (int)floor(ty);
-        R wy = ty - real(y0);
+        int ys[2];
+        R wy;
+
+        spacedAxis(ty, src.y0, src.y1, ys[0], ys[1], wy);
 
         for (int x = 0; x < n; x++) {
-            R fx = real((box.x0 + x)) + tx;
-            int x0 = (int)floor(fx);
-            R wx = fx - real(x0);
+            int xs[2];
+            R wx;
+
+            spacedAxis(real((box.x0 + x)) + tx, src.x0, src.x1, xs[0], xs[1], wx);
+
             R mixed[4] = {real(0.), real(0.), real(0.), real(0.)};
 
             for (int k = 0; k < 4; k++) {
-                int sx = edgeFold(x0 + (k & 1), src.x0, src.x1, edge);
-                int sy = edgeFold(y0 + (k >> 1), src.y0, src.y1, edge);
+                int sx = xs[k & 1];
+                int sy = ys[k >> 1];
                 R w = (k & 1 ? wx : real(1.) - wx) * (k >> 1 ? wy : real(1.) - wy);
                 u32 c[4];
 
@@ -46963,8 +47169,75 @@ bool Render<M>::filterConvolve(FilterRun& run, const FilterPrimitive& p, const P
     };
 
     for (int y = box.y0; y < box.y1; y++) {
-        i32* sums = acc.mutData();
         size_t lanes = (size_t)n * 4;
+
+        if (wideWeights) {
+            R* sums = accWide.mutData();
+
+            for (size_t c = 0; c < lanes; c++) {
+                sums[c] = bias;
+            }
+
+            for (int j = 0; j < orderY; j++) {
+                const u16* t = nullptr;
+
+                for (int i = 0; i < orderX; i++) {
+                    R w = weights[(size_t)(j * orderX + i)];
+
+                    if (w == real(0.)) {
+                        continue;
+                    }
+
+                    if (!t && !spaced) {
+                        t = taps(y - targetY + j);
+                    }
+
+                    const u16* tap = spaced ? spacedRow(real((i - targetX)) * unitX, real(y) + real((j - targetY)) * unitY) : t + (size_t)i * 4;
+
+                    for (size_t c = 0; c < lanes; c++) {
+                        sums[c] += w * (real(tap[c]) / real(65535.));
+                    }
+                }
+            }
+
+            u16* o = planeAt(out, box.x0, y);
+
+            if (preserve) {
+                readStored(in, box.x0, box.x1, y, row.mutData());
+            }
+
+            for (int x = 0; x < n; x++) {
+                const R* a = sums + (size_t)x * 4;
+                u16* d = o + (size_t)x * 4;
+
+                if (preserve) {
+                    u32 alpha = row[(size_t)x * 4 + 3];
+                    R unbiased = bias * (real(1.) - real(alpha) / real(65535.));
+
+                    for (int ch = 0; ch < 3; ch++) {
+                        d[ch] = (u16)div65535(toUnit16(a[ch] - unbiased) * alpha);
+                    }
+
+                    d[3] = (u16)alpha;
+                    continue;
+                }
+
+                u32 alpha = toUnit16(a[3]);
+                R unbiased = bias * (real(1.) - real(alpha) / real(65535.));
+
+                for (int ch = 0; ch < 3; ch++) {
+                    u32 v = toUnit16(a[ch] - unbiased);
+
+                    d[ch] = (u16)(v < alpha ? v : alpha);
+                }
+
+                d[3] = (u16)alpha;
+            }
+
+            continue;
+        }
+
+        i32* sums = acc.mutData();
 
         for (size_t c = 0; c < lanes; c++) {
             sums[c] = fixed.constant;
@@ -47322,10 +47595,32 @@ void Render<M>::filterTurbulence(FilterRun& run, const FilterPrimitive& p, const
     // stops there.
     octaves = octaves < 150 ? octaves : 150;
 
-    // The seed saturates to 32 bits before it is truncated; turbulenceInit
-    // clamps the large ones further.
-    R seedValue = numberOf(doc, p.node, AtomSeed, real(0.));
-    long seed = seedValue >= real(2147483648.) ? 2147483647 : (seedValue < -real(2147483648.) ? -2147483647 - 1 : (long)seedValue);
+    // Filter Effects truncates seed toward zero before normalizing
+    // non-positive values modulo (2^31 - 2) without saturating to 32 bits.
+    Wide rawSeed = widen(0.0);
+
+    if constexpr (M::fallible) {
+        rawSeed = widen(reader().numberOf(doc, p.node, AtomSeed, 0.));
+    } else {
+        rawSeed = numberOf(doc, p.node, AtomSeed, real(0.));
+    }
+
+    Wide seedValue = trunc(rawSeed);
+    long seed;
+
+    if (seedValue > widen(2147483646.0)) {
+        seed = 2147483646;
+    } else if (seedValue <= widen(0.0)) {
+        if constexpr (M::fallible) {
+            if (!(fabs(seedValue) < widen(0x1p52))) {
+                imprecise = true;
+            }
+        }
+
+        seed = -(long)fmod(seedValue, widen(2147483646.0)) + 1;
+    } else {
+        seed = (long)seedValue;
+    }
     u32 type = attribute(p.node, AtomType);
     bool fractal = type && trim(textOf(doc, type)) == SV("fractalNoise");
     u32 stitchValue = attribute(p.node, AtomStitchTiles);
