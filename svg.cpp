@@ -7051,7 +7051,7 @@ namespace {
         void closePath(Path& path);
         void closePath(Path& path, Point step, R reach);
         void arcTo(Path& path, Point p0, R rxIn, R ryIn, Wide angle, bool large, bool sweep, Point p1);
-        bool parsePathData(StringView text, Path& path);
+        bool parsePathData(StringView text, Path& path, bool needBack = false);
         void parsePoints(ObjPool& pool, StringView text, Vector<Wide>& out, Vector<PathDecimal>& decimals);
         void ellipseQuarter(Path& path, DPoint center, DPoint u, DPoint v);
         void ellipseQuarter(Path& path, DPoint center, DPoint u, DPoint v, Point end);
@@ -8252,6 +8252,8 @@ namespace {
         Wide originY = Wide();
         // Its data needs more precision than this one (D61).
         bool imprecise = false;
+        // Whether back has been computed for marker placement.
+        bool hasBack = false;
 
         explicit Path(Context& ctx);
     };
@@ -17159,24 +17161,6 @@ namespace {
         return true;
     }
 
-    // A path string is SVG path syntax, not a CSS numeric token. An
-    // argument outside the supported finite float range ends its segment;
-    // path error recovery keeps the preceding complete segments. Keep
-    // the supported argument in double precision for relative arithmetic.
-    static bool readPathNumber(const u8*& p, const u8* end, double& out) {
-        const u8* s = p;
-        double value;
-
-        if (!readDoubleSyntax(s, end, value) || !isfinite((float)value)) {
-            return false;
-        }
-
-        p = s;
-        out = value;
-
-        return true;
-    }
-
     // Past white space, a comma perhaps, and white space after it, in
     // path data (svg2/paths.md#PathDataBNF).
     static void skipSeparator(const u8*& p, const u8* end) {
@@ -20426,19 +20410,63 @@ void PathDecimal::normalize() {
 }
 
 bool PathDecimal::scale(i64& value, i64 power) {
-    constexpr i64 limit = 9223372036854775807ll;
+    static constexpr i64 pow10[19] = {
+        1ll,
+        10ll,
+        100ll,
+        1000ll,
+        10000ll,
+        100000ll,
+        1000000ll,
+        10000000ll,
+        100000000ll,
+        1000000000ll,
+        10000000000ll,
+        100000000000ll,
+        1000000000000ll,
+        10000000000000ll,
+        100000000000000ll,
+        1000000000000000ll,
+        10000000000000000ll,
+        100000000000000000ll,
+        1000000000000000000ll,
+    };
+    static constexpr i64 bound10[19] = {
+        9223372036854775807ll,
+        922337203685477580ll,
+        92233720368547758ll,
+        9223372036854775ll,
+        922337203685477ll,
+        92233720368547ll,
+        9223372036854ll,
+        922337203685ll,
+        92233720368ll,
+        9223372036ll,
+        922337203ll,
+        92233720ll,
+        9223372ll,
+        922337ll,
+        92233ll,
+        9223ll,
+        922ll,
+        92ll,
+        9ll,
+    };
+
+    if (power <= 0) {
+        return true;
+    }
 
     if (power > 18) {
         return false;
     }
 
-    while (power-- > 0) {
-        if (value > limit / 10 || value < -limit / 10) {
-            return false;
-        }
-
-        value *= 10;
+    if (value > bound10[power] || value < -bound10[power]) {
+        return false;
     }
+
+    value *= pow10[power];
+
     return true;
 }
 
@@ -20447,6 +20475,7 @@ void PathDecimal::add(PathDecimal value) {
         known = false;
         return;
     }
+
     if (value.coefficient == 0) {
         return;
     }
@@ -20455,15 +20484,17 @@ void PathDecimal::add(PathDecimal value) {
         *this = value;
         return;
     }
+
     i64 power = exponent < value.exponent ? exponent : value.exponent;
     i64 a = coefficient;
     i64 b = value.coefficient;
     constexpr i64 limit = 9223372036854775807ll;
 
-    if (!scale(a, exponent - power) || !scale(b, value.exponent - power) || (b > 0 && a > limit - b) || (b < 0 && a < -limit - b)) {
+    if ((exponent != power && !scale(a, exponent - power)) || (value.exponent != power && !scale(b, value.exponent - power)) || (b > 0 && a > limit - b) || (b < 0 && a < -limit - b)) {
         known = false;
         return;
     }
+
     coefficient = a + b;
     exponent = power;
     normalize();
@@ -20532,8 +20563,8 @@ namespace {
             }
         }
         out.coefficient *= negative ? -1 : 1;
-        out.exponent = sign * exponent - fraction + zeros;
-        out.normalize();
+        out.exponent = out.coefficient == 0 ? 0 : sign * exponent - fraction + zeros;
+
         return out;
     }
 
@@ -20555,17 +20586,122 @@ PathNumber::operator double() const {
 namespace {
     static bool readPathArgument(const u8*& p, const u8* end, PathNumber& out) {
         const u8* first = p;
+        const u8* s = p;
+        bool negative = false;
+        bool digits = false;
+        PathDecimal dec;
+        i64 fraction = 0;
+        i64 zeros = 0;
+        constexpr i64 limit = 9223372036854775807ll;
 
-        if (!readPathNumber(p, end, out.binary)) {
+        if (s < end && (*s == '+' || *s == '-')) {
+            negative = *s == '-';
+            s++;
+        }
+
+        while (s < end && *s >= '0' && *s <= '9') {
+            int digit = *s - '0';
+
+            if (digit == 0) {
+                zeros += dec.coefficient != 0;
+            } else if (dec.known) {
+                if ((zeros && !PathDecimal::scale(dec.coefficient, zeros)) || dec.coefficient > (limit - digit) / 10) {
+                    dec.known = false;
+                } else {
+                    dec.coefficient = dec.coefficient * 10 + digit;
+                }
+
+                zeros = 0;
+            }
+
+            digits = true;
+            s++;
+        }
+
+        if (at(s, end, '.') && s + 1 < end && s[1] >= '0' && s[1] <= '9') {
+            s++;
+
+            while (s < end && *s >= '0' && *s <= '9') {
+                int digit = *s - '0';
+
+                fraction++;
+
+                if (digit == 0) {
+                    zeros += dec.coefficient != 0;
+                } else if (dec.known) {
+                    if ((zeros && !PathDecimal::scale(dec.coefficient, zeros)) || dec.coefficient > (limit - digit) / 10) {
+                        dec.known = false;
+                    } else {
+                        dec.coefficient = dec.coefficient * 10 + digit;
+                    }
+
+                    zeros = 0;
+                }
+
+                digits = true;
+                s++;
+            }
+        }
+
+        if (!digits) {
             return false;
         }
 
-        out.decimal = pathDecimal(first, p);
-        out.text = StringView(first, p);
+        i64 expPart = 0;
 
-        if (out.decimal.known) {
-            out.binary = out.decimal.value();
+        if (s < end && (*s == 'e' || *s == 'E')) {
+            const u8* e = s + 1;
+            int expSign = 1;
+            int written = 0;
+            bool expDigits = false;
+
+            if (e < end && (*e == '+' || *e == '-')) {
+                expSign = *e == '-' ? -1 : 1;
+                e++;
+            }
+
+            while (e < end && *e >= '0' && *e <= '9') {
+                written = written < 10000 ? written * 10 + (*e - '0') : written;
+                expDigits = true;
+                e++;
+            }
+
+            if (expDigits) {
+                expPart = (i64)expSign * written;
+                s = e;
+            }
         }
+
+        if (dec.coefficient == 0) {
+            dec.exponent = 0;
+        } else {
+            if (negative) {
+                dec.coefficient = -dec.coefficient;
+            }
+
+            dec.exponent = expPart - fraction + zeros;
+        }
+
+        double val = 0.0;
+
+        if (dec.known) {
+            val = dec.value();
+        } else {
+            const u8* fallback = first;
+
+            if (!readDoubleSyntax(fallback, s, val)) {
+                return false;
+            }
+        }
+
+        if (!isfinite((float)val)) {
+            return false;
+        }
+
+        p = s;
+        out.binary = val;
+        out.decimal = dec;
+        out.text = StringView(first, s);
 
         return true;
     }
@@ -20674,7 +20810,8 @@ T PathCoordinate<M, T>::at(PathNumber value, T number, bool relative) const {
 // Path data into path, as far as it is good; false when it is not good
 // to its end.
 template <class M>
-bool Render<M>::parsePathData(StringView text, Path& path) {
+bool Render<M>::parsePathData(StringView text, Path& path, bool needBack) {
+    path.hasBack = needBack;
     // The data's points: in a finer mode its numbers as written, in its
     // own (D62, D67), in the others the doubles they are read as.
     using Coordinate = typename Choose<M::finer, Wide, double>::Type;
@@ -20794,7 +20931,7 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
             storedStep = Point{narrowed(widen(q.x) - widen(storedSpot.x)), narrowed(widen(q.y) - widen(storedSpot.y))};
 
             // The last point's steps are both known now.
-            if (entered) {
+            if (needBack && entered) {
                 turnedBack(storedIndex, turnsBackDecimals(priorDecimal, storedDecimal, written));
             }
 
@@ -20881,11 +21018,11 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
         if (upper == 'Z') {
             // The close turns from the last step and into the first as
             // written, as the others do.
-            if (entered) {
+            if (needBack && entered) {
                 turnedBack(storedIndex, turnsBackDecimals(priorDecimal, storedDecimal, startDecimal));
             }
 
-            if (subpathPoints > 1) {
+            if (needBack && subpathPoints > 1) {
                 turnedBack(path.subpath, turnsBackDecimals(storedDecimal, startDecimal, secondDecimal));
             }
 
@@ -21336,6 +21473,7 @@ template <class M>
 bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle& style, Viewport vp, Path& path) {
     const Document& doc = *l.doc;
     R fs = style.fontSize;
+    bool needBack = style.markers[0] || style.markers[1] || style.markers[2];
 
     switch (node->name) {
         case AtomPath: {
@@ -21352,7 +21490,7 @@ bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle&
                 // one precision: its paths are parsed for each drawing.
                 Path fresh(ctx);
 
-                parsePathData(textOf(doc, d), fresh);
+                parsePathData(textOf(doc, d), fresh, needBack);
                 path.verbs.append(fresh.verbs.data(), fresh.verbs.length());
                 path.points.append(fresh.points.data(), fresh.points.length());
                 path.steps.append(fresh.steps.data(), fresh.steps.length());
@@ -21362,6 +21500,7 @@ bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle&
                 path.local.append(fresh.local.data(), fresh.local.length());
                 path.originX = fresh.originX;
                 path.originY = fresh.originY;
+                path.hasBack = fresh.hasBack;
             } else if (d) {
                 Vector<void*>& parsed = doc.paths[M::index];
 
@@ -21376,10 +21515,17 @@ bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle&
                     Path* fresh = doc.pool->template make<Path>(*doc.ctx);
 
                     imprecise = false;
-                    parsePathData(textOf(doc, d), *fresh);
+                    parsePathData(textOf(doc, d), *fresh, needBack);
                     fresh->imprecise = imprecise;
                     imprecise = before;
                     parsed.mut(d) = fresh;
+                } else if (needBack && !((Path*)parsed[d])->hasBack) {
+                    Path* cached = (Path*)parsed[d];
+                    Path withBack(*doc.ctx);
+
+                    parsePathData(textOf(doc, d), withBack, true);
+                    cached->back.xchg(withBack.back);
+                    cached->hasBack = true;
                 }
 
                 const Path& cached = *(const Path*)parsed[d];
@@ -21395,6 +21541,7 @@ bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle&
                 path.local.append(cached.local.data(), cached.local.length());
                 path.originX = cached.originX;
                 path.originY = cached.originY;
+                path.hasBack = cached.hasBack;
             }
         } break;
         case AtomRect: {
@@ -21594,19 +21741,23 @@ bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle&
             // Whether its steps turn back at its points, decided on its
             // numbers as written, as path data's are; a polygon's close's at
             // its last point and its first, where its markers take it.
-            auto spot = [&](size_t k) {
-                return PathSpot{decimals[2 * k], decimals[2 * k + 1]};
-            };
+            if (needBack) {
+                auto spot = [&](size_t k) {
+                    return PathSpot{decimals[2 * k], decimals[2 * k + 1]};
+                };
 
-            path.back.zero(count);
+                path.back.zero(count);
 
-            for (size_t i = 1; i + 1 < count; i++) {
-                path.back.mut(i) = turnsBackDecimals(spot(i - 1), spot(i), spot(i + 1));
-            }
+                for (size_t i = 1; i + 1 < count; i++) {
+                    path.back.mut(i) = turnsBackDecimals(spot(i - 1), spot(i), spot(i + 1));
+                }
 
-            if (node->name == AtomPolygon && count > 1) {
-                path.back.mut(count - 1) = turnsBackDecimals(spot(count - 2), spot(count - 1), spot(0));
-                path.back.mut(0) = turnsBackDecimals(spot(count - 1), spot(0), spot(1));
+                if (node->name == AtomPolygon && count > 1) {
+                    path.back.mut(count - 1) = turnsBackDecimals(spot(count - 2), spot(count - 1), spot(0));
+                    path.back.mut(0) = turnsBackDecimals(spot(count - 1), spot(0), spot(1));
+                }
+
+                path.hasBack = true;
             }
 
             break;
