@@ -25,10 +25,10 @@ The `image-uri-leading-space-view.svg` and `xml-utf16-document.svg` cases
 currently unwind via D65 to a 1x1 fallback PNG. The checker reports these process failures instead of
 cell reports and continues with the remaining cases.
 
-## Classification (140 remaining)
+## Classification (124 remaining)
 
-### 2. Filters — SVG filter primitives & CSS filter functions (21)
-- **Attribute parsing, defaults & math range (9):** `convolve-invalid-target-range.svg`, `convolve-target-rounding.svg`, `drop-shadow-invalid-deviation.svg`, `filter-attribute-css-escapes.svg`, `filter-invalid-subregion-size.svg`, `filter-negative-math-blur.svg`, `lighting-invalid-constant.svg`, `specular-exponent-unrestricted.svg`, `turbulence-invalid-frequency.svg`
+### 2. Filters — SVG filter primitives & CSS filter functions (20)
+- **Attribute parsing, defaults & math range (8):** `convolve-invalid-target-range.svg`, `convolve-target-rounding.svg`, `drop-shadow-invalid-deviation.svg`, `filter-attribute-css-escapes.svg`, `filter-invalid-subregion-size.svg`, `lighting-invalid-constant.svg`, `specular-exponent-unrestricted.svg`, `turbulence-invalid-frequency.svg`
 - **Coordinate frames, subregions, reach & color spaces (12):** `arithmetic-reader-classification.svg`, `convolve-kernel-reach.svg`, `filter-disabled-shapes.svg`, `filter-function-inherited-color-space.svg`, `filter-infinite-paint-input.svg`, `filter-non-scaling-host-frame.svg`, `filter-offscreen-tile-input.svg`, `lighting-bbox-surface-height.svg`, `lighting-output-subregion.svg`, `luminance-to-alpha-coefficients.svg`, `root-filter-operating-frame.svg`, `turbulence-bbox-coordinate-space.svg`
 
 ### 3. XML 1.0 well-formedness, encodings, DTD & XInclude (16)
@@ -42,16 +42,16 @@ cell reports and continues with the remaining cases.
 - **Media queries (3):** `css-media-feature-validation.svg`, `css-media-math-values.svg`, `css-media-mixed-operators.svg`
 - **Variables, cascade, `display`, `rem` & `calc()` (8):** `custom-property-substituted-defaulting.svg`, `display-inherit-pattern.svg`, `inherited-currentcolor-capture.svg`, `marker-root-rem-recomputation.svg`, `presentation-escaped-variable-function.svg`, `relative-math-number.svg`, `root-display-none.svg`, `root-zero-rem.svg`
 
-### 5. CSS gradients & SVG paint servers (19)
+### 5. CSS gradients & SVG paint servers (18)
 - **CSS gradients (11):** `conic-math-percent-basis.svg`, `css-gradient-hint-at-end.svg`, `css-gradient-hint-interpolation-resolution.svg`, `css-gradient-hint-stop-fixup.svg`, `css-gradient-missing-components.svg`, `css-gradient-negative-hint.svg`, `css-gradient-premultiplied-alpha.svg`, `css-gradient-stop-sentinel.svg`, `css-nonlinear-gradient-minification.svg`, `css-radial-degenerate-percent-stops.svg`, `css-radial-negative-stop.svg`
-- **SVG radial gradients, patterns & mesh gradients (8):** `mesh-implied-closing-endpoint.svg`, `mesh-linear-light-interpolation.svg`, `mesh-origin-length-context.svg`, `paint-server-empty-attribute.svg`, `pattern-bbox-transform-basis.svg`, `pattern-nonpainting-content.svg`, `pattern-viewbox-content-units.svg`, `radial-negative-math-radius.svg`
+- **SVG radial gradients, patterns & mesh gradients (7):** `mesh-implied-closing-endpoint.svg`, `mesh-linear-light-interpolation.svg`, `mesh-origin-length-context.svg`, `paint-server-empty-attribute.svg`, `pattern-bbox-transform-basis.svg`, `pattern-nonpainting-content.svg`, `pattern-viewbox-content-units.svg`
 
 ### 6. `<use>` shadow tree, `feImage` instancing & context paint (12)
 `context-paint-recursive-frame.svg`, `embedded-svg-context-paint-leak.svg`, `fe-image-context-paint.svg`, `fe-image-variable-instance.svg`, `nested-use-language.svg`, `use-font-size-bbox.svg`, `use-instance-geometry-cascade.svg`, `use-instance-measurement.svg`, `use-paint-server-style-cache.svg`, `use-shadow-root-siblings.svg`, `use-transform-font-context.svg`, `use-vector-effect-position.svg`
 
-### 7. Images, Data URI, SVG views, `viewBox` & raster sampling (14)
+### 7. Images, Data URI, SVG views, `viewBox` & raster sampling (13)
 - **Data URI & fragment resolution (6):** `data-base64-header-whitespace.svg`, `data-base64-invalid-padding.svg`, `fragment-atom-without-target.svg`, `image-multiple-fragment-separators.svg`, `image-uri-leading-space-view.svg` (unwinds via D65 to 1x1), `image-view-percent-escape.svg`
-- **Embedded SVG sizing, effects, views, `viewBox` & raster scaling (8):** `anisotropic-raster-minification.svg`, `css-svg-view-aspect-ratio.svg`, `embedded-svg-root-effects.svg`, `embedded-svg-root-viewport.svg`, `image-invalid-size-auto.svg`, `image-relative-calc-natural-size.svg`, `image-view-natural-ratio.svg`, `viewbox-negative-math-size.svg`
+- **Embedded SVG sizing, effects, views, `viewBox` & raster scaling (7):** `anisotropic-raster-minification.svg`, `css-svg-view-aspect-ratio.svg`, `embedded-svg-root-effects.svg`, `embedded-svg-root-viewport.svg`, `image-invalid-size-auto.svg`, `image-relative-calc-natural-size.svg`, `image-view-natural-ratio.svg`
 
 ### 8. Transforms — 2D, 3D, projective, `transform-origin` & resource transforms (13)
 - **2D, parsing, inheritance & resources (8):** `css-transform-function-case.svg`, `css-transform-svg-separators.svg`, `resource-individual-transforms.svg`, `resource-singularity-context.svg`, `transform-inherited-font-units.svg`, `transform-origin-length-context.svg`, `transform-origin-repeated-axis.svg`, `transform-perspective-none.svg`
@@ -61,13 +61,9 @@ cell reports and continues with the remaining cases.
 - **`<clipPath>` resolution (5):** `clip-child-basic-shape.svg`, `clip-child-conditions.svg`, `clip-child-vector-effect.svg`, `clip-use-positioned-clip.svg`, `clip-use-target-clip.svg`
 - **Basic shapes parsing & geometry (5):** `clip-ellipse-single-radius-at.svg`, `clip-empty-position.svg`, `clip-position-comma.svg`, `clip-repeated-geometry-box.svg`, `shape-after-close.svg`
 
-### 10. Paths, dashes, markers, outlines, bbox, visibility, conditions & blend (13)
-- **Paths & dashes (3):** `dash-close-unmatched-join.svg`, `dash-math-range-clamp.svg`, `path-comma-before-command.svg`
-- **Markers (3):** `marker-root-conditions.svg`, `marker-user-units-non-scaling-orient.svg`, `marker-zero-direction.svg`
-- **Outlines, visibility, bbox, conditions & linear blend (7):** `bbox-degenerate-basic-shapes.svg`, `linear-blend-white-cache.svg`, `outline-currentcolor.svg`, `outline-filter-transformed-layer.svg`, `symbol-outline-instance-bbox.svg`, `system-language-space-separator.svg`, `visibility-hidden-decorations.svg`
 ## Cases
 
-Remaining 140 confirmed failures:
+Remaining 124 confirmed failures:
 
 | Input | Expected behavior | Observed failure | Code hypothesis |
 | --- | --- | --- | --- |
@@ -80,20 +76,16 @@ Remaining 140 confirmed failures:
 | `convolve-target-rounding.svg` | An identity convolution with `targetX="calc(.75)"` rounds its integer target to 1. | The square moves left by one pixel, 32 wrong pixels. | `filterConvolve` casts `numberOf` to int instead of using integer rounding. |
 | `shape-after-close.svg` | A line after `close` starts another contour at the closed subpath's initial point. | Only the small first contour remains, 960 missing pixels. | `shapeCommandsPath` omits the implicit move that `parsePathData` already inserts after a close. |
 | `nested-use-language.svg` | The English outer host's language reaches the rectangle through both use instances. | The 256-pixel square is red instead of green. | `nodeLanguage` follows the original inner use's ancestors instead of the current instance's host chain. |
-| `outline-currentcolor.svg` | Explicit `currentColor` draws the same green outline as the named color. | All 320 outline pixels disappear. | The outline parser sends `currentColor` to `parseColor`, then disables the outline on its rejection. |
 | `marker-root-rem-recomputation.svg` | Root `font-size:2rem` computes once to 32px; the marker inherits that computed size. | 2,112 extra opaque pixels from a 64px marker. | `documentStyle` recomputes the root against its already computed root font size. |
 | `transform-inherited-font-units.svg` | An inherited `1em` translation keeps its parent's computed 8px length. | Both squares move to x=40 instead of 16; 1,024 wrong pixels. | `inheritedGeometry` copies specified transform tokens rather than their absolute computed lengths. |
 | `transform-origin-length-context.svg` | Origin lengths use the element's font and logical document viewport. | 704 pixels differ across font and viewport unit cells. | `readOrigin` substitutes a 16px font and reference-box-sized screen instead of the element's `TransformBasis`. |
 | `embedded-svg-root-effects.svg` | An image's SVG root applies opacity, clipping and filtering; its canvas paints its background. | 896 pixels differ across four cells. | `drawImage` lowers the nested root's children directly, skipping root effects and canvas painting. |
 | `anisotropic-raster-minification.svg` | Shrinking identical rows preserves the red and blue interiors of magnified columns. | All 192 interior pixels become purple. | `rasterPaint` chooses both prefilter levels from the most minified axis, collapsing the 8px-wide source to one texel. |
-| `linear-blend-white-cache.svg` | White multiplied by white remains opaque white in linear light. | All 2,304 pixels become transparent. | `blendLinear`'s initial all-ones cache keys match valid white pixels and return the initial zero result. |
 | `data-base64-invalid-padding.svg` | Interior or excessive base64 padding makes an image resource invalid. | Both invalid resources draw, adding 512 pixels. | `decodeDataUri` skips every equals sign instead of validating its position and count. |
 | `pattern-nonpainting-content.svg` | A pattern's own non-descriptive child prevents cloning template content, even if that child does not paint. | 2,304 extra opaque pixels from the template. | `patternContent` tests for renderable children instead of non-descriptive children. |
 | `css-radial-negative-stop.svg` | A negative radial stop participates in interpolation at positive radii. | All 2,048 pixels are black instead of mid-gray. | `cssGradientPaint` clamps negative stop offsets to zero without interpolating a replacement color there. |
-| `dash-close-unmatched-join.svg` | A closing dash has no join to an initial gap. | A 4px by 4px miter appears outside the only dash, 16 extra pixels. | `dashPolyline` adds the closing join whenever the last dash is on, without checking the first dash. |
 | `fe-image-variable-instance.svg` | An element instanced by `feImage` inherits custom properties from that host. | The 256-pixel square is red instead of green. | `lowerImageContent` enters the referenced element without the `instanceStyles` setup used by `lowerUse`. |
 | `image-view-percent-escape.svg` | A `%3B` separator selects the same SVG view as a literal semicolon. | The whole red/green image is fitted instead, 192 wrong pixels. | `loadImageFrom` passes an undecoded fragment to `viewPart` and `fragmentView`. |
-| `marker-zero-direction.svg` | An initial zero-length segment takes the direction of the following vertical segment. | The marker points right instead of down, 256 wrong pixels. | `markerVertices` records a zero tangent as a known direction; `vertexAngle` uses it without searching neighboring segments. |
 | `arithmetic-reader-classification.svg` | Unused branches and input-free primitives do not change arithmetic data flowing to the final result. | Both cells lose their red channel, 512 wrong pixels. | `keepsInvalidColor` counts unreachable consumers and the unused `in1` field of `feFlood`. |
 | `turbulence-bbox-coordinate-space.svg` | All sampled points fall on noise lattice knots, producing constant 50% gray at 50% alpha. | All 256 pixels contain colored noise, differing by up to 88 levels. | `filterTurbulence` uses local user coordinates without applying `boxPrimitives`. |
 | `lighting-bbox-surface-height.svg` | The point light and flat surface have the same z coordinate, so their diffuse dot product is zero. | All 256 pixels receive green light instead of black. | `filterLighting` converts the light's z from box units but leaves `surfaceScale` in unscaled user units. |
@@ -120,11 +112,8 @@ Remaining 140 confirmed failures:
 | `image-multiple-fragment-separators.svg` | The PNG body ends at the first `#`; the complete `part#tail` fragment leaves its green pixels intact. | All 256 expected pixels disappear. | `loadImageFrom` searches backward for the last `#`, leaving `#part` in the data body and invalidating its decoding. |
 | `data-base64-header-whitespace.svg` | Spaces before the base64 keyword or at the end of the MIME header still select base64 decoding. | Both 256-pixel images disappear. | `decodeDataUri` checks the untrimmed header for the literal seven-character suffix `;base64`. |
 | `css-svg-view-aspect-ratio.svg` | Both fragment forms override preserveAspectRatio to none while retaining the root's viewBox, stretching each white half to 16px. | Each square loses its left 8px, 256 missing pixels in total. | `fragmentView` validates but discards preserveAspectRatio, and `loadImageFrom` retains a named view only when it supplies its own viewBox. |
-| `visibility-hidden-decorations.svg` | Hidden graphics paint neither their markers nor their outlines. | A 256-pixel marker and a 320-pixel outline remain visible. | `lowerShape` gates fill and stroke on `style.visible` but calls `lowerMarkers` without it; the outline block in `lowerElementIn` also omits that check. |
-| `outline-filter-transformed-layer.svg` | The outline is part of the filter input, so invert changes green to magenta. | All 320 outline pixels remain green. | `lowerFilteredLayer` records only `lowerContent` in the filtered layer; `lowerElementIn` emits the outline afterward, outside that filter. |
 | `pattern-viewbox-content-units.svg` | A pattern with a viewBox ignores patternContentUnits and paints the horizontal stroke green. | All 256 stroke pixels use the red fallback instead. | `patternPaint` rejects a zero-height object box for box content units before considering the viewBox that supersedes them. |
 | `drop-shadow-invalid-deviation.svg` | An invalid nonpresentation deviation takes its initial value; a fully transparent shadow leaves the green source intact. | All 256 source pixels disappear. | `filterDropShadow` returns an empty output on a number-pair parse failure instead of retaining its initial deviation. |
-| `symbol-outline-instance-bbox.svg` | The instanced symbol's 16px square has a 4px green outline. | All 320 outline pixels disappear. | `lowerSvg` clears `l.sized` before the outline's `elementBox` call, so `elementExtent` no longer recognizes the symbol as an active instance. |
 | `filter-attribute-css-escapes.svg` | Escaped luminanceToAlpha and SourceAlpha keywords both produce opaque black from white. | Both 256-pixel squares keep the wrong colors: white and red. | `filterColorMatrix` and `filterInput` compare raw attribute strings instead of decoded CSS identifier tokens. |
 | `clip-use-positioned-clip.svg` | The use's x translation moves both its geometry and its own nested clip, retaining x=16..32. | All 256 expected pixels disappear. | `clipChild` adds x/y only to `space`; `resolveClip` reads the untranslated `own` matrix for the use's clip. |
 | `root-display-none.svg` | Display none on the root excludes its complete subtree from rendering. | The 256-pixel square remains visible. | `lowerElementIn` explicitly exempts the document root from its `style.displayNone` early return. |
@@ -134,11 +123,8 @@ Remaining 140 confirmed failures:
 | `image-view-natural-ratio.svg` | A selected 32-by-16 view supplies aspect ratio 2, so natural width 16 gives height 8. | Both 8px-high green images move down by 4px, 256 wrong pixels in total. | `loadImageFrom` calls `givenSize` before selecting the view, retaining the 16px height inferred from the root's square viewBox. |
 | `projective-marker-layer-bounds.svg` | The marker's projected rectangle covers the complete 8px-by-8px sampling clip. | All 64 expected pixels disappear. | `lowerOnLayer` allocates a perspective layer from `elementBox` plus a fixed geometric margin, which omits marker paint extending beyond the path's geometry. |
 | `projective-centre-behind-eye.svg` | Clipping away the part behind the eye retains the front part covering the sampled square. | All 64 expected pixels disappear. | `lowerOnLayer` returns false when the box's middle projects behind the eye, even if a portion of the box is in front. |
-| `filter-negative-math-blur.svg` | Calculated negative blur deviations clamp to zero, leaving invert to turn both green squares magenta. | Both 256-pixel squares stay green. | `parseFilterList` and `parseDropShadow` reject negative resolved blur lengths without applying the math-function range clamp. |
 | `use-vector-effect-position.svg` | Non-scaling-size preserves the transformed origin at (16,16), while the square remains 16px wide. | The square moves to (8,8), changing 384 pixels. | `lowerElementIn` constrains the CTM with `vectorEffectMatrix` before appending the use's x/y translation. |
 | `mesh-origin-length-context.svg` | The first mesh starts at its own 1em=32px; the second starts halfway across the referencing object's box. | Both 256-pixel patches disappear. | `meshPaint` resolves the starting point with a hardcoded 16px font and the outer viewport, without selecting the mesh's font or bounding-box percentage context. |
-| `marker-user-units-non-scaling-orient.svg` | The user-space marker follows the path's 45-degree user-space direction, covering the sampling rectangle. | All 256 expected pixels disappear. | `markerPlacement` chooses a device-space tangent whenever the stroke is non-scaling, even when userSpaceOnUse selects the user-space placement matrix. |
-| `dash-math-range-clamp.svg` | The calculated negative dash length clamps to zero, leaving two 8px dashes. | 224 pixels differ, including extra backwards-traversed dashes. | `validDashes` clamps a temporary Length, but `computeStyle` rereads each entry without `nonNegative`, passing the negative value to `dashPolyline`. |
 | `css-nonlinear-gradient-minification.svg` | Periods far below a pixel average to a uniform 50%-opaque mask. | 1,987 pixels have wrong opacity, differing by up to 128 levels. | `prepareGradient` averages minified repeating linear gradients only; radial and conic gradients continue sampling individual phases. |
 | `css-gradient-stop-sentinel.svg` | The white stop's negative position clamps to the preceding 0px stop, making the entire mask opaque. | The left 256 pixels lose opacity, by up to 247 levels. | `cssStops` treats every offset below its finite unplaced-stop threshold as absent, even when the stop has an explicit position. |
 | `css-carriage-return-preprocessing.svg` | CSS converts CR to LF, then removes the escaped newline so the selector matches lime. | The 256-pixel square stays red. | `tokenizeInto` does not normalize the CSS input stream; `consumeString` and `unescaped` recognize LF continuations only. |
@@ -155,7 +141,6 @@ Remaining 140 confirmed failures:
 | `mesh-implied-closing-endpoint.svg` | The final cubic closes the mesh patch at its initial corner, retaining the lime square. | All 256 expected pixels disappear. | `meshEdge` always requires six cubic arguments; `meshPaint` does not supply the already known closing endpoint. |
 | `mesh-linear-light-interpolation.svg` | Interpolating black and white in linearRGB gives an sRGB ramp of 49..251. | All 256 ramp pixels are too dark, by up to 73 levels. | `meshPaint` interpolates the stops' sRGB components without consulting the mesh's color-interpolation property. |
 | `css-gradient-hint-interpolation-resolution.svg` | The late hint keeps the sampled square opaque; the alpha transfer retains lime. | All 256 square pixels lose opacity, by up to 255 levels. | `cssStops` approximates the hint curve with 64 equal color steps, then linearly interpolates the almost full-length first interval, introducing opacity loss far before the transition. |
-| `path-comma-before-command.svg` | The comma before the next command is an error; the complete prefix is one unfilled horizontal line. | 256 extra opaque pixels from the following square. | `parsePathData` consumes a comma after the last numeric argument without checking that another argument follows. |
 | `xml-forbidden-character-reference.svg` | The embedded XML 1.0 resource is not well formed because it references U+0001, so the image is empty. | 256 extra opaque pixels from the invalid image. | `characterReference` rejects zero and surrogates but accepts other code points outside XML 1.0's Char production. |
 | `image-invalid-size-auto.svg` | The invalid width presentation attribute is ignored; initial auto uses the image's 16px natural width. | All 256 expected pixels disappear. | `isAuto` tests the raw attribute's presence and literal keyword; `imageRect` then treats its invalid length as an explicit zero size. |
 | `use-instance-measurement.svg` | The use's custom property makes the instanced rectangle 16px square; its half-width box clip keeps 8x16 pixels. | Only a 4x8 piece remains, 96 missing pixels. | `elementExtent` enters a use target without the instance style map that `lowerUse` establishes for drawing. |
@@ -179,9 +164,6 @@ Remaining 140 confirmed failures:
 | `filter-infinite-paint-input.svg` | A blur preserves the constant opaque green FillPaint supplied by two identical gradient stops. | All 256 pixels lose alpha, by up to 64 levels. | `filterInputBuffer` samples an infinite paint only over run.canvas; blurBuffer reads transparent pixels beyond that plane, while only PaintType::Solid gets the constant-input shortcut. |
 | `clip-ellipse-single-radius-at.svg` | The invalid single-percentage ellipse is ignored, leaving the green sample uncut. | All 128 expected pixels disappear. | `parseShapeFunction` returns at the position's `at` keyword before rejecting an ellipse with only one radius; its second radius remains closest-side. |
 | `transform-singular-z-scale.svg` | The non-invertible scaleZ(0) suppresses the transformed square. | 256 extra opaque green pixels. | `lowerElementIn` reduces the affine 3D matrix to its z=0 plane without checking full-matrix singularity; `affineOf4` yields the identity. |
-| `marker-root-conditions.svg` | Conditional processing on the never-rendered marker resource leaves its green contents available for referencing. | All 256 expected pixels disappear. | `lowerElementIn` applies passesConditions to the marker root before its special instance handling; the resource is treated like directly rendered content. |
-| `radial-negative-math-radius.svg` | The calculated negative focal radius clamps to zero, preserving the opaque green gradient. | All 256 pixels use the red fallback. | `gradientLength` resolves the radius without nonNegative; `gradientPaint` then applies the literal-negative error branch to the calculated result. |
-| `system-language-space-separator.svg` | The single malformed tag fr en does not match the fixed English preference, so the rectangle is absent. | 256 extra opaque green pixels. | `passesConditions` splits systemLanguage on whitespace as well as commas, inventing an English list item. |
 | `clip-empty-position.svg` | The incomplete at clause invalidates the clip, leaving the green square visible. | All 256 expected pixels disappear. | `parseShapeFunction` calls parsePosition on the empty tail after at; parsePosition accepts zero words as center, producing a zero-radius clip. |
 | `xml-multiple-doctypes.svg` | A second document type declaration invalidates the embedded image. | The invalid resource draws all 256 green pixels. | `parseDocument` loops over parseDoctype without remembering that a declaration has already occurred. |
 | `xml-comment-double-hyphen.svg` | A double hyphen within a comment invalidates the embedded image. | The invalid resource draws all 256 green pixels. | `parseContent` skips to the comment terminator without checking the comment body for forbidden double hyphens. |
@@ -197,7 +179,6 @@ Remaining 140 confirmed failures:
 | `embedded-svg-context-paint-leak.svg` | The image's separate document has no context element, so its context-fill rectangle paints nothing. | All 256 green pixels appear. | `drawImage` switches documents without clearing hasContext and the outer context paints; computeStyle resolves the inner rectangle against the surrounding use. |
 | `filter-invalid-subregion-size.svg` | An invalid primitive width or height takes its initial 100%; both clipped flood regions remain lime. | Both squares disappear, 512 missing pixels. | `lowerFilter` detects attribute presence, then replaces its parse failure by zero rather than the initial subregion size. |
 | `xml-chardata-cdata-close.svg` | The raw CDATA close delimiter in ordinary character data makes the image invalid. | The invalid resource draws all 256 green pixels. | The ordinary-data loop in `parseContent` stops at less-than or ampersand, without rejecting a raw CDATA close delimiter. |
-| `bbox-degenerate-basic-shapes.svg` | Each zero-size basic shape still contributes its position to the group's box, so the half-box clip keeps all three green squares. | The right half of each square disappears, 384 missing pixels. | `elementExtent` uses `buildShape`'s paintability check for measurement; its early returns for zero rectangle sides and circle/ellipse radii discard their geometric boxes. |
 | `filter-offscreen-tile-input.svg` | The finite flood tile at x=128 repeats into the visible 16px square. | All 256 expected pixels disappear. | `filterOverflow` caps the intermediate frame at three canvas widths even when filterReach reports unbounded dependence for feTile; the source tile is discarded before repetition. |
 | `individual-transform-computed-flatness.svg` | Computed Z values 0px and 1 make both individual transforms two dimensional; difference against lime gives magenta. | Both 256-pixel squares turn white. | `individualTransform` classifies the unresolved Length unit/value before resolving Z; a relative zero translation and calculated percentage unit scale incorrectly set the 3D flag and isolate the groups. |
 | `filter-disabled-shapes.svg` | Zero width, zero radius and empty path data disable each shape, including its own filter output. | Three flood squares appear, 768 extra green pixels. | `lowerElementIn` installs the user-space filter before lowerShape rejects disabled geometry, so the empty SourceGraphic is still replaced by feFlood. |
@@ -209,7 +190,6 @@ Remaining 140 confirmed failures:
 | `css-import-url-arguments.svg` | The invalid two-string URL makes the import invalid, so the later lime layer wins. | The 256-pixel square turns red. | `importLayer` accepts any url() function token without validating its arguments before registering the layer. |
 | `css-import-layer-conditions.svg` | Imports whose media conditions are false do not register their layers; both later lime layers win. | Both squares turn red, 512 wrong pixels. | `importLayer` registers layers without examining the import conditions after the layer argument. |
 | `turbulence-invalid-frequency.svg` | Invalid frequency syntax takes the initial zero frequency; fractal noise has alpha 1/2 and the following matrix produces opaque lime. | Both squares disappear, 512 missing pixels. | `filterTurbulence` returns on a failed numberPair parse instead of continuing with its initialized zero frequencies. |
-| `viewbox-negative-math-size.svg` | Calculated negative viewBox sizes clamp to zero and disable the two nested viewports. | Both viewports paint green, 512 extra pixels. | `parseViewBoxText` applies literal-negative rejection after listNumber loses math provenance; it discards the viewBox instead of retaining a zero computed size. |
 | `xml-unparsed-entity-reference.svg` | A content reference to an unparsed NDATA entity makes the embedded document malformed, leaving the image empty. | The invalid image draws all 256 green pixels. | `parseEntity` records only external=true and discards the NDATA distinction; parseContent silently skips the reference as an ordinary external entity. |
 
 The clipping expectations follow [CSS Masking's clipping model](../../dev/spec/css-masking-1.md#ClipPathElement)
@@ -235,14 +215,13 @@ shape commands follow the [shape close command](../../dev/spec/css-shapes-1.md#v
 and its [SVG subpath semantics](../../dev/spec/svg2/paths.md#PathDataClosePathCommand),
 and nested languages follow the existing D40 choice of host language for instances.
 
-The outline case follows [outline colors](../../dev/spec/css-ui-4.md#outline-color).
 Root font calculations follow [font-affecting properties](../../dev/spec/css-values-4.md#font-affecting-property).
 Inherited transforms follow the absolute computed lengths of
 [transform](../../dev/spec/css-transforms-1.md#propdef-transform) and
 [translate](../../dev/spec/css-transforms-2.md#propdef-translate).
 Origin lengths follow [transform-origin](../../dev/spec/css-transforms-1.md#propdef-transform-origin)
 and the existing D31 viewport choice. Equivalent controls are, respectively,
-an explicit lime outline, a literal
+a literal
 32px root font, explicit 8px inherited translations, and literal 8px/16px
 origin lengths. Each was rendered and matches its expectation exactly.
 
@@ -256,9 +235,7 @@ interiors, away from the red/blue transition. Replacing 64 identical source
 rows with eight, without changing the image's displayed size, matches it
 exactly with the same sampling mode.
 
-The blend follows the [multiply equation](../../dev/spec/compositing-1.md#blendingmultiply)
-and [linearRGB compositing](../../dev/spec/svg2/painting.md#ColorInterpolationProperty).
-Switching to sRGB matches the white expectation exactly. The data URLs
+The data URLs
 follow [forgiving-base64 decoding](https://infra.spec.whatwg.org/#forgiving-base64-decode),
 which only removes one or two trailing padding characters before checking
 the alphabet. Both repaired URLs were also rendered and produce complete
@@ -274,10 +251,6 @@ to 128 everywhere on this canvas. The large ending radius keeps that
 expectation a literal rectangle. Replacing the negative black stop with
 `#808080 0%` also renders exactly as the expectation.
 
-The dash follows [stroke construction](../../dev/spec/svg2/painting.md#StrokeShape):
-the 128px perimeter has an initial 112px gap followed by a single 16px
-vertical dash with butt caps. Drawing that dash as `M16 32V16` matches the
-literal rectangle exactly, as does resvg's rendering of the original.
 The filter image follows [feImage's use behavior](../../dev/spec/filter-effects-1.md#elementdef-feimage)
 and the existing D41 inheritance choice. An ordinary `use` with the same
 custom property renders the expected green exactly; replacing the target's
@@ -286,11 +259,6 @@ variable expression with literal lime also matches exactly.
 The view follows [escaped SVG fragment identifiers](../../dev/spec/svg2/linking.md#SVGFragmentIdentifiersDefinitions),
 which explicitly allow a semicolon written as `%3B`. Replacing only that
 escape with a semicolon selects the intended view and matches exactly.
-The marker follows [automatic orientation](../../dev/spec/svg2/painting.md#RenderingMarkers)
-and the [direction of a zero-length initial segment](../../dev/spec/svg2/paths.md#TermPathSegmentStartDirection).
-Removing the redundant `V16` preserves this direction and renders the
-expected rectangle exactly. Resvg shares the original zero-tangent error;
-the expected direction is derived from the path rules above.
 
 The arithmetic case follows the [primary filter tree](../../dev/spec/filter-effects-1.md#FilterPrimitiveTree)
 and the [component-wise arithmetic equation](../../dev/spec/filter-effects-1.md#elementdef-fecomposite),
@@ -504,23 +472,6 @@ adding the unchanged `viewBox="0 0 16 16"` to the second view also matches
 exactly. This tests preservation of the selected view's aspect parameter,
 separately from decoding its fragment or applying root rendering effects.
 
-The hidden decorations follow [graphics visibility](../../dev/spec/svg2/render.md#VisibilityControl):
-a hidden graphics element is not painted, including the marker paint layer
-of its path and its outline. Replacing hidden visibility with display none
-makes both cells empty as expected. Removing the marker reference and
-outline declaration, while keeping both shapes hidden, is another exact
-control. Resvg also leaves the original marker cell empty. This exercises
-missing visibility checks on decoration paint, independently of marker
-direction and outline color parsing.
-
-The filtered outline follows [filter input content](../../dev/spec/filter-effects-1.md#FilterProperty),
-which explicitly includes the element's outline. The 180-degree rotation
-leaves this square and its outline at the same coordinates, with integer
-boundaries. Removing only that rotation matches the magenta expectation
-exactly; keeping it and moving the filter to a wrapping group also matches
-exactly. This exercises which paint is captured by a transformed filter's
-layer, separately from visibility and CSS filter color-space selection.
-
 The pattern follows [content coordinate units](../../dev/spec/svg2/pservers.md#PatternElementPatternContentUnitsAttribute):
 patternContentUnits has no effect when a viewBox is specified. Its tile
 uses user coordinates, so the line's zero-height object box is immaterial.
@@ -539,16 +490,6 @@ of blur, and the original green square remains. Removing stdDeviation,
 or replacing it with 2, makes both controls match exactly; resvg also
 renders the original exactly. This exercises primitive parse-failure
 handling, separately from CSS declaration cascade validation.
-
-The symbol follows [outline applicability](../../dev/spec/css-ui-4.md#outline)
-and [symbol instances](../../dev/spec/svg2/struct.md#SymbolNotes), including
-the project's D12 rule that the instanced symbol renders. Its viewBox and
-viewport are the same size, and visible overflow leaves room for the
-outline. Replacing the symbol with a group matches the literal ring exactly;
-retaining the symbol and moving its outline to a group around the same
-rectangle also matches exactly. This exercises loss of instance state
-during later geometry measurement, separately from outline visibility,
-color parsing and filter capture.
 
 The escaped filter attributes follow [CSS attribute parsing](../../dev/spec/svg2/types.md#attribute-css-value)
 and [identifier escapes](../../dev/spec/css-syntax-3.md#escaping), including
@@ -639,16 +580,6 @@ each with the same transform, is another exact control retaining the
 complete source geometry. This exercises the midpoint rejection,
 independently of allocating enough room for marker paint.
 
-The calculated blur follows [numeric-function range checking](../../dev/spec/css-values-4.md#functional-numeric),
-[blur's nonnegative range](../../dev/spec/filter-effects-1.md#funcdef-filter-blur)
-and the project's D30 rule. The math result clamps to zero without
-invalidating the declaration. Both first functions then leave the source
-unchanged, including the shadow's transparent color, and invert remains
-active. Replacing the two calculations with 0px matches exactly, as does
-removing the identity blur and transparent shadow while retaining invert.
-This exercises valid math at a restricted length argument, separately from
-invalid literal CSS declarations and malformed SVG deviation attributes.
-
 The use follows [its supplemental x/y transformation](../../dev/spec/svg2/struct.md#UseLayout)
 and [vector-effect calculation](../../dev/spec/svg2/coords.md#VectorEffectsCalculation).
 The x/y translation belongs to the use's CTM, so scale(2) puts its origin
@@ -670,30 +601,6 @@ are lime, making both patches constant lime. Replacing the origins with
 to 16px and its x to 2em also matches when the second origin is .5.
 This tests the starting-point length context, independently of interpolation,
 curve subdivision and resource transform construction.
-
-The marker follows [marker units](../../dev/spec/svg2/painting.md#MarkerUnitsAttribute)
-and [automatic orientation](../../dev/spec/svg2/painting.md#RenderingMarkers).
-The non-scaling-stroke adjustment affects strokeWidth marker units;
-userSpaceOnUse keeps the path's user coordinate system. The path's end
-direction is 45 degrees there. Relative to the marker origin (40,16),
-inverse scaling maps the sampling rectangle to a=0..8, b=36..44. Inverse
-45-degree rotation gives u=(a+b)/sqrt(2), v=(b-a)/sqrt(2), wholly inside
-the 64-by-32 marker. The renderer instead rotates by atan(1/4) before
-applying scale(4,1) again, putting the whole sampling region outside the
-marker. Setting orient=45 matches exactly. Removing non-scaling-stroke
-also matches exactly, leaving the unstroked path and marker unchanged.
-This tests the coordinate system of automatic orientation, independently
-of choosing a direction across zero-length segments.
-
-The dash follows [numeric-function range checking](../../dev/spec/css-values-4.md#functional-numeric),
-[nonnegative dash lengths](../../dev/spec/svg2/painting.md#StrokeDasharrayProperty)
-and the project's D30 rule. The valid calculation clamps to zero, making
-the pattern 0 8 8 8 with period 24. With butt caps the zero-length on
-entries paint nothing, leaving x=16..24 and x=40..48. Replacing the
-calculation by 0 matches exactly. Merging the gaps into pattern 8 16
-with offset 16 is another exact control. This exercises loss of the
-range clamp between validation and style construction, independently of
-rejecting a calculated filter argument, period overflow and closing joins.
 
 The minified masks follow [repeating-gradient averaging](../../dev/spec/css-images-3.md#repeating-gradients),
 [the average-color algorithm](../../dev/spec/css-images-3.md#gradient-average-color)
@@ -864,15 +771,6 @@ then transparent white at 100%, also matches exactly. Both retain the
 mask layout and alpha transfer. All colors have identical white RGB,
 separating hint approximation from straight-versus-premultiplied color
 interpolation; the hint is strictly inside the stop interval.
-
-The path follows [the path grammar](../../dev/spec/svg2/paths.md#PathDataBNF)
-and [prefix error recovery](../../dev/spec/svg2/paths.md#PathDataErrorHandling).
-A comma can separate numeric argument groups, but cannot separate complete
-commands. The prefix M8 8 L24 8 has no filled area; subsequent commands
-must not contribute. Keeping only that prefix matches exactly. Adding a
-second comma at the same error also matches exactly, because the parser
-already stops at it. This tests separator validation independently of
-number ranges and implicit subpaths after close.
 
 The image follows [XML 1.0's legal character constraint](https://www.w3.org/TR/xml/#wf-Legalchar)
 and [character range](https://www.w3.org/TR/xml/#charsets).
@@ -1162,48 +1060,6 @@ and ones, no perspective, no preserve-3d context and no range limits.
 This tests full-matrix singularity independently of resource transform
 contexts, vector-effect determinants and homogeneous-weight range.
 
-The marker follows [conditional processing](../../dev/spec/svg2/struct.md#ConditionalProcessing),
-[never-rendered element types](../../dev/spec/svg2/render.md#TermNeverRenderedElement)
-and [marker rendering](../../dev/spec/svg2/painting.md#RenderingMarkers).
-Conditional processing has no effect on a never-rendered element itself;
-marker is explicitly one of those types. Its children still participate
-in the graphical effect. The fixed marker angle and user-space units
-place its 16x16 lime square at (8,8). Removing systemLanguage matches
-exactly. Changing fr to en is another exact green control, retaining
-the attribute. Moving the French condition to the child rectangle gives
-an exact empty control, as required for child content. Resvg matches
-the original green expectation and every control. This tests erroneous
-condition checking on the marker resource independently of missing
-checks on clip children, root display handling and instance languages.
-
-The radius follows [math range checking](../../dev/spec/css-values-4.md#calc-range),
-[the focal-radius restriction](../../dev/spec/svg2/pservers.md#RadialGradientElementFRAttribute)
-and D30's explicit rule for calculated negative attribute values. A plain
-negative fr is invalid, but calc(-4px) is valid and clamps to zero.
-The zero start circle and positive end radius define an ordinary radial
-gradient; its two identical stops make every sample opaque lime.
-Replacing the calculation by 0 matches exactly. Using calc(0px) is
-another exact control, retaining a math function. Removing fr also matches
-exactly via its initial zero radius. Replacing the calculation by literal
--4 gives the exact red fallback required by D8. Resvg matches the original
-green expectation but also ignores the literal negative radius, so that
-comparison cannot establish the distinction. This tests the missing range
-check in gradient-coordinate resolution independently of filter-function
-range checks, dash-style clamping and radial containment tolerances.
-
-The language follows [systemLanguage's comma-separated tag set](../../dev/spec/svg2/struct.md#SystemLanguageAttribute)
-and D11's fixed en preference. Without a comma, fr en is one token,
-not two language tags; it cannot be an English tag or an English-prefixed
-BCP 47 tag. The rectangle therefore fails its condition. Replacing
-fr en by fr matches the empty expectation exactly. Replacing it by de
-is another exact empty control. Changing the separator to a comma gives
-an exact green control, because fr,en contains the English preference.
-Resvg matches the original empty expectation and all three controls.
-The condition is directly on an ordinary rect, outside any clip, marker
-or use instance. This tests language-list parsing independently of missing
-clip-child conditions, condition applicability to marker resources and
-language inheritance through shadow trees.
-
 The position follows [circle syntax](../../dev/spec/css-shapes-1.md#funcdef-basic-shape-circle)
 and [the position grammar](../../dev/spec/css-values-4.md#position).
 The complete at clause may be omitted, but when at is present it must
@@ -1426,24 +1282,6 @@ This tests ordinary character data's reserved sequence independently of
 individual forbidden code points, comment-body grammar and instruction
 targets. No declaration, entity definition or namespace error is present.
 
-The degenerate shapes follow [zero-size bounding boxes](../../dev/spec/svg2/coords.md#BoundingBoxes),
-[the container's union of child boxes](../../dev/spec/svg2/coords.md#ContainerElementBoudingBoxComputation)
-and [the rendering-tree exclusions](../../dev/spec/svg2/render.md#Rendered-vs-NonRendered).
-Zero size suppresses paint without removing these basic shapes from the
-rendering tree. The rectangle and ellipse contribute a line at x=32,
-and the circle a point there; each group's object box is (0,0)-(32,16).
-Its left half includes the whole green rectangle. Replacing each
-degenerate shape by a path with the same box matches exactly. Giving
-the missing dimension or radius the positive value 1 also matches exactly,
-as does removing the clip. Setting display:none on the three extra
-shapes instead matches an independent drawing of three half-width green
-rectangles exactly, confirming the rendering-tree distinction. Resvg
-shares the original failure but passes all four controls; it is not an
-oracle for this case. The existing bbox-geometry unit's zero-size children
-are paths, which already retain their boxes. No resource is unresolved,
-so D37's use-reference choice is unrelated. This tests zero-size basic
-shape measurement independently of curve extrema and use-instance boxes.
-
 The tile follows [feTile's input-origin and repetition rules](../../dev/spec/filter-effects-1.md#elementdef-fetile),
 [primitive input and output subregions](../../dev/spec/filter-effects-1.md#FilterPrimitiveSubRegion)
 and D28's exact reference period. The 1x16 opaque lime input lies at
@@ -1637,24 +1475,6 @@ matches the original's expected result exactly. A debug render confirms both syn
 initialized fx=fy=0. They take the same early return and share one fixture. This does not exercise
 integer rounding, seed range, bounding-box coordinates or existing
 lighting/convolution defaulting branches.
-
-The negative math viewBox-size case follows
-[viewBox's size restrictions and zero-size behavior](../../dev/spec/svg2/coords.md#ViewBoxAttribute)
-and [numeric-function range clamping](../../dev/spec/css-values-4.md#functional-numeric),
-also explicitly adopted for viewBox by D30. A negative literal makes the
-attribute invalid, but a negative calculation in that restricted context
-clamps to zero. A zero viewBox width or height disables its element, so
-both expected cells are empty. The list parser returns only the number;
-parseViewBoxText then rejects it as if it were a negative literal. The
-initial absent viewBox leaves the ordinary 16px coordinates in effect,
-which paints both squares. A debug render confirms rejection of sizes
-(-1,16) and (16,-1) after the calculation has been evaluated. Replacing
-both calculations by literal zero
-or by calc(0) gives the empty reference exactly. Replacing them by literal
--1 correctly gives two opaque lime squares, an independent control of the
-invalid-attribute fallback. This tests number-list math range handling,
-not size-storage precision, restricted CSS filter lengths, dash lengths
-or a gradient radius's separate length parser.
 
 The unparsed-entity reference follows XML's
 [Parsed Entity well-formedness constraint](https://www.w3.org/TR/xml/#textent)

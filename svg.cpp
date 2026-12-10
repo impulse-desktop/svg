@@ -7073,7 +7073,7 @@ namespace {
         bool maskBorderPartOf(u32 part, Tokens value, MaskBorder& out);
         bool expandMaskBorder(const Document& doc, Tokens value, u32 (&out)[MaskBorderParts]);
         template <typename Number>
-        bool listNumber(Lexer& x, Number& out);
+        bool listNumber(Lexer& x, Number& out, bool* isMath = nullptr);
         bool radiusLength(Tokens value, Length& length);
         bool cornerRadius(Tokens value, Length (&pair)[2]);
         bool expandBorderRadius(const Document& doc, Tokens value, u32 (&out)[4]);
@@ -7250,7 +7250,7 @@ namespace {
         bool readFilterAmount(Tokens args, R& out);
         bool readAngle(const Token*& p, const Token* end, Wide& out, bool& unit);
         bool readFilterAngle(Tokens args, Wide& out);
-        bool readFilterLength(Tokens value, bool unitless, const ComputedStyle& style, Viewport vp, R& out);
+        bool readFilterLength(Tokens value, bool unitless, const ComputedStyle& style, Viewport vp, R& out, bool nonNeg = false);
         void amountMatrix(StringView name, R a, R* m);
         void hueMatrix(Wide degrees, R* m);
         bool parseDropShadow(Tokens args, const ComputedStyle& style, Viewport vp, FilterItem& item);
@@ -7288,7 +7288,7 @@ namespace {
         const PatternProgram* findPatternProgram(const Lowering& l, const PatternProgramKey& key, u64 hash);
         void rememberPatternProgram(Lowering& l, const PatternProgramKey& key, u64 hash, u32 first, u32 count);
         DevicePaint* patternPaint(Lowering& l, Node* pattern, R opacity, Box bbox, const Matrix& ctm, Viewport vp, bool& disabled);
-        Wide gradientLength(Lowering& l, Node* gradient, u32 name, bool boxUnits, Axis axis, Viewport vp, Wide fallback);
+        Wide gradientLength(Lowering& l, Node* gradient, u32 name, bool boxUnits, Axis axis, Viewport vp, Wide fallback, bool nonNeg = false);
         bool singularTransform(const Document& doc, Node* server);
         DevicePaint* gradientPaint(Lowering& l, Node* gradient, R opacity, Box bbox, const Matrix& ctm, Viewport vp, bool& invalid);
         bool meshEdge(StringView text, const Wide* start, Wide* out);
@@ -7390,6 +7390,7 @@ namespace {
         bool primitiveReach(const Filter& f, const FilterPrimitive& p, R scaleX, R scaleY, R& reach);
         R filterReach(const Filter* filter);
         bool filterOverflow(const Lowering& l, const Filter* filter, Box& out);
+        void lowerOutline(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp);
         bool lowerFilteredLayer(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp, const Box* fixed, const Filter* measured);
         bool lowerOnLayer(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Projective& device, Viewport vp, const Matrix4* plane, LayerPlan& out);
         Op layerOp(const Lowering& l, const LayerPlan& layer);
@@ -14712,7 +14713,7 @@ namespace {
 // False at the end, or at what is no number.
 template <class M>
 template <typename Number>
-bool Render<M>::listNumber(Lexer& x, Number& out) {
+bool Render<M>::listNumber(Lexer& x, Number& out, bool* isMath) {
     skipBlank(x);
 
     if (x.p >= x.end) {
@@ -14723,6 +14724,10 @@ bool Render<M>::listNumber(Lexer& x, Number& out) {
     Token t = consumeToken(x);
 
     if (t.type == TokenType::Number) {
+        if (isMath) {
+            *isMath = false;
+        }
+
         out = numberFrom<Number>(written(t));
 
         return true;
@@ -14730,6 +14735,10 @@ bool Render<M>::listNumber(Lexer& x, Number& out) {
 
     if (t.type != TokenType::Function) {
         return false;
+    }
+
+    if (isMath) {
+        *isMath = true;
     }
 
     Vector<TokenType> open(ctx);
@@ -20182,9 +20191,10 @@ template <class M>
 bool Render<M>::parseViewBoxText(ObjPool& pool, StringView text, Box& out) {
     Lexer x{&pool, text.begin(), text.end()};
     R numbers[4];
+    bool math[4] = {};
 
     for (u32 i = 0; i < 4; i++) {
-        if (!listNumber(x, numbers[i])) {
+        if (!listNumber(x, numbers[i], &math[i])) {
             return false;
         }
 
@@ -20195,8 +20205,18 @@ bool Render<M>::parseViewBoxText(ObjPool& pool, StringView text, Box& out) {
 
     skipBlank(x);
 
-    if (x.p != x.end || numbers[2] < real(0.) || numbers[3] < real(0.)) {
+    if (x.p != x.end) {
         return false;
+    }
+
+    for (u32 i = 2; i < 4; i++) {
+        if (numbers[i] < real(0.)) {
+            if (!math[i]) {
+                return false;
+            }
+
+            numbers[i] = real(0.);
+        }
     }
 
     out = Box{numbers[0], numbers[1], numbers[0] + numbers[2], numbers[1] + numbers[3]};
@@ -20214,9 +20234,10 @@ bool Render<M>::parseViewBoxText(ObjPool& pool, StringView text, Box& out) {
 template <class M>
 bool Render<M>::parseViewBoxNumbers(ObjPool& pool, StringView text, Wide (&out)[4]) {
     Lexer x{&pool, text.begin(), text.end()};
+    bool math[4] = {};
 
     for (u32 i = 0; i < 4; i++) {
-        if (!listNumber(x, out[i])) {
+        if (!listNumber(x, out[i], &math[i])) {
             return false;
         }
 
@@ -20227,7 +20248,21 @@ bool Render<M>::parseViewBoxNumbers(ObjPool& pool, StringView text, Wide (&out)[
 
     skipBlank(x);
 
-    return x.p == x.end && !(out[2] < 0.0) && !(out[3] < 0.0);
+    if (x.p != x.end) {
+        return false;
+    }
+
+    for (u32 i = 2; i < 4; i++) {
+        if (out[i] < 0.0) {
+            if (!math[i]) {
+                return false;
+            }
+
+            out[i] = widen(0.0);
+        }
+    }
+
+    return true;
 }
 
 template <class M>
@@ -21243,17 +21278,22 @@ bool Render<M>::parsePathData(StringView text, Path& path, bool needBack) {
     u8 command = 0;
     u8 previous = 0;
     bool needMove = false;
+    bool afterComma = false;
 
     for (;;) {
         skipSpaces(p, end);
 
         if (p >= end) {
-            return true;
+            return !afterComma;
         }
 
         u8 c = *p;
 
         if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+            if (afterComma) {
+                return false;
+            }
+
             command = c;
             p++;
         } else if (command == 0 || command == 'z' || command == 'Z') {
@@ -21263,6 +21303,8 @@ bool Render<M>::parsePathData(StringView text, Path& path, bool needBack) {
         } else if (command == 'm') {
             command = 'l';
         }
+
+        afterComma = false;
 
         if (path.verbs.length() == 0 && command != 'M' && command != 'm') {
             return false;
@@ -21496,7 +21538,16 @@ bool Render<M>::parsePathData(StringView text, Path& path, bool needBack) {
                 }
 
                 if (ok) {
-                    skipSeparator(p, end);
+                    if (i + 1 < count) {
+                        skipSeparator(p, end);
+                    } else {
+                        skipSpaces(p, end);
+
+                        if (at(p, end, ',')) {
+                            p++;
+                            afterComma = true;
+                        }
+                    }
                 }
             }
         }
@@ -24640,6 +24691,7 @@ void Render<M>::dashPolyline(Flat& out, const StrokeParams& s, const Point* poin
 
         R remaining = dashes[index] - phase;
         bool on = index % 2 == 0;
+        bool startOn = on && remaining > real(0.);
         // How far the remainder has run since its entry began, whose
         // rounding it carries, and the device pixels to a unit (D61).
         R spanned = real(0.);
@@ -24906,7 +24958,7 @@ void Render<M>::dashPolyline(Flat& out, const StrokeParams& s, const Point* poin
 
                 strokePolyline(out, s, piece.data(), flags.data(), ways.data(), piece.length(), false, pieceArms.data(), bin.data(), bout.data(), pieceLeans.data(), pieceReaches.data());
 
-                if (closed) {
+                if (closed && startOn) {
                     addJoinShape(out, s, loop[0], last.x != real(0.) || last.y != real(0.) ? last : incoming, came[1], turnAt(0), inOf[loop.length() - 1], outOf[0]);
                 }
             } else {
@@ -25303,7 +25355,7 @@ bool Render<M>::readFilterAngle(Tokens args, Wide& out) {
 }
 
 template <class M>
-bool Render<M>::readFilterLength(Tokens value, bool unitless, const ComputedStyle& style, Viewport vp, R& out) {
+bool Render<M>::readFilterLength(Tokens value, bool unitless, const ComputedStyle& style, Viewport vp, R& out, bool nonNeg) {
     Length length;
 
     if (!parseLength(value, length) || percentLength(length)) {
@@ -25313,6 +25365,10 @@ bool Render<M>::readFilterLength(Tokens value, bool unitless, const ComputedStyl
     // A zero needs no unit, but one a math function gives (css-values-4
     // 5.3).
     if (length.unit == Unit::Number && !unitless && (written(length) != widen(0.) || length.calc)) {
+        return false;
+    }
+
+    if (nonNeg && !nonNegative(length)) {
         return false;
     }
 
@@ -25415,7 +25471,7 @@ bool Render<M>::parseDropShadow(Tokens args, const ComputedStyle& style, Viewpor
     for (u32 k = 0; k < count; k++) {
         R value;
 
-        if (readFilterLength(words[k], true, style, vp, value)) {
+        if (readFilterLength(words[k], true, style, vp, value, lengthCount == 2)) {
             // A colour first leaves the lengths after it.
             if (lengthCount == 3) {
                 return false;
@@ -25437,7 +25493,7 @@ bool Render<M>::parseDropShadow(Tokens args, const ComputedStyle& style, Viewpor
         hasColor = true;
     }
 
-    if (lengthCount < 2 || (lengthCount == 3 && lengths[2] < real(0.))) {
+    if (lengthCount < 2) {
         return false;
     }
 
@@ -25481,7 +25537,7 @@ bool Render<M>::parseFilterList(const Document& doc, Tokens value, const Compute
         } else if (equalsIgnoreCase(name, SV("blur"))) {
             R sigma = real(0.);
 
-            if (args.begin < args.end && (!readFilterLength(args, false, style, vp, sigma) || sigma < real(0.))) {
+            if (args.begin < args.end && !readFilterLength(args, false, style, vp, sigma, true)) {
                 return false;
             }
 
@@ -26560,6 +26616,7 @@ auto Render<M>::computeStyle(Pass& l, const Node* node, const ComputedStyle& par
                         }
 
                         readLength(p, end, length);
+                        nonNegative(length);
                         sum += resolveLength(length, Axis::Other, vp, widen(style.fontSize));
                         held = held || percentLength(length);
                         lengths.pushBack(length);
@@ -26803,6 +26860,8 @@ auto Render<M>::computeStyle(Pass& l, const Node* node, const ComputedStyle& par
                         width = real(5.);
                     } else if (parseLength(word, length) && !percentLength(length)) {
                         width = resolveLength(length, Axis::Other, vp, widen(style.fontSize));
+                    } else if (isKeyword(word, SV("currentcolor"))) {
+                        color = style.color;
                     } else if (!parseColor(word, color)) {
                         solid = false;
                         automatic = false;
@@ -27892,13 +27951,17 @@ namespace {
 }
 
 template <class M>
-auto Render<M>::gradientLength(Lowering& l, Node* gradient, u32 name, bool boxUnits, Axis axis, Viewport vp, Wide fallback) -> Wide {
+auto Render<M>::gradientLength(Lowering& l, Node* gradient, u32 name, bool boxUnits, Axis axis, Viewport vp, Wide fallback, bool nonNeg) -> Wide {
     Node* owner = gradient;
     u32 value = gradientAttribute(*l.doc, gradient, name, &owner);
     Length length;
 
     if (!value || !attributeLength(*l.doc, value, length)) {
         return fallback;
+    }
+
+    if (nonNeg && length.calc) {
+        nonNegative(length);
     }
 
     R fs = documentStyle(l, owner, vp).fontSize;
@@ -28319,8 +28382,8 @@ auto Render<M>::gradientPaint(Lowering& l, Node* gradient, R opacity, Box bbox, 
         paint->type = PaintType::Radial;
         Wide cx = gradientLength(l, gradient, AtomCx, boxUnits, Axis::X, vp, boxUnits ? widen(0.5) : widen((vp.width / 2.)));
         Wide cy = gradientLength(l, gradient, AtomCy, boxUnits, Axis::Y, vp, boxUnits ? widen(0.5) : widen((vp.height / 2.)));
-        Wide r = gradientLength(l, gradient, AtomR, boxUnits, Axis::Other, vp, boxUnits ? widen(0.5) : resolveLength(Length{50.0, Unit::Percent}, Axis::Other, vp, widen(16.0)));
-        Wide fr = gradientLength(l, gradient, AtomFr, boxUnits, Axis::Other, vp, widen(0.0));
+        Wide r = gradientLength(l, gradient, AtomR, boxUnits, Axis::Other, vp, boxUnits ? widen(0.5) : resolveLength(Length{50.0, Unit::Percent}, Axis::Other, vp, widen(16.0)), true);
+        Wide fr = gradientLength(l, gradient, AtomFr, boxUnits, Axis::Other, vp, widen(0.0), true);
         Wide fx = gradientLength(l, gradient, AtomFx, boxUnits, Axis::X, vp, cx);
         Wide fy = gradientLength(l, gradient, AtomFy, boxUnits, Axis::Y, vp, cy);
 
@@ -29359,11 +29422,12 @@ void Render<M>::elementExtent(Pass& p, Node* node, const ComputedStyle& parent, 
     // display whatever it is (D12); a marker being drawn as the group
     // of its content.
     bool symbol = node->name == AtomSymbol && p.sized == node;
-    bool instance = symbol || (node->name == AtomMarker && p.marker == node);
+    bool marker = node->name == AtomMarker && p.marker == node;
+    bool instance = symbol || marker;
 
     // Nesting deeper than lowering draws counts nothing, nor anything
     // past the work budget.
-    if (p.work == 0 || depth > 256 || (!renderable(node->name) && !instance) || (node != doc.root && !passesConditions(doc, node))) {
+    if (p.work == 0 || depth > 256 || (!renderable(node->name) && !instance) || (node != doc.root && !marker && !passesConditions(doc, node))) {
         return;
     }
 
@@ -29389,6 +29453,44 @@ void Render<M>::elementExtent(Pass& p, Node* node, const ComputedStyle& parent, 
         Path path(ctx);
 
         if (!buildShape(p, node, style, vp, path)) {
+            // Zero-size basic shapes do not paint, but their position and
+            // nonzero axis still contribute to their geometric bounding box
+            // (coords.md, BoundingBoxes).
+            if (node->name == AtomRect) {
+                R x = shapeLengthOr(p, node, AtomX, Axis::X, vp, fs, real(0.));
+                R y = shapeLengthOr(p, node, AtomY, Axis::Y, vp, fs, real(0.));
+                R w = maxf(shapeLengthOr(p, node, AtomWidth, Axis::X, vp, fs, real(0.)), real(0.));
+                R h = maxf(shapeLengthOr(p, node, AtomHeight, Axis::Y, vp, fs, real(0.)), real(0.));
+
+                extendBy(box, m, Box{x, y, x + w, y + h});
+            } else if (node->name == AtomCircle) {
+                R cx = shapeLengthOr(p, node, AtomCx, Axis::X, vp, fs, real(0.));
+                R cy = shapeLengthOr(p, node, AtomCy, Axis::Y, vp, fs, real(0.));
+
+                extend(box, apply(m, Point{cx, cy}));
+            } else if (node->name == AtomEllipse) {
+                R rx;
+                R ry;
+                bool hasRx = shapeLengthOf(p, node, AtomRx, Axis::X, vp, fs, rx, true);
+                bool hasRy = shapeLengthOf(p, node, AtomRy, Axis::Y, vp, fs, ry, true);
+
+                if (!hasRx) {
+                    rx = hasRy ? ry : real(0.);
+                }
+
+                if (!hasRy) {
+                    ry = hasRx ? rx : real(0.);
+                }
+
+                rx = maxf(rx, real(0.));
+                ry = maxf(ry, real(0.));
+
+                R cx = shapeLengthOr(p, node, AtomCx, Axis::X, vp, fs, real(0.));
+                R cy = shapeLengthOr(p, node, AtomCy, Axis::Y, vp, fs, real(0.));
+
+                extendBy(box, m, Box{cx - rx, cy - ry, cx + rx, cy + ry});
+            }
+
             return;
         }
 
@@ -31812,24 +31914,67 @@ void Render<M>::markerVertices(const Path& path, bool completing, Vector<MarkerV
         return k < path.back.length() ? path.back[k] : 0;
     };
 
+    auto propagateSubpath = [&](size_t from, size_t to) {
+        if (to <= from) {
+            return;
+        }
+
+        Point inDir{real(0.), real(0.)};
+        R inReach = -real(1.);
+        bool haveIn = false;
+
+        for (size_t k = from; k < to; k++) {
+            MarkerVertex& v = out.mutData()[k];
+
+            if (v.hasIn) {
+                inDir = v.in;
+                inReach = v.inReach;
+                haveIn = true;
+            } else if (haveIn) {
+                v.in = inDir;
+                v.inReach = inReach;
+                v.hasIn = true;
+            }
+        }
+
+        Point outDir{real(0.), real(0.)};
+        R outReach = -real(1.);
+        bool haveOut = false;
+
+        for (size_t k = to; k-- > from;) {
+            MarkerVertex& v = out.mutData()[k];
+
+            if (v.hasOut) {
+                outDir = v.out;
+                outReach = v.outReach;
+                haveOut = true;
+            } else if (haveOut) {
+                v.out = outDir;
+                v.outReach = outReach;
+                v.hasOut = true;
+            }
+        }
+    };
+
     // A path starts with a move, and a segment never follows an arc's
     // own cubics, which the cubic case joins. end is the point at k.
     auto segment = [&](Point startDir, R startReach, Point endDir, R endReach, Point end, size_t k) {
         MarkerVertex& last = out.mutData()[out.length() - 1];
 
-        if (!last.hasOut) {
+        if (!last.hasOut && nonZero(startDir)) {
             last.out = startDir;
             last.outReach = startReach;
             last.hasOut = true;
         }
 
-        out.pushBack(MarkerVertex{end, endDir, Point{real(0.), real(0.)}, true, false, endReach, -real(1.), backAt(k)});
+        out.pushBack(MarkerVertex{end, endDir, Point{real(0.), real(0.)}, nonZero(endDir), false, endReach, -real(1.), backAt(k)});
         current = end;
     };
 
     for (u8 verb : path.verbs) {
         switch (verb) {
             case VerbMove:
+                propagateSubpath(start, out.length());
                 closed = false;
                 startPoint = pi;
                 current = pts[pi++];
@@ -31888,6 +32033,8 @@ void Render<M>::markerVertices(const Path& path, bool completing, Vector<MarkerV
             }
             default: {
                 // VerbClose.
+                propagateSubpath(start, out.length());
+
                 MarkerVertex first = out[start];
                 bool stepped = !closed && steps && nonZero(steps[startPoint]);
                 Point d = stepped ? steps[startPoint] : direction(current, first.p);
@@ -31904,7 +32051,7 @@ void Render<M>::markerVertices(const Path& path, bool completing, Vector<MarkerV
                     last.hasOut = first.hasOut;
                     out.mutData()[start].in = last.in;
                     out.mutData()[start].inReach = last.inReach;
-                    out.mutData()[start].hasIn = true;
+                    out.mutData()[start].hasIn = last.hasIn;
                     arc = false;
                     break;
                 }
@@ -31924,15 +32071,21 @@ void Render<M>::markerVertices(const Path& path, bool completing, Vector<MarkerV
                 closing.outReach = first.outReach;
                 closing.hasOut = first.hasOut;
                 closing.back = back;
-                opening.in = d;
-                opening.inReach = reach;
-                opening.hasIn = true;
+
+                if (nonZero(d)) {
+                    opening.in = d;
+                    opening.inReach = reach;
+                    opening.hasIn = true;
+                }
+
                 opening.back = back;
                 arc = false;
                 break;
             }
         }
     }
+
+    propagateSubpath(start, out.length());
 }
 
 template <class M>
@@ -32012,9 +32165,14 @@ bool Render<M>::markerPlacement(Pass& p, Node* marker, const ComputedStyle& shap
         return false;
     }
 
+    u32 units = attribute(marker, AtomMarkerUnits);
+    bool userUnits = units && trim(textOf(doc, units)) == SV("userSpaceOnUse");
+    R scale = userUnits ? real(1.) : shapeStyle.strokeWidth;
+    bool device = shapeStyle.nonScaling && !userUnits;
+    const MarkerVertex& vertex = device ? deviceVertex : userVertex;
+    const MarkerVertex& angled = vertex;
     Wide angle = num(0.);
     bool unit;
-    const MarkerVertex& angled = shapeStyle.nonScaling ? deviceVertex : userVertex;
     R autoAngle = vertexAngle(angled);
     bool automatic = false;
     u32 orient = attribute(marker, AtomOrient);
@@ -32037,11 +32195,6 @@ bool Render<M>::markerPlacement(Pass& p, Node* marker, const ComputedStyle& shap
         }
     }
 
-    u32 units = attribute(marker, AtomMarkerUnits);
-    bool userUnits = units && trim(textOf(doc, units)) == SV("userSpaceOnUse");
-    R scale = userUnits ? real(1.) : shapeStyle.strokeWidth;
-    bool device = shapeStyle.nonScaling && !userUnits;
-    const MarkerVertex& vertex = device ? deviceVertex : userVertex;
     const Matrix& m = device ? hostMatrix : userMatrix;
     Point at = vertex.p;
     R sn;
@@ -32529,7 +32682,7 @@ void Render<M>::lowerShape(Lowering& l, Node* node, const ComputedStyle& style, 
 
                 emitFill(l, device, WindingNonZero, stroke, aliased, style.linearColors, true);
             }
-        } else if (layer == 2) {
+        } else if (layer == 2 && style.visible) {
             Matrix outerMatrix = l.contextMatrix;
             Box outerBox = l.contextBox;
             Node* outerTarget = l.contextTarget;
@@ -32813,6 +32966,7 @@ void Render<M>::lowerSvg(Lowering& l, Node* node, const ComputedStyle& style, co
     R h = lengthOr(*l.doc, node, AtomHeight, Axis::Y, vp, fs, vp.height);
 
     bool sized = l.sized == node;
+    Node* savedSized = l.sized;
 
     if (sized) {
         w = l.sizedWidth >= real(0.) ? l.sizedWidth : w;
@@ -32824,6 +32978,7 @@ void Render<M>::lowerSvg(Lowering& l, Node* node, const ComputedStyle& style, co
     bool exact = !sized && ownPlace(*l.doc, node, own[0], own[1]) && ownLength(*l.doc, node, AtomWidth, own[2]) && ownLength(*l.doc, node, AtomHeight, own[3]);
 
     lowerViewport(l, node, style, m, vp, node, lengthOr(*l.doc, node, AtomX, Axis::X, vp, fs, real(0.)), lengthOr(*l.doc, node, AtomY, Axis::Y, vp, fs, real(0.)), w, h, !style.overflowVisible, exact ? own : nullptr);
+    l.sized = savedSized;
 }
 
 template <class M>
@@ -34156,20 +34311,20 @@ namespace {
         const u8* p = text.begin();
 
         while (p < text.end()) {
-            while (p < text.end() && (isSpace(*p) || *p == ',')) {
-                p++;
-            }
-
             const u8* start = p;
 
-            while (p < text.end() && *p != ',' && !isSpace(*p)) {
+            while (p < text.end() && *p != ',') {
                 p++;
             }
 
-            StringView language(start, p);
+            StringView language = trim(StringView(start, p));
 
             if (equalsIgnoreCase(language, SV("en")) || startsWithIgnoreCase(language, SV("en-"))) {
                 return true;
+            }
+
+            if (p < text.end()) {
+                p++;
             }
         }
 
@@ -34204,8 +34359,11 @@ void Render<M>::lowerContent(Lowering& l, Node* node, const ComputedStyle& style
             Wide own[4] = {num(0.), num(0.), num(0.), num(0.)};
             bool exact = l.sizedWidth < real(0.) && l.sizedHeight < real(0.) && ownPlace(*l.doc, node, own[0], own[1]) && ownLength(*l.doc, node, AtomWidth, own[2]) && ownLength(*l.doc, node, AtomHeight, own[3]);
 
+            Node* savedSized = l.sized;
+
             l.sized = nullptr;
             lowerViewport(l, node, style, m, vp, node, x, y, w, h, !style.overflowVisible, exact ? own : nullptr);
+            l.sized = savedSized;
             break;
         }
         case AtomSwitch:
@@ -34488,6 +34646,7 @@ bool Render<M>::lowerFilteredLayer(Lowering& l, Node* node, const ComputedStyle&
     if (filter) {
         l.out = &content;
         lowerContent(l, node, style, inner, vp);
+        lowerOutline(l, node, parent, style, inner, vp);
         l.out = saved;
     }
 
@@ -35235,7 +35394,7 @@ void Render<M>::lowerElementIn(Lowering& l, Node* node, const ComputedStyle& par
     l.extends = false;
 
     // Nothing is drawn past the work budget.
-    if (l.work == 0 || (!renderable(node->name) && !instance) || l.depth > 256 || (node != l.doc->root && !passesConditions(*l.doc, node))) {
+    if (l.work == 0 || (!renderable(node->name) && !instance) || l.depth > 256 || (node != l.doc->root && !marker && !passesConditions(*l.doc, node))) {
         return;
     }
 
@@ -35436,14 +35595,29 @@ void Render<M>::lowerElementIn(Lowering& l, Node* node, const ComputedStyle& par
         fallback.filter = lowerFilters(l, node, parent, style, m, vp);
         l.out->pushBack(fallback);
         lowerContent(l, node, style, m, vp);
+        lowerOutline(l, node, parent, style, m, vp);
         endGroup(l, fallbackIndex);
     } else if (!offscreen && !complex) {
         lowerContent(l, node, style, m, vp);
+        lowerOutline(l, node, parent, style, m, vp);
     }
 
+    l.depth--;
+
+    if (corner.clipped) {
+        endGroup(l, cornerIndex);
+    }
+
+    if (layer) {
+        endGroup(l, index);
+    }
+}
+
+template <class M>
+void Render<M>::lowerOutline(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp) {
     Box outline;
 
-    if (node != l.doc->root && style.outlineWidth > real(0.) && style.outlineColor.a > real(0.) && elementBox(l, node, parent, vp, outline, 0)) {
+    if (node != l.doc->root && style.visible && style.outlineWidth > real(0.) && style.outlineColor.a > real(0.) && elementBox(l, node, parent, vp, outline, 0)) {
         R w = style.outlineWidth;
         // A negative offset shrinks each axis independently. Keeping
         // the inner box nonnegative leaves an outer size of at least
@@ -35470,16 +35644,6 @@ void Render<M>::lowerElementIn(Lowering& l, Node* node, const ComputedStyle& par
         }
         flatten(ring, m, tolerance, flat);
         emitFill(l, flat, WindingEvenOdd, solidPaint(l, style.outlineColor, real(1.)), false);
-    }
-
-    l.depth--;
-
-    if (corner.clipped) {
-        endGroup(l, cornerIndex);
-    }
-
-    if (layer) {
-        endGroup(l, index);
     }
 }
 
@@ -46521,9 +46685,10 @@ template <class M>
 void Render<M>::blendLinear(Raster& r, int mode, u16* d, const u16* s, size_t count) {
     Curve in = curveOf(r, true);
     Curve back = curveOf(r, false);
-    u64 lastS = ~(u64)0;
-    u64 lastD = ~(u64)0;
+    u64 lastS = 0;
+    u64 lastD = 0;
     u64 lastOut = 0;
+    bool cached = false;
 
     for (size_t x = 0; x < count; x++, s += 4, d += 4) {
         u64 source;
@@ -46540,7 +46705,7 @@ void Render<M>::blendLinear(Raster& r, int mode, u16* d, const u16* s, size_t co
         memcpy(&source, s, sizeof(source));
         memcpy(&stored, d, sizeof(stored));
 
-        if (source != lastS || stored != lastD) {
+        if (!cached || source != lastS || stored != lastD) {
             convertSpan(in, s, ls, 1);
             convertSpan(in, d, ld, 1);
 
@@ -46555,6 +46720,7 @@ void Render<M>::blendLinear(Raster& r, int mode, u16* d, const u16* s, size_t co
             lastS = source;
             lastD = stored;
             memcpy(&lastOut, ld, sizeof(lastOut));
+            cached = true;
         }
 
         memcpy(d, &lastOut, sizeof(lastOut));
