@@ -1415,6 +1415,7 @@ SvgLibrary::SvgLibrary(Context* ctx_, ObjPool* pool_, SvgDecode decode_, SvgDeco
     ATOM(View, "view")                                             \
     ATOM(PreserveAspectRatio, "preserveAspectRatio")               \
     ATOM(Href, "href")                                             \
+    ATOM(XlinkHref, "xlink:href")                                  \
     ATOM(Offset, "offset")                                         \
     ATOM(GradientUnits, "gradientUnits")                           \
     ATOM(GradientTransform, "gradientTransform")                   \
@@ -7093,7 +7094,8 @@ namespace {
         bool mediaMatches(Viewport view, Tokens list);
         Viewport mediaViewport(const Document& doc);
         void consumeDeclarations(Document& doc, Tokens block, bool list, Vector<Declaration>& out);
-        void addStyleRule(Document& doc, Vector<Rule>& rules, Tokens prelude, Tokens block, u32 layer);
+        void importLayer(Document& doc, u32 parent, Tokens prelude, Viewport view);
+        bool addStyleRule(Document& doc, Vector<Rule>& rules, Tokens prelude, Tokens block, u32 layer);
         void parseRules(Document& doc, Vector<Rule>& rules, Tokens sheet, Viewport view, u32 depth, u32 layer);
         void parseSheet(Document& doc, Vector<Rule>& rules, StringView source, Viewport view);
         DeclarationBlock styleDeclarations(Document& doc, u32 atom);
@@ -7120,6 +7122,7 @@ namespace {
         bool readMathQuantity(const Token*& p, const Token* end, Number& out, u8& base);
         template <typename Number>
         bool readMathNumber(const Token*& p, const Token* end, Number& out);
+        bool readMathResolution(const Token*& p, const Token* end, Viewport view, R& out);
         bool readNumber(const Token*& p, const Token* end, R& out);
         bool parseNumber(Tokens value, R& out);
         bool readFraction(const Token*& p, const Token* end, R& out, bool& math);
@@ -8632,6 +8635,10 @@ namespace {
         PaintValue stroke;
         Color color;
         Color stopColor;
+        bool stopColorCurrent;
+        bool floodColorCurrent;
+        bool lightingColorCurrent;
+        bool backgroundCurrent;
         R fillOpacity;
         R strokeOpacity;
         R strokeWidth;
@@ -11390,8 +11397,14 @@ namespace {
         return lookup(doc.atoms, StringView(decoded));
     }
 
-    static Node* hrefTarget(const Document& doc, const Node* node) {
+    static u32 hrefAttribute(const Node* node) {
         u32 value = attribute(node, AtomHref);
+
+        return value ? value : attribute(node, AtomXlinkHref);
+    }
+
+    static Node* hrefTarget(const Document& doc, const Node* node) {
+        u32 value = hrefAttribute(node);
 
         if (!value) {
             return nullptr;
@@ -12109,10 +12122,21 @@ namespace {
         // nearest SVG element.
         bool sheet = parent && uri == xhtmlNamespace && local == SV("style");
         bool svg = (!foreign && uri == svgNamespace) || sheet;
+        bool placeholder = !svg && !foreign && !includes && !falls && parent != nullptr;
         Node* node = nullptr;
 
         // Only the first element of the file has no parent: a foreign
-        // element's children are foreign.
+        // element's children are foreign. Direct foreign children of SVG
+        // elements keep a non-rendering placeholder node so sibling selectors
+        // (:nth-child, +, ~) still count them.
+        if (placeholder) {
+            Node* foreignNode = xml.doc->pool->make<Node>();
+
+            foreignNode->name = 0;
+            foreignNode->index = xml.doc->nodeCount++;
+            attach(parent, foreignNode);
+        }
+
         if (svg) {
             node = xml.doc->pool->make<Node>();
             node->name = intern(xml.doc->atoms, local);
@@ -12125,7 +12149,6 @@ namespace {
             }
 
             Vector<Attribute> attributes(*xml.doc->ctx);
-            bool plainHref = false;
 
             for (size_t i = rawBase; i < xml.raw.length(); i++) {
                 StringView attributeName = xml.raw[i].name;
@@ -12150,42 +12173,14 @@ namespace {
 
                     if (attributeUri == xmlNamespace && attributeLocal == SV("lang")) {
                         atom = AtomXmlLang;
+                    } else if (attributeUri == xlinkNamespace && attributeLocal == SV("href")) {
+                        atom = AtomXlinkHref;
                     } else {
-                        if (attributeUri != xlinkNamespace || attributeLocal != SV("href")) {
-                            continue;
-                        }
-
-                        if (plainHref) {
-                            continue;
-                        }
-
-                        atom = AtomHref;
+                        continue;
                     }
                 }
 
                 u32 value = internAttribute(xml, xml.raw[i].value);
-
-                if (atom == AtomHref) {
-                    bool replaced = false;
-
-                    for (size_t k = 0; k < attributes.length(); k++) {
-                        if (attributes[k].name == AtomHref) {
-                            if (attributePrefix.empty()) {
-                                attributes.mut(k).value = value;
-                            }
-
-                            replaced = true;
-                        }
-                    }
-
-                    if (attributePrefix.empty()) {
-                        plainHref = true;
-                    }
-
-                    if (replaced) {
-                        continue;
-                    }
-                }
 
                 // A transform attribute takes SVG's grammar: CSS's functions
                 // and units only a declaration takes. One past it is as if
@@ -12415,7 +12410,15 @@ namespace {
         // The fetched media type is authoritative; the PI's type is only
         // a hint. As for images and XInclude, only data: URLs are available.
         if (href && decodeDataUri(textOf(doc, href), mime, bytes) && equalsIgnoreCase(mime, SV("text/css"))) {
-            doc.linkedSheets.pushBack(LinkedSheet{keep(*doc.pool, bytes.data(), bytes.length()), media, title, alternate});
+            const u8* data = static_cast<const u8*>(bytes.data());
+            size_t len = bytes.length();
+
+            if (len >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf) {
+                data += 3;
+                len -= 3;
+            }
+
+            doc.linkedSheets.pushBack(LinkedSheet{keep(*doc.pool, data, len), media, title, alternate});
         }
     }
 
@@ -13054,6 +13057,42 @@ namespace {
     // and else is a token of its own; the end of the text closes what is
     // left open, with closing tokens added.
     static void tokenizeInto(ObjPool& pool, StringView text, Vector<Token>& tokens) {
+        // CSS Syntax 3 3.3: preprocess CR/CRLF/FF to LF and NUL to U+FFFD.
+        bool clean = true;
+
+        for (u8 c : text) {
+            if (c == '\r' || c == '\f' || c == 0) {
+                clean = false;
+                break;
+            }
+        }
+
+        if (!clean) {
+            Buffer norm(pool.context());
+
+            for (const u8* p = text.begin(); p < text.end(); p++) {
+                if (*p == '\r') {
+                    if (p + 1 < text.end() && p[1] == '\n') {
+                        p++;
+                    }
+
+                    u8 lf = '\n';
+
+                    norm.append(&lf, 1);
+                } else if (*p == '\f') {
+                    u8 lf = '\n';
+
+                    norm.append(&lf, 1);
+                } else if (*p == 0) {
+                    appendUtf8(norm, 0xfffd);
+                } else {
+                    norm.append(p, 1);
+                }
+            }
+
+            text = keep(pool, norm.data(), norm.length());
+        }
+
         Lexer x{&pool, text.begin(), text.end()};
         Vector<u32> open(pool.context());
 
@@ -13485,6 +13524,7 @@ namespace {
             {"last-of-type", Test::NthOfType, true},
             {"only-of-type", Test::NthOfType, true},
             {"root", Test::Root, false},
+            {"scope", Test::Scope, false},
             {"empty", Test::Empty, false},
             {"any-link", Test::Link, false},
             {"link", Test::Link, false},
@@ -13500,7 +13540,7 @@ namespace {
                 condition.test = pseudo.test;
                 condition.last = pseudo.last;
                 condition.b = 1;
-                structural = structural || pseudo.test == Test::FirstChild || pseudo.test == Test::LastChild || pseudo.test == Test::OnlyChild || pseudo.test == Test::NthOfType || pseudo.test == Test::Root;
+                structural = structural || pseudo.test == Test::FirstChild || pseudo.test == Test::LastChild || pseudo.test == Test::OnlyChild || pseudo.test == Test::NthOfType || pseudo.test == Test::Root || pseudo.test == Test::Scope;
 
                 // only-of-type is first-of-type too.
                 if (equalsIgnoreCase(name, SV("only-of-type"))) {
@@ -13521,6 +13561,7 @@ namespace {
     static bool parseCompound(Document& doc, const Token*& p, const Token* end, u32 flags, Compound& compound, u32& specificity, bool& structural) {
         Vector<Condition> conditions(*doc.ctx);
         bool any = false;
+        bool hasPseudoElement = false;
 
         compound.type = 0;
 
@@ -13538,6 +13579,10 @@ namespace {
             Condition condition{Test::Never, false, false, 0, StringView(), 0, 0, nullptr, 0};
 
             if (p->type == TokenType::Hash || isDelim(p, '.')) {
+                if (hasPseudoElement) {
+                    return false;
+                }
+
                 bool id = p->type == TokenType::Hash;
 
                 // An id is a hash of the id type, a class a '.' and an ident.
@@ -13551,7 +13596,7 @@ namespace {
                 specificity = addSpecificity(specificity, id ? 1 << 16 : 1 << 8);
                 p++;
             } else if (p->type == TokenType::OpenSquare) {
-                if (!parseAttributeTest(doc, contents(p), condition)) {
+                if (hasPseudoElement || !parseAttributeTest(doc, contents(p), condition)) {
                     return false;
                 }
 
@@ -13562,22 +13607,82 @@ namespace {
 
                 if (p < end && p->type == TokenType::Colon) {
                     // A pseudo-element, none of which is drawn: a test that
-                    // never holds. None goes in a pseudo-class's argument.
+                    // never holds. None goes in a pseudo-class's argument,
+                    // only known pseudo-elements are valid, and at most one
+                    // may appear in a compound selector.
                     p++;
 
-                    if ((flags & SelectorNested) || p >= end || (p->type != TokenType::Ident && p->type != TokenType::Function)) {
+                    if ((flags & SelectorNested) || hasPseudoElement || p >= end) {
                         return false;
                     }
 
+                    if (p->type == TokenType::Ident) {
+                        static const char* const known[] = {
+                            "before",
+                            "after",
+                            "first-line",
+                            "first-letter",
+                            "marker",
+                            "placeholder",
+                            "selection",
+                            "backdrop",
+                            "file-selector-button",
+                            "cue",
+                            "target-text",
+                            "spelling-error",
+                            "grammar-error",
+                            "view-transition",
+                            "details-content",
+                        };
+                        bool valid = false;
+
+                        for (const char* pe : known) {
+                            if (equalsIgnoreCase(p->text, StringView(pe))) {
+                                valid = true;
+                                break;
+                            }
+                        }
+
+                        if (!valid) {
+                            return false;
+                        }
+                    } else if (p->type == TokenType::Function) {
+                        static const char* const known[] = {
+                            "part",
+                            "slotted",
+                            "highlight",
+                            "cue",
+                            "view-transition-group",
+                            "view-transition-image-pair",
+                            "view-transition-old",
+                            "view-transition-new",
+                        };
+                        bool valid = false;
+
+                        for (const char* pe : known) {
+                            if (equalsIgnoreCase(p->text, StringView(pe))) {
+                                valid = true;
+                                break;
+                            }
+                        }
+
+                        if (!valid) {
+                            return false;
+                        }
+                    } else {
+                        return false;
+                    }
+
+                    hasPseudoElement = true;
                     p += p->span + 1;
                     specificity = addSpecificity(specificity, 1);
                 } else if (p < end && p->type == TokenType::Function) {
-                    if (!parseFunctionalPseudo(doc, p->text, contents(p), flags, condition, specificity, structural)) {
+                    if (hasPseudoElement || !parseFunctionalPseudo(doc, p->text, contents(p), flags, condition, specificity, structural)) {
                         return false;
                     }
 
                     p += p->span + 1;
-                } else if (p < end && p->type == TokenType::Ident && simplePseudo(p->text, conditions, condition, structural)) {
+                } else if (p < end && p->type == TokenType::Ident && !hasPseudoElement && simplePseudo(p->text, conditions, condition, structural)) {
                     specificity = addSpecificity(specificity, 1 << 8);
                     p++;
                 } else {
@@ -14949,7 +15054,7 @@ namespace {
 
         u32 atom = value & ~atomValue;
         StringView text = textOf(doc, atom);
-        bool named = !doc.atoms.texts[atom].data();
+        bool named = !doc.atoms.texts[atom].data() || memchr(text.data(), '\\', text.length()) != nullptr;
 
         for (const u8* p = text.length() > 3 ? text.begin() + 3 : text.end(); p < text.end() && !named; p++) {
             named = *p == '(' && (equalsIgnoreCase(StringView(p - 3, p), SV("var")) || equalsIgnoreCase(StringView(p - 3, p), SV("env")));
@@ -15302,6 +15407,51 @@ StringView Render<M>::mediaKeyword(Viewport view, StringView name) {
     return StringView();
 }
 
+namespace {
+    static bool mediaKeywordValid(StringView name, Tokens value) {
+        static const struct {
+            const char* feature;
+            const char* keywords[6];
+        } allowed[] = {
+            {"orientation", {"portrait", "landscape", nullptr, nullptr, nullptr, nullptr}},
+            {"prefers-color-scheme", {"light", "dark", nullptr, nullptr, nullptr, nullptr}},
+            {"hover", {"none", "hover", nullptr, nullptr, nullptr, nullptr}},
+            {"any-hover", {"none", "hover", nullptr, nullptr, nullptr, nullptr}},
+            {"pointer", {"none", "coarse", "fine", nullptr, nullptr, nullptr}},
+            {"any-pointer", {"none", "coarse", "fine", nullptr, nullptr, nullptr}},
+            {"scan", {"interlace", "progressive", nullptr, nullptr, nullptr, nullptr}},
+            {"update", {"none", "slow", "fast", nullptr, nullptr, nullptr}},
+            {"overflow-block", {"none", "scroll", "paged", nullptr, nullptr, nullptr}},
+            {"overflow-inline", {"none", "scroll", nullptr, nullptr, nullptr, nullptr}},
+            {"prefers-reduced-motion", {"no-preference", "reduce", nullptr, nullptr, nullptr, nullptr}},
+            {"prefers-reduced-transparency", {"no-preference", "reduce", nullptr, nullptr, nullptr, nullptr}},
+            {"prefers-reduced-data", {"no-preference", "reduce", nullptr, nullptr, nullptr, nullptr}},
+            {"prefers-contrast", {"no-preference", "less", "more", "custom", nullptr, nullptr}},
+            {"forced-colors", {"none", "active", nullptr, nullptr, nullptr, nullptr}},
+            {"inverted-colors", {"none", "inverted", nullptr, nullptr, nullptr, nullptr}},
+            {"color-gamut", {"srgb", "p3", "rec2020", nullptr, nullptr, nullptr}},
+            {"dynamic-range", {"standard", "high", nullptr, nullptr, nullptr, nullptr}},
+            {"video-dynamic-range", {"standard", "high", nullptr, nullptr, nullptr, nullptr}},
+            {"display-mode", {"fullscreen", "standalone", "minimal-ui", "browser", "window-controls-overlay", "picture-in-picture"}},
+            {"scripting", {"none", "initial-only", "enabled", nullptr, nullptr, nullptr}},
+        };
+
+        for (const auto& entry : allowed) {
+            if (name == StringView(entry.feature)) {
+                for (const char* kw : entry.keywords) {
+                    if (kw && isKeyword(value, StringView(kw))) {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+        }
+
+        return false;
+    }
+}
+
 // A numeric feature's value: a length in px, a ratio, dots a px or
 // bits; false for a name that is not one.
 template <class M>
@@ -15361,24 +15511,20 @@ bool Render<M>::mediaValue(Viewport view, StringView name, Tokens value, R& out)
     if (name == SV("aspect-ratio") || name == SV("device-aspect-ratio")) {
         R below = real(1.);
 
-        if (p >= end || p->type != TokenType::Number) {
+        if (!readNumber(p, end, out) || out < real(0.)) {
             return false;
         }
 
-        out = narrowed(written(*p));
-        p++;
         skipWhitespace(p, end);
 
         if (p < end && isDelim(p, '/')) {
             p++;
             skipWhitespace(p, end);
 
-            if (p >= end || p->type != TokenType::Number || written(*p) <= widen(0.0)) {
+            if (!readNumber(p, end, below) || below <= real(0.)) {
                 return false;
             }
 
-            below = narrowed(written(*p));
-            p++;
             skipWhitespace(p, end);
         }
 
@@ -15395,6 +15541,16 @@ bool Render<M>::mediaValue(Viewport view, StringView name, Tokens value, R& out)
     }
 
     if (name == SV("resolution")) {
+        if (p->type == TokenType::Function) {
+            const Token* q = p;
+
+            if (!readMathResolution(q, value.end, view, out) || q != value.end) {
+                return false;
+            }
+
+            return true;
+        }
+
         if (p->type != TokenType::Dimension) {
             return false;
         }
@@ -15409,7 +15565,7 @@ bool Render<M>::mediaValue(Viewport view, StringView name, Tokens value, R& out)
             return false;
         }
 
-        return true;
+        return out >= real(0.);
     }
 
     if (name == SV("width") || name == SV("height") || name == SV("device-width") || name == SV("device-height")) {
@@ -15420,6 +15576,28 @@ bool Render<M>::mediaValue(Viewport view, StringView name, Tokens value, R& out)
         out = resolveLength(length, Axis::X, view, real(16.));
 
         return true;
+    }
+
+    if (name == SV("color") || name == SV("color-index") || name == SV("monochrome") || name == SV("grid")) {
+        if (p->type == TokenType::Number) {
+            if (!(p->flags & TokenInteger)) {
+                return false;
+            }
+
+            out = narrowed(written(*p));
+        } else if (p->type == TokenType::Function) {
+            const Token* q = p;
+
+            if (!readMathNumber(q, value.end, out) || q != value.end) {
+                return false;
+            }
+
+            out = round(out);
+        } else {
+            return false;
+        }
+
+        return name == SV("grid") ? (out == real(0.) || out == real(1.)) : out >= real(0.);
     }
 
     return parseNumber(value, out);
@@ -15454,10 +15632,14 @@ Tristate Render<M>::mediaFeature(Viewport view, Tokens feature) {
         }
 
         if (!keyword.empty()) {
-            return min || max ? Tristate::Unknown : tristate(isKeyword(value, keyword));
+            if (min || max || !mediaKeywordValid(base, value)) {
+                return Tristate::Unknown;
+            }
+
+            return tristate(isKeyword(value, keyword));
         }
 
-        if (!mediaNumber(view, base, have) || !mediaValue(view, base, value, want)) {
+        if (((min || max) && base == SV("grid")) || !mediaNumber(view, base, have) || !mediaValue(view, base, value, want)) {
             return Tristate::Unknown;
         }
 
@@ -15511,7 +15693,7 @@ Tristate Render<M>::mediaFeature(Viewport view, Tokens feature) {
     for (u32 at = 0; at <= count; at++) {
         StringView name = parts[at].end - parts[at].begin == 1 ? loweredIdent(parts[at].begin, buffer) : StringView();
 
-        if (name.empty() || (count == 2 && at != 1) || !mediaNumber(view, name, have)) {
+        if (name.empty() || name == SV("grid") || (count == 2 && at != 1) || !mediaNumber(view, name, have)) {
             continue;
         }
 
@@ -15584,6 +15766,7 @@ Tristate Render<M>::mediaCondition(Viewport view, const Token*& p, const Token* 
     }
 
     Tristate result = mediaInParens(view, p, end, depth);
+    int op = 0;
 
     for (;;) {
         const Token* q = p;
@@ -15594,7 +15777,14 @@ Tristate Render<M>::mediaCondition(Viewport view, const Token*& p, const Token* 
             return result;
         }
 
-        bool both = isIdent(q, SV("and"));
+        int nextOp = isIdent(q, SV("and")) ? 1 : 2;
+
+        if (op && nextOp != op) {
+            return Tristate::Unknown;
+        }
+
+        op = nextOp;
+        bool both = nextOp == 1;
 
         p = q + 1;
 
@@ -15876,34 +16066,83 @@ namespace {
 
         return true;
     }
+}
 
-    // An @import loads nothing (D15), but the layer it names takes its place
-    // in the layer order (css-cascade-5 6.4.3): layer, an anonymous one,
-    // or layer(name), after its url or string.
-    static void importLayer(Document& doc, u32 parent, Tokens prelude) {
-        const Token* p = prelude.begin;
-        const Token* end = prelude.end;
-        u32 layer;
+// An @import loads nothing (D15), but the layer it names takes its place
+// in the layer order (css-cascade-5 6.4.3) when its URL is valid and its
+// media conditions match: layer, an anonymous one, or layer(name), after
+// its url or string.
+template <class M>
+void Render<M>::importLayer(Document& doc, u32 parent, Tokens prelude, Viewport view) {
+    const Token* p = prelude.begin;
+    const Token* end = prelude.end;
+    u32 layer;
 
-        if (p >= end || !(p->type == TokenType::Url || p->type == TokenType::String || isFunction(p, SV("url")))) {
+    if (p >= end) {
+        return;
+    }
+
+    if (p->type == TokenType::Url || p->type == TokenType::String) {
+        p++;
+    } else if (isFunction(p, SV("url"))) {
+        Tokens inner = trimmed(contents(p));
+
+        if (inner.end - inner.begin != 1 || inner.begin->type != TokenType::String) {
             return;
         }
 
         p += p->span + 1;
-        skipWhitespace(p, end);
+    } else {
+        return;
+    }
 
-        if (p < end && isIdent(p, SV("layer"))) {
-            doc.layers.pushBack(Layer{parent, 0, 0});
-        } else if (p < end && isFunction(p, SV("layer"))) {
-            namedLayer(doc, parent, trimmed(contents(p)), layer);
+    skipWhitespace(p, end);
+
+    int layerKind = 0;
+    Tokens layerName{nullptr, nullptr};
+
+    if (p < end && isIdent(p, SV("layer"))) {
+        layerKind = 1;
+        p++;
+        skipWhitespace(p, end);
+    } else if (p < end && isFunction(p, SV("layer"))) {
+        layerName = trimmed(contents(p));
+
+        if (!namedLayer(doc, parent, layerName, layer, false)) {
+            return;
         }
+
+        layerKind = 2;
+        p += p->span + 1;
+        skipWhitespace(p, end);
+    }
+
+    if (!layerKind) {
+        return;
+    }
+
+    if (p < end && isFunction(p, SV("supports"))) {
+        p += p->span + 1;
+        skipWhitespace(p, end);
+    }
+
+    Tokens media = trimmed(Tokens{p, end});
+
+    if (media.begin < media.end && !mediaMatches(view, media)) {
+        return;
+    }
+
+    if (layerKind == 1) {
+        doc.layers.pushBack(Layer{parent, 0, 0});
+    } else {
+        namedLayer(doc, parent, layerName, layer);
     }
 }
 
 // A style rule: its selectors, its prelude's items apart by commas,
 // each read whole, all valid, and its block's declarations.
 template <class M>
-void Render<M>::addStyleRule(Document& doc, Vector<Rule>& rules, Tokens prelude, Tokens block, u32 layer) {
+bool Render<M>::addStyleRule(Document& doc, Vector<Rule>& rules, Tokens prelude, Tokens block, u32 layer) {
     Vector<Tokens> items(ctx);
     Vector<Selector> parsed(ctx);
     Vector<Declaration> declarations(ctx);
@@ -15914,7 +16153,7 @@ void Render<M>::addStyleRule(Document& doc, Vector<Rule>& rules, Tokens prelude,
         Selector selector;
 
         if (!parseComplex(doc, item, 0, selector)) {
-            return;
+            return false;
         }
 
         parsed.pushBack(selector);
@@ -15936,6 +16175,8 @@ void Render<M>::addStyleRule(Document& doc, Vector<Rule>& rules, Tokens prelude,
     }
 
     rules.pushBack(rule);
+
+    return true;
 }
 
 // The rules of a stylesheet's contents (css-syntax-3 5.5.1), or, nested,
@@ -15948,7 +16189,7 @@ void Render<M>::parseRules(Document& doc, Vector<Rule>& rules, Tokens sheet, Vie
     const Token* p = sheet.begin;
     const Token* end = sheet.end;
     bool nested = depth > 0;
-    // An @import goes before every other rule but @charset and @layer
+    // An @import goes before every other valid rule but @charset and @layer
     // statements.
     bool imports = !nested;
 
@@ -15967,16 +16208,19 @@ void Render<M>::parseRules(Document& doc, Vector<Rule>& rules, Tokens sheet, Vie
             consumeAtRule(p, end, prelude, block);
 
             bool statement = block.begin == nullptr;
+            bool isImport = equalsIgnoreCase(name, SV("import"));
+            bool isLayer = equalsIgnoreCase(name, SV("layer"));
+            bool isMedia = equalsIgnoreCase(name, SV("media"));
 
-            if (equalsIgnoreCase(name, SV("import")) && imports && statement) {
-                importLayer(doc, layer, prelude);
+            if (isImport && imports && statement) {
+                importLayer(doc, layer, prelude, view);
             }
 
             // @layer name, ...; places layers in the order; @layer name
             // { } and @layer { } hold rules of a layer, the latter a new
             // anonymous one each time. The names are read first, and
             // made when all are good.
-            if (equalsIgnoreCase(name, SV("layer")) && statement) {
+            if (isLayer && statement) {
                 Vector<Tokens> names(ctx);
                 bool valid = true;
 
@@ -15993,26 +16237,28 @@ void Render<M>::parseRules(Document& doc, Vector<Rule>& rules, Tokens sheet, Vie
                 }
             }
 
-            imports = imports && (equalsIgnoreCase(name, SV("import")) || equalsIgnoreCase(name, SV("charset")) || (equalsIgnoreCase(name, SV("layer")) && statement));
-
             if (!statement) {
                 bool empty = prelude.begin == prelude.end;
-                bool layered = equalsIgnoreCase(name, SV("layer")) && (empty || namedLayer(doc, layer, prelude, inner));
+                bool layered = isLayer && (empty || namedLayer(doc, layer, prelude, inner));
 
                 if (layered && empty) {
                     inner = (u32)doc.layers.length();
                     doc.layers.pushBack(Layer{layer, 0, 0});
                 }
 
-                if (depth < 32 && (layered || (equalsIgnoreCase(name, SV("media")) && mediaMatches(view, prelude)))) {
+                if (layered || isMedia || equalsIgnoreCase(name, SV("font-face")) || equalsIgnoreCase(name, SV("supports")) || equalsIgnoreCase(name, SV("keyframes")) || equalsIgnoreCase(name, SV("page"))) {
+                    imports = false;
+                }
+
+                if (depth < 32 && (layered || (isMedia && mediaMatches(view, prelude)))) {
                     parseRules(doc, rules, block, view, depth + 1, inner);
                 }
+            } else if (equalsIgnoreCase(name, SV("namespace"))) {
+                imports = false;
             }
 
             continue;
         }
-
-        imports = false;
 
         // A qualified rule (5.5.3): its prelude to its {}-block; nested,
         // a ';' first makes it none.
@@ -16042,7 +16288,9 @@ void Render<M>::parseRules(Document& doc, Vector<Rule>& rules, Tokens sheet, Vie
             }
         }
 
-        addStyleRule(doc, rules, prelude, block, layer);
+        if (addStyleRule(doc, rules, prelude, block, layer)) {
+            imports = false;
+        }
     }
 }
 
@@ -16338,11 +16586,11 @@ namespace {
             case Test::Empty:
                 return !node->filled;
             case Test::Scope:
-                return node == scope;
+                return scope ? node == scope : (!boundary && node == doc.root);
             case Test::Never:
                 return false;
             case Test::Link:
-                return node->name == AtomA && attribute(node, AtomHref);
+                return node->name == AtomA && hrefAttribute(node);
             case Test::Lang: {
                 // The empty range matches an untagged node alone; any other
                 // a well-formed language alone.
@@ -16584,6 +16832,16 @@ namespace {
             Vector<Token> out(*v.doc->ctx);
 
             value = v.stack.length() <= 32 && substituteTokens(v, v.doc->values[value].tokens, out, 0) && out.length() <= substitutionLimit ? keptValue(*v.doc, out) : 0;
+
+            if (value) {
+                CssKeyword keyword = v.doc->values[value].keyword;
+
+                if (keyword == CssInitial) {
+                    value = 0;
+                } else if (keyword != CssNone) {
+                    value = customValue(*v.doc, v.set, v.own[k].name);
+                }
+            }
         }
 
         v.stack.popBack();
@@ -17481,8 +17739,12 @@ void Render<M>::cascade(Document& doc) {
 
     for (Node* node = doc.root; preferred.empty() && node; node = nextNode(node, doc.root)) {
         if (node->name == AtomStyle && !node->text.empty()) {
-            if (u32 title = attribute(node, AtomTitle)) {
-                preferred = textOf(doc, title);
+            u32 type = attribute(node, AtomType);
+
+            if (!type || textOf(doc, type).empty() || equalsIgnoreCase(textOf(doc, type), SV("text/css"))) {
+                if (u32 title = attribute(node, AtomTitle)) {
+                    preferred = textOf(doc, title);
+                }
             }
         }
     }
@@ -18359,18 +18621,31 @@ bool Render<M>::readMath(const Token*& p, const Token* end, MathContext& c, Math
 template <class M>
 template <typename Number>
 bool Render<M>::readMathQuantity(const Token*& p, const Token* end, Number& out, u8& base) {
-    MathContext c{Viewport{real(0.), real(0.), real(0.), real(0.), real(16.)}, num(16.), num(0.), false, false, false};
+    MathContext c{Viewport{real(100.), real(200.), real(100.), real(200.), real(8.)}, num(16.), num(0.), false, false, false};
     MathValue math;
     const Token* s = p;
 
-    if (!readMath(s, end, c, math) || c.relative) {
+    if (!readMath(s, end, c, math)) {
         return false;
     }
 
     base = mathOf(math.type, MathBases) ? MathBases : (mathOf(math.type, MathPercent) ? MathPercent : MathAngle);
 
-    if (base == MathAngle && (!mathOf(math.type, MathAngle) || math.type.hint != MathBases)) {
+    if ((base == MathAngle && !mathOf(math.type, MathAngle)) || (base != MathPercent && math.type.hint != MathBases)) {
         return false;
+    }
+
+    if (c.relative) {
+        // Under D30, a math function resolved without font or viewport context
+        // is valid only when its relative units cancel out (independent of
+        // font size, root font size and viewport dimensions).
+        MathContext check{Viewport{real(1600.), real(400.), real(1600.), real(400.), real(512.)}, num(512.), num(0.), false, false, false};
+        MathValue second;
+        const Token* t = p;
+
+        if (!readMath(t, end, check, second) || !(math.value == second.value)) {
+            return false;
+        }
     }
 
     out = numberFrom<Number>(math.value);
@@ -18389,6 +18664,22 @@ bool Render<M>::readMathNumber(const Token*& p, const Token* end, Number& out) {
         return false;
     }
 
+    p = s;
+
+    return true;
+}
+
+template <class M>
+bool Render<M>::readMathResolution(const Token*& p, const Token* end, Viewport view, R& out) {
+    MathContext c{view, num(16.), num(0.), false, false, false};
+    MathValue math;
+    const Token* s = p;
+
+    if (!readMath(s, end, c, math) || !mathOf(math.type, MathResolution) || math.type.hint != MathBases) {
+        return false;
+    }
+
+    out = maxf(narrowed(math.value), real(0.));
     p = s;
 
     return true;
@@ -18618,9 +18909,9 @@ auto Render<M>::unitLength(Wide value, Unit unit, Viewport vp, Wide fontSize) ->
         case Unit::Q:
             return value * widen(96.0) / decimal<Wide>(101.6_d);
         case Unit::Rem:
-            return value * (vp.rootFontSize > 0.0 ? widen(vp.rootFontSize) : widen(16.0));
+            return value * widen(vp.rootFontSize);
         case Unit::Rex:
-            return value * (vp.rootFontSize > 0.0 ? widen(vp.rootFontSize) : widen(16.0)) * 0.5;
+            return value * widen(vp.rootFontSize) * 0.5;
         case Unit::Vw:
             return value * widen(vp.screenWidth) / 100.0;
         case Unit::Vh:
@@ -22107,8 +22398,9 @@ auto Render<M>::geometryFontSize(const Pass& l, const Node* node, Viewport vp, u
 
     R parent = geometryFontSize(l, geometryParent(l, node), vp, depth + 1);
     const u32* values = l.instance && l.instance[node->index] ? l.instance[node->index] : node->style;
+    Viewport fontVp = node == l.doc->root ? Viewport{vp.width, vp.height, vp.screenWidth, vp.screenHeight, real(16.)} : vp;
 
-    return computedFontSize(*l.doc, values[AtomFontSize - firstProperty], parent, vp);
+    return computedFontSize(*l.doc, values[AtomFontSize - firstProperty], parent, fontVp);
 }
 
 template <class M>
@@ -26739,6 +27031,7 @@ auto Render<M>::computeStyle(Pass& l, const Node* node, const ComputedStyle& par
     style.opacity = real(1.);
     style.displayNone = false;
     style.stopColor = initial.stopColor;
+    style.stopColorCurrent = false;
     style.stopOpacity = real(1.);
     style.clipPath = 0;
     style.clipShape = nullptr;
@@ -26761,11 +27054,14 @@ auto Render<M>::computeStyle(Pass& l, const Node* node, const ComputedStyle& par
     memset(style.maskBorder, 0, sizeof(style.maskBorder));
     style.maskType = 0;
     style.floodColor = Color{real(0.), real(0.), real(0.), real(1.)};
+    style.floodColorCurrent = false;
     style.floodOpacity = real(1.);
     style.lightingColor = Color{real(1.), real(1.), real(1.), real(1.)};
+    style.lightingColorCurrent = false;
     style.filters = nullptr;
     style.filterCount = 0;
     style.background = Color{real(0.), real(0.), real(0.), real(0.)};
+    style.backgroundCurrent = false;
     memset(style.backgroundParts, 0, sizeof(style.backgroundParts));
     bool clipsDefault = (node->name == AtomSvg && node != doc.root) || node->name == AtomSymbol || node->name == AtomImage || node->name == AtomMarker || node->name == AtomPattern;
 
@@ -26787,7 +27083,8 @@ auto Render<M>::computeStyle(Pass& l, const Node* node, const ComputedStyle& par
     }
 
     const u32* fontValues = l.instance && l.instance[node->index] ? l.instance[node->index] : node->style;
-    style.fontSize = computedFontSize(doc, fontValues[AtomFontSize - firstProperty], parent.fontSize, vp);
+    Viewport fontVp = node == doc.root ? Viewport{vp.width, vp.height, vp.screenWidth, vp.screenHeight, real(16.)} : vp;
+    style.fontSize = computedFontSize(doc, fontValues[AtomFontSize - firstProperty], parent.fontSize, fontVp);
 
     for (u32 property = firstProperty; property < firstProperty + propertyCount; property++) {
         u32 cascaded = (l.instance && l.instance[node->index] ? l.instance[node->index] : node->style)[property - firstProperty];
@@ -27030,7 +27327,7 @@ auto Render<M>::computeStyle(Pass& l, const Node* node, const ComputedStyle& par
 
                 break;
             case AtomDisplay:
-                style.displayNone = !keyword && isKeyword(value, SV("none"));
+                style.displayNone = keyword ? source.displayNone : isKeyword(value, SV("none"));
                 break;
             case AtomVisibility:
                 if (keyword) {
@@ -27046,11 +27343,14 @@ auto Render<M>::computeStyle(Pass& l, const Node* node, const ComputedStyle& par
                 break;
             case AtomStopColor:
                 if (keyword) {
-                    style.stopColor = source.stopColor;
+                    style.stopColorCurrent = source.stopColorCurrent;
+                    style.stopColor = style.stopColorCurrent ? style.color : source.stopColor;
                 } else if (isKeyword(value, SV("currentcolor"))) {
+                    style.stopColorCurrent = true;
                     style.stopColor = style.color;
                 } else {
                     // The cascade keeps the colours that parse.
+                    style.stopColorCurrent = false;
                     parseColor(value, style.stopColor);
                 }
 
@@ -27429,13 +27729,17 @@ auto Render<M>::computeStyle(Pass& l, const Node* node, const ComputedStyle& par
             case AtomFloodColor:
             case AtomLightingColor: {
                 Color& target = property == AtomFloodColor ? style.floodColor : style.lightingColor;
+                bool& current = property == AtomFloodColor ? style.floodColorCurrent : style.lightingColorCurrent;
 
                 if (keyword) {
-                    target = property == AtomFloodColor ? source.floodColor : source.lightingColor;
+                    current = property == AtomFloodColor ? source.floodColorCurrent : source.lightingColorCurrent;
+                    target = current ? style.color : (property == AtomFloodColor ? source.floodColor : source.lightingColor);
                 } else if (isKeyword(value, SV("currentcolor"))) {
+                    current = true;
                     target = style.color;
                 } else {
                     // The cascade keeps the colours that parse.
+                    current = false;
                     parseColor(value, target);
                 }
 
@@ -27484,11 +27788,14 @@ auto Render<M>::computeStyle(Pass& l, const Node* node, const ComputedStyle& par
             }
             case AtomBackgroundColor:
                 if (keyword) {
-                    style.background = source.background;
+                    style.backgroundCurrent = source.backgroundCurrent;
+                    style.background = style.backgroundCurrent ? style.color : source.background;
                 } else if (isKeyword(value, SV("currentcolor"))) {
+                    style.backgroundCurrent = true;
                     style.background = style.color;
                 } else {
                     // The cascade has already rejected invalid colours.
+                    style.backgroundCurrent = false;
                     parseColor(value, style.background);
                 }
 
@@ -30083,7 +30390,7 @@ void Render<M>::elementExtent(Pass& p, Node* node, const ComputedStyle& parent, 
 
     if (node->name == AtomSwitch) {
         for (Node* child = node->first; child; child = child->next) {
-            if (passesConditions(doc, child)) {
+            if (child->name && passesConditions(doc, child)) {
                 childExtent(p, child, m, style, vp, how, depth, box);
                 break;
             }
@@ -34243,7 +34550,7 @@ bool Render<M>::loadImageFrom(Pass& l, const void* key, StringView reference, Im
 // The image of an element's href, which its callers see first.
 template <class M>
 bool Render<M>::loadImage(Pass& l, Node* node, ImageSource& out) {
-    return loadImageFrom(l, node, trim(textOf(*l.doc, attribute(node, AtomHref))), out);
+    return loadImageFrom(l, node, trim(textOf(*l.doc, hrefAttribute(node))), out);
 }
 
 // Lets the decoded raster of a source go once nothing reads it.
@@ -34861,7 +35168,8 @@ bool Render<M>::transformAnchor(Pass& l, Node* node, const ComputedStyle& parent
     bool fill = isKeyword(box, SV("fill-box")) || isKeyword(box, SV("content-box"));
     bool stroke = isKeyword(box, SV("stroke-box")) || isKeyword(box, SV("border-box"));
     const u32* values = l.instance && l.instance[node->index] ? l.instance[node->index] : node->style;
-    R ownFont = computedFontSize(doc, values[AtomFontSize - firstProperty], parent.fontSize, vp);
+    Viewport fontVp = node == doc.root ? Viewport{vp.width, vp.height, vp.screenWidth, vp.screenHeight, real(16.)} : vp;
+    R ownFont = computedFontSize(doc, values[AtomFontSize - firstProperty], parent.fontSize, fontVp);
 
     basis = TransformBasis{vp, ownFont, {transformFont(l, node, AtomTranslate, vp, ownFont), transformFont(l, node, AtomRotate, vp, ownFont), transformFont(l, node, AtomScale, vp, ownFont), transformFont(l, node, AtomTransform, vp, ownFont)}, true};
 
@@ -35023,7 +35331,7 @@ auto Render<M>::boxTransform(Pass& l, Node* node, const ComputedStyle& parent, V
 
 namespace {
     static bool imageReachable(const Document& doc, const Node* node) {
-        u32 href = attribute(node, AtomHref);
+        u32 href = hrefAttribute(node);
 
         if (!href) {
             return false;
@@ -35038,7 +35346,7 @@ namespace {
 template <class M>
 void Render<M>::lowerImageContent(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp, R x, R y, R w, R h, R unitX, R unitY) {
     const Document& doc = *l.doc;
-    u32 href = attribute(node, AtomHref);
+    u32 href = hrefAttribute(node);
 
     if (!href) {
         return;
@@ -35205,7 +35513,7 @@ void Render<M>::lowerContent(Lowering& l, Node* node, const ComputedStyle& style
         }
         case AtomSwitch:
             for (Node* child = node->first; child; child = child->next) {
-                if (passesConditions(*l.doc, child)) {
+                if (child->name && passesConditions(*l.doc, child)) {
                     lowerElement(l, child, style, m, vp);
                     break;
                 }
@@ -36382,7 +36690,7 @@ void Render<M>::lowerElementIn(Lowering& l, Node* node, const ComputedStyle& par
 
     // A symbol a use instances displays inline, whatever its display
     // (struct.md, SymbolNotes), as does a marker being drawn.
-    if ((style.displayNone && node != l.doc->root && !instance) || style.opacity <= real(0.)) {
+    if ((style.displayNone && !instance) || style.opacity <= real(0.)) {
         return;
     }
 
