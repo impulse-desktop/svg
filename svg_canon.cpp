@@ -7046,6 +7046,7 @@ namespace {
         Projective projectiveOf4(const Matrix4& t);
         bool affine4(const Matrix4& t);
         Matrix affineOf4(const Matrix4& t);
+        bool singular4(const Matrix4& t);
         Projective compose(const Projective& p, const Projective& q);
         bool invertProjective(const Projective& p, Projective& out);
         bool projectPoint(const Projective& p, Point in, Point& out);
@@ -7161,8 +7162,8 @@ namespace {
         bool transformFunctions(TransformBuilder& b, Tokens list, TransformGrammar grammar, const TransformBasis* basis);
         Matrix finishTransform(const TransformBuilder& b, Projective* perspective, Matrix4* full);
         bool parseTransform(Tokens value, Matrix& out, TransformGrammar grammar, Projective* perspective = nullptr, const TransformBasis* basis = nullptr, Matrix4* full = nullptr);
-        bool readOrigin(const Token*& p, const Token* end, R extentX, R extentY, R& x, R& y, int& axis);
-        Point transformOrigin(Tokens value, R extentX, R extentY, R* z = nullptr);
+        bool readOrigin(const Token*& p, const Token* end, R extentX, R extentY, R& x, R& y, int& axis, const TransformBasis* basis = nullptr);
+        Point transformOrigin(Tokens value, R extentX, R extentY, R* z = nullptr, const TransformBasis* basis = nullptr);
         bool individualTransform(TransformBuilder& b, u32 property, Tokens value, TransformGrammar grammar, const TransformBasis* basis);
         bool validGeometry(u32 property, Tokens value);
         Matrix flatTransform(Tokens value, const TransformBasis* basis = nullptr);
@@ -7289,7 +7290,7 @@ namespace {
         void rememberPatternProgram(Lowering& l, const PatternProgramKey& key, u64 hash, u32 first, u32 count);
         DevicePaint* patternPaint(Lowering& l, Node* pattern, R opacity, Box bbox, const Matrix& ctm, Viewport vp, bool& disabled);
         Wide gradientLength(Lowering& l, Node* gradient, u32 name, bool boxUnits, Axis axis, Viewport vp, Wide fallback, bool nonNeg = false);
-        bool singularTransform(const Document& doc, Node* server);
+        bool singularTransform(Pass& l, Node* server, Box bbox, Viewport vp);
         DevicePaint* gradientPaint(Lowering& l, Node* gradient, R opacity, Box bbox, const Matrix& ctm, Viewport vp, bool& invalid);
         bool meshEdge(StringView text, const Wide* start, Wide* out);
         Point bezierAt(const Point* c, R t);
@@ -7380,10 +7381,11 @@ namespace {
         void drawImage(Lowering& l, Node* node, const ImageSource& source, const Matrix& m, Viewport vp, R x, R y, R w, R h, u8 rendering, const Box* concrete = nullptr, bool clip = true);
         bool imageRect(Pass& p, Node* node, const ComputedStyle& style, Viewport vp, ImageSource& source, R& x, R& y, R& w, R& h);
         void lowerImage(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp);
+        R transformFont(const Pass& l, const Node* node, u32 property, Viewport vp, R fallback);
         bool transformAnchor(Pass& l, Node* node, const ComputedStyle& parent, Viewport vp, Point& o, TransformBasis& basis, R* z = nullptr);
         Point perspectiveOriginOf(Pass& l, Node* node, const ComputedStyle& parent, Viewport vp, const ComputedStyle& style);
-        void elementTransform(const Document& doc, const Node* node, const TransformBasis* basis, TransformBuilder& b);
-        Matrix evaluateTransform(const Document& doc, const Node* node, const TransformBasis& basis, Projective* perspective, Matrix4* full);
+        void elementTransform(const Document& doc, const Node* node, const TransformBasis* basis, TransformBuilder& b, u32 transform);
+        Matrix evaluateTransform(const Document& doc, const Node* node, const TransformBasis& basis, Projective* perspective, Matrix4* full, u32 transform);
         Matrix boxTransform(Pass& p, Node* node, const ComputedStyle& parent, Viewport vp);
         void lowerImageContent(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp, R x, R y, R w, R h, R unitX, R unitY);
         void lowerContent(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp);
@@ -7397,7 +7399,7 @@ namespace {
         void lowerProjectiveLayer(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& ctm, const Projective& perspective, Viewport vp);
         bool elementMatrix4(Pass& l, Node* node, const ComputedStyle& parent, Viewport vp, Matrix4& out, bool& solid);
         Matrix4 perspectiveMatrix(const ComputedStyle& style);
-        bool preservesThreeD(const Lowering& l, const ComputedStyle& style);
+        bool preservesThreeD(const Lowering& l, Node* node, const ComputedStyle& style);
         void lowerPlane(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Matrix4& acc, Viewport vp);
         void polygonPlane(const Piece3D& piece, R* n);
         void sortPieces(Lowering& l, const Piece3D* pieces, u32 count, Vector<Piece3D>& out);
@@ -8703,6 +8705,7 @@ namespace {
         // none for the initial one.
         u32 backgroundParts[MaskParts];
         bool overflowVisible;
+        bool overflowFlattens;
         u8 fillRule;
         u8 clipRule;
         u8 cap;
@@ -10883,6 +10886,63 @@ auto Render<M>::affineOf4(const Matrix4& t) -> Matrix {
     return Matrix{t.m[0][0] / w, t.m[1][0] / w, t.m[0][1] / w, t.m[1][1] / w, t.m[0][3] / w, t.m[1][3] / w};
 }
 
+// Whether a 3D transform matrix is non-invertible (singular), its rows
+// scaled by powers of two so no product under- or overflows (D61).
+template <class M>
+bool Render<M>::singular4(const Matrix4& t) {
+    R m[4][4];
+
+    for (int r = 0; r < 4; r++) {
+        R row = maxf(maxf(fabs(t.m[r][0]), fabs(t.m[r][1])), maxf(fabs(t.m[r][2]), fabs(t.m[r][3])));
+
+        if (!isfinite(row)) {
+            imprecise = true;
+
+            return false;
+        }
+
+        if (row == real(0.)) {
+            return true;
+        }
+
+        int k = ilogb(row);
+
+        for (int c = 0; c < 4; c++) {
+            m[r][c] = ldexp(t.m[r][c], -k);
+        }
+    }
+
+    R c01 = m[0][0] * m[1][1] - m[0][1] * m[1][0];
+    R c02 = m[0][0] * m[1][2] - m[0][2] * m[1][0];
+    R c03 = m[0][0] * m[1][3] - m[0][3] * m[1][0];
+    R c12 = m[0][1] * m[1][2] - m[0][2] * m[1][1];
+    R c13 = m[0][1] * m[1][3] - m[0][3] * m[1][1];
+    R c23 = m[0][2] * m[1][3] - m[0][3] * m[1][2];
+
+    R d01 = m[2][0] * m[3][1] - m[2][1] * m[3][0];
+    R d02 = m[2][0] * m[3][2] - m[2][2] * m[3][0];
+    R d03 = m[2][0] * m[3][3] - m[2][3] * m[3][0];
+    R d12 = m[2][1] * m[3][2] - m[2][2] * m[3][1];
+    R d13 = m[2][1] * m[3][3] - m[2][3] * m[3][1];
+    R d23 = m[2][2] * m[3][3] - m[2][3] * m[3][2];
+
+    R det = c01 * d23 - c02 * d13 + c03 * d12 + c12 * d03 - c13 * d02 + c23 * d01;
+    auto mag2 = [&](int r0, int r1, int a, int b) {
+        return fabs(m[r0][a] * m[r1][b]) + fabs(m[r0][b] * m[r1][a]);
+    };
+    R terms = mag2(0, 1, 0, 1) * mag2(2, 3, 2, 3) + mag2(0, 1, 0, 2) * mag2(2, 3, 1, 3) + mag2(0, 1, 0, 3) * mag2(2, 3, 1, 2) + mag2(0, 1, 1, 2) * mag2(2, 3, 0, 3) + mag2(0, 1, 1, 3) * mag2(2, 3, 0, 2) + mag2(0, 1, 2, 3) * mag2(2, 3, 0, 1);
+
+    if (det == real(0.)) {
+        return true;
+    }
+
+    if (fabs(det) <= slack * terms) {
+        imprecise = true;
+    }
+
+    return false;
+}
+
 template <class M>
 auto Render<M>::compose(const Projective& p, const Projective& q) -> Projective {
     Projective out{{}, true, false, false};
@@ -11851,6 +11911,8 @@ namespace {
     struct Render<M>::TransformBasis {
         Viewport box;
         R fontSize;
+        R propFont[4];
+        bool hasPropFont;
     };
 
     static Tokens readTokens(const Document& doc, u32 atom, Vector<Token>& scratch);
@@ -17043,6 +17105,16 @@ namespace {
                 return 1u << 7;
             case AtomRy:
                 return 1u << 8;
+            case AtomTransform:
+                return 1u << 9;
+            case AtomTranslate:
+                return 1u << 10;
+            case AtomRotate:
+                return 1u << 11;
+            case AtomScale:
+                return 1u << 12;
+            case AtomTransformOrigin:
+                return 1u << 13;
             default:
                 return 0;
         }
@@ -19336,7 +19408,7 @@ bool Render<M>::cssTransformArguments(StringView name, const u8* units, const R*
     for (const auto& function : functions) {
         u32 n = (u32)strlen(function.kinds);
 
-        if (name != StringView(function.name)) {
+        if (!equalsIgnoreCase(name, StringView(function.name))) {
             continue;
         }
 
@@ -19399,6 +19471,16 @@ void Render<M>::composeTransform(TransformBuilder& b, const R (&n)[4][4]) {
 template <class M>
 bool Render<M>::transformFunction(TransformBuilder& b, StringView name, const Tokens* arguments, u32 count, TransformGrammar grammar, const TransformBasis* basis) {
     bool css = grammar != TransformGrammar::Attribute;
+
+    // perspective(none) is a valid 3D identity function in CSS Transforms 2.
+    if (css && equalsIgnoreCase(name, SV("perspective")) && count == 1 && isKeyword(arguments[0], SV("none"))) {
+        R id[4][4] = {{real(1.), real(0.), real(0.), real(0.)}, {real(0.), real(1.), real(0.), real(0.)}, {real(0.), real(0.), real(1.), real(0.)}, {real(0.), real(0.), real(0.), real(1.)}};
+
+        composeTransform(b, id);
+
+        return true;
+    }
+
     R args[16];
     // Each argument's unit: none, a length, an angle, a percentage, or a
     // number from a math function, which is never a zero length or
@@ -19476,10 +19558,13 @@ bool Render<M>::transformFunction(TransformBuilder& b, StringView name, const To
 
     // A percentage is a number in a scale (css-transforms-2), and in a
     // translation of the reference box's side along its axis.
-    bool scale = name == SV("scale") || name == SV("scaleX") || name == SV("scaleY") || name == SV("scaleZ") || name == SV("scale3d");
+    auto is = [&](StringView s) {
+        return equalsIgnoreCase(name, s);
+    };
+    bool scale = is(SV("scale")) || is(SV("scaleX")) || is(SV("scaleY")) || is(SV("scaleZ")) || is(SV("scale3d"));
 
     for (u32 i = 0; i < count; i++) {
-        bool vertical = name == SV("translateY") || i == 1;
+        bool vertical = is(SV("translateY")) || i == 1;
         R side = basis ? (vertical ? basis->box.height : basis->box.width) : real(0.);
 
         args[i] = units[i] == 3 ? args[i] / real(100.) * (scale ? real(1.) : side) : args[i];
@@ -19487,23 +19572,23 @@ bool Render<M>::transformFunction(TransformBuilder& b, StringView name, const To
 
     // A function of CSS alone comes here with its count: a declaration
     // checked it above, a value either grammar takes was one.
-    if (name == SV("translateX")) {
+    if (is(SV("translateX"))) {
         name = SV("translate");
-    } else if (name == SV("translateY")) {
+    } else if (is(SV("translateY"))) {
         name = SV("translate");
         args[1] = args[0];
         args[0] = real(0.);
         count = 2;
-    } else if (name == SV("scaleX")) {
+    } else if (is(SV("scaleX"))) {
         name = SV("scale");
         args[1] = real(1.);
         count = 2;
-    } else if (name == SV("scaleY")) {
+    } else if (is(SV("scaleY"))) {
         name = SV("scale");
         args[1] = args[0];
         args[0] = real(1.);
         count = 2;
-    } else if (name == SV("skew")) {
+    } else if (is(SV("skew"))) {
         name = SV("matrix");
         args[1] = count == 2 ? tan(args[1] * pi / real(180.)) : real(0.);
         args[2] = tan(args[0] * pi / real(180.));
@@ -19516,23 +19601,23 @@ bool Render<M>::transformFunction(TransformBuilder& b, StringView name, const To
 
     // The 3D functions of CSS Transforms 2.
     R n[4][4] = {{real(1.), real(0.), real(0.), real(0.)}, {real(0.), real(1.), real(0.), real(0.)}, {real(0.), real(0.), real(1.), real(0.)}, {real(0.), real(0.), real(0.), real(1.)}};
-    bool rotation = name == SV("rotateX") || name == SV("rotateY") || name == SV("rotateZ");
+    bool rotation = is(SV("rotateX")) || is(SV("rotateY")) || is(SV("rotateZ"));
     bool three = true;
 
-    if (name == SV("translate3d")) {
+    if (is(SV("translate3d"))) {
         n[0][3] = args[0];
         n[1][3] = args[1];
         n[2][3] = args[2];
-    } else if (name == SV("translateZ")) {
+    } else if (is(SV("translateZ"))) {
         n[2][3] = args[0];
-    } else if (name == SV("scale3d")) {
+    } else if (is(SV("scale3d"))) {
         n[0][0] = args[0];
         n[1][1] = args[1];
         n[2][2] = args[2];
-    } else if (name == SV("scaleZ")) {
+    } else if (is(SV("scaleZ"))) {
         n[2][2] = args[0];
-    } else if (name == SV("rotate3d") || rotation) {
-        R axis[3] = {name == SV("rotateX") ? real(1.) : real(0.), name == SV("rotateY") ? real(1.) : real(0.), name == SV("rotateZ") ? real(1.) : real(0.)};
+    } else if (is(SV("rotate3d")) || rotation) {
+        R axis[3] = {is(SV("rotateX")) ? real(1.) : real(0.), is(SV("rotateY")) ? real(1.) : real(0.), is(SV("rotateZ")) ? real(1.) : real(0.)};
         R sn;
         R cs;
 
@@ -19557,10 +19642,10 @@ bool Render<M>::transformFunction(TransformBuilder& b, StringView name, const To
         R turn[4][4] = {{real(1.) - real(2.) * (y * y + z * z) * sq, real(2.) * (x * y * sq - z * sc), real(2.) * (x * z * sq + y * sc), real(0.)}, {real(2.) * (x * y * sq + z * sc), real(1.) - real(2.) * (x * x + z * z) * sq, real(2.) * (y * z * sq - x * sc), real(0.)}, {real(2.) * (x * z * sq - y * sc), real(2.) * (y * z * sq + x * sc), real(1.) - real(2.) * (x * x + y * y) * sq, real(0.)}, {real(0.), real(0.), real(0.), real(1.)}};
 
         memcpy(n, turn, sizeof(n));
-    } else if (name == SV("perspective") && args[0] >= real(0.)) {
+    } else if (is(SV("perspective")) && args[0] >= real(0.)) {
         // A depth below a px is a px.
         n[3][2] = -real(1.) / maxf(args[0], real(1.));
-    } else if (name == SV("matrix3d")) {
+    } else if (is(SV("matrix3d"))) {
         for (int k = 0; k < 16; k++) {
             n[k % 4][k / 4] = args[k];
         }
@@ -19574,13 +19659,13 @@ bool Render<M>::transformFunction(TransformBuilder& b, StringView name, const To
         return true;
     }
 
-    if (name == SV("matrix") && count == 6) {
+    if (is(SV("matrix")) && count == 6) {
         m = Matrix{args[0], args[1], args[2], args[3], args[4], args[5]};
-    } else if (name == SV("translate") && (count == 1 || count == 2)) {
+    } else if (is(SV("translate")) && (count == 1 || count == 2)) {
         m = translation(args[0], count == 2 ? args[1] : real(0.));
-    } else if (name == SV("scale") && (count == 1 || count == 2)) {
+    } else if (is(SV("scale")) && (count == 1 || count == 2)) {
         m = scaling(args[0], count == 2 ? args[1] : args[0]);
-    } else if (name == SV("rotate") && (count == 1 || count == 3)) {
+    } else if (is(SV("rotate")) && (count == 1 || count == 3)) {
         R cs;
         R sn;
 
@@ -19591,9 +19676,9 @@ bool Render<M>::transformFunction(TransformBuilder& b, StringView name, const To
         if (count == 3) {
             m = multiply(multiply(translation(args[1], args[2]), m), translation(-args[1], -args[2]));
         }
-    } else if (name == SV("skewX") && count == 1) {
+    } else if (is(SV("skewX")) && count == 1) {
         m = Matrix{real(1.), real(0.), tan(args[0] * pi / real(180.)), real(1.), real(0.), real(0.)};
-    } else if (name == SV("skewY") && count == 1) {
+    } else if (is(SV("skewY")) && count == 1) {
         m = Matrix{real(1.), tan(args[0] * pi / real(180.)), real(0.), real(1.), real(0.), real(0.)};
     } else {
         return false;
@@ -19626,7 +19711,7 @@ bool Render<M>::transformFunctions(TransformBuilder& b, Tokens list, TransformGr
         skipWhitespace(p, end);
 
         if (p < end && p->type == TokenType::Comma) {
-            if (first) {
+            if (first || grammar == TransformGrammar::Declaration) {
                 return false;
             }
 
@@ -19683,6 +19768,8 @@ bool Render<M>::transformFunctions(TransformBuilder& b, Tokens list, TransformGr
                 if (q >= inside.end || q->type == TokenType::Comma) {
                     return false;
                 }
+            } else if (grammar == TransformGrammar::Declaration && q < inside.end) {
+                return false;
             }
         }
 
@@ -19870,7 +19957,7 @@ bool Render<M>::parseTransform(Tokens value, Matrix& out, TransformGrammar gramm
         typename Parse::TransformBasis given;
 
         if (basis) {
-            given = typename Parse::TransformBasis{viewportAs<typename Parse::Viewport>(basis->box), widen(basis->fontSize)};
+            given = typename Parse::TransformBasis{viewportAs<typename Parse::Viewport>(basis->box), widen(basis->fontSize), {widen(basis->propFont[0]), widen(basis->propFont[1]), widen(basis->propFont[2]), widen(basis->propFont[3])}, basis->hasPropFont};
         }
 
         if (!reader().parseTransform(value, m, grammar, perspective ? &kind : nullptr, basis ? &given : nullptr, full ? &whole : nullptr)) {
@@ -19902,7 +19989,7 @@ bool Render<M>::parseTransform(Tokens value, Matrix& out, TransformGrammar gramm
 }
 
 template <class M>
-bool Render<M>::readOrigin(const Token*& p, const Token* end, R extentX, R extentY, R& x, R& y, int& axis) {
+bool Render<M>::readOrigin(const Token*& p, const Token* end, R extentX, R extentY, R& x, R& y, int& axis, const TransformBasis* basis) {
     static const struct {
         const char* name;
         int axis;
@@ -19938,9 +20025,12 @@ bool Render<M>::readOrigin(const Token*& p, const Token* end, R extentX, R exten
         return false;
     }
 
+    Viewport vp = basis ? basis->box : Viewport{extentX, extentY, extentX, extentY, real(16.)};
+    R fs = basis ? basis->fontSize : real(16.);
+
     axis = 3;
-    x = resolveAgainst(length, extentX, Viewport{extentX, extentY, extentX, extentY, real(16.)}, real(16.));
-    y = percentLength(length) ? resolveAgainst(length, extentY, Viewport{extentX, extentY, extentX, extentY, real(16.)}, real(16.)) : x;
+    x = resolveAgainst(length, extentX, vp, fs);
+    y = percentLength(length) ? resolveAgainst(length, extentY, vp, fs) : x;
 
     return true;
 }
@@ -19948,7 +20038,7 @@ bool Render<M>::readOrigin(const Token*& p, const Token* end, R extentX, R exten
 // transform-origin's point, and with z its third value, a length, 0 if
 // none.
 template <class M>
-auto Render<M>::transformOrigin(Tokens value, R extentX, R extentY, R* z) -> Point {
+auto Render<M>::transformOrigin(Tokens value, R extentX, R extentY, R* z, const TransformBasis* basis) -> Point {
     const Token* p = value.begin;
     const Token* end = value.end;
     R x1;
@@ -19958,11 +20048,11 @@ auto Render<M>::transformOrigin(Tokens value, R extentX, R extentY, R* z) -> Poi
     int a1;
     int a2;
 
-    if (!readOrigin(p, end, extentX, extentY, x1, y1, a1)) {
+    if (!readOrigin(p, end, extentX, extentY, x1, y1, a1, basis)) {
         return Point{real(0.), real(0.)};
     }
 
-    if (!readOrigin(p, end, extentX, extentY, x2, y2, a2)) {
+    if (!readOrigin(p, end, extentX, extentY, x2, y2, a2, basis)) {
         if (a1 == 1) {
             return Point{extentX / real(2.), y1};
         }
@@ -19970,11 +20060,17 @@ auto Render<M>::transformOrigin(Tokens value, R extentX, R extentY, R* z) -> Poi
         return Point{x1, extentY / real(2.)};
     }
 
+    if ((a1 == 0 && a2 == 0) || (a1 == 1 && a2 == 1) || (a1 == 1 && a2 == 3) || (a1 == 3 && a2 == 0)) {
+        return Point{real(0.), real(0.)};
+    }
+
     if (z) {
         Length depth;
+        Viewport vp = basis ? basis->box : Viewport{extentX, extentY, extentX, extentY, real(16.)};
+        R fs = basis ? basis->fontSize : real(16.);
 
         skipWhitespace(p, end);
-        *z = readLength(p, end, depth) ? resolveAgainst(depth, real(0.), Viewport{extentX, extentY, extentX, extentY, real(16.)}, real(16.)) : real(0.);
+        *z = readLength(p, end, depth) ? resolveAgainst(depth, real(0.), vp, fs) : real(0.);
     }
 
     if (a1 == 1 || a2 == 0) {
@@ -20029,9 +20125,32 @@ bool Render<M>::individualTransform(TransformBuilder& b, u32 property, Tokens va
     }
 
     if (property == AtomTranslate) {
-        Length z;
-        // A length of zero along z; a percentage there fails later.
-        bool flat = count < 3 || (parseLength(words[2], z) && !percentLength(z) && z.unit != Unit::Calc && written(z) == widen(0.));
+        // A computed length of zero along z stays 2D; invalid or percentage z
+        // falls through to translate3d to be rejected.
+        bool flat = count < 3;
+
+        if (!flat) {
+            const Token* t = words[2].begin;
+            Viewport box = basis ? basis->box : Viewport{real(0.), real(0.), real(0.), real(0.), real(16.)};
+            R fontSize = basis ? basis->fontSize : real(16.);
+            Unit unit;
+
+            if (t->type == TokenType::Function) {
+                const Token* q = t;
+                MathContext c{box, widen(fontSize), widen(0.), false, false};
+                MathValue math;
+
+                if (readMath(q, words[2].end, c, math) && mathOf(math.type, MathLength) && math.value == real(0.)) {
+                    flat = true;
+                }
+            } else if (t->type == TokenType::Dimension && lengthUnitOf(t->text, unit)) {
+                if (resolveLength(Length{t->number, unit, false, nullptr, false, t->written}, Axis::Other, box, fontSize) == real(0.)) {
+                    flat = true;
+                }
+            } else if (t->type == TokenType::Number && written(*t) == widen(0.)) {
+                flat = true;
+            }
+        }
 
         args[0] = words[0];
         args[1] = count > 1 ? words[1] : constant("0px");
@@ -20041,9 +20160,31 @@ bool Render<M>::individualTransform(TransformBuilder& b, u32 property, Tokens va
     }
 
     if (property == AtomScale) {
-        Length z;
-        // A scale of one along z, as a number or 100%.
-        bool flat = count < 3 || (parseLength(words[2], z) && (z.unit == Unit::Number || z.unit == Unit::Percent) && written(z) == (z.unit == Unit::Percent ? widen(100.) : widen(1.)));
+        // A computed scale of one along z (as a number, 100%, or math
+        // function) stays 2D.
+        bool flat = count < 3;
+
+        if (!flat) {
+            const Token* t = words[2].begin;
+            Viewport box = basis ? basis->box : Viewport{real(0.), real(0.), real(0.), real(0.), real(16.)};
+            R fontSize = basis ? basis->fontSize : real(16.);
+
+            if (t->type == TokenType::Function) {
+                const Token* q = t;
+                MathContext c{box, widen(fontSize), widen(0.), false, false};
+                MathValue math;
+
+                if (readMath(q, words[2].end, c, math)) {
+                    if ((mathOf(math.type, MathBases) && math.value == real(1.)) || (mathOf(math.type, MathPercent) && math.value == real(100.))) {
+                        flat = true;
+                    }
+                }
+            } else if (t->type == TokenType::Number && written(*t) == widen(1.)) {
+                flat = true;
+            } else if (t->type == TokenType::Percentage && written(*t) == widen(100.)) {
+                flat = true;
+            }
+        }
 
         args[0] = words[0];
         args[1] = count > 1 ? words[1] : words[0];
@@ -20147,11 +20288,15 @@ bool Render<M>::validGeometry(u32 property, Tokens value) {
             const Token* end = value.end;
             R x;
             R y;
-            int axis;
+            int axes[2] = {0, 0};
             int count = 0;
 
-            while (count < 2 && readOrigin(p, end, real(0.), real(0.), x, y, axis)) {
+            while (count < 2 && readOrigin(p, end, real(0.), real(0.), x, y, axes[count])) {
                 count++;
+            }
+
+            if (count == 2 && ((axes[0] == 0 && axes[1] == 0) || (axes[0] == 1 && axes[1] == 1) || (axes[0] == 1 && axes[1] == 3) || (axes[0] == 3 && axes[1] == 0))) {
+                return false;
             }
 
             skipWhitespace(p, end);
@@ -25255,6 +25400,7 @@ auto Render<M>::initialStyle() -> ComputedStyle {
     // overflow's initial value is visible; the user agent's hidden for
     // some elements is a rule of its sheet, which initial overrides.
     style.overflowVisible = true;
+    style.overflowFlattens = false;
 
     return style;
 }
@@ -25610,7 +25756,7 @@ bool Render<M>::parsePosition(Tokens value, Length& x, Length& y) {
     y = Length{50., Unit::Percent};
 
     for (;;) {
-        Tokens word = shapeWord(p, value.end);
+        Tokens word = nextWord(p, value.end);
 
         if (empty(word)) {
             break;
@@ -25685,7 +25831,7 @@ bool Render<M>::parsePosition(Tokens value, Length& x, Length& y) {
         }
     }
 
-    return true;
+    return count > 0;
 }
 
 // A basic shape (css-shapes-1): a shape function and a box, either or
@@ -25694,6 +25840,7 @@ template <class M>
 bool Render<M>::parseBasicShape(ObjPool& pool, Tokens value, BasicShape& out) {
     const Token* p = value.begin;
     bool function = false;
+    bool hasBox = false;
 
     out.kind = ShapeKind::None;
     out.box = GeometryBox::Stroke;
@@ -25722,16 +25869,40 @@ bool Render<M>::parseBasicShape(ObjPool& pool, Tokens value, BasicShape& out) {
         }
 
         if (isKeyword(word, SV("fill-box")) || isKeyword(word, SV("content-box")) || isKeyword(word, SV("padding-box"))) {
+            if (hasBox) {
+                return false;
+            }
+
+            hasBox = true;
             out.box = GeometryBox::Fill;
         } else if (isKeyword(word, SV("stroke-box")) || isKeyword(word, SV("border-box")) || isKeyword(word, SV("margin-box"))) {
+            if (hasBox) {
+                return false;
+            }
+
+            hasBox = true;
             out.box = GeometryBox::Stroke;
         } else if (isKeyword(word, SV("half-border-box"))) {
+            if (hasBox) {
+                return false;
+            }
+
+            hasBox = true;
             out.box = GeometryBox::HalfBorder;
         } else if (isKeyword(word, SV("view-box"))) {
+            if (hasBox) {
+                return false;
+            }
+
+            hasBox = true;
             out.box = GeometryBox::View;
         } else {
             return false;
         }
+    }
+
+    if (!function && !hasBox) {
+        return false;
     }
 
     // A value has a word: a box alone, which clips to that box.
@@ -26202,13 +26373,17 @@ bool Render<M>::parseShapeFunction(ObjPool& pool, StringView name, Tokens args, 
         out.values[1] = Length{-1., Unit::Number};
 
         for (;;) {
-            Tokens word = shapeWord(p, end);
+            Tokens word = nextWord(p, end);
 
             if (empty(word)) {
                 break;
             }
 
             if (isKeyword(word, SV("at"))) {
+                if (!circle && radii == 1) {
+                    return false;
+                }
+
                 return parsePosition(Tokens{p, end}, out.values[2], out.values[3]);
             }
 
@@ -26414,7 +26589,10 @@ auto Render<M>::computeStyle(Pass& l, const Node* node, const ComputedStyle& par
     style.filterCount = 0;
     style.background = Color{real(0.), real(0.), real(0.), real(0.)};
     memset(style.backgroundParts, 0, sizeof(style.backgroundParts));
-    style.overflowVisible = !((node->name == AtomSvg && node != doc.root) || node->name == AtomSymbol || node->name == AtomImage || node->name == AtomMarker || node->name == AtomPattern);
+    bool clipsDefault = (node->name == AtomSvg && node != doc.root) || node->name == AtomSymbol || node->name == AtomImage || node->name == AtomMarker || node->name == AtomPattern;
+
+    style.overflowVisible = !clipsDefault;
+    style.overflowFlattens = clipsDefault;
 
     // A stroke's percentages, inherited as they were given, resolve
     // against this element's viewport.
@@ -27152,15 +27330,23 @@ auto Render<M>::computeStyle(Pass& l, const Node* node, const ComputedStyle& par
             case AtomOverflow:
                 if (keyword) {
                     style.overflowVisible = source.overflowVisible;
+                    style.overflowFlattens = source.overflowFlattens;
                 } else {
                     // Of two values, one for each axis, the content is
-                    // clipped unless both let it show.
+                    // clipped unless both let it show. Only values other than
+                    // visible and clip flatten preserve-3d on non-viewports.
                     const Token* p = value.begin;
 
                     style.overflowVisible = true;
+                    style.overflowFlattens = false;
 
                     for (Tokens word = nextWord(p, value.end); !empty(word); word = nextWord(p, value.end)) {
-                        style.overflowVisible = style.overflowVisible && (isKeyword(word, SV("visible")) || isKeyword(word, SV("auto")));
+                        bool vis = isKeyword(word, SV("visible"));
+                        bool aut = isKeyword(word, SV("auto"));
+                        bool clp = isKeyword(word, SV("clip"));
+
+                        style.overflowVisible = style.overflowVisible && (vis || aut);
+                        style.overflowFlattens = style.overflowFlattens || (!vis && !clp);
                     }
                 }
 
@@ -27525,15 +27711,28 @@ bool Render<M>::clipCut(const ComputedStyle& style, R w, R h, Viewport vp, Box& 
     return true;
 }
 
+namespace {
+    static bool hasResourceTransform(const Node* node, u32 transform) {
+        return transform || attribute(node, AtomTranslateProperty) || attribute(node, AtomRotateProperty) || attribute(node, AtomScaleProperty);
+    }
+}
+
 // The transform of a paint server or a clip path, its percentages and
 // its origin of the reference box its units name: the bounding box in
 // the space the transform works in, or the viewport
 // (css-transforms-1.md, transform-box).
 template <class M>
 auto Render<M>::referencedTransform(Pass& l, Node* node, u32 transform, Box box, Viewport vp) -> Matrix {
-    TransformBasis basis{Viewport{box.x1 - box.x0, box.y1 - box.y0, vp.screenWidth, vp.screenHeight, vp.rootFontSize}, documentStyle(l, node, vp).fontSize};
-    Vector<Token> scratch(ctx);
-    Matrix m = flatTransform(readTokens(*l.doc, transform, scratch), &basis);
+    R ownFont = documentStyle(l, node, vp).fontSize;
+    Viewport ref{box.x1 - box.x0, box.y1 - box.y0, vp.screenWidth, vp.screenHeight, vp.rootFontSize};
+    TransformBasis basis{ref, ownFont, {transformFont(l, node, AtomTranslate, vp, ownFont), transformFont(l, node, AtomRotate, vp, ownFont), transformFont(l, node, AtomScale, vp, ownFont), transformFont(l, node, AtomTransform, vp, ownFont)}, true};
+    Projective solid{{}, false, false, false};
+    Matrix m = evaluateTransform(*l.doc, node, basis, &solid, nullptr, transform);
+
+    if (solid.solid) {
+        m = identity();
+    }
+
     u32 origin = attribute(node, AtomTransformOrigin);
     Token one;
 
@@ -27541,7 +27740,8 @@ auto Render<M>::referencedTransform(Pass& l, Node* node, u32 transform, Box box,
         return m;
     }
 
-    Point o = transformOrigin(attributeTokens(*l.doc, origin, one), box.x1 - box.x0, box.y1 - box.y0);
+    TransformBasis originBasis{ref, transformFont(l, node, AtomTransformOrigin, vp, ownFont), {}, false};
+    Point o = transformOrigin(attributeTokens(*l.doc, origin, one), box.x1 - box.x0, box.y1 - box.y0, nullptr, &originBasis);
 
     return multiply(multiply(translation(box.x0 + o.x, box.y0 + o.y), m), translation(-box.x0 - o.x, -box.y0 - o.y));
 }
@@ -27724,7 +27924,7 @@ auto Render<M>::patternPaint(Lowering& l, Node* pattern, R opacity, Box bbox, co
     u32 transform = patternAttribute(doc, pattern, AtomPatternTransform, nullptr);
     Matrix local;
 
-    if (transform) {
+    if (hasResourceTransform(pattern, transform)) {
         local = referencedTransform(l, pattern, transform, boxUnits ? bbox : Box{real(0.), real(0.), vp.width, vp.height}, vp);
         space = multiply(space, local);
     }
@@ -28162,23 +28362,38 @@ bool Render<M>::placedFrom(Matrix& space, Wide x, Wide y, R extent, R reach, Dev
 }
 
 template <class M>
-bool Render<M>::singularTransform(const Document& doc, Node* server) {
+bool Render<M>::singularTransform(Pass& l, Node* server, Box bbox, Viewport vp) {
+    const Document& doc = *l.doc;
+    bool pattern = server->name == AtomPattern;
+    u32 transform = pattern ? patternAttribute(doc, server, AtomPatternTransform, nullptr) : gradientAttribute(doc, server, AtomGradientTransform);
+
+    if (!hasResourceTransform(server, transform)) {
+        return false;
+    }
+
+    u32 units = pattern ? patternAttribute(doc, server, AtomPatternUnits, nullptr) : gradientAttribute(doc, server, AtomGradientUnits);
+    bool boxUnits = !units || textOf(doc, units) != SV("userSpaceOnUse");
+    Box box = pattern ? (boxUnits && boxValid(bbox) ? bbox : Box{real(0.), real(0.), vp.width, vp.height}) : (boxUnits ? Box{real(0.), real(0.), real(1.), real(1.)} : Box{real(0.), real(0.), vp.width, vp.height});
+    R ownFont = documentStyle(l, server, vp).fontSize;
+    Viewport ref{box.x1 - box.x0, box.y1 - box.y0, vp.screenWidth, vp.screenHeight, vp.rootFontSize};
+    TransformBasis basis{ref, ownFont, {transformFont(l, server, AtomTranslate, vp, ownFont), transformFont(l, server, AtomRotate, vp, ownFont), transformFont(l, server, AtomScale, vp, ownFont), transformFont(l, server, AtomTransform, vp, ownFont)}, true};
+
     // As authored, in the parse precision (D61).
     if constexpr (M::narrow) {
-        return reader().singularTransform(doc, server);
+        using Parse = Render<ParseMode>;
+        typename Parse::TransformBasis given{viewportAs<typename Parse::Viewport>(basis.box), widen(basis.fontSize), {widen(basis.propFont[0]), widen(basis.propFont[1]), widen(basis.propFont[2]), widen(basis.propFont[3])}, true};
+        typename Parse::Projective solid{{}, false, false, false};
+        typename Parse::Matrix m = reader().evaluateTransform(doc, server, given, &solid, nullptr, transform);
+        typename Parse::Matrix inverse;
+
+        return !solid.solid && !reader().invert(m, inverse);
+    } else {
+        Projective solid{{}, false, false, false};
+        Matrix m = evaluateTransform(doc, server, basis, &solid, nullptr, transform);
+        Matrix inverse;
+
+        return !solid.solid && !invert(m, inverse);
     }
-
-    u32 value = server->name == AtomPattern ? patternAttribute(doc, server, AtomPatternTransform, nullptr) : gradientAttribute(doc, server, AtomGradientTransform);
-    Matrix m = identity();
-    Matrix inverse;
-
-    if (value) {
-        Vector<Token> scratch(ctx);
-
-        m = flatTransform(readTokens(doc, value, scratch));
-    }
-
-    return !invert(m, inverse);
 }
 
 // The paint of a gradient, none where it paints nothing; invalid where
@@ -28240,7 +28455,7 @@ auto Render<M>::gradientPaint(Lowering& l, Node* gradient, R opacity, Box bbox, 
     // Zero stops paint as none and one stop as a solid colour
     // (pservers.md, StopNotes). Neither needs gradient coordinates.
     // Only a gradient effect can fail for a singular coordinate map.
-    if (singularTransform(doc, gradient)) {
+    if (singularTransform(l, gradient, bbox, vp)) {
         invalid = true;
 
         return nullptr;
@@ -28252,7 +28467,7 @@ auto Render<M>::gradientPaint(Lowering& l, Node* gradient, R opacity, Box bbox, 
 
     // In bounding box units the transform works in the box's own
     // space, where it is the unit square.
-    if (transform) {
+    if (hasResourceTransform(gradient, transform)) {
         gradientMatrix = referencedTransform(l, gradient, transform, boxUnits ? Box{real(0.), real(0.), real(1.), real(1.)} : Box{real(0.), real(0.), vp.width, vp.height}, vp);
     }
 
@@ -28866,9 +29081,8 @@ auto Render<M>::meshPaint(Lowering& l, Node* mesh, R opacity, Box bbox, const Ma
         transform = meshAttribute(doc, mesh, AtomGradientTransform);
     }
 
-    if (transform) {
-        Vector<Token> scratch(ctx);
-        Matrix m = flatTransform(readTokens(doc, transform, scratch));
+    if (hasResourceTransform(mesh, transform)) {
+        Matrix m = referencedTransform(l, mesh, transform, boxUnits ? Box{real(0.), real(0.), real(1.), real(1.)} : Box{real(0.), real(0.), vp.width, vp.height}, vp);
 
         space = multiply(space, m);
     }
@@ -29214,7 +29428,7 @@ auto Render<M>::devicePaint(Lowering& l, Node* node, u32 property, const PaintVa
             // conditions, or its ancestors' (pservers.md, Introduction).
             // A pattern of a singular transform is not displayed, its
             // tiles of no area: no paint (D8).
-            if (pattern && singularTransform(*l.doc, server)) {
+            if (pattern && singularTransform(l, server, bbox, vp)) {
                 return nullptr;
             }
 
@@ -29761,14 +29975,20 @@ template <class M>
 bool Render<M>::clipChild(Lowering& l, Node* child, const Matrix& space, Viewport vp, ClipChild& out) {
     const Document& doc = *l.doc;
 
+    if (!passesConditions(doc, child)) {
+        return false;
+    }
+
+    Matrix childOwn = boxTransform(l, child, documentStyle(l, child->parent, vp), vp);
+
     out.shape = child;
-    out.own = multiply(space, boxTransform(l, child, documentStyle(l, child->parent, vp), vp));
+    out.own = multiply(space, childOwn);
     out.space = num(out.own);
 
     if (child->name == AtomUse) {
         out.shape = hrefTarget(doc, child);
 
-        if (!out.shape || !isShape(out.shape->name)) {
+        if (!out.shape || !isShape(out.shape->name) || !passesConditions(doc, out.shape)) {
             return false;
         }
 
@@ -29778,11 +29998,27 @@ bool Render<M>::clipChild(Lowering& l, Node* child, const Matrix& space, Viewpor
             return false;
         }
 
-        out.space = multiply(out.space, placeTranslation(doc, child, vp, useStyle.fontSize));
-        out.space = multiply(out.space, boxTransform(l, out.shape, useStyle, vp));
+        if (useStyle.vectorEffects) {
+            out.own = vectorEffectMatrix(l.host, out.own, childOwn, useStyle.vectorEffects);
+        }
+
+        out.own = multiply(out.own, placeTranslation(doc, child, vp, useStyle.fontSize));
+
+        Matrix targetOwn = boxTransform(l, out.shape, useStyle, vp);
+
+        out.space = multiply(out.own, targetOwn);
         out.style = computeStyle(l, out.shape, useStyle, vp);
+
+        if (out.style.vectorEffects) {
+            out.space = vectorEffectMatrix(l.host, out.space, targetOwn, out.style.vectorEffects);
+        }
     } else if (isShape(child->name)) {
         out.style = documentStyle(l, child, vp);
+
+        if (out.style.vectorEffects) {
+            out.own = vectorEffectMatrix(l.host, out.own, childOwn, out.style.vectorEffects);
+            out.space = num(out.own);
+        }
     } else {
         return false;
     }
@@ -29792,13 +30028,31 @@ bool Render<M>::clipChild(Lowering& l, Node* child, const Matrix& space, Viewpor
 
 template <class M>
 bool Render<M>::clipNeedsProgram(Lowering& l, Node* clip, Viewport vp) {
-    if (documentStyle(l, clip, vp).clipPath) {
+    const ComputedStyle& clipStyle = documentStyle(l, clip, vp);
+
+    if (clipStyle.clipPath || clipStyle.clipShape) {
         return true;
     }
 
     for (Node* child = clip->first; child; child = child->next) {
-        if ((child->name == AtomUse || isShape(child->name)) && documentStyle(l, child, vp).clipPath) {
-            return true;
+        if (child->name == AtomUse || isShape(child->name)) {
+            const ComputedStyle& childStyle = documentStyle(l, child, vp);
+
+            if (childStyle.clipPath || childStyle.clipShape) {
+                return true;
+            }
+
+            if (child->name == AtomUse) {
+                Node* target = hrefTarget(*l.doc, child);
+
+                if (target && isShape(target->name)) {
+                    ComputedStyle targetStyle = computeStyle(l, target, childStyle, vp);
+
+                    if (targetStyle.clipPath || targetStyle.clipShape) {
+                        return true;
+                    }
+                }
+            }
         }
     }
 
@@ -29867,7 +30121,7 @@ bool Render<M>::resolveClip(Lowering& l, Node* element, const ComputedStyle& par
     }
 
     // The parse took the attribute whole.
-    Matrix space = transform ? multiply(m, referencedTransform(l, clip, transform, box, vp)) : m;
+    Matrix space = hasResourceTransform(clip, transform) ? multiply(m, referencedTransform(l, clip, transform, box, vp)) : m;
 
     if (boxUnits) {
         space = multiply(space, Matrix{box.x1 - box.x0, real(0.), real(0.), box.y1 - box.y0, box.x0, box.y0});
@@ -29898,7 +30152,13 @@ bool Render<M>::resolveClip(Lowering& l, Node* element, const ComputedStyle& par
 
     l.active.pushBack(clip);
     l.out = &program;
-    outer.clipped = clipStyle.clipPath && resolveClip(l, element, parent, clipStyle, m, vp, outer);
+
+    if (clipStyle.clipPath) {
+        outer.clipped = resolveClip(l, element, parent, clipStyle, m, vp, outer);
+    } else if (clipStyle.clipShape) {
+        shapeClip(l, element, parent, clipStyle, m, vp, outer);
+        outer.clipped = true;
+    }
 
     u32 outerIndex = (u32)program.length();
 
@@ -29917,12 +30177,34 @@ bool Render<M>::resolveClip(Lowering& l, Node* element, const ComputedStyle& par
         const ComputedStyle& childStyle = documentStyle(l, child, vp);
         Op inner = groupOp(real(1.));
 
-        inner.clipped = childStyle.clipPath && resolveClip(l, child, clipStyle, childStyle, item.own, vp, inner);
+        if (childStyle.clipPath) {
+            inner.clipped = resolveClip(l, child, clipStyle, childStyle, item.own, vp, inner);
+        } else if (childStyle.clipShape) {
+            shapeClip(l, child, clipStyle, childStyle, item.own, vp, inner);
+            inner.clipped = true;
+        }
 
         u32 innerIndex = (u32)program.length();
 
         if (inner.clipped) {
             program.pushBack(inner);
+        }
+
+        Op targetClip = groupOp(real(1.));
+
+        if (child->name == AtomUse) {
+            if (item.style.clipPath) {
+                targetClip.clipped = resolveClip(l, item.shape, childStyle, item.style, item.space, vp, targetClip);
+            } else if (item.style.clipShape) {
+                shapeClip(l, item.shape, childStyle, item.style, item.space, vp, targetClip);
+                targetClip.clipped = true;
+            }
+        }
+
+        u32 targetIndex = (u32)program.length();
+
+        if (targetClip.clipped) {
+            program.pushBack(targetClip);
         }
 
         Flat flat(ctx);
@@ -29933,6 +30215,10 @@ bool Render<M>::resolveClip(Lowering& l, Node* element, const ComputedStyle& par
         fromOrigin(path, item.space, real(0.), false, drawn);
         flatten(path, drawn, tolerance, flat, &surface);
         emitFill(l, flat, item.style.clipRule, solidPaint(l, Color{real(1.), real(1.), real(1.), real(1.)}, real(1.)), false);
+
+        if (targetClip.clipped) {
+            endGroup(l, targetIndex);
+        }
 
         if (inner.clipped) {
             endGroup(l, innerIndex);
@@ -30061,6 +30347,7 @@ void Render<M>::shapeCommandsPath(const BasicShape& shape, R w, R h, Viewport vp
     Point quadratic{real(0.), real(0.)};
     Point cubic{real(0.), real(0.)};
     u8 previous = 0;
+    bool needMove = false;
     auto point = [&](const ShapePoint& p, Point start, Point stop) {
         Point base = p.anchor == ShapeAnchor::Start ? start : (p.anchor == ShapeAnchor::End ? stop : Point{real(0.), real(0.)});
 
@@ -30074,6 +30361,13 @@ void Render<M>::shapeCommandsPath(const BasicShape& shape, R w, R h, Viewport vp
         const ShapeCommand& c = shape.commands[i];
         Point end = point(c.end, current, current);
         u8 kind = c.kind;
+
+        if (needMove && kind != 'M' && kind != 'Z') {
+            moveTo(path, current);
+            subpath = current;
+        }
+
+        needMove = kind == 'Z';
 
         if (kind == 'H' || kind == 'V') {
             Point at = kind == 'H' ? Point{end.x, current.y} : Point{current.x, end.y};
@@ -34066,6 +34360,18 @@ void Render<M>::lowerImage(Lowering& l, Node* node, const ComputedStyle& style, 
     drawImage(l, node, source, m, vp, x, y, w, h, style.imageRendering, nullptr, !style.overflowVisible);
 }
 
+template <class M>
+auto Render<M>::transformFont(const Pass& l, const Node* node, u32 property, Viewport vp, R fallback) -> R {
+    const Node* source = node;
+    u32 bit = shapeGeometryBit(property);
+
+    for (u32 depth = 0; source && (source->inheritedShapeGeometry & bit); depth++) {
+        source = depth < 256 ? geometryParent(l, source) : nullptr;
+    }
+
+    return source && source != node ? geometryFontSize(l, source, vp) : fallback;
+}
+
 // Where an element's transform turns about, and the box its
 // percentages are of: its transform-origin in the box transform-box
 // names, or in the viewport. False where it turns about the user
@@ -34083,15 +34389,18 @@ bool Render<M>::transformAnchor(Pass& l, Node* node, const ComputedStyle& parent
     // border-box its stroke box.
     bool fill = isKeyword(box, SV("fill-box")) || isKeyword(box, SV("content-box"));
     bool stroke = isKeyword(box, SV("stroke-box")) || isKeyword(box, SV("border-box"));
+    R ownFont = documentStyle(l, node, vp).fontSize;
 
-    basis = TransformBasis{vp, documentStyle(l, node, vp).fontSize};
+    basis = TransformBasis{vp, ownFont, {transformFont(l, node, AtomTranslate, vp, ownFont), transformFont(l, node, AtomRotate, vp, ownFont), transformFont(l, node, AtomScale, vp, ownFont), transformFont(l, node, AtomTransform, vp, ownFont)}, true};
 
     if (z) {
         *z = real(0.);
     }
 
     if (!(fill || stroke)) {
-        o = origin ? transformOrigin(attributeTokens(doc, origin, one), vp.width, vp.height, z) : Point{vp.width / real(2.), vp.height / real(2.)};
+        TransformBasis originBasis{basis.box, transformFont(l, node, AtomTransformOrigin, vp, ownFont), {}, false};
+
+        o = origin ? transformOrigin(attributeTokens(doc, origin, one), vp.width, vp.height, z, &originBasis) : Point{vp.width / real(2.), vp.height / real(2.)};
 
         return origin || node == doc.root;
     }
@@ -34106,7 +34415,10 @@ bool Render<M>::transformAnchor(Pass& l, Node* node, const ComputedStyle& parent
 
     basis.box.width = bounds.x1 - bounds.x0;
     basis.box.height = bounds.y1 - bounds.y0;
-    o = origin ? transformOrigin(attributeTokens(doc, origin, one), bounds.x1 - bounds.x0, bounds.y1 - bounds.y0, z) : (node == doc.root ? Point{(bounds.x1 - bounds.x0) / real(2.), (bounds.y1 - bounds.y0) / real(2.)} : Point{real(0.), real(0.)});
+
+    TransformBasis originBasis{basis.box, transformFont(l, node, AtomTransformOrigin, vp, ownFont), {}, false};
+
+    o = origin ? transformOrigin(attributeTokens(doc, origin, one), bounds.x1 - bounds.x0, bounds.y1 - bounds.y0, z, &originBasis) : (node == doc.root ? Point{(bounds.x1 - bounds.x0) / real(2.), (bounds.y1 - bounds.y0) / real(2.)} : Point{real(0.), real(0.)});
     o.x += bounds.x0;
     o.y += bounds.y0;
 
@@ -34152,10 +34464,9 @@ namespace {
 // scale, then its transform (css-transforms-2.md,
 // transformation-matrix-computation).
 template <class M>
-void Render<M>::elementTransform(const Document& doc, const Node* node, const TransformBasis* basis, TransformBuilder& b) {
+void Render<M>::elementTransform(const Document& doc, const Node* node, const TransformBasis* basis, TransformBuilder& b, u32 transform) {
     static const u32 kept[] = {AtomTranslateProperty, AtomRotateProperty, AtomScaleProperty};
     static const u32 properties[] = {AtomTranslate, AtomRotate, AtomScale};
-    u32 transform = attribute(node, AtomTransform);
 
     for (int k = 0; k < 3; k++) {
         u32 value = attribute(node, kept[k]);
@@ -34163,7 +34474,13 @@ void Render<M>::elementTransform(const Document& doc, const Node* node, const Tr
         Tokens tokens = value ? readTokens(doc, value, scratch) : Tokens{nullptr, nullptr};
 
         if (value && !isKeyword(tokens, SV("none"))) {
-            individualTransform(b, properties[k], tokens, TransformGrammar::Either, basis);
+            TransformBasis step = basis ? *basis : TransformBasis{Viewport{real(0.), real(0.), real(0.), real(0.), real(16.)}, real(16.), {}, false};
+
+            if (basis && basis->hasPropFont) {
+                step.fontSize = basis->propFont[k];
+            }
+
+            individualTransform(b, properties[k], tokens, TransformGrammar::Either, basis ? &step : nullptr);
         }
     }
 
@@ -34172,7 +34489,13 @@ void Render<M>::elementTransform(const Document& doc, const Node* node, const Tr
         Tokens list = readTokens(doc, transform, scratch);
 
         if (!isKeyword(list, SV("none"))) {
-            transformFunctions(b, list, TransformGrammar::Either, basis);
+            TransformBasis step = basis ? *basis : TransformBasis{Viewport{real(0.), real(0.), real(0.), real(0.), real(16.)}, real(16.), {}, false};
+
+            if (basis && basis->hasPropFont) {
+                step.fontSize = basis->propFont[3];
+            }
+
+            transformFunctions(b, list, TransformGrammar::Either, basis ? &step : nullptr);
         }
     }
 }
@@ -34181,12 +34504,13 @@ void Render<M>::elementTransform(const Document& doc, const Node* node, const Tr
 // asked: evaluated in the parse precision in every mode and rounded to
 // the mode's once (D61).
 template <class M>
-auto Render<M>::evaluateTransform(const Document& doc, const Node* node, const TransformBasis& basis, Projective* perspective, Matrix4* full) -> Matrix {
+auto Render<M>::evaluateTransform(const Document& doc, const Node* node, const TransformBasis& basis, Projective* perspective, Matrix4* full, u32 transform) -> Matrix {
     if constexpr (M::narrow) {
         using Parse = Render<ParseMode>;
         typename Parse::Projective kind{};
         typename Parse::Matrix4 whole;
-        Matrix m = matrixFrom(reader().evaluateTransform(doc, node, typename Parse::TransformBasis{viewportAs<typename Parse::Viewport>(basis.box), widen(basis.fontSize)}, perspective ? &kind : nullptr, full ? &whole : nullptr));
+        typename Parse::TransformBasis given{viewportAs<typename Parse::Viewport>(basis.box), widen(basis.fontSize), {widen(basis.propFont[0]), widen(basis.propFont[1]), widen(basis.propFont[2]), widen(basis.propFont[3])}, basis.hasPropFont};
+        Matrix m = matrixFrom(reader().evaluateTransform(doc, node, given, perspective ? &kind : nullptr, full ? &whole : nullptr, transform));
 
         if (perspective) {
             settle(*perspective, kind);
@@ -34200,7 +34524,7 @@ auto Render<M>::evaluateTransform(const Document& doc, const Node* node, const T
     } else {
         TransformBuilder b{identity(), false, {}};
 
-        elementTransform(doc, node, &basis, b);
+        elementTransform(doc, node, &basis, b, transform);
 
         return finishTransform(b, perspective, full);
     }
@@ -34216,7 +34540,7 @@ auto Render<M>::boxTransform(Pass& l, Node* node, const ComputedStyle& parent, V
     }
 
     bool anchored = transformAnchor(l, node, parent, vp, o, basis);
-    Matrix m = evaluateTransform(*l.doc, node, basis, nullptr, nullptr);
+    Matrix m = evaluateTransform(*l.doc, node, basis, nullptr, nullptr, attribute(node, AtomTransform));
 
     if (!anchored) {
         return m;
@@ -34720,17 +35044,63 @@ bool Render<M>::lowerOnLayer(Lowering& l, Node* node, const ComputedStyle& paren
         lw = real(l.width);
         lh = real(l.height);
     } else {
-        if (!elementBox(l, node, parent, vp, local, 0)) {
+        local = emptyBox();
+        elementExtent(l, node, parent, identity(), vp, Extent{true, true, false}, 0, local);
+
+        if (!boxValid(local)) {
             return false;
         }
 
-        R margin = maxf(local.x1 - local.x0, local.y1 - local.y0) / real(2.) + style.strokeWidth;
+        R outlinePad = style.outlineWidth > real(0.) ? style.outlineWidth + fabs(style.outlineOffset) : real(0.);
+        R margin = maxf(local.x1 - local.x0, local.y1 - local.y0) / real(2.) + style.strokeWidth + outlinePad;
         Box area{local.x0 - margin, local.y0 - margin, local.x1 + margin, local.y1 + margin};
         Point middle{(local.x0 + local.x1) / real(2.), (local.y0 + local.y1) / real(2.)};
         Point at;
 
         if (!projectPoint(device, middle, at)) {
-            return false;
+            Point corners[4] = {{area.x0, area.y0}, {area.x1, area.y0}, {area.x1, area.y1}, {area.x0, area.y1}};
+            Point clipped[8];
+            u32 count = 0;
+            bool anyFront = false;
+
+            for (int i = 0; i < 4; i++) {
+                Point a = corners[i];
+                Point b = corners[(i + 1) & 3];
+                R wa = d[6] * a.x + d[7] * a.y + d[8];
+                R wb = d[6] * b.x + d[7] * b.y + d[8];
+
+                anyFront = anyFront || wa > real(0.);
+
+                if (wa >= real(0.)) {
+                    clipped[count++] = a;
+                }
+
+                if ((wa > real(0.) && wb < real(0.)) || (wa < real(0.) && wb > real(0.))) {
+                    R t = wa / (wa - wb);
+
+                    clipped[count++] = Point{a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t};
+                }
+            }
+
+            if (!anyFront || count < 3) {
+                return false;
+            }
+
+            Box front{clipped[0].x, clipped[0].y, clipped[0].x, clipped[0].y};
+            Point sum{real(0.), real(0.)};
+
+            for (u32 i = 0; i < count; i++) {
+                front = Box{minf(front.x0, clipped[i].x), minf(front.y0, clipped[i].y), maxf(front.x1, clipped[i].x), maxf(front.y1, clipped[i].y)};
+                sum.x += clipped[i].x;
+                sum.y += clipped[i].y;
+            }
+
+            area = front;
+            middle = Point{sum.x / real(count), sum.y / real(count)};
+
+            if (!projectPoint(device, middle, at)) {
+                return false;
+            }
         }
 
         // The scale the device has at the middle: the columns of the map's
@@ -34738,11 +35108,16 @@ bool Render<M>::lowerOnLayer(Lowering& l, Node* node, const ComputedStyle& paren
         // gradient, over the weight.
         R weight = d[6] * middle.x + d[7] * middle.y + d[8];
         R columns[2][2] = {{(d[0] - at.x * d[6]) / weight, (d[3] - at.y * d[6]) / weight}, {(d[1] - at.x * d[7]) / weight, (d[4] - at.y * d[7]) / weight}};
-        R scale = minf(maxf(maxf(hypot(columns[0][0], columns[0][1]), hypot(columns[1][0], columns[1][1])), real(0.0625)), real(16.));
+        R rawScale = maxf(hypot(columns[0][0], columns[0][1]), hypot(columns[1][0], columns[1][1]));
+        R scale = isfinite(rawScale) ? minf(maxf(rawScale, real(0.0625)), real(16.)) : real(16.);
         R budget = real(16.) * real(l.width) * real(l.height);
 
         lw = ceil((area.x1 - area.x0) * scale);
         lh = ceil((area.y1 - area.y0) * scale);
+
+        if (!(lw >= real(1.)) || !(lh >= real(1.))) {
+            return false;
+        }
 
         if (!(lw * lh <= budget)) {
             R fit = sqrt(budget / (lw * lh));
@@ -34841,7 +35216,7 @@ bool Render<M>::elementMatrix4(Pass& l, Node* node, const ComputedStyle& parent,
     if (transformed(node)) {
         bool anchored = transformAnchor(l, node, parent, vp, o, basis, &z);
 
-        evaluateTransform(*l.doc, node, basis, &kind, &out);
+        evaluateTransform(*l.doc, node, basis, &kind, &out, attribute(node, AtomTransform));
         solid = kind.solid;
 
         if (anchored) {
@@ -34874,12 +35249,13 @@ auto Render<M>::perspectiveMatrix(const ComputedStyle& style) -> Matrix4 {
 // which flatten what they hold (svg-three-dimensional-functions), as a
 // clipPath does, whose shapes are never lowered as elements.
 template <class M>
-bool Render<M>::preservesThreeD(const Lowering& l, const ComputedStyle& style) {
+bool Render<M>::preservesThreeD(const Lowering& l, Node* node, const ComputedStyle& style) {
     const Document& doc = *l.doc;
     u32 image = style.maskParts[MaskPartImage];
     u32 source = style.maskBorder[MaskBorderPartSource];
+    bool clipsViewport = (node->name == AtomSvg || node->name == AtomSymbol || node->name == AtomImage || node->name == AtomMarker || node->name == AtomPattern) && !style.overflowVisible;
 
-    if (!style.preserve3d || style.opacity < real(1.) || style.filterCount || style.clipPath || style.clipShape || style.clipRect || style.isolate || style.blend || !style.overflowVisible) {
+    if (!style.preserve3d || style.opacity < real(1.) || style.filterCount || style.clipPath || style.clipShape || style.clipRect || style.isolate || style.blend || style.overflowFlattens || clipsViewport) {
         return false;
     }
 
@@ -35448,6 +35824,10 @@ void Render<M>::lowerElementIn(Lowering& l, Node* node, const ComputedStyle& par
         if (root && solid) {
             full = multiply4(multiply4(matrix4Of(stretch), full), matrix4Of(unstretch));
         }
+
+        if (solid && singular4(full)) {
+            return;
+        }
     }
 
     // Taking part in a 3D rendering context, a 3D transformed element is
@@ -35487,7 +35867,7 @@ void Render<M>::lowerElementIn(Lowering& l, Node* node, const ComputedStyle& par
         return;
     }
 
-    bool preserves = preservesThreeD(l, style);
+    bool preserves = preservesThreeD(l, node, style);
 
     if (preserves && !participates) {
         lowerContext(l, node, parent, style, ctm, full, vp);
