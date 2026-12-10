@@ -40102,12 +40102,18 @@ u32 Render<M>::exactMaskValue(Raster& r, ExactPlan& plan, ExactScratch& s, const
 // where the paint leaves the pixel out.
 template <class M>
 const u16* Render<M>::exactPaint(ExactPlan& plan, ExactScratch& s, u32 region, int px, int py) {
+    const DevicePaint& dp = *plan.regions[region].fill->paint;
+
+    if (dp.type == PaintType::Solid) {
+        return dp.color16;
+    }
+
     u16* paint = s.regionPaints.mutData() + (size_t)region * 4;
 
     if (s.paintStamp[region] != s.pixel) {
         u16 cover = 65535;
 
-        paintSpan(*plan.regions[region].fill->paint, px, py, 1, &cover, paint, s.rows);
+        paintSpan(dp, px, py, 1, &cover, paint, s.rows);
         s.regionPainted.mut(region) = cover ? 1 : 2;
         s.paintStamp.mut(region) = s.pixel;
     }
@@ -40161,6 +40167,30 @@ namespace {
         memcpy((void*)grown.mutData(), (const void*)stack.data(), sizeof(T) * stack.length());
         stack.xchg(grown);
     }
+
+    // Single-pixel premultiplied Porter-Duff source-over.
+    static inline void overOne(u16* __restrict d, const u16* __restrict s) {
+        u32 a = s[3];
+
+        if (a == 65535u) {
+            d[0] = s[0];
+            d[1] = s[1];
+            d[2] = s[2];
+            d[3] = 65535u;
+
+            return;
+        }
+
+        if ((s[0] | s[1] | s[2] | a) == 0) {
+            return;
+        }
+
+        u32 inv = 65535u - a;
+
+        for (int i = 0; i < 4; i++) {
+            d[i] = saturate(s[i] + div65535((u32)d[i] * inv));
+        }
+    }
 }
 
 // A group's content on the piece laid over the colour atop the groups'
@@ -40180,20 +40210,31 @@ void Render<M>::exactLay(Raster& r, ExactPlan& plan, ExactScratch& s, const Exac
         factor = div65535(factor * exactMaskValue(r, plan, s, group, px, py));
     }
 
-    u16 scale = (u16)factor;
+    if (factor == 0 && !op.blend && !op.linear) {
+        return;
+    }
+
     u16 scaled[4];
+    const u16* src = content;
+
+    if (factor != 65535u) {
+        for (int i = 0; i < 4; i++) {
+            scaled[i] = (u16)div65535((u32)content[i] * factor);
+        }
+
+        src = scaled;
+    }
+
     u16* top = s.groups.mutData() + s.depth - 4;
 
-    scaleSpan(scaled, content, &scale, 1);
-
     if (op.linear) {
-        blendLinear(r, op.blend, top, scaled, 1);
+        blendLinear(r, op.blend, top, src, 1);
     } else if (!op.blend) {
-        overSpan(top, scaled, 1);
+        overOne(top, src);
     } else {
         u16 blended[4];
 
-        blendSpan<true>(op.blend, blended, scaled, top, 1);
+        blendSpan<true>(op.blend, blended, src, top, 1);
         memcpy(top, blended, sizeof(blended));
     }
 }
@@ -40209,12 +40250,13 @@ void Render<M>::exactColor(Raster& r, ExactPlan& plan, ExactScratch& s, const Ex
 
     exactRoom(s.groups, base + ((size_t)count + 1) * 4, ctx);
     exactRoom(s.opened, opened + (size_t)count + 1, ctx);
-    memset(s.groups.mutData() + base, 0, sizeof(u16) * 4);
+    u16* top = s.groups.mutData() + base;
+
+    memset(top, 0, sizeof(u16) * 4);
     s.depth = base + 4;
 
     for (u32 k = 0; k < count; k++) {
         const ExactStep& step = steps[k];
-        u16* top = s.groups.mutData() + s.depth - 4;
 
         if (step.kind == ExactKind::Fill) {
             if (!exactInside(plan, s, step.region)) {
@@ -40230,7 +40272,7 @@ void Render<M>::exactColor(Raster& r, ExactPlan& plan, ExactScratch& s, const Ex
             if (step.op->linear) {
                 blendLinear(r, 0, top, paint, 1);
             } else {
-                overSpan(top, paint, 1);
+                overOne(top, paint);
             }
         } else if (step.kind == ExactKind::Raster) {
             const ExactSource& source = *step.source;
@@ -40242,13 +40284,15 @@ void Render<M>::exactColor(Raster& r, ExactPlan& plan, ExactScratch& s, const Ex
             const u16* pixel = source.pixels + ((size_t)(py - source.box.y0) * (size_t)(source.box.x1 - source.box.x0) + (size_t)(px - source.box.x0)) * 4;
 
             if (step.op->kind == OpKind::Layer) {
-                overSpan(top, pixel, 1);
+                overOne(top, pixel);
             } else {
                 exactLay(r, plan, s, step, pixel, px, py);
+                top = s.groups.mutData() + s.depth - 4;
             }
         } else if (step.kind == ExactKind::Begin) {
             memset(top + 4, 0, sizeof(u16) * 4);
             s.depth += 4;
+            top += 4;
             s.opened.mut(s.openedDepth++) = &step;
         } else {
             const ExactStep& group = *s.opened[--s.openedDepth];
@@ -40257,6 +40301,7 @@ void Render<M>::exactColor(Raster& r, ExactPlan& plan, ExactScratch& s, const Ex
             memcpy(content, top, sizeof(content));
             s.depth -= 4;
             exactLay(r, plan, s, group, content, px, py);
+            top = s.groups.mutData() + s.depth - 4;
         }
     }
 
@@ -40516,37 +40561,59 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
         }
 
         // Going right down the part, an edge crosses x0 and then x1; going
-        // left, x1 and then x0.
+        // left, x1 and then x0. Skip runs division when the edge lies
+        // wholly left or right of [x0, x1].
         R ia = ta;
         R ib = tb;
         R la = ta;
         R lb = ta;
 
-        if (e.x0 != e.x1 && !runKnown[k]) {
-            runs[k] = (e.y1 - e.y0) / (e.x1 - e.x0);
-            runKnown[k] = 1;
-        }
-
         if (e.x1 > e.x0) {
-            R c0 = e.y0 + (x0 - e.x0) * runs[k];
-            R c1 = e.y0 + (x1 - e.x0) * runs[k];
+            if (e.x0 >= x1) {
+                continue;
+            }
 
-            lb = minf(c0, tb);
-            ia = maxf(c0, ta);
-            ib = minf(c1, tb);
+            if (x0 - e.x1 > (e.x1 - e.x0) * real(1e-4)) {
+                lb = tb;
+                ib = ta;
+            } else {
+                if (!runKnown[k]) {
+                    runs[k] = (e.y1 - e.y0) / (e.x1 - e.x0);
+                    runKnown[k] = 1;
+                }
+
+                R c0 = e.y0 + (x0 - e.x0) * runs[k];
+                R c1 = e.y0 + (x1 - e.x0) * runs[k];
+
+                lb = minf(c0, tb);
+                ia = maxf(c0, ta);
+                ib = minf(c1, tb);
+            }
         } else if (e.x1 < e.x0) {
-            R c0 = e.y0 + (x0 - e.x0) * runs[k];
-            R c1 = e.y0 + (x1 - e.x0) * runs[k];
+            if (e.x0 <= x0) {
+                lb = tb;
+                ib = ta;
+            } else if (e.x1 - x1 > (e.x0 - e.x1) * real(1e-4)) {
+                continue;
+            } else {
+                if (!runKnown[k]) {
+                    runs[k] = (e.y1 - e.y0) / (e.x1 - e.x0);
+                    runKnown[k] = 1;
+                }
 
-            ia = maxf(c1, ta);
-            ib = minf(c0, tb);
-            la = maxf(c0, ta);
-            lb = tb;
+                R c0 = e.y0 + (x0 - e.x0) * runs[k];
+                R c1 = e.y0 + (x1 - e.x0) * runs[k];
+
+                ia = maxf(c1, ta);
+                ib = minf(c0, tb);
+                la = maxf(c0, ta);
+                lb = tb;
+            }
         } else if (e.x0 < x0) {
             lb = tb;
             ib = ta;
         } else if (e.x0 > x1) {
-            ib = ta;
+            continue;
         }
 
         if (lb > la) {
@@ -40766,10 +40833,18 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
         size_t count = s.keyHashes.length();
         const u64* hashes = s.keyHashes.data();
         u64 hash = s.hash;
+        size_t last = s.lastKey;
+
+        if (last < count && hashes[last] == hash && (words == 1 ? s.keyBits[last] == bits[0] : memcmp(s.keyBits.data() + last * words, bits, sizeof(u64) * words) == 0)) {
+            s.keyAreas.mut(last) += widen(area);
+
+            return;
+        }
 
         if (count <= 8) {
             for (size_t key = 0; key < count; key++) {
                 if (hashes[key] == hash && (words == 1 ? s.keyBits[key] == bits[0] : memcmp(s.keyBits.data() + key * words, bits, sizeof(u64) * words) == 0)) {
+                    s.lastKey = key;
                     s.keyAreas.mut(key) += widen(area);
 
                     return;
@@ -40787,10 +40862,18 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
         size_t count = s.keyHashes.length();
         const u64* hashes = s.keyHashes.data();
         const u64* kbits = s.keyBits.data();
+        size_t last = s.lastKey;
+
+        if (last < count && hashes[last] == h && kbits[last] == b) {
+            s.keyAreas.mut(last) += widen(area);
+
+            return;
+        }
 
         if (count <= 8) {
             for (size_t key = 0; key < count; key++) {
                 if (hashes[key] == h && kbits[key] == b) {
+                    s.lastKey = key;
                     s.keyAreas.mut(key) += widen(area);
 
                     return;
@@ -41204,7 +41287,7 @@ auto Render<M>::exactSweep(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R
         for (size_t slot = 0; slot < slots; slot++) {
             if (aliased[slot] ? centre[slot] != 0 : insideWinding(w[slot], rule[slot])) {
                 bits[slot / 64] |= (u64)1 << (slot % 64);
-                s.hash ^= splitMix64((u64)slot + 1);
+                s.hash ^= exactSlotHash((u32)slot);
             }
         }
 
@@ -41222,7 +41305,7 @@ auto Render<M>::exactSweep(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R
 
         if (is != (((set >> slot) & 1) != 0)) {
             set ^= (u64)1 << slot;
-            hash ^= splitMix64((u64)slot + 1);
+            hash ^= exactSlotHash((u32)slot);
         }
 
         gapBits[g] = set;
@@ -42266,6 +42349,18 @@ void Render<M>::exactPixel(Raster& r, ExactPlan& plan, ExactScratch& s, int px, 
     while (!s.open.empty()) {
         s.open.popBack();
         s.compact.pushBack(close);
+    }
+
+    // No steps reach the pixel (e.g. all clipped out): every piece is
+    // transparent, so cutting adds nothing.
+    if (s.compact.empty()) {
+        memset(out, 0, sizeof(u16) * 4);
+
+        for (u32 g : s.active) {
+            slotOf[g] = noExact;
+        }
+
+        return;
     }
 
     // The pixel cut, from its near edges, its slots' windings left of it at
