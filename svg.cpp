@@ -9487,6 +9487,15 @@ namespace {
         for (; p + 2 <= count; p += 2) {
             const u16* sp = s + p * 4;
             u16* dp = d + p * 4;
+            u64 a;
+            u64 b;
+
+            memcpy(&a, sp, sizeof(a));
+            memcpy(&b, sp + 4, sizeof(b));
+
+            if ((a | b) == 0) {
+                continue;
+            }
 
             if (sp[3] == 65535 && sp[7] == 65535) {
                 memcpy(dp, sp, sizeof(u16) * 8);
@@ -9501,6 +9510,13 @@ namespace {
         for (; p < count; p++) {
             const u16* sp = s + p * 4;
             u16* dp = d + p * 4;
+            u64 a;
+
+            memcpy(&a, sp, sizeof(a));
+
+            if (a == 0) {
+                continue;
+            }
 
             if (sp[3] == 65535) {
                 memcpy(dp, sp, sizeof(u16) * 4);
@@ -47061,6 +47077,89 @@ namespace {
 
         fail(document.fail, SVG_RENDER_UNSTABLE);
     }
+
+    // Bytes not premultiplied, by runs over the rows end to end: a run of
+    // no alpha is none; an opaque run takes every channel times 65281, with
+    // which it comes out rounded as c 255 / 65535 does, the alpha too; any
+    // other pixel has each channel, clamped to its alpha, over it through
+    // 255 2^24 / alpha, divided once for a run of one alpha.
+    static void unpremultiplyToBytes(u8* __restrict pixels, const u16* __restrict base, size_t size) {
+        u32 last = 0;
+        u32 inverse = 0;
+
+        for (size_t p = 0; p < size;) {
+            const u16* s = base + p * 4;
+            u8* d = pixels + p * 4;
+            u32 a = s[3];
+
+            if (a == 0) {
+                size_t end = p + 1;
+
+                while (end + 4 <= size) {
+                    u64 w0;
+                    u64 w1;
+                    u64 w2;
+                    u64 w3;
+
+                    memcpy(&w0, base + end * 4, sizeof(w0));
+                    memcpy(&w1, base + (end + 1) * 4, sizeof(w1));
+                    memcpy(&w2, base + (end + 2) * 4, sizeof(w2));
+                    memcpy(&w3, base + (end + 3) * 4, sizeof(w3));
+
+                    if ((w0 | w1 | w2 | w3) != 0) {
+                        break;
+                    }
+
+                    end += 4;
+                }
+
+                while (end < size && base[end * 4 + 3] == 0) {
+                    end++;
+                }
+
+                memset(d, 0, (end - p) * 4);
+                p = end;
+                continue;
+            }
+
+            if (a == 65535) {
+                size_t end = p + 1;
+
+                while (end + 4 <= size && ((base[end * 4 + 3] ^ 65535u) | (base[end * 4 + 7] ^ 65535u) | (base[end * 4 + 11] ^ 65535u) | (base[end * 4 + 15] ^ 65535u)) == 0) {
+                    end += 4;
+                }
+
+                while (end < size && base[end * 4 + 3] == 65535) {
+                    end++;
+                }
+
+                size_t n = (end - p) * 4;
+                u8* __restrict dst = d;
+                const u16* __restrict src = s;
+
+                for (size_t i = 0; i < n; i++) {
+                    dst[i] = (u8)((src[i] * 65281u + (1u << 23)) >> 24);
+                }
+
+                p = end;
+                continue;
+            }
+
+            if (a != last) {
+                last = a;
+                inverse = (255u << 24) / a;
+            }
+
+            for (int c = 0; c < 3; c++) {
+                u32 v = s[c] < a ? s[c] : a;
+
+                d[c] = (u8)((v * inverse + (1u << 23)) >> 24);
+            }
+
+            d[3] = (u8)((a * 65281u + (1u << 23)) >> 24);
+            p++;
+        }
+    }
 }
 
 SvgImage* svg_document_render(SvgDocument* document, uint32_t width, uint32_t height, SvgPrecision precision) {
@@ -47076,7 +47175,9 @@ SvgImage* svg_document_render(SvgDocument* document, uint32_t width, uint32_t he
     size_t size = (size_t)width * height;
     u16* base = (u16*)scratch.allocate(sizeof(u16) * size * 4);
 
-    memset(base, 0, sizeof(u16) * size * 4);
+    if (precision != SVG_PRECISION_PRECISE) {
+        memset(base, 0, sizeof(u16) * size * 4);
+    }
 
     switch (precision) {
         case SVG_PRECISION_FLOAT:
@@ -47100,57 +47201,7 @@ SvgImage* svg_document_render(SvgDocument* document, uint32_t width, uint32_t he
     ObjPool* pool = guard.pool;
     u8* pixels = (u8*)pool->allocate(size * 4);
 
-    // Bytes not premultiplied, by runs over the rows end to end: a run of
-    // no alpha is none; an opaque run takes every channel times 65281, with
-    // which it comes out rounded as c 255 / 65535 does, the alpha too; any
-    // other pixel has each channel, clamped to its alpha, over it through
-    // 255 2^24 / alpha, divided once for a run of one alpha.
-    u32 last = 0;
-    u32 inverse = 0;
-
-    for (size_t p = 0; p < size;) {
-        const u16* s = base + p * 4;
-        u8* d = pixels + p * 4;
-        u32 a = s[3];
-
-        if (a == 0 || a == 65535) {
-            size_t end = p + 1;
-
-            // Four alphas a step while they all hold, then one.
-            while (end + 4 <= size && ((base[end * 4 + 3] ^ a) | (base[end * 4 + 7] ^ a) | (base[end * 4 + 11] ^ a) | (base[end * 4 + 15] ^ a)) == 0) {
-                end += 4;
-            }
-
-            while (end < size && base[end * 4 + 3] == a) {
-                end++;
-            }
-
-            if (a == 0) {
-                memset(d, 0, (end - p) * 4);
-            } else {
-                for (size_t i = p * 4; i < end * 4; i++) {
-                    pixels[i] = (u8)((base[i] * 65281u + (1u << 23)) >> 24);
-                }
-            }
-
-            p = end;
-            continue;
-        }
-
-        if (a != last) {
-            last = a;
-            inverse = (255u << 24) / a;
-        }
-
-        for (int c = 0; c < 3; c++) {
-            u32 v = s[c] < a ? s[c] : a;
-
-            d[c] = (u8)((v * inverse + (1u << 23)) >> 24);
-        }
-
-        d[3] = (u8)((a * 65281u + (1u << 23)) >> 24);
-        p++;
-    }
+    unpremultiplyToBytes(pixels, base, size);
 
     SvgImage* image = &pool->make<RenderedImage>(guard.ctx, pool, pixels, width, height)->image;
 
