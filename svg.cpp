@@ -36629,14 +36629,15 @@ void Render<M>::sortEvents(Vector<SweepEvent>& events, Vector<SweepEvent>& scrat
         return;
     }
 
-    scratch.zero(n);
-
     // A type whose bits are no key sorts by y, comparing.
     if constexpr (!RealOf<R>::keys) {
+        scratch.zero(n);
         stableSort(v, scratch.mutData(), n, [](const SweepEvent& a, const SweepEvent& b) {
             return a.y < b.y;
         });
     } else {
+        scratch.reserve(n);
+
         SweepEvent* from = v;
         SweepEvent* to = scratch.mutData();
         using Bits = typename RealOf<R>::Bits;
@@ -36648,7 +36649,58 @@ void Render<M>::sortEvents(Vector<SweepEvent>& events, Vector<SweepEvent>& scrat
 
             return bits ^ ((Bits)0 - (bits >> (8 * sizeof(Bits) - 1)) | sign);
         };
-        size_t histogram[sizeof(Bits)][256] = {};
+
+        if constexpr (sizeof(Bits) == 4) {
+            if (n >= 512) {
+                u32 hist0[2048] = {};
+                u32 hist1[2048] = {};
+                u32 hist2[1024] = {};
+
+                for (size_t i = 0; i < n; i++) {
+                    u32 k = key(v[i]);
+
+                    hist0[k & 0x7ffu]++;
+                    hist1[(k >> 11) & 0x7ffu]++;
+                    hist2[k >> 22]++;
+                }
+
+                auto pass = [&](u32* counts, size_t buckets, u32 shift, u32 mask) {
+                    if (counts[(key(from[0]) >> shift) & mask] == (u32)n) {
+                        return;
+                    }
+
+                    u32 start = 0;
+
+                    for (size_t k = 0; k < buckets; k++) {
+                        u32 c = counts[k];
+
+                        counts[k] = start;
+                        start += c;
+                    }
+
+                    for (size_t i = 0; i < n; i++) {
+                        to[counts[(key(from[i]) >> shift) & mask]++] = from[i];
+                    }
+
+                    SweepEvent* t = from;
+
+                    from = to;
+                    to = t;
+                };
+
+                pass(hist0, 2048, 0, 0x7ffu);
+                pass(hist1, 2048, 11, 0x7ffu);
+                pass(hist2, 1024, 22, 0x3ffu);
+
+                if (from != v) {
+                    memcpy(v, from, n * sizeof(SweepEvent));
+                }
+
+                return;
+            }
+        }
+
+        u32 histogram[sizeof(Bits)][256] = {};
 
         for (size_t i = 0; i < n; i++) {
             Bits k = key(v[i]);
@@ -36659,19 +36711,19 @@ void Render<M>::sortEvents(Vector<SweepEvent>& events, Vector<SweepEvent>& scrat
         }
 
         for (u32 shift = 0; shift < 8 * sizeof(Bits); shift += 8) {
-            size_t* counts = histogram[shift / 8];
+            u32* counts = histogram[shift / 8];
             auto byte = [&](const SweepEvent& e) {
                 return (key(e) >> shift) & 0xff;
             };
 
-            if (counts[byte(from[0])] == n) {
+            if (counts[byte(from[0])] == (u32)n) {
                 continue;
             }
 
-            size_t start = 0;
+            u32 start = 0;
 
             for (size_t k = 0; k < 256; k++) {
-                size_t c = counts[k];
+                u32 c = counts[k];
 
                 counts[k] = start;
                 start += c;
@@ -37367,9 +37419,15 @@ bool Render<M>::sweepRow(u64* acc, u32* reach, u32 stride, u32 w, const BandEdge
             u32 i = s.slot[first];
             i64 winding = s.winding[first];
 
-            quickSort(ctx, s.group.mutBegin(), s.group.mutEnd(), [&](u32 p, u32 q) {
-                return sweepTie(s, p, q);
-            });
+            if (s.group.length() == 2) {
+                if (sweepTie(s, s.group[1], s.group[0])) {
+                    xchg(s.group.mut(0), s.group.mut(1));
+                }
+            } else {
+                quickSort(ctx, s.group.mutBegin(), s.group.mutEnd(), [&](u32 p, u32 q) {
+                    return sweepTie(s, p, q);
+                });
+            }
 
             for (u32 e : s.group) {
                 sweepPut(s, b, i, e);
@@ -37403,15 +37461,57 @@ bool Render<M>::sweepRow(u64* acc, u32* reach, u32 stride, u32 w, const BandEdge
         // order, matched by x. The sorts below break ties by index, so
         // that every run goes the same way.
         if (endsTo - nextEnd > 1 && startsTo > nextStart) {
-            quickSort(ctx, s.ending.mutData() + nextEnd, s.ending.mutData() + endsTo, [&](const SweepEvent& a, const SweepEvent& b) {
+            size_t cnt = endsTo - nextEnd;
+            SweepEvent* base = s.ending.mutData() + nextEnd;
+            auto lessEnd = [&](const SweepEvent& a, const SweepEvent& b) {
                 return edges[a.edge].x1 != edges[b.edge].x1 ? edges[a.edge].x1 < edges[b.edge].x1 : a.edge < b.edge;
-            });
+            };
+
+            if (cnt == 2) {
+                if (lessEnd(base[1], base[0])) {
+                    xchg(base[0], base[1]);
+                }
+            } else if (cnt <= 16) {
+                for (size_t i = 1; i < cnt; i++) {
+                    SweepEvent item = base[i];
+                    size_t j = i;
+
+                    for (; j > 0 && lessEnd(item, base[j - 1]); j--) {
+                        base[j] = base[j - 1];
+                    }
+
+                    base[j] = item;
+                }
+            } else {
+                quickSort(ctx, base, base + cnt, lessEnd);
+            }
         }
 
         if (startsTo - nextStart > 1 && endsTo > nextEnd) {
-            quickSort(ctx, s.starting.mutData() + nextStart, s.starting.mutData() + startsTo, [&](const SweepEvent& a, const SweepEvent& b) {
+            size_t cnt = startsTo - nextStart;
+            SweepEvent* base = s.starting.mutData() + nextStart;
+            auto lessStart = [&](const SweepEvent& a, const SweepEvent& b) {
                 return edges[a.edge].x0 != edges[b.edge].x0 ? edges[a.edge].x0 < edges[b.edge].x0 : a.edge < b.edge;
-            });
+            };
+
+            if (cnt == 2) {
+                if (lessStart(base[1], base[0])) {
+                    xchg(base[0], base[1]);
+                }
+            } else if (cnt <= 16) {
+                for (size_t i = 1; i < cnt; i++) {
+                    SweepEvent item = base[i];
+                    size_t j = i;
+
+                    for (; j > 0 && lessStart(item, base[j - 1]); j--) {
+                        base[j] = base[j - 1];
+                    }
+
+                    base[j] = item;
+                }
+            } else {
+                quickSort(ctx, base, base + cnt, lessStart);
+            }
         }
 
         for (size_t a = nextEnd, b = nextStart; a < endsTo && b < startsTo;) {
@@ -37508,6 +37608,8 @@ void Render<M>::rowReach(u32* reach, R low, R high, u32 w) {
 template <class M>
 void Render<M>::rasterizeUnion(u64* acc, u32* reach, u32 stride, u32 w, u32 h, const Lowering& l, u32 first, u32 count, R ox, R oy, u8 rule, u32 bands, bool aliased) {
     Vector<BandEdge> edges(ctx);
+
+    edges.reserve(count);
 
     // An edge level in y is no band edge.
     for (u32 i = first; i < first + count; i++) {
@@ -37670,6 +37772,8 @@ void Render<M>::rasterizeUnion(u64* acc, u32* reach, u32 stride, u32 w, u32 h, c
     // their bottoms; where they tie, in the order of the edges.
     Vector<SweepEvent> ends(ctx);
     Vector<SweepEvent> sorting(ctx);
+
+    ends.reserve(kept);
     bool y0Ordered = true;
 
     for (size_t k = 1; k < kept; k++) {
@@ -37785,15 +37889,24 @@ void Render<M>::rasterizeUnion(u64* acc, u32* reach, u32 stride, u32 w, u32 h, c
     }
 
     RowSweep sweep(ctx);
-    sweep.block.zero(edges.length());
-    sweep.slot.zero(edges.length());
-    sweep.side.zero(edges.length());
-    sweep.from.zero(edges.length());
-    sweep.winding.zero(edges.length());
-    sweep.stamp.zero(edges.length());
-    sweep.slope.zero(edges.length());
+    size_t edgeN = edges.length();
 
-    for (size_t k = 0; k < edges.length(); k++) {
+    sweep.block.reserve(edgeN);
+    sweep.slot.reserve(edgeN);
+    sweep.side.zero(edgeN);
+
+    if constexpr (RealOf<R>::keys) {
+        sweep.from.reserve(edgeN);
+        sweep.slope.reserve(edgeN);
+    } else {
+        sweep.from.zero(edgeN);
+        sweep.slope.zero(edgeN);
+    }
+
+    sweep.winding.zero(edgeN);
+    sweep.stamp.zero(edgeN);
+
+    for (size_t k = 0; k < edgeN; k++) {
         const BandEdge& e = edges[k];
 
         sweep.block.mut(k) = noEdge;
