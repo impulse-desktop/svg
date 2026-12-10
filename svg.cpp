@@ -150,7 +150,7 @@ namespace {
         memset(from, 0, (u8*)to - (u8*)from);
     }
 
-    static u64 splitMix64(u64 x) noexcept {
+    static constexpr u64 splitMix64(u64 x) noexcept {
         x ^= x >> 30;
         x *= 0xbf58476d1ce4e5b9U;
         x ^= x >> 27;
@@ -158,6 +158,77 @@ namespace {
         x ^= x >> 31;
 
         return x;
+    }
+
+    static constexpr u64 exactSlotHash(u32 slot) noexcept {
+        constexpr u64 table[64] = {
+            splitMix64(1),
+            splitMix64(2),
+            splitMix64(3),
+            splitMix64(4),
+            splitMix64(5),
+            splitMix64(6),
+            splitMix64(7),
+            splitMix64(8),
+            splitMix64(9),
+            splitMix64(10),
+            splitMix64(11),
+            splitMix64(12),
+            splitMix64(13),
+            splitMix64(14),
+            splitMix64(15),
+            splitMix64(16),
+            splitMix64(17),
+            splitMix64(18),
+            splitMix64(19),
+            splitMix64(20),
+            splitMix64(21),
+            splitMix64(22),
+            splitMix64(23),
+            splitMix64(24),
+            splitMix64(25),
+            splitMix64(26),
+            splitMix64(27),
+            splitMix64(28),
+            splitMix64(29),
+            splitMix64(30),
+            splitMix64(31),
+            splitMix64(32),
+            splitMix64(33),
+            splitMix64(34),
+            splitMix64(35),
+            splitMix64(36),
+            splitMix64(37),
+            splitMix64(38),
+            splitMix64(39),
+            splitMix64(40),
+            splitMix64(41),
+            splitMix64(42),
+            splitMix64(43),
+            splitMix64(44),
+            splitMix64(45),
+            splitMix64(46),
+            splitMix64(47),
+            splitMix64(48),
+            splitMix64(49),
+            splitMix64(50),
+            splitMix64(51),
+            splitMix64(52),
+            splitMix64(53),
+            splitMix64(54),
+            splitMix64(55),
+            splitMix64(56),
+            splitMix64(57),
+            splitMix64(58),
+            splitMix64(59),
+            splitMix64(60),
+            splitMix64(61),
+            splitMix64(62),
+            splitMix64(63),
+            splitMix64(64),
+        };
+
+        return slot < 64 ? table[slot] : splitMix64((u64)slot + 1);
     }
 
     static u64 shash64(const void* data, size_t len) noexcept {
@@ -39717,7 +39788,15 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
     size_t changeFirst = s.changeTop;
     i64* left = s.left.mutData();
 
-    memcpy(left, s.cutBase.data() + baseFirst, sizeof(i64) * slots);
+    const i64* baseSrc = s.cutBase.data() + baseFirst;
+
+    if (slots <= 16) {
+        for (size_t i = 0; i < slots; i++) {
+            left[i] = baseSrc[i];
+        }
+    } else {
+        memcpy(left, baseSrc, sizeof(i64) * slots);
+    }
 
     // Where each edge is within the part, and the changes of the windings
     // left of it: the other edges', and each edge's where it begins and ends
@@ -39805,28 +39884,90 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
 
     // The changes by their heights, those of a slot at one height summed,
     // and gone where they cancel.
-    exactSortRange(changes, changeCount, s.cutChangeScratch, [](const ExactEvent& a, const ExactEvent& b) {
-        return a.y < b.y || (a.y == b.y && a.slot < b.slot);
-    });
+    if (changeCount > 1) {
+        exactSortRange(changes, changeCount, s.cutChangeScratch, [](const ExactEvent& a, const ExactEvent& b) {
+            return a.y < b.y || (a.y == b.y && a.slot < b.slot);
+        });
 
-    size_t merged = 0;
+        size_t merged = 0;
 
-    for (size_t v = 0; v < changeCount; v++) {
-        if (merged > 0 && changes[merged - 1].y == changes[v].y && changes[merged - 1].slot == changes[v].slot) {
-            changes[merged - 1].dir += changes[v].dir;
+        for (size_t v = 0; v < changeCount; v++) {
+            if (merged > 0 && changes[merged - 1].y == changes[v].y && changes[merged - 1].slot == changes[v].slot) {
+                changes[merged - 1].dir += changes[v].dir;
 
-            if (changes[merged - 1].dir == 0) {
-                merged--;
+                if (changes[merged - 1].dir == 0) {
+                    merged--;
+                }
+            } else {
+                changes[merged++] = changes[v];
             }
-        } else {
-            changes[merged++] = changes[v];
         }
+
+        changeCount = merged;
     }
 
-    changeCount = merged;
-    exactSortRange(within, withinCount, s.cutWithinScratch, [](const ExactWithin& a, const ExactWithin& b) {
-        return a.top < b.top;
-    });
+    if (withinCount > 1) {
+        exactSortRange(within, withinCount, s.cutWithinScratch, [](const ExactWithin& a, const ExactWithin& b) {
+            return a.top < b.top;
+        });
+    }
+
+    // Whether a piece is in a slot's region, by its winding.
+    auto inside = [&](size_t slot, i64 w) {
+        return aliased[slot] ? centre[slot] != 0 : insideWinding(w, rule[slot]);
+    };
+
+    // Fast path when no edges cross and no windings change inside the part.
+    if (withinCount == 0 && changeCount == 0) {
+        u64* bits = s.bits.mutData();
+        u64 hash = 0;
+
+        if (words == 1) {
+            u64 b = 0;
+
+            for (size_t slot = 0; slot < slots; slot++) {
+                if (inside(slot, left[slot])) {
+                    b |= (u64)1 << slot;
+                    hash ^= exactSlotHash((u32)slot);
+                }
+            }
+
+            bits[0] = b;
+        } else {
+            memset(bits, 0, sizeof(u64) * words);
+
+            for (size_t slot = 0; slot < slots; slot++) {
+                if (inside(slot, left[slot])) {
+                    bits[slot / 64] ^= (u64)1 << (slot % 64);
+                    hash ^= exactSlotHash((u32)slot);
+                }
+            }
+        }
+
+        s.hash = hash;
+
+        R half = (y1 - y0) * real(0.5);
+        R area = half * ((x1 - x0) + (x1 - x0));
+
+        if (area > real(0.)) {
+            size_t count = s.keyHashes.length();
+            const u64* hashes = s.keyHashes.data();
+
+            if (count <= 8) {
+                for (size_t key = 0; key < count; key++) {
+                    if (hashes[key] == hash && (words == 1 ? s.keyBits[key] == bits[0] : memcmp(s.keyBits.data() + key * words, bits, sizeof(u64) * words) == 0)) {
+                        s.keyAreas.mut(key) += widen(area);
+
+                        return;
+                    }
+                }
+            }
+
+            exactPiece(s, area);
+        }
+
+        return;
+    }
 
     // A part many edges of a few slots reach is swept, the rest of it past
     // the sweep's share cut as four: each gap of the sweep keeps the
@@ -39864,40 +40005,44 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
         }
     }
 
-    exactSortRange(bottoms, bottomCount, s.cutLevelScratch, [](const R& a, const R& b) {
-        return a < b;
-    });
-
-    size_t fromTop = 0;
-    size_t fromBottom = 0;
-    size_t fromChange = 0;
-
     levels[levelCount++] = y0;
 
-    for (;;) {
-        for (; fromTop < withinCount && !(within[fromTop].top > y0); fromTop++) {
+    if (bottomCount > 0 || changeCount > 0 || (withinCount > 0 && within[withinCount - 1].top > y0)) {
+        if (bottomCount > 1) {
+            exactSortRange(bottoms, bottomCount, s.cutLevelScratch, [](const R& a, const R& b) {
+                return a < b;
+            });
         }
 
-        for (; fromChange < changeCount && !(changes[fromChange].y < y1); fromChange++) {
-        }
+        size_t fromTop = 0;
+        size_t fromBottom = 0;
+        size_t fromChange = 0;
 
-        R a = fromTop < withinCount ? within[fromTop].top : y1;
-        R b = fromBottom < bottomCount ? bottoms[fromBottom] : y1;
-        R c = fromChange < changeCount ? changes[fromChange].y : y1;
+        for (;;) {
+            for (; fromTop < withinCount && !(within[fromTop].top > y0); fromTop++) {
+            }
 
-        if (!(a < y1) && !(b < y1) && !(c < y1)) {
-            break;
-        }
+            for (; fromChange < changeCount && !(changes[fromChange].y < y1); fromChange++) {
+            }
 
-        if (!(b < a) && !(c < a)) {
-            levels[levelCount++] = a;
-            fromTop++;
-        } else if (!(c < b)) {
-            levels[levelCount++] = b;
-            fromBottom++;
-        } else {
-            levels[levelCount++] = c;
-            fromChange++;
+            R a = fromTop < withinCount ? within[fromTop].top : y1;
+            R b = fromBottom < bottomCount ? bottoms[fromBottom] : y1;
+            R c = fromChange < changeCount ? changes[fromChange].y : y1;
+
+            if (!(a < y1) && !(b < y1) && !(c < y1)) {
+                break;
+            }
+
+            if (!(b < a) && !(c < a)) {
+                levels[levelCount++] = a;
+                fromTop++;
+            } else if (!(c < b)) {
+                levels[levelCount++] = b;
+                fromBottom++;
+            } else {
+                levels[levelCount++] = c;
+                fromChange++;
+            }
         }
     }
 
@@ -39925,10 +40070,6 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
 
     budget = budget < 65536 ? budget : 65536;
 
-    // Whether a piece is in a slot's region, by its winding.
-    auto inside = [&](size_t slot, i64 w) {
-        return aliased[slot] ? centre[slot] != 0 : insideWinding(w, rule[slot]);
-    };
     // A piece's area to its set of slots, found among the pixel's few by
     // their hashes and, where there are more, in a table.
     auto piece = [&](R area) {
@@ -39952,16 +40093,56 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
 
         exactPiece(s, area);
     };
+    auto piece1 = [&](R area, u64 b, u64 h) {
+        if (!(area > real(0.))) {
+            return;
+        }
+
+        size_t count = s.keyHashes.length();
+        const u64* hashes = s.keyHashes.data();
+        const u64* kbits = s.keyBits.data();
+
+        if (count <= 8) {
+            for (size_t key = 0; key < count; key++) {
+                if (hashes[key] == h && kbits[key] == b) {
+                    s.keyAreas.mut(key) += widen(area);
+
+                    return;
+                }
+            }
+        }
+
+        bits[0] = b;
+        s.hash = h;
+        exactPiece(s, area);
+    };
 
     // The slots the part's left side is in at its top.
-    memset(baseBits, 0, sizeof(u64) * words);
+    if (words == 1) {
+        u64 b = 0;
 
-    for (size_t slot = 0; slot < slots; slot++) {
-        baseIn[slot] = inside(slot, left[slot]) ? 1 : 0;
+        for (size_t slot = 0; slot < slots; slot++) {
+            u8 is = inside(slot, left[slot]) ? 1 : 0;
 
-        if (baseIn[slot]) {
-            baseBits[slot / 64] ^= (u64)1 << (slot % 64);
-            baseHash ^= splitMix64((u64)slot + 1);
+            baseIn[slot] = is;
+
+            if (is) {
+                b |= (u64)1 << slot;
+                baseHash ^= exactSlotHash((u32)slot);
+            }
+        }
+
+        baseBits[0] = b;
+    } else {
+        memset(baseBits, 0, sizeof(u64) * words);
+
+        for (size_t slot = 0; slot < slots; slot++) {
+            baseIn[slot] = inside(slot, left[slot]) ? 1 : 0;
+
+            if (baseIn[slot]) {
+                baseBits[slot / 64] ^= (u64)1 << (slot % 64);
+                baseHash ^= exactSlotHash((u32)slot);
+            }
         }
     }
 
@@ -39983,7 +40164,7 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
             if (is != baseIn[slot]) {
                 baseIn[slot] = is;
                 baseBits[slot / 64] ^= (u64)1 << (slot % 64);
-                baseHash ^= splitMix64((u64)slot + 1);
+                baseHash ^= exactSlotHash(slot);
             }
         }
 
@@ -40022,97 +40203,180 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
         spanCount = kept;
         work += kept + 1;
 
-        for (size_t n = 1; n < kept; n++) {
-            ExactSpan span = spans[n];
-            size_t at = n;
+        if (kept == 2) {
+            if (spans[1].key < spans[0].key) {
+                ExactSpan tmp = spans[0];
 
-            for (; at > 0 && span.key < spans[at - 1].key; at--) {
-                spans[at] = spans[at - 1];
+                spans[0] = spans[1];
+                spans[1] = tmp;
             }
+        } else if (kept > 2) {
+            for (size_t n = 1; n < kept; n++) {
+                ExactSpan span = spans[n];
+                size_t at = n;
 
-            spans[at] = span;
+                for (; at > 0 && span.key < spans[at - 1].key; at--) {
+                    spans[at] = spans[at - 1];
+                }
+
+                spans[at] = span;
+            }
         }
 
         // Crossings of neighbours become levels, among those below in
         // order, and the sweep takes the part above the first of them
         // again.
-        size_t found = levelCount;
+        if (kept > 1) {
+            size_t found = levelCount;
 
-        if (kept > 1 && s.cutLevels.length() < levelFirst + levelCount + kept) {
-            exactRoom(s.cutLevels, levelFirst + levelCount + kept, ctx);
-            levels = s.cutLevels.mutData() + levelFirst;
-        }
-
-        for (size_t n = 0; n + 1 < kept; n++) {
-            const ExactSpan& a = spans[n];
-            const ExactSpan& b = spans[n + 1];
-            R top = b.xa - a.xa;
-            R bottom = b.xb - a.xb;
-
-            if (((top < real(0.) && bottom > real(0.)) || (top > real(0.) && bottom < real(0.))) && levelCount < most) {
-                R y = ya + (yb - ya) * (top / (top - bottom));
-
-                if (y > ya && y < yb) {
-                    levels[levelCount++] = y;
-                }
-            }
-        }
-
-        if (levelCount > found) {
-            for (size_t n = found; n < levelCount; n++) {
-                R y = levels[n];
-                size_t at = n;
-
-                for (; at > level && y < levels[at - 1]; at--) {
-                    levels[at] = levels[at - 1];
-                }
-
-                levels[at] = y;
+            if (s.cutLevels.length() < levelFirst + levelCount + kept) {
+                exactRoom(s.cutLevels, levelFirst + levelCount + kept, ctx);
+                levels = s.cutLevels.mutData() + levelFirst;
             }
 
-            s.levelTop = levelFirst + levelCount;
-            continue;
+            for (size_t n = 0; n + 1 < kept; n++) {
+                const ExactSpan& a = spans[n];
+                const ExactSpan& b = spans[n + 1];
+                R top = b.xa - a.xa;
+                R bottom = b.xb - a.xb;
+
+                if (((top < real(0.) && bottom > real(0.)) || (top > real(0.) && bottom < real(0.))) && levelCount < most) {
+                    R y = ya + (yb - ya) * (top / (top - bottom));
+
+                    if (y > ya && y < yb) {
+                        levels[levelCount++] = y;
+                    }
+                }
+            }
+
+            if (levelCount > found) {
+                for (size_t n = found; n < levelCount; n++) {
+                    R y = levels[n];
+                    size_t at = n;
+
+                    for (; at > level && y < levels[at - 1]; at--) {
+                        levels[at] = levels[at - 1];
+                    }
+
+                    levels[at] = y;
+                }
+
+                s.levelTop = levelFirst + levelCount;
+                continue;
+            }
         }
 
         level++;
 
+        R half = (yb - ya) * real(0.5);
+
+        if (kept == 0) {
+            if (words == 1) {
+                piece1(half * ((x1 - x0) + (x1 - x0)), baseBits[0], baseHash);
+            } else {
+                memcpy(bits, baseBits, sizeof(u64) * words);
+                s.hash = baseHash;
+                piece(half * ((x1 - x0) + (x1 - x0)));
+            }
+
+            ya = yb;
+            continue;
+        }
+
         // The pieces along the level from the part's left side, in the
         // slots its windings say there, each edge changing its slot's
         // winding past it; pieces in the same slots go as one.
-        memcpy(winding, left, sizeof(i64) * slots);
-        memcpy(in, baseIn, slots);
-        memcpy(bits, baseBits, sizeof(u64) * words);
-        s.hash = baseHash;
+        if (words == 1) {
+            u64 curBits = baseBits[0];
+            u64 curHash = baseHash;
 
-        R half = (yb - ya) * real(0.5);
-        R pa = x0;
-        R pb = x0;
-        R area = real(0.);
+            if (kept == 1) {
+                u32 k = spans[0].edge;
+                R xa = minf(maxf(spans[0].xa, x0), x1);
+                R xb = minf(maxf(spans[0].xb, x0), x1);
+                u32 slot = slotOf[owners[k]];
+                R area = half * ((xa - x0) + (xb - x0));
+                u8 is = inside(slot, left[slot] + edges[k].dir) ? 1 : 0;
 
-        for (size_t n = 0; n < kept; n++) {
-            u32 k = spans[n].edge;
-            R xa = minf(maxf(spans[n].xa, x0), x1);
-            R xb = minf(maxf(spans[n].xb, x0), x1);
-            u32 slot = slotOf[owners[k]];
+                if (is != ((curBits >> slot) & 1)) {
+                    piece1(area, curBits, curHash);
+                    area = real(0.);
+                    curBits ^= (u64)1 << slot;
+                    curHash ^= exactSlotHash(slot);
+                }
 
-            area += half * ((xa - pa) + (xb - pb));
-            winding[slot] += edges[k].dir;
-
-            u8 is = inside(slot, winding[slot]) ? 1 : 0;
-
-            if (is != in[slot]) {
-                piece(area);
-                area = real(0.);
-                in[slot] = is;
-                bits[slot / 64] ^= (u64)1 << (slot % 64);
-                s.hash ^= splitMix64((u64)slot + 1);
+                piece1(area + half * ((x1 - xa) + (x1 - xb)), curBits, curHash);
+                spans[0].xa = spans[0].xb;
+                ya = yb;
+                continue;
             }
 
-            pa = xa;
-            pb = xb;
-        }
+            for (size_t i = 0; i < slots; i++) {
+                winding[i] = left[i];
+            }
 
-        piece(area + half * ((x1 - pa) + (x1 - pb)));
+            R pa = x0;
+            R pb = x0;
+            R area = real(0.);
+
+            for (size_t n = 0; n < kept; n++) {
+                u32 k = spans[n].edge;
+                R xa = minf(maxf(spans[n].xa, x0), x1);
+                R xb = minf(maxf(spans[n].xb, x0), x1);
+                u32 slot = slotOf[owners[k]];
+
+                area += half * ((xa - pa) + (xb - pb));
+                winding[slot] += edges[k].dir;
+
+                u8 is = inside(slot, winding[slot]) ? 1 : 0;
+
+                if (is != ((curBits >> slot) & 1)) {
+                    piece1(area, curBits, curHash);
+                    area = real(0.);
+                    curBits ^= (u64)1 << slot;
+                    curHash ^= exactSlotHash(slot);
+                }
+
+                pa = xa;
+                pb = xb;
+            }
+
+            piece1(area + half * ((x1 - pa) + (x1 - pb)), curBits, curHash);
+        } else {
+            memcpy(winding, left, sizeof(i64) * slots);
+            memcpy(in, baseIn, slots);
+            memcpy(bits, baseBits, sizeof(u64) * words);
+            s.hash = baseHash;
+
+            R pa = x0;
+            R pb = x0;
+            R area = real(0.);
+
+            for (size_t n = 0; n < kept; n++) {
+                u32 k = spans[n].edge;
+                R xa = minf(maxf(spans[n].xa, x0), x1);
+                R xb = minf(maxf(spans[n].xb, x0), x1);
+                u32 slot = slotOf[owners[k]];
+
+                area += half * ((xa - pa) + (xb - pb));
+                winding[slot] += edges[k].dir;
+
+                u8 is = inside(slot, winding[slot]) ? 1 : 0;
+
+                if (is != in[slot]) {
+                    piece(area);
+                    area = real(0.);
+                    in[slot] = is;
+                    bits[slot / 64] ^= (u64)1 << (slot % 64);
+                    s.hash ^= exactSlotHash(slot);
+                }
+
+                pa = xa;
+                pb = xb;
+            }
+
+            piece(area + half * ((x1 - pa) + (x1 - pb)));
+        }
 
         for (size_t m = 0; m < kept; m++) {
             spans[m].xa = spans[m].xb;
@@ -40726,7 +40990,15 @@ void Render<M>::exactRest(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R 
     const ExactEvent* inputs = s.cutEvents.data() + eventFirst;
     i64* left = s.left.mutData();
 
-    memcpy(left, s.cutBase.data() + baseFirst, sizeof(i64) * slots);
+    const i64* baseSrc = s.cutBase.data() + baseFirst;
+
+    if (slots <= 16) {
+        for (size_t i = 0; i < slots; i++) {
+            left[i] = baseSrc[i];
+        }
+    } else {
+        memcpy(left, baseSrc, sizeof(i64) * slots);
+    }
 
     size_t input = 0;
 
