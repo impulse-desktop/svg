@@ -42736,6 +42736,66 @@ namespace {
         u32 window = (u32)(left + right + 1);
         u64 multiplier = ((1ull << 32) + window / 2) / window;
 
+        // A window of up to 65536 stored values sums within 32 bits, so the
+        // middle stretch fuses output and window update with 32-bit lanes.
+        if (window > 1 && window <= 65536 && left < count - right - 1) {
+            u32* __restrict sum32 = (u32*)sum;
+            u64 mul = multiplier;
+
+            for (size_t c = 0; c < lanes; c++) {
+                sum32[c] = 0;
+            }
+
+            for (int i = 0; i <= right; i++) {
+                const u32* __restrict row = in + (size_t)i * lanes;
+
+                for (size_t c = 0; c < lanes; c++) {
+                    sum32[c] += row[c];
+                }
+            }
+
+            int midEnd = count - right - 1;
+
+            for (int i = 0; i < left; i++) {
+                u32* __restrict outRow = out + (size_t)i * lanes;
+                const u32* __restrict nextRow = in + (size_t)(i + right + 1) * lanes;
+
+                for (size_t c = 0; c < lanes; c++) {
+                    u32 v = sum32[c];
+
+                    outRow[c] = (u32)(((u64)v * mul + (1ull << 31)) >> 32);
+                    sum32[c] = v + nextRow[c];
+                }
+            }
+
+            for (int i = left; i < midEnd; i++) {
+                u32* __restrict outRow = out + (size_t)i * lanes;
+                const u32* __restrict goneRow = in + (size_t)(i - left) * lanes;
+                const u32* __restrict nextRow = in + (size_t)(i + right + 1) * lanes;
+
+                for (size_t c = 0; c < lanes; c++) {
+                    u32 v = sum32[c];
+
+                    outRow[c] = (u32)(((u64)v * mul + (1ull << 31)) >> 32);
+                    sum32[c] = (v - goneRow[c]) + nextRow[c];
+                }
+            }
+
+            for (int i = midEnd; i < count; i++) {
+                u32* __restrict outRow = out + (size_t)i * lanes;
+                const u32* __restrict goneRow = in + (size_t)(i - left) * lanes;
+
+                for (size_t c = 0; c < lanes; c++) {
+                    u32 v = sum32[c];
+
+                    outRow[c] = (u32)(((u64)v * mul + (1ull << 31)) >> 32);
+                    sum32[c] = v - goneRow[c];
+                }
+            }
+
+            return;
+        }
+
         for (size_t c = 0; c < lanes; c++) {
             sum[c] = 0;
         }
@@ -42882,12 +42942,22 @@ void Render<M>::blurLine(const u16* src, LineLayout from, u16* dst, LineLayout t
     int pad = boxes ? 3 * (d / 2 + 1) : 0;
     int total = count + 2 * pad;
 
-    scratch.first.zero((size_t)total * lanes);
-    scratch.second.zero((size_t)total * lanes);
-    scratch.sum.zero(lanes);
+    scratch.first.reserve((size_t)total * lanes);
+
+    if (boxes) {
+        scratch.second.reserve((size_t)total * lanes);
+        scratch.sum.reserve(lanes);
+    } else if (sigma < real(2.)) {
+        scratch.second.zero((size_t)total * lanes);
+    }
 
     u32* first = scratch.first.mutData();
     u32* second = scratch.second.mutData();
+
+    if (pad > 0) {
+        memset(first, 0, sizeof(u32) * (size_t)pad * lanes);
+        memset(first + (size_t)(pad + count) * lanes, 0, sizeof(u32) * (size_t)pad * lanes);
+    }
 
     for (int i = 0; i < count; i++) {
         for (int g = 0; g < groups; g++) {
