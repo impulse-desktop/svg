@@ -36790,7 +36790,75 @@ bool Render<M>::sweepRow(u64* acc, u32* reach, u32 stride, u32 w, const BandEdge
     // edge past it finds the winding it had; between such edges nothing
     // changed. With none moved there is nothing to settle.
     auto settle = [&](R y) {
-        if (s.marked.empty()) {
+        size_t markedCount = s.marked.length();
+
+        if (markedCount == 0) {
+            return;
+        }
+
+        auto settleFrom = [&](u32 e) {
+            if (s.stamp[e] != s.settling) {
+                return;
+            }
+
+            u32 p = sweepPrevious(s, e);
+            i64 winding = p != noEdge ? s.winding[p] + edges[p].dir : 0;
+
+            do {
+                s.stamp.mut(e) = 0;
+                wind(e, winding, y);
+                winding += edges[e].dir;
+                work++;
+                e = sweepNext(s, e);
+            } while (e != noEdge && (s.stamp[e] == s.settling || s.winding[e] != winding));
+        };
+
+        if (markedCount == 1) {
+            u32 e = s.marked[0];
+
+            s.marked.clear();
+
+            if (s.block[e] != noEdge) {
+                work++;
+                settleFrom(e);
+            }
+
+            s.settling++;
+
+            return;
+        }
+
+        if (markedCount == 2) {
+            u32 e0 = s.marked[0];
+            u32 e1 = s.marked[1];
+
+            s.marked.clear();
+
+            bool live0 = s.block[e0] != noEdge;
+            bool live1 = s.block[e1] != noEdge;
+
+            if (live0 && live1) {
+                work += 4;
+
+                u64 p0 = ((u64)s.rank[s.block[e0]] << 6) | s.slot[e0];
+                u64 p1 = ((u64)s.rank[s.block[e1]] << 6) | s.slot[e1];
+
+                if (p1 < p0) {
+                    xchg(e0, e1);
+                }
+
+                settleFrom(e0);
+                settleFrom(e1);
+            } else if (live0) {
+                work++;
+                settleFrom(e0);
+            } else if (live1) {
+                work++;
+                settleFrom(e1);
+            }
+
+            s.settling++;
+
             return;
         }
 
@@ -36817,22 +36885,7 @@ bool Render<M>::sweepRow(u64* acc, u32* reach, u32 stride, u32 w, const BandEdge
         }
 
         for (const SweepKey& key : s.keys) {
-            u32 e = key.edge;
-
-            if (s.stamp[e] != s.settling) {
-                continue;
-            }
-
-            u32 p = sweepPrevious(s, e);
-            i64 winding = p != noEdge ? s.winding[p] + edges[p].dir : 0;
-
-            do {
-                s.stamp.mut(e) = 0;
-                wind(e, winding, y);
-                winding += edges[e].dir;
-                work++;
-                e = sweepNext(s, e);
-            } while (e != noEdge && (s.stamp[e] == s.settling || s.winding[e] != winding));
+            settleFrom(key.edge);
         }
 
         s.settling++;
@@ -37244,58 +37297,86 @@ void Render<M>::rasterizeUnion(u64* acc, u32* reach, u32 stride, u32 w, u32 h, c
     }
 
     // Coincident edges add their windings into the first of them, and
-    // go where those cancel: each is looked up by its coordinates' bits
-    // in a table twice their number, open from the slot of its hash.
-    Vector<u32> table(ctx);
-    size_t mask = clp2(edges.length() * 2) - 1;
+    // go where those cancel: linear scan when few, else open-addressed table.
+    size_t edgeCount = edges.length();
     size_t kept = 0;
 
-    table.zero(mask + 1);
+    if (edgeCount <= 12) {
+        BandEdge* edgeData = edges.mutData();
 
-    for (size_t k = 0; k < edges.length(); k++) {
-        const BandEdge& e = edges[k];
-        // Of its coordinates' bits where those are a key, else of their
-        // nearest doubles, which equal ones share.
-        u32 bits[RealOf<R>::keys ? sizeof(R) : 8];
+        for (size_t k = 0; k < edgeCount; k++) {
+            const BandEdge& e = edgeData[k];
 
-        if constexpr (RealOf<R>::keys) {
-            memcpy(bits, &e, sizeof(R) * 4);
-        } else {
-            double near[4] = {(double)e.x0, (double)e.y0, (double)e.x1, (double)e.y1};
+            for (size_t j = 0; j < k; j++) {
+                BandEdge& f = edgeData[j];
 
-            memcpy(bits, near, sizeof(near));
-        }
-
-        size_t words = RealOf<R>::keys ? sizeof(R) : 8;
-        u32 hash = bits[0] * 0x9e3779b1u ^ bits[1] * 0x85ebca77u ^ bits[2] * 0xc2b2ae3du ^ bits[3] * 0x27d4eb2fu;
-
-        for (size_t w = 4; w < words; w++) {
-            hash = (hash << 13 | hash >> 19) ^ bits[w] * 0x165667b1u;
-        }
-
-        size_t slot = hash & mask;
-
-        for (;; slot = (slot + 1) & mask) {
-            u32 found = table[slot];
-
-            if (found == 0) {
-                table.mut(slot) = (u32)k + 1;
-                break;
-            }
-
-            BandEdge& f = edges.mut(found - 1);
-
-            if (f.x0 == e.x0 && f.y0 == e.y0 && f.x1 == e.x1 && f.y1 == e.y1) {
-                f.dir += e.dir;
-                edges.mut(k).dir = 0;
-                break;
+                if (f.x0 == e.x0 && f.y0 == e.y0 && f.x1 == e.x1 && f.y1 == e.y1) {
+                    f.dir += e.dir;
+                    edgeData[k].dir = 0;
+                    break;
+                }
             }
         }
-    }
 
-    for (size_t k = 0; k < edges.length(); k++) {
-        if (edges[k].dir) {
-            edges.mut(kept++) = edges[k];
+        for (size_t k = 0; k < edgeCount; k++) {
+            if (edgeData[k].dir) {
+                edgeData[kept++] = edgeData[k];
+            }
+        }
+    } else {
+        Vector<u32> table(ctx);
+        size_t mask = clp2(edgeCount * 2) - 1;
+
+        table.zero(mask + 1);
+
+        BandEdge* edgeData = edges.mutData();
+        u32* tableData = table.mutData();
+
+        for (size_t k = 0; k < edgeCount; k++) {
+            const BandEdge& e = edgeData[k];
+            // Of its coordinates' bits where those are a key, else of their
+            // nearest doubles, which equal ones share.
+            u32 bits[RealOf<R>::keys ? sizeof(R) : 8];
+
+            if constexpr (RealOf<R>::keys) {
+                memcpy(bits, &e, sizeof(R) * 4);
+            } else {
+                double near[4] = {(double)e.x0, (double)e.y0, (double)e.x1, (double)e.y1};
+
+                memcpy(bits, near, sizeof(near));
+            }
+
+            size_t words = RealOf<R>::keys ? sizeof(R) : 8;
+            u32 hash = bits[0] * 0x9e3779b1u ^ bits[1] * 0x85ebca77u ^ bits[2] * 0xc2b2ae3du ^ bits[3] * 0x27d4eb2fu;
+
+            for (size_t w = 4; w < words; w++) {
+                hash = (hash << 13 | hash >> 19) ^ bits[w] * 0x165667b1u;
+            }
+
+            size_t slot = hash & mask;
+
+            for (;; slot = (slot + 1) & mask) {
+                u32 found = tableData[slot];
+
+                if (found == 0) {
+                    tableData[slot] = (u32)k + 1;
+                    break;
+                }
+
+                BandEdge& f = edgeData[found - 1];
+
+                if (f.x0 == e.x0 && f.y0 == e.y0 && f.x1 == e.x1 && f.y1 == e.y1) {
+                    f.dir += e.dir;
+                    edgeData[k].dir = 0;
+                    break;
+                }
+            }
+        }
+
+        for (size_t k = 0; k < edgeCount; k++) {
+            if (edgeData[k].dir) {
+                edgeData[kept++] = edgeData[k];
+            }
         }
     }
 
@@ -37303,31 +37384,103 @@ void Render<M>::rasterizeUnion(u64* acc, u32* reach, u32 stride, u32 w, u32 h, c
         edges.popBack();
     }
 
+    if (kept == 0) {
+        for (u32 y = 0; y < h; y++) {
+            reach[y * 2] = ~0u;
+        }
+
+        return;
+    }
+
+    // Fast path for a non-crossing pair sharing [y0, y1] (rectangles, bars,
+    // quads): emit both edges directly over [max(y0, 0), min(y1, h)].
+    if (!aliased && kept == 2) {
+        BandEdge a = edges[0];
+        BandEdge b = edges[1];
+
+        if (a.y0 == b.y0 && a.y1 == b.y1) {
+            if (b.x0 < a.x0 && b.x1 < a.x1) {
+                xchg(a, b);
+            }
+
+            if (a.x0 < b.x0 && a.x1 < b.x1) {
+                for (u32 y = 0; y < h; y++) {
+                    reach[y * 2] = ~0u;
+                }
+
+                R ya = maxf(a.y0, real(0.));
+                R yb = minf(a.y1, real(h));
+
+                if (yb > ya) {
+                    int sideA = (int)insideWinding(a.dir, rule) - (int)insideWinding(0, rule);
+                    int sideB = (int)insideWinding(a.dir + b.dir, rule) - (int)insideWinding(a.dir, rule);
+
+                    if (sideA) {
+                        R x0 = bandX(a, ya);
+                        R x1 = bandX(a, yb);
+
+                        addEdge(acc, reach, stride, w, sideA > 0 ? Edge{x0, ya, x1, yb} : Edge{x1, yb, x0, ya});
+                    }
+
+                    if (sideB) {
+                        R x0 = bandX(b, ya);
+                        R x1 = bandX(b, yb);
+
+                        addEdge(acc, reach, stride, w, sideB > 0 ? Edge{x0, ya, x1, yb} : Edge{x1, yb, x0, ya});
+                    }
+                }
+
+                return;
+            }
+        }
+    }
+
     // The edges in order of their tops, and their ends in order of
     // their bottoms; where they tie, in the order of the edges.
     Vector<SweepEvent> ends(ctx);
     Vector<SweepEvent> sorting(ctx);
-    Vector<BandEdge> sorted(ctx);
+    bool y0Ordered = true;
 
-    for (size_t k = 0; k < edges.length(); k++) {
-        ends.pushBack(SweepEvent{edges[k].y0, (u32)k});
+    for (size_t k = 1; k < kept; k++) {
+        if (edges[k].y0 < edges[k - 1].y0) {
+            y0Ordered = false;
+            break;
+        }
     }
 
-    sortEvents(ends, sorting);
-    sorted.zero(edges.length());
+    if (!y0Ordered) {
+        Vector<BandEdge> sorted(ctx);
 
-    for (size_t k = 0; k < edges.length(); k++) {
-        sorted.mut(k) = edges[ends[k].edge];
+        for (size_t k = 0; k < kept; k++) {
+            ends.pushBack(SweepEvent{edges[k].y0, (u32)k});
+        }
+
+        sortEvents(ends, sorting);
+        sorted.zero(kept);
+
+        for (size_t k = 0; k < kept; k++) {
+            sorted.mut(k) = edges[ends[k].edge];
+        }
+
+        edges.xchg(sorted);
+        ends.clear();
     }
 
-    edges.xchg(sorted);
-    ends.clear();
+    bool y1Ordered = true;
 
-    for (size_t k = 0; k < edges.length(); k++) {
-        ends.pushBack(SweepEvent{edges[k].y1, (u32)k});
+    for (size_t k = 0; k < kept; k++) {
+        R y1 = edges[k].y1;
+
+        if (k > 0 && y1 < edges[k - 1].y1) {
+            y1Ordered = false;
+        }
+
+        ends.pushBack(SweepEvent{y1, (u32)k});
     }
 
-    sortEvents(ends, sorting);
+    if (!y1Ordered) {
+        sortEvents(ends, sorting);
+    }
 
     Vector<u32> order(ctx);
     Vector<u32> rest(ctx);
@@ -37431,6 +37584,38 @@ void Render<M>::rasterizeUnion(u64* acc, u32* reach, u32 stride, u32 w, u32 h, c
     for (u32 row = 0; row < h; row++) {
         R top = real(row);
         R bottom = real((row + 1));
+
+        // Skip rows where the live order has no starting, ending or crossing
+        // events (or an empty inactive order before the next start).
+        if (sweep.live || sweep.carried.empty()) {
+            R nextY = real(h);
+
+            if (next < kept && edges[next].y0 < nextY) {
+                nextY = edges[next].y0;
+            }
+
+            if (nextEnd < ends.length() && ends[nextEnd].y < nextY) {
+                nextY = ends[nextEnd].y;
+            }
+
+            if (sweep.live && !sweep.heap.empty() && sweep.heap[0].y < nextY) {
+                nextY = sweep.heap[0].y;
+            }
+
+            if (!(nextY < bottom)) {
+                u32 jump = (u32)floor(nextY);
+
+                if (jump > h) {
+                    jump = h;
+                }
+
+                if (jump > row) {
+                    row = jump - 1;
+                    continue;
+                }
+            }
+        }
+
         size_t from = startAbove(bottom);
         size_t endFrom = nextEnd;
 
