@@ -9726,11 +9726,93 @@ namespace {
     // A colour scaled by the factor of each pixel, over the pixels: as
     // solidSpan and then overSpan do, in one pass.
     static void solidOverSpan(u16* __restrict d, const u16* __restrict color, const u16* __restrict factor, size_t count) {
+        if ((color[0] | color[1] | color[2] | color[3]) == 0) {
+            return;
+        }
+
+        u16 pair[8];
+
+        memcpy(pair, color, sizeof(u16) * 4);
+        memcpy(pair + 4, color, sizeof(u16) * 4);
+
         size_t p = 0;
 
+        if (color[3] == 65535u) {
+            for (; p + 2 <= count; p += 2) {
+                u32 f0 = factor[p];
+                u32 f1 = factor[p + 1];
+
+                if ((f0 | f1) == 0) {
+                    continue;
+                }
+
+                u16* dp = d + p * 4;
+
+                if ((f0 & f1) == 65535u) {
+                    memcpy(dp, pair, sizeof(pair));
+                    continue;
+                }
+
+                u16 s[8];
+
+                for (int i = 0; i < 8; i++) {
+                    s[i] = (u16)div65535((u32)color[i & 3] * factor[p + (i >> 2)]);
+                }
+
+                for (int i = 0; i < 8; i++) {
+                    dp[i] = saturate(s[i] + div65535((u32)dp[i] * (65535u - s[(i & 4) | 3])));
+                }
+            }
+
+            for (; p < count; p++) {
+                u32 f = factor[p];
+
+                if (f == 0) {
+                    continue;
+                }
+
+                u16* dp = d + p * 4;
+
+                if (f == 65535u) {
+                    memcpy(dp, color, sizeof(u16) * 4);
+                    continue;
+                }
+
+                u16 s[4];
+
+                for (int i = 0; i < 4; i++) {
+                    s[i] = (u16)div65535((u32)color[i] * f);
+                }
+
+                for (int i = 0; i < 4; i++) {
+                    dp[i] = saturate(s[i] + div65535((u32)dp[i] * (65535u - s[3])));
+                }
+            }
+
+            return;
+        }
+
+        u32 keep = 65535u - color[3];
+
         for (; p + 2 <= count; p += 2) {
-            u16 s[8];
+            u32 f0 = factor[p];
+            u32 f1 = factor[p + 1];
+
+            if ((f0 | f1) == 0) {
+                continue;
+            }
+
             u16* dp = d + p * 4;
+
+            if ((f0 & f1) == 65535u) {
+                for (int i = 0; i < 8; i++) {
+                    dp[i] = saturate(color[i & 3] + div65535((u32)dp[i] * keep));
+                }
+
+                continue;
+            }
+
+            u16 s[8];
 
             for (int i = 0; i < 8; i++) {
                 s[i] = (u16)div65535((u32)color[i & 3] * factor[p + (i >> 2)]);
@@ -9742,11 +9824,26 @@ namespace {
         }
 
         for (; p < count; p++) {
-            u16 s[4];
+            u32 f = factor[p];
+
+            if (f == 0) {
+                continue;
+            }
+
             u16* dp = d + p * 4;
 
+            if (f == 65535u) {
+                for (int i = 0; i < 4; i++) {
+                    dp[i] = saturate(color[i] + div65535((u32)dp[i] * keep));
+                }
+
+                continue;
+            }
+
+            u16 s[4];
+
             for (int i = 0; i < 4; i++) {
-                s[i] = (u16)div65535((u32)color[i] * factor[p]);
+                s[i] = (u16)div65535((u32)color[i] * f);
             }
 
             for (int i = 0; i < 4; i++) {
@@ -9760,20 +9857,57 @@ namespace {
         size_t p = 0;
 
         for (; p + 2 <= count; p += 2) {
+            u32 f0 = factor[p];
+            u32 f1 = factor[p + 1];
+
+            if ((f0 | f1) == 0) {
+                memset(d + p * 4, 0, sizeof(u16) * 8);
+                continue;
+            }
+
+            if ((f0 & f1) == 65535u) {
+                memcpy(d + p * 4, s + p * 4, sizeof(u16) * 8);
+                continue;
+            }
+
             for (int i = 0; i < 8; i++) {
                 d[p * 4 + i] = (u16)div65535((u32)s[p * 4 + i] * factor[p + (i >> 2)]);
             }
         }
 
         for (; p < count; p++) {
+            u32 f = factor[p];
+
+            if (f == 0) {
+                memset(d + p * 4, 0, sizeof(u16) * 4);
+                continue;
+            }
+
+            if (f == 65535u) {
+                memcpy(d + p * 4, s + p * 4, sizeof(u16) * 4);
+                continue;
+            }
+
             for (int i = 0; i < 4; i++) {
-                d[p * 4 + i] = (u16)div65535((u32)s[p * 4 + i] * factor[p]);
+                d[p * 4 + i] = (u16)div65535((u32)s[p * 4 + i] * f);
             }
         }
     }
 
     // The pixels scaled by one constant factor, 65535 for 1.
     static void scaleConstSpan(u16* __restrict d, const u16* __restrict s, u32 factor, size_t count) {
+        if (factor == 0) {
+            memset(d, 0, sizeof(u16) * count * 4);
+
+            return;
+        }
+
+        if (factor == 65535u) {
+            memcpy(d, s, sizeof(u16) * count * 4);
+
+            return;
+        }
+
         size_t total = count * 4;
 
         for (size_t i = 0; i < total; i++) {
