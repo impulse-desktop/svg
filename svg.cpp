@@ -1515,6 +1515,8 @@ SvgLibrary::SvgLibrary(Context* ctx_, ObjPool* pool_, SvgDecode decode_, SvgDeco
     ATOM(MaskBorder, "mask-border")                                \
     ATOM(Media, "media")                                           \
     ATOM(Title, "title")                                           \
+    ATOM(Desc, "desc")                                             \
+    ATOM(Metadata, "metadata")                                     \
     ATOM(BorderRadius, "border-radius")                            \
     ATOM(Fill, "fill")                                             \
     ATOM(FillOpacity, "fill-opacity")                              \
@@ -7059,7 +7061,7 @@ namespace {
         Box joinBoxes(const Box& a, const Box& b);
         Box allBox();
         bool boxValid(const Box& box);
-        bool cssAngle(Tokens word, Wide& out);
+        bool cssAngle(Tokens word, Wide& out, bool allowPercent = false);
         bool gradientLine(Tokens item, CssGradient& out);
         bool gradientCone(Tokens item, CssGradient& out);
         bool gradientShape(Tokens item, CssGradient& out);
@@ -7153,8 +7155,8 @@ namespace {
         void srgbToOklab(Wide (&v)[3]);
         void gamutMap(Wide (&rgb)[3], const Wide* knownOklab = nullptr);
         Wide hueDegrees(Wide h);
-        bool parseFunctionColor(const Token* function, Color& out);
-        bool parseColor(Tokens value, Color& out);
+        bool parseFunctionColor(const Token* function, Color& out, u8* missing = nullptr);
+        bool parseColor(Tokens value, Color& out, u8* missing = nullptr);
         bool parsePaint(const Document& doc, Tokens value, PaintValue& out);
         bool cssTransformArguments(StringView name, const u8* units, const R* args, u32 count);
         void composeTransform(TransformBuilder& b, const R (&n)[4][4]);
@@ -7249,7 +7251,7 @@ namespace {
         bool parseOpacity(Tokens value, R& out);
         ComputedStyle initialStyle();
         bool readFilterAmount(Tokens args, R& out);
-        bool readAngle(const Token*& p, const Token* end, Wide& out, bool& unit);
+        bool readAngle(const Token*& p, const Token* end, Wide& out, bool& unit, bool allowPercent = false);
         bool readFilterAngle(Tokens args, Wide& out);
         bool readFilterLength(Tokens value, bool unitless, const ComputedStyle& style, Viewport vp, R& out, bool nonNeg = false);
         void amountMatrix(StringView name, R a, R* m);
@@ -7290,9 +7292,9 @@ namespace {
         void rememberPatternProgram(Lowering& l, const PatternProgramKey& key, u64 hash, u32 first, u32 count);
         DevicePaint* patternPaint(Lowering& l, Node* pattern, R opacity, Box bbox, const Matrix& ctm, Viewport vp, bool& disabled);
         Wide gradientLength(Lowering& l, Node* gradient, u32 name, bool boxUnits, Axis axis, Viewport vp, Wide fallback, bool nonNeg = false);
-        bool singularTransform(Pass& l, Node* server, Box bbox, Viewport vp);
+        bool singularTransform(Pass& l, Node* server, Viewport vp);
         DevicePaint* gradientPaint(Lowering& l, Node* gradient, R opacity, Box bbox, const Matrix& ctm, Viewport vp, bool& invalid);
-        bool meshEdge(StringView text, const Wide* start, Wide* out);
+        bool meshEdge(StringView text, const Wide* start, Wide* out, const Wide* closing = nullptr);
         Point bezierAt(const Point* c, R t);
         R meshSlope(R before, R value, R after, R left, R right);
         void meshSlopes(const Vector<Point>& points, const Vector<Color>& colors, u32 lines, u32 count, u32 stride, u32 step, Vector<Color>& slopes);
@@ -7300,7 +7302,7 @@ namespace {
         Color meshColor(const Color* colors, const Point* points, const Color* horizontal, const Color* vertical, R u, R v);
         R edgeSide(Point u, Point v, R px, R py);
         bool edgeOwns(Point u, Point v, R turn);
-        void meshTriangle(u16* buffer, int width, int height, const MeshVertex& a, const MeshVertex& b, const MeshVertex& c, u8 outer, R error);
+        void meshTriangle(u16* buffer, int width, int height, const MeshVertex& a, const MeshVertex& b, const MeshVertex& c, u8 outer, R error, bool linear);
         DevicePaint* meshPaint(Lowering& l, Node* mesh, R opacity, Box bbox, const Matrix& ctm, Viewport vp);
         DevicePaint* devicePaint(Lowering& l, Node* node, u32 property, const PaintValue& value, R opacity, const ComputedStyle& style, Box bbox, const Matrix& ctm, Viewport vp);
         void extendBy(Box& box, const Matrix& m, const Box& inner);
@@ -7326,8 +7328,8 @@ namespace {
         void shapeClip(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp, Op& op);
         R unitFraction(const Document& doc, const Node* node, u32 name, Viewport vp, R fontSize, R fallback);
         bool maskElementLayer(Lowering& l, Node* element, const ComputedStyle& parent, Node* mask, u8 mode, const Matrix& m, Viewport vp, MaskLayerOp& out);
-        void cssStops(const CssGradient& g, R length, Viewport vp, R fs, Vector<GradientStop>& out);
-        DevicePaint* flatGradient(Lowering& l, const CssGradient& g, R length, Viewport vp, R fs);
+        void cssStops(const CssGradient& g, R length, Viewport vp, R fs, Vector<GradientStop>& out, bool zeroPercent = false);
+        DevicePaint* flatGradient(Lowering& l, const CssGradient& g, R length, Viewport vp, R fs, bool zeroPercent = false);
         DevicePaint* cssGradientPaint(Lowering& l, const CssGradient& g, R w, R h, const Matrix& space, Viewport vp, R fs);
         void fillBox(Lowering& l, Box box, const Matrix& m, DevicePaint* paint);
         template <typename Draw>
@@ -8747,8 +8749,15 @@ namespace {
     struct Render<M>::GradientStop {
         R offset;
         Color color;
-        // The colour stored, not premultiplied.
+        // The colour stored: straight for SVG gradients, premultiplied
+        // for CSS gradients.
         u16 stored[4];
+        // For CSS gradients: transition hint in [0, 1] along the interval
+        // ending at this stop, and u0 where a radial gradient was clipped
+        // at zero inside this interval.
+        R hint;
+        R u0;
+        bool hasHint;
     };
 
     struct IntBox {
@@ -8805,6 +8814,8 @@ namespace {
         u16* tile;
         R opacity;
         bool linear;
+        bool premultiplied;
+        bool hasHints;
         // A solid colour stored premultiplied; the opacity of a pattern stored.
         u16 color16[4];
         u16 opacity16;
@@ -13787,6 +13798,7 @@ namespace {
         // A conic's place given as an angle, in degrees, which its share
         // of the turn is computed from where it is placed.
         Wide degrees;
+        u8 missing;
         bool angular;
         bool placed;
         bool hint;
@@ -13822,12 +13834,12 @@ Render<M>::CssGradient::CssGradient(Context& ctx)
 
 // An angle of CSS, a word: its unit, but zero; in degrees.
 template <class M>
-bool Render<M>::cssAngle(Tokens word, Wide& out) {
+bool Render<M>::cssAngle(Tokens word, Wide& out, bool allowPercent) {
     Tokens v = trimmed(word);
     const Token* p = v.begin;
     bool unit;
 
-    return readAngle(p, v.end, out, unit) && (unit || (out == 0. && v.begin->type == TokenType::Number));
+    return readAngle(p, v.end, out, unit, allowPercent) && p == v.end && (unit || (out == 0. && v.begin->type == TokenType::Number));
 }
 
 // The line of a linear gradient: an angle with its unit, zero without,
@@ -13958,9 +13970,9 @@ bool Render<M>::parseCssGradient(const Token* function, Color current, CssGradie
 
     // A conic's places are angles, or the turn's percentages.
     auto place = [&](Tokens word, CssStop& stop) {
-        stop.angular = out.conic && cssAngle(word, stop.degrees);
+        stop.angular = out.conic && cssAngle(word, stop.degrees, true);
 
-        return stop.angular || (parseLength(word, stop.at) && (!out.conic || percentLength(stop.at)));
+        return stop.angular || (parseLength(word, stop.at) && (!out.conic || stop.at.unit == Unit::Percent));
     };
 
     commaItems(contents(function), items);
@@ -13982,7 +13994,7 @@ bool Render<M>::parseCssGradient(const Token* function, Color current, CssGradie
         } else {
             if (isKeyword(word, SV("currentcolor"))) {
                 stop.color = current;
-            } else if (!parseColor(word, stop.color)) {
+            } else if (!parseColor(word, stop.color, &stop.missing)) {
                 return false;
             }
 
@@ -14829,12 +14841,6 @@ bool Render<M>::listNumber(Lexer& x, Number& out, bool* isMath) {
 }
 
 namespace {
-    // Whether an attribute's value is blank: white space alone, but for the
-    // atom of a declaration's value, which has no text.
-    static bool blank(const Document& doc, u32 atom) {
-        return doc.atoms.texts[atom].data() && trim(textOf(doc, atom)).empty();
-    }
-
     // A value as the cascade keeps it: its index among the document's
     // values, or, with atomValue, an attribute's atom read as CSS.
     static constexpr u32 atomValue = 0x80000000u;
@@ -17668,6 +17674,7 @@ namespace {
         Wide basis;
         bool percent;
         bool relative;
+        bool anglePercent;
     };
 
     // Whether a type is base to the power one, a number for MathBases.
@@ -17933,6 +17940,10 @@ bool Render<M>::mathTerm(const Token*& p, const Token* end, MathContext& c, u32 
                 out.type.power[MathLength] = 1;
                 out.type.hint = MathLength;
                 c.relative = true;
+            } else if (c.anglePercent) {
+                out.value = widen(360.0) * out.value / 100.0;
+                out.type.power[MathAngle] = 1;
+                out.type.hint = MathAngle;
             } else {
                 out.type.power[MathPercent] = 1;
                 out.type.hint = MathPercent;
@@ -18258,7 +18269,7 @@ bool Render<M>::readMath(const Token*& p, const Token* end, MathContext& c, Math
 template <class M>
 template <typename Number>
 bool Render<M>::readMathQuantity(const Token*& p, const Token* end, Number& out, u8& base) {
-    MathContext c{Viewport{real(0.), real(0.), real(0.), real(0.), real(16.)}, num(16.), num(0.), false, false};
+    MathContext c{Viewport{real(0.), real(0.), real(0.), real(0.), real(16.)}, num(16.), num(0.), false, false, false};
     MathValue math;
     const Token* s = p;
 
@@ -18268,7 +18279,7 @@ bool Render<M>::readMathQuantity(const Token*& p, const Token* end, Number& out,
 
     base = mathOf(math.type, MathBases) ? MathBases : (mathOf(math.type, MathPercent) ? MathPercent : MathAngle);
 
-    if (base == MathAngle && !mathOf(math.type, MathAngle)) {
+    if (base == MathAngle && (!mathOf(math.type, MathAngle) || math.type.hint != MathBases)) {
         return false;
     }
 
@@ -18357,7 +18368,7 @@ bool Render<M>::readFraction(const Token*& p, const Token* end, R& out, bool& ma
 // use else.
 template <class M>
 bool Render<M>::readMathLength(const Token*& p, const Token* end, Length& out) {
-    MathContext c{Viewport{real(0.), real(0.), real(0.), real(0.), real(16.)}, num(16.), num(0.), true, false};
+    MathContext c{Viewport{real(0.), real(0.), real(0.), real(0.), real(16.)}, num(16.), num(0.), true, false, false};
     MathValue math;
     const Token* s = p;
 
@@ -18468,7 +18479,7 @@ bool Render<M>::nonNegative(Length& length) {
 // share of basis.
 template <class M>
 auto Render<M>::mathLength(Length length, Wide basis, Viewport vp, Wide fontSize) -> Wide {
-    MathContext c{vp, fontSize, basis, true, false};
+    MathContext c{vp, fontSize, basis, true, false, false};
     MathValue math{num(0.0), MathType{{0, 0, 0, 0, 0, 0}, MathBases}};
     const Token* p = length.calc;
 
@@ -18964,7 +18975,11 @@ auto Render<M>::hueDegrees(Wide h) -> Wide {
 // modern forms, hwb(), lab(), lch(), oklab(), oklch() and color() of the
 // predefined spaces, a missing component zero, then mapped into sRGB.
 template <class M>
-bool Render<M>::parseFunctionColor(const Token* function, Color& out) {
+bool Render<M>::parseFunctionColor(const Token* function, Color& out, u8* missing) {
+    if (missing) {
+        *missing = 0;
+    }
+
     StringView name = function->text;
     static const char* const names[] = {"rgb", "rgba", "hsl", "hsla", "hwb", "lab", "lch", "oklab", "oklch", "color"};
     int kind = -1;
@@ -19117,6 +19132,7 @@ bool Render<M>::parseFunctionColor(const Token* function, Color& out) {
     Wide c[3];
     Wide oklab[3] = {widen(0.0), widen(0.0), widen(0.0)};
     bool hasOklab = false;
+    int colorSpace = -1;
 
     alpha = alpha < 0.0 ? widen(0.0) : (alpha > 1.0 ? widen(1.0) : alpha);
 
@@ -19216,6 +19232,8 @@ bool Render<M>::parseFunctionColor(const Token* function, Color& out) {
             return false;
         }
 
+        colorSpace = found;
+
         for (int k = 0; k < 3; k++) {
             Wide v = component((u32)k, widen(1.0));
             Wide a = fabs(v);
@@ -19238,6 +19256,24 @@ bool Render<M>::parseFunctionColor(const Token* function, Color& out) {
     gamutMap(c, hasOklab ? oklab : nullptr);
     out = Color{real(c[0]), real(c[1]), real(c[2]), real(alpha)};
 
+    if (missing) {
+        u8 m = 0;
+
+        if (rgb || (kind == 9 && colorSpace >= 0 && colorSpace <= 6)) {
+            for (int k = 0; k < 3; k++) {
+                if (values[k].kind == ColorToken::None) {
+                    m |= (u8)(1u << k);
+                }
+            }
+        }
+
+        if (n == 4 && values[3].kind == ColorToken::None) {
+            m |= 8u;
+        }
+
+        *missing = m;
+    }
+
     return true;
 }
 
@@ -19245,7 +19281,11 @@ bool Render<M>::parseFunctionColor(const Token* function, Color& out) {
 // eight hex digits; transparent; a colour function; a named or system
 // colour.
 template <class M>
-bool Render<M>::parseColor(Tokens value, Color& out) {
+bool Render<M>::parseColor(Tokens value, Color& out, u8* missing) {
+    if (missing) {
+        *missing = 0;
+    }
+
     const Token* t = single(value);
 
     if (!t) {
@@ -19279,7 +19319,7 @@ bool Render<M>::parseColor(Tokens value, Color& out) {
     }
 
     if (t->type == TokenType::Function) {
-        return parseFunctionColor(t, out);
+        return parseFunctionColor(t, out, missing);
     }
 
     if (t->type != TokenType::Ident) {
@@ -19499,7 +19539,7 @@ bool Render<M>::transformFunction(TransformBuilder& b, StringView name, const To
         bool translate = equalsIgnoreCase(name, SV("translate")) || equalsIgnoreCase(name, SV("translate3d"));
         bool vertical = equalsIgnoreCase(name, SV("translateY")) || (translate && i == 1);
         bool along = (translate && i < 2) || equalsIgnoreCase(name, SV("translateX")) || vertical;
-        MathContext c{box, widen(fontSize), widen((vertical ? box.height : box.width)), along, false};
+        MathContext c{box, widen(fontSize), widen((vertical ? box.height : box.width)), along, false, false};
         MathValue math;
         Unit unit;
 
@@ -20139,7 +20179,7 @@ bool Render<M>::individualTransform(TransformBuilder& b, u32 property, Tokens va
 
             if (t->type == TokenType::Function) {
                 const Token* q = t;
-                MathContext c{box, widen(fontSize), widen(0.), false, false};
+                MathContext c{box, widen(fontSize), widen(0.), false, false, false};
                 MathValue math;
 
                 if (readMath(q, words[2].end, c, math) && mathOf(math.type, MathLength) && math.value == real(0.)) {
@@ -20173,7 +20213,7 @@ bool Render<M>::individualTransform(TransformBuilder& b, u32 property, Tokens va
 
             if (t->type == TokenType::Function) {
                 const Token* q = t;
-                MathContext c{box, widen(fontSize), widen(0.), false, false};
+                MathContext c{box, widen(fontSize), widen(0.), false, false, false};
                 MathValue math;
 
                 if (readMath(q, words[2].end, c, math)) {
@@ -25434,7 +25474,7 @@ bool Render<M>::readFilterAmount(Tokens args, R& out) {
 // math function of an angle, or a number, which unit says is one
 // without a unit; in degrees.
 template <class M>
-bool Render<M>::readAngle(const Token*& p, const Token* end, Wide& out, bool& unit) {
+bool Render<M>::readAngle(const Token*& p, const Token* end, Wide& out, bool& unit, bool allowPercent) {
     u8 base;
 
     if (p >= end) {
@@ -25443,6 +25483,22 @@ bool Render<M>::readAngle(const Token*& p, const Token* end, Wide& out, bool& un
 
     if (p->type == TokenType::Function) {
         const Token* q = p;
+
+        if (allowPercent) {
+            MathContext c{Viewport{real(0.), real(0.), real(0.), real(0.), real(16.)}, num(16.), num(0.), false, false, true};
+            MathValue math;
+
+            if (!readMath(q, end, c, math) || c.relative || (!mathOf(math.type, MathBases) && !mathOf(math.type, MathAngle))) {
+                return false;
+            }
+
+            out = math.value;
+            unit = mathOf(math.type, MathAngle);
+            p = q;
+
+            return true;
+        }
+
         Wide value;
 
         if (!readMathQuantity(q, end, value, base) || (base != MathBases && base != MathAngle)) {
@@ -27607,7 +27663,7 @@ namespace {
         Node* node = pattern;
 
         for (u32 hops = 0; hops < 16; hops++) {
-            if (u32 value = attribute(node, name); value && !blank(doc, value)) {
+            if (u32 value = attribute(node, name)) {
                 if (owner) {
                     *owner = node;
                 }
@@ -27627,14 +27683,12 @@ namespace {
         return 0;
     }
 
-    static bool renderable(u32 name);
-
     static Node* patternContent(const Document& doc, Node* pattern) {
         Node* node = pattern;
 
         for (u32 hops = 0; hops < 16; hops++) {
             for (Node* child = node->first; child; child = child->next) {
-                if (renderable(child->name)) {
+                if (child->name != AtomDesc && child->name != AtomTitle && child->name != AtomMetadata) {
                     return node;
                 }
             }
@@ -27886,10 +27940,14 @@ auto Render<M>::patternPaint(Lowering& l, Node* pattern, R opacity, Box bbox, co
     u32 contentUnits = patternAttribute(doc, pattern, AtomPatternContentUnits, nullptr);
     bool boxUnits = !units || textOf(doc, units) != SV("userSpaceOnUse");
     bool boxContent = contentUnits && textOf(doc, contentUnits) == SV("objectBoundingBox");
+    Node* viewBoxOwner = nullptr;
+    u32 viewBoxValue = patternAttribute(doc, pattern, AtomViewBox, &viewBoxOwner);
+    Box viewBox;
+    bool hasViewBox = viewBoxValue && parseViewBox(doc, viewBoxOwner, viewBox);
     R bw = bbox.x1 - bbox.x0;
     R bh = bbox.y1 - bbox.y0;
 
-    if ((boxUnits || boxContent) && (!boxValid(bbox) || bw <= real(0.) || bh <= real(0.))) {
+    if ((boxUnits || (boxContent && !hasViewBox)) && (!boxValid(bbox) || bw <= real(0.) || bh <= real(0.))) {
         imprecise = imprecise || boxLost;
 
         return nullptr;
@@ -27899,13 +27957,8 @@ auto Render<M>::patternPaint(Lowering& l, Node* pattern, R opacity, Box bbox, co
     R y = patternLength(l, pattern, AtomY, boxUnits, Axis::Y, vp, real(0.));
     R w = patternLength(l, pattern, AtomWidth, boxUnits, Axis::X, vp, real(0.));
     R h = patternLength(l, pattern, AtomHeight, boxUnits, Axis::Y, vp, real(0.));
-
-    if (boxUnits) {
-        x = bbox.x0 + x * bw;
-        y = bbox.y0 + y * bh;
-        w *= bw;
-        h *= bh;
-    }
+    R tileW = boxUnits ? w * bw : w;
+    R tileH = boxUnits ? h * bh : h;
 
     Node* content = patternContent(doc, pattern);
 
@@ -27923,22 +27976,24 @@ auto Render<M>::patternPaint(Lowering& l, Node* pattern, R opacity, Box bbox, co
     }
 
     Matrix space = ctm;
+
+    if (boxUnits) {
+        space = multiply(space, Matrix{bw, real(0.), real(0.), bh, bbox.x0, bbox.y0});
+    }
+
     u32 transform = patternAttribute(doc, pattern, AtomPatternTransform, nullptr);
     Matrix local;
 
     if (hasResourceTransform(pattern, transform)) {
-        local = referencedTransform(l, pattern, transform, boxUnits ? bbox : Box{real(0.), real(0.), vp.width, vp.height}, vp);
+        local = referencedTransform(l, pattern, transform, boxUnits ? Box{real(0.), real(0.), real(1.), real(1.)} : Box{real(0.), real(0.), vp.width, vp.height}, vp);
         space = multiply(space, local);
     }
 
     space = multiply(space, translation(x, y));
 
     Matrix inner = identity();
-    Node* viewBoxOwner = nullptr;
-    u32 viewBoxValue = patternAttribute(doc, pattern, AtomViewBox, &viewBoxOwner);
-    Box viewBox;
 
-    if (viewBoxValue && parseViewBox(doc, viewBoxOwner, viewBox)) {
+    if (hasViewBox) {
         // A viewBox of no width or height disables rendering too.
         if (viewBox.x1 <= viewBox.x0 || viewBox.y1 <= viewBox.y0) {
             disabled = true;
@@ -27949,9 +28004,15 @@ auto Render<M>::patternPaint(Lowering& l, Node* pattern, R opacity, Box bbox, co
         Node* ratioOwner = pattern;
 
         patternAttribute(doc, pattern, AtomPreserveAspectRatio, &ratioOwner);
-        inner = viewBoxTransform(doc, ratioOwner, viewBox, w, h);
+        inner = viewBoxTransform(doc, ratioOwner, viewBox, tileW, tileH);
+
+        if (boxUnits) {
+            inner = multiply(scaling(real(1.) / bw, real(1.) / bh), inner);
+        }
     } else if (boxContent) {
-        inner = scaling(bw, bh);
+        inner = boxUnits ? identity() : scaling(bw, bh);
+    } else if (boxUnits) {
+        inner = scaling(real(1.) / bw, real(1.) / bh);
     }
 
     R sx = hypot(space.a, space.b);
@@ -27988,7 +28049,7 @@ auto Render<M>::patternPaint(Lowering& l, Node* pattern, R opacity, Box bbox, co
     Matrix matrix = multiply(scaling(real(tw) / w, real(th) / h), inner);
     Matrix screenInverse;
     Matrix host = invert(l.screen, screenInverse) ? multiply(matrix, screenInverse) : identity();
-    PatternProgramKey key = patternProgramKey(l, pattern, content, matrix, host, vp, w, h, paint->imageWidth, paint->imageHeight);
+    PatternProgramKey key = patternProgramKey(l, pattern, content, matrix, host, vp, tileW, tileH, paint->imageWidth, paint->imageHeight);
     u64 hash = patternProgramHash(key, l.active);
     // A live 3D context collects planes outside the command vector;
     // such a lowering is not a standalone tile program.
@@ -28019,7 +28080,7 @@ auto Render<M>::patternPaint(Lowering& l, Node* pattern, R opacity, Box bbox, co
 
     // The clip property cuts the tile at its offsets.
     Box cut;
-    bool cutting = clipCut(documentStyle(l, pattern, vp), w, h, vp, cut);
+    bool cutting = clipCut(documentStyle(l, pattern, vp), tileW, tileH, vp, cut);
     u32 cutIndex = (u32)l.out->length();
 
     if (cutting) {
@@ -28028,7 +28089,7 @@ auto Render<M>::patternPaint(Lowering& l, Node* pattern, R opacity, Box bbox, co
         op.clipped = true;
         op.clipFirst = (u32)l.clips.length();
         op.clipCount = 1;
-        addRectClip(l, scaling(tw / w, th / h), cut.x0, cut.y0, maxf(cut.x1 - cut.x0, real(0.)), maxf(cut.y1 - cut.y0, real(0.)));
+        addRectClip(l, scaling(tw / tileW, th / tileH), cut.x0, cut.y0, maxf(cut.x1 - cut.x0, real(0.)), maxf(cut.y1 - cut.y0, real(0.)));
         l.out->pushBack(op);
     }
 
@@ -28109,7 +28170,7 @@ namespace {
         bool specific = name == AtomX1 || name == AtomY1 || name == AtomX2 || name == AtomY2 || name == AtomCx || name == AtomCy || name == AtomR || name == AtomFx || name == AtomFy || name == AtomFr;
 
         for (u32 hops = 0; hops < 16; hops++) {
-            if (u32 value = attribute(node, name); value && !blank(doc, value) && (!specific || node->name == gradient->name)) {
+            if (u32 value = attribute(node, name); value && (!specific || node->name == gradient->name)) {
                 if (owner) {
                     *owner = node;
                 }
@@ -28364,7 +28425,7 @@ bool Render<M>::placedFrom(Matrix& space, Wide x, Wide y, R extent, R reach, Dev
 }
 
 template <class M>
-bool Render<M>::singularTransform(Pass& l, Node* server, Box bbox, Viewport vp) {
+bool Render<M>::singularTransform(Pass& l, Node* server, Viewport vp) {
     const Document& doc = *l.doc;
     bool pattern = server->name == AtomPattern;
     u32 transform = pattern ? patternAttribute(doc, server, AtomPatternTransform, nullptr) : gradientAttribute(doc, server, AtomGradientTransform);
@@ -28375,7 +28436,7 @@ bool Render<M>::singularTransform(Pass& l, Node* server, Box bbox, Viewport vp) 
 
     u32 units = pattern ? patternAttribute(doc, server, AtomPatternUnits, nullptr) : gradientAttribute(doc, server, AtomGradientUnits);
     bool boxUnits = !units || textOf(doc, units) != SV("userSpaceOnUse");
-    Box box = pattern ? (boxUnits && boxValid(bbox) ? bbox : Box{real(0.), real(0.), vp.width, vp.height}) : (boxUnits ? Box{real(0.), real(0.), real(1.), real(1.)} : Box{real(0.), real(0.), vp.width, vp.height});
+    Box box = boxUnits ? Box{real(0.), real(0.), real(1.), real(1.)} : Box{real(0.), real(0.), vp.width, vp.height};
     R ownFont = documentStyle(l, server, vp).fontSize;
     Viewport ref{box.x1 - box.x0, box.y1 - box.y0, vp.screenWidth, vp.screenHeight, vp.rootFontSize};
     TransformBasis basis{ref, ownFont, {transformFont(l, server, AtomTranslate, vp, ownFont), transformFont(l, server, AtomRotate, vp, ownFont), transformFont(l, server, AtomScale, vp, ownFont), transformFont(l, server, AtomTransform, vp, ownFont)}, true};
@@ -28440,7 +28501,7 @@ auto Render<M>::gradientPaint(Lowering& l, Node* gradient, R opacity, Box bbox, 
             Color color = style.stopColor;
 
             color.a *= style.stopOpacity * opacity;
-            stops.pushBack(GradientStop{offset, color, {}});
+            stops.pushBack(GradientStop{offset, color, {}, real(0.5), real(0.), false});
         }
     }
 
@@ -28457,7 +28518,7 @@ auto Render<M>::gradientPaint(Lowering& l, Node* gradient, R opacity, Box bbox, 
     // Zero stops paint as none and one stop as a solid colour
     // (pservers.md, StopNotes). Neither needs gradient coordinates.
     // Only a gradient effect can fail for a singular coordinate map.
-    if (singularTransform(l, gradient, bbox, vp)) {
+    if (singularTransform(l, gradient, vp)) {
         invalid = true;
 
         return nullptr;
@@ -28705,11 +28766,15 @@ auto Render<M>::gradientPaint(Lowering& l, Node* gradient, R opacity, Box bbox, 
 }
 
 namespace {
-    static u32 meshAttribute(const Document& doc, Node* mesh, u32 name) {
+    static u32 meshAttribute(const Document& doc, Node* mesh, u32 name, Node** owner = nullptr) {
         Node* node = mesh;
 
         for (u32 hops = 0; hops < 16; hops++) {
-            if (u32 value = attribute(node, name); value && !blank(doc, value)) {
+            if (u32 value = attribute(node, name)) {
+                if (owner) {
+                    *owner = node;
+                }
+
                 return value;
             }
 
@@ -28749,7 +28814,7 @@ namespace {
 }
 
 template <class M>
-bool Render<M>::meshEdge(StringView text, const Wide* start, Wide* out) {
+bool Render<M>::meshEdge(StringView text, const Wide* start, Wide* out, const Wide* closing) {
     const u8* p = text.begin();
     const u8* end = text.end();
 
@@ -28764,7 +28829,13 @@ bool Render<M>::meshEdge(StringView text, const Wide* start, Wide* out) {
     Wide v[6];
     int count = command == 'c' || command == 'C' ? 6 : (command == 'l' || command == 'L' ? 2 : 0);
 
-    for (int k = 0; k < count; k++) {
+    if (!count) {
+        return false;
+    }
+
+    int required = closing ? count - 2 : count;
+
+    for (int k = 0; k < required; k++) {
         double read;
 
         skipSeparator(p, end);
@@ -28780,6 +28851,31 @@ bool Render<M>::meshEdge(StringView text, const Wide* start, Wide* out) {
         v[k] = relative ? start[k % 2] + value : value;
     }
 
+    if (closing) {
+        skipSpaces(p, end);
+
+        if (p >= end) {
+            v[count - 2] = closing[0];
+            v[count - 1] = closing[1];
+        } else {
+            for (int k = required; k < count; k++) {
+                double read;
+
+                skipSeparator(p, end);
+
+                const u8* number = p;
+
+                if (!readDouble(p, end, read)) {
+                    return false;
+                }
+
+                Wide value = written(read, StringView(number, p), true);
+
+                v[k] = relative ? start[k % 2] + value : value;
+            }
+        }
+    }
+
     out[0] = start[0];
     out[1] = start[1];
 
@@ -28787,7 +28883,7 @@ bool Render<M>::meshEdge(StringView text, const Wide* start, Wide* out) {
         for (int k = 0; k < 6; k++) {
             out[2 + k] = v[k];
         }
-    } else if (count == 2) {
+    } else {
         out[6] = v[0];
         out[7] = v[1];
 
@@ -28795,8 +28891,6 @@ bool Render<M>::meshEdge(StringView text, const Wide* start, Wide* out) {
             out[2 + k] = start[k] + (v[k] - start[k]) / 3.;
             out[4 + k] = start[k] + (v[k] - start[k]) * 2. / 3.;
         }
-    } else {
-        return false;
     }
 
     return true;
@@ -28959,7 +29053,7 @@ bool Render<M>::edgeOwns(Point u, Point v, R turn) {
 }
 
 template <class M>
-void Render<M>::meshTriangle(u16* buffer, int width, int height, const MeshVertex& a, const MeshVertex& b, const MeshVertex& c, u8 outer, R error) {
+void Render<M>::meshTriangle(u16* buffer, int width, int height, const MeshVertex& a, const MeshVertex& b, const MeshVertex& c, u8 outer, R error, bool linear) {
     R area = (real(b.p.x) - a.p.x) * (real(c.p.y) - a.p.y) - (real(c.p.x) - a.p.x) * (real(b.p.y) - a.p.y);
 
     if (!isfinite(area) || fabs(area) < real(1e-12)) {
@@ -29009,6 +29103,14 @@ void Render<M>::meshTriangle(u16* buffer, int width, int height, const MeshVerte
 
             for (int k = 0; k < 4; k++) {
                 d[k] = real(((ea * a.c[k] + eb * b.c[k] + ec * c.c[k]) / sum));
+            }
+
+            if (linear) {
+                R alpha = d[3];
+
+                d[0] = linearToSrgb(d[0]) * alpha;
+                d[1] = linearToSrgb(d[1]) * alpha;
+                d[2] = linearToSrgb(d[2]) * alpha;
             }
 
             storePixel(buffer + ((size_t)y * width + x) * 4, d);
@@ -29106,18 +29208,24 @@ auto Render<M>::meshPaint(Lowering& l, Node* mesh, R opacity, Box bbox, const Ma
     horizontal.zero((size_t)(rows + 1) * columns * 4);
     vertical.zero((size_t)rows * stride * 4);
 
+    // A template's rows are the mesh's own, inheriting from it (D9).
+    ComputedStyle meshStyle = documentStyle(l, mesh, vp);
+    bool linear = meshStyle.linearColors;
+
     // The grid's start: in box units a percentage is of the box
     // (svg2-2016/pservers.md, MeshGradientElementGradientUnitsAttribute).
     Length length;
-    u32 xValue = meshAttribute(doc, mesh, AtomX);
-    u32 yValue = meshAttribute(doc, mesh, AtomY);
+    Node* xOwner = mesh;
+    Node* yOwner = mesh;
+    u32 xValue = meshAttribute(doc, mesh, AtomX, &xOwner);
+    u32 yValue = meshAttribute(doc, mesh, AtomY, &yOwner);
+    Wide xFs = widen(xOwner == mesh ? meshStyle.fontSize : documentStyle(l, xOwner, vp).fontSize);
+    Wide yFs = widen(yOwner == mesh ? meshStyle.fontSize : documentStyle(l, yOwner, vp).fontSize);
 
-    exact.mutData()[0] = xValue && attributeLength(doc, xValue, length) ? (boxUnits ? boxFraction(length, vp, widen(16.)) : resolveLength(length, Axis::X, vp, widen(16.))) : widen(0.);
-    exact.mutData()[1] = yValue && attributeLength(doc, yValue, length) ? (boxUnits ? boxFraction(length, vp, widen(16.)) : resolveLength(length, Axis::Y, vp, widen(16.))) : widen(0.);
+    exact.mutData()[0] = xValue && attributeLength(doc, xValue, length) ? (boxUnits ? boxFraction(length, vp, xFs) : resolveLength(length, Axis::X, vp, xFs)) : widen(0.);
+    exact.mutData()[1] = yValue && attributeLength(doc, yValue, length) ? (boxUnits ? boxFraction(length, vp, yFs) : resolveLength(length, Axis::Y, vp, yFs)) : widen(0.);
     corners.mutData()[0] = Point{narrowed(exact[0]), narrowed(exact[1])};
 
-    // A template's rows are the mesh's own, inheriting from it (D9).
-    ComputedStyle meshStyle = documentStyle(l, mesh, vp);
     u32 i = 0;
 
     for (Node* row = content->first; row; row = row->next) {
@@ -29150,7 +29258,7 @@ auto Render<M>::meshPaint(Lowering& l, Node* mesh, R opacity, Box bbox, const Ma
                 Point curve[4];
                 Wide spots[8];
 
-                if (!path || !meshEdge(textOf(doc, path), exact.data() + (size_t)start * 2, spots)) {
+                if (!path || !meshEdge(textOf(doc, path), exact.data() + (size_t)start * 2, spots, edge == last ? exact.data() + (size_t)finish * 2 : nullptr)) {
                     return nullptr;
                 }
 
@@ -29172,6 +29280,11 @@ auto Render<M>::meshPaint(Lowering& l, Node* mesh, R opacity, Box bbox, const Ma
                     Color color = stopStyle.stopColor;
 
                     color.a *= stopStyle.stopOpacity;
+
+                    if (linear) {
+                        color = Color{srgbToLinear(color.r), srgbToLinear(color.g), srgbToLinear(color.b), color.a};
+                    }
+
                     colors.mutData()[start] = color;
                 }
 
@@ -29371,10 +29484,18 @@ auto Render<M>::meshPaint(Lowering& l, Node* mesh, R opacity, Box bbox, const Ma
                     }
 
                     vertex.p = apply(local, p);
-                    vertex.c[0] = color[0] * color[3] * opacity;
-                    vertex.c[1] = color[1] * color[3] * opacity;
-                    vertex.c[2] = color[2] * color[3] * opacity;
-                    vertex.c[3] = color[3] * opacity;
+
+                    if (linear) {
+                        vertex.c[0] = color[0];
+                        vertex.c[1] = color[1];
+                        vertex.c[2] = color[2];
+                        vertex.c[3] = color[3] * opacity;
+                    } else {
+                        vertex.c[0] = color[0] * color[3] * opacity;
+                        vertex.c[1] = color[1] * color[3] * opacity;
+                        vertex.c[2] = color[2] * color[3] * opacity;
+                        vertex.c[3] = color[3] * opacity;
+                    }
                 }
             }
 
@@ -29390,8 +29511,8 @@ auto Render<M>::meshPaint(Lowering& l, Node* mesh, R opacity, Box bbox, const Ma
                     bool left = c == 0 && b == 0;
                     bool right = c + 1 == columns && b + 1 == nu;
 
-                    meshTriangle(buffer, width, height, p00, p01, p11, (u8)((right ? 1 : 0) | (top ? 4 : 0)), error);
-                    meshTriangle(buffer, width, height, p00, p11, p10, (u8)((bottom ? 1 : 0) | (left ? 2 : 0)), error);
+                    meshTriangle(buffer, width, height, p00, p01, p11, (u8)((right ? 1 : 0) | (top ? 4 : 0)), error, linear);
+                    meshTriangle(buffer, width, height, p00, p11, p10, (u8)((bottom ? 1 : 0) | (left ? 2 : 0)), error, linear);
                 }
             }
         }
@@ -29430,7 +29551,7 @@ auto Render<M>::devicePaint(Lowering& l, Node* node, u32 property, const PaintVa
             // conditions, or its ancestors' (pservers.md, Introduction).
             // A pattern of a singular transform is not displayed, its
             // tiles of no area: no paint (D8).
-            if (pattern && singularTransform(l, server, bbox, vp)) {
+            if (pattern && singularTransform(l, server, vp)) {
                 return nullptr;
             }
 
@@ -30675,91 +30796,139 @@ bool Render<M>::maskElementLayer(Lowering& l, Node* element, const ComputedStyle
 // between; offsets over the line, perhaps past 0 to 1. The line is
 // never empty: a box has width and height.
 template <class M>
-void Render<M>::cssStops(const CssGradient& g, R length, Viewport vp, R fs, Vector<GradientStop>& out) {
+void Render<M>::cssStops(const CssGradient& g, R length, Viewport vp, R fs, Vector<GradientStop>& out, bool zeroPercent) {
     Vector<R> at(ctx);
+    Vector<u8> placed(ctx);
+    Vector<size_t> colors(ctx);
     size_t n = g.stops.length();
 
     at.zero(n);
+    placed.zero(n);
 
     for (size_t i = 0; i < n; i++) {
         const CssStop& s = g.stops[i];
+
+        if (!s.hint) {
+            colors.pushBack(i);
+        }
 
         if (!s.placed) {
-            at.mut(i) = i == 0 ? real(0.) : (i + 1 == n ? real(1.) : -real(1e30));
+            if (i == 0) {
+                at.mut(i) = real(0.);
+                placed.mut(i) = 1;
+            } else if (i + 1 == n) {
+                at.mut(i) = zeroPercent ? real(0.) : real(1.);
+                placed.mut(i) = 1;
+            }
         } else if (s.angular) {
             at.mut(i) = real((s.degrees / widen(360.)));
+            placed.mut(i) = 1;
+        } else if (zeroPercent) {
+            at.mut(i) = s.at.unit == Unit::Percent ? real(0.) : resolveAgainst(s.at, real(0.), vp, fs) / length;
+            placed.mut(i) = 1;
         } else {
             at.mut(i) = s.at.unit == Unit::Percent ? narrowed(written(s.at)) / real(100.) : resolveAgainst(s.at, length, vp, fs) / length;
+            placed.mut(i) = 1;
         }
     }
 
-    // No place before the largest before it; the unplaced spread evenly.
-    R largest = -real(1e30);
+    // No place before the largest before it; unplaced colour stops spread
+    // evenly between the nearest placed colour stops, ignoring hints.
+    bool haveLargest = false;
+    R largest = real(0.);
 
     for (size_t i = 0; i < n; i++) {
-        if (at[i] > -real(1e29)) {
-            at.mut(i) = maxf(at[i], largest);
-            largest = at[i];
-        }
-    }
-
-    for (size_t i = 0; i < n;) {
-        size_t j = i + 1;
-
-        while (j < n && at[j] < -real(1e29)) {
-            j++;
-        }
-
-        for (size_t k = i + 1; k < j; k++) {
-            at.mut(k) = at[i] + (at[j] - at[i]) * real((k - i)) / real((j - i));
-        }
-
-        i = j;
-    }
-
-    // Between two colours, a hint's curve and premultiplied mixing.
-    for (size_t i = 0; i < n; i++) {
-        const CssStop& s = g.stops[i];
-
-        if (s.hint) {
-            continue;
-        }
-
-        if (!out.length()) {
-            out.pushBack(GradientStop{at[i], s.color, {}});
-            continue;
-        }
-
-        size_t before = i - 1;
-        R hint = g.stops[before].hint ? at[before] : -real(1.);
-
-        before -= g.stops[before].hint;
-
-        Color a = g.stops[before].color;
-        Color b = s.color;
-        R from = at[before];
-        R to = at[i];
-        // A hint's curve w = t^e is cut where w steps evenly, so a steep
-        // end of it is followed as closely as a flat one.
-        int steps = hint >= real(0.) ? 64 : (a.a != b.a ? 16 : 1);
-        R h = to > from ? (hint - from) / (to - from) : real(0.5);
-        R e = hint >= real(0.) && h > real(0.) && h < real(1.) ? log(real(0.5)) / log(h) : real(1.);
-
-        for (int k = 1; k <= steps; k++) {
-            R t = pow(real(k) / real(steps), real(1.) / e);
-            R w = t;
-
-            if (hint >= real(0.) && to > from) {
-                w = h <= real(0.) ? real(1.) : (h >= real(1.) ? real(0.) : real(k) / real(steps));
+        if (placed[i]) {
+            if (haveLargest) {
+                at.mut(i) = maxf(at[i], largest);
             }
 
-            R alpha = a.a + (b.a - a.a) * w;
-            R wa = (real(1.) - w) * a.a;
-            R wb = w * b.a;
-            R sum = wa + wb;
-            Color c = sum > real(0.) ? Color{(a.r * wa + b.r * wb) / sum, (a.g * wa + b.g * wb) / sum, (a.b * wa + b.b * wb) / sum, alpha} : Color{a.r + (b.r - a.r) * w, a.g + (b.g - a.g) * w, a.b + (b.b - a.b) * w, alpha};
+            largest = at[i];
+            haveLargest = true;
+        }
+    }
 
-            out.pushBack(GradientStop{from + (to - from) * t, c, {}});
+    size_t cn = colors.length();
+
+    for (size_t m = 0; m < cn;) {
+        size_t next = m + 1;
+
+        while (next < cn && !placed[colors[next]]) {
+            next++;
+        }
+
+        if (next < cn) {
+            R from = at[colors[m]];
+            R to = at[colors[next]];
+
+            for (size_t k = m + 1; k < next; k++) {
+                at.mut(colors[k]) = from + (to - from) * real((k - m)) / real((next - m));
+            }
+        }
+
+        m = next;
+    }
+
+    if (cn == 0) {
+        return;
+    }
+
+    if (cn == 1) {
+        out.pushBack(GradientStop{at[colors[0]], g.stops[colors[0]].color, {}, real(0.5), real(0.), false});
+
+        return;
+    }
+
+    auto borrow = [](Color a, u8 aMiss, Color b, u8 bMiss) {
+        if ((aMiss & 1) && !(bMiss & 1)) {
+            a.r = b.r;
+        }
+
+        if ((aMiss & 2) && !(bMiss & 2)) {
+            a.g = b.g;
+        }
+
+        if ((aMiss & 4) && !(bMiss & 4)) {
+            a.b = b.b;
+        }
+
+        if ((aMiss & 8) && !(bMiss & 8)) {
+            a.a = b.a;
+        }
+
+        return a;
+    };
+
+    auto sameColor = [](Color a, Color b) {
+        return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a;
+    };
+
+    for (size_t m = 0; m + 1 < cn; m++) {
+        size_t ia = colors[m];
+        size_t ib = colors[m + 1];
+        const CssStop& sa = g.stops[ia];
+        const CssStop& sb = g.stops[ib];
+        Color ca = borrow(sa.color, sa.missing, sb.color, sb.missing);
+        Color cb = borrow(sb.color, sb.missing, sa.color, sa.missing);
+        R from = at[ia];
+        R to = at[ib];
+        bool hasHint = ib == ia + 2;
+        R h = hasHint && to > from ? (at[ia + 1] - from) / (to - from) : real(0.5);
+
+        if (m == 0) {
+            if (!sameColor(ca, sa.color) && !g.repeating && from > real(0.)) {
+                out.pushBack(GradientStop{from, sa.color, {}, real(0.5), real(0.), false});
+            }
+
+            out.pushBack(GradientStop{from, ca, {}, real(0.5), real(0.), false});
+        } else if (!sameColor(ca, out.back().color)) {
+            out.pushBack(GradientStop{from, ca, {}, real(0.5), real(0.), false});
+        }
+
+        out.pushBack(GradientStop{to, cb, {}, h, real(0.), hasHint && to > from});
+
+        if (m + 2 == cn && !sameColor(cb, sb.color) && !g.repeating && to < (zeroPercent ? real(0.) : real(1.))) {
+            out.pushBack(GradientStop{to, sb.color, {}, real(0.5), real(0.), false});
         }
     }
 }
@@ -30770,13 +30939,11 @@ void Render<M>::cssStops(const CssGradient& g, R length, Viewport vp, R fs, Vect
 // weighing as long as it is, or, the stops all at one place, its colour
 // stops spread evenly, as CSS Images has it.
 template <class M>
-auto Render<M>::flatGradient(Lowering& l, const CssGradient& g, R length, Viewport vp, R fs) -> DevicePaint* {
+auto Render<M>::flatGradient(Lowering& l, const CssGradient& g, R length, Viewport vp, R fs, bool zeroPercent) -> DevicePaint* {
     Vector<GradientStop> stops(ctx);
-    Vector<R> at(ctx);
-    Vector<Color> colors(ctx);
     R sum[4] = {real(0.), real(0.), real(0.), real(0.)};
 
-    cssStops(g, length, vp, fs, stops);
+    cssStops(g, length, vp, fs, stops, zeroPercent);
 
     Color last = stops.back().color;
 
@@ -30784,31 +30951,59 @@ auto Render<M>::flatGradient(Lowering& l, const CssGradient& g, R length, Viewpo
         return solidPaint(l, Color{last.r, last.g, last.b, real(1.)}, last.a);
     }
 
-    // Spread evenly, the steps a hint or a change of alpha adds count
-    // for nothing.
     if (!(stops.back().offset > stops[0].offset)) {
+        Vector<Color> colors(ctx);
+
         for (const CssStop& stop : g.stops) {
             if (!stop.hint) {
-                at.pushBack(real(colors.length()));
                 colors.pushBack(stop.color);
             }
         }
-    } else {
-        for (const GradientStop& stop : stops) {
-            at.pushBack(stop.offset);
-            colors.pushBack(stop.color);
+
+        if (colors.length() < 2) {
+            return solidPaint(l, Color{last.r, last.g, last.b, real(1.)}, last.a);
         }
-    }
 
-    for (size_t i = 0; i + 1 < colors.length(); i++) {
-        R weight = (at[i + 1] - at[i]) / (at.back() - at[0]) / real(2.);
-        const Color& a = colors[i];
-        const Color& b = colors[i + 1];
+        R weight = real(1.) / real((colors.length() - 1)) / real(2.);
 
-        sum[0] += (a.r * a.a + b.r * b.a) * weight;
-        sum[1] += (a.g * a.a + b.g * b.a) * weight;
-        sum[2] += (a.b * a.a + b.b * b.a) * weight;
-        sum[3] += (a.a + b.a) * weight;
+        for (size_t i = 0; i + 1 < colors.length(); i++) {
+            const Color& a = colors[i];
+            const Color& b = colors[i + 1];
+
+            sum[0] += (a.r * a.a + b.r * b.a) * weight;
+            sum[1] += (a.g * a.a + b.g * b.a) * weight;
+            sum[2] += (a.b * a.a + b.b * b.a) * weight;
+            sum[3] += (a.a + b.a) * weight;
+        }
+    } else {
+        R total = stops.back().offset - stops[0].offset;
+
+        for (size_t i = 0; i + 1 < stops.length(); i++) {
+            R span = stops[i + 1].offset - stops[i].offset;
+
+            if (!(span > real(0.))) {
+                continue;
+            }
+
+            R weight = span / total;
+            R meanW = real(0.5);
+
+            if (stops[i + 1].hasHint) {
+                R h = stops[i + 1].hint;
+
+                meanW = h <= real(0.) ? real(1.) : (h >= real(1.) ? real(0.) : real(1.) / (log(real(0.5)) / log(h) + real(1.)));
+            }
+
+            const Color& a = stops[i].color;
+            const Color& b = stops[i + 1].color;
+            R wa = (real(1.) - meanW) * weight;
+            R wb = meanW * weight;
+
+            sum[0] += a.r * a.a * wa + b.r * b.a * wb;
+            sum[1] += a.g * a.a * wa + b.g * b.a * wb;
+            sum[2] += a.b * a.a * wa + b.b * b.a * wb;
+            sum[3] += a.a * wa + b.a * wb;
+        }
     }
 
     return sum[3] > real(0.) ? solidPaint(l, Color{sum[0] / sum[3], sum[1] / sum[3], sum[2] / sum[3], real(1.)}, sum[3]) : nullptr;
@@ -30822,6 +31017,7 @@ auto Render<M>::cssGradientPaint(Lowering& l, const CssGradient& g, R w, R h, co
     DevicePaint* paint = l.pool->template make<DevicePaint>();
     Matrix ellipse = identity();
     R length;
+    bool degenerateRx = false;
 
     memset(paint, 0, sizeof(DevicePaint));
 
@@ -30833,7 +31029,7 @@ auto Render<M>::cssGradientPaint(Lowering& l, const CssGradient& g, R w, R h, co
         paint->cx = shapeLength(g.center[0], w, vp, fs);
         paint->cy = shapeLength(g.center[1], h, vp, fs);
         paint->x1 = real(fmod(g.angle, widen(360.)));
-        paint->x2 = real(2.) * pi * hypot(w, h);
+        paint->x2 = real(2.) * pi * hypot(maxf(w, maxf(fabs(paint->cx), fabs(w - paint->cx))), maxf(h, maxf(fabs(paint->cy), fabs(h - paint->cy))));
     } else if (!g.radial) {
         // The line through the middle, as long as the box is across it.
         R dx;
@@ -30891,6 +31087,7 @@ auto Render<M>::cssGradientPaint(Lowering& l, const CssGradient& g, R w, R h, co
         // at the centre; and one of no height, as wide as can be, flat,
         // which percentages outweigh.
         if (!(rx > real(0.))) {
+            degenerateRx = true;
             rx = real(1.) / real(1024.);
             ry = g.circle ? rx : rx * real(16777216.);
         } else if (!(ry > real(0.))) {
@@ -30907,7 +31104,56 @@ auto Render<M>::cssGradientPaint(Lowering& l, const CssGradient& g, R w, R h, co
         paint->r = rx;
     }
 
-    cssStops(g, length, vp, fs, stops);
+    cssStops(g, length, vp, fs, stops, degenerateRx);
+
+    // Non-repeating radial gradients never draw negative radii, but stops
+    // before zero still interpolate into the colour at radius zero.
+    if (!g.repeating && g.radial && stops[0].offset < real(0.)) {
+        if (stops.back().offset <= real(0.)) {
+            Color last = stops.back().color;
+
+            return solidPaint(l, Color{last.r, last.g, last.b, real(1.)}, last.a);
+        }
+
+        size_t k = 1;
+
+        while (k < stops.length() && stops[k].offset <= real(0.)) {
+            k++;
+        }
+
+        Vector<GradientStop> clipped(ctx);
+        const GradientStop& a = stops[k - 1];
+        GradientStop b = stops[k];
+
+        if (a.offset == real(0.)) {
+            clipped.pushBack(a);
+        } else if (b.hasHint && b.hint > real(0.) && b.hint < real(1.)) {
+            clipped.pushBack(GradientStop{real(0.), a.color, {}, real(0.5), real(0.), false});
+            b.u0 = -a.offset / (b.offset - a.offset);
+        } else if (b.hasHint && b.hint <= real(0.)) {
+            clipped.pushBack(GradientStop{real(0.), b.color, {}, real(0.5), real(0.), false});
+            b.hasHint = false;
+        } else if (b.hasHint && b.hint >= real(1.)) {
+            clipped.pushBack(GradientStop{real(0.), a.color, {}, real(0.5), real(0.), false});
+        } else {
+            R w0 = -a.offset / (b.offset - a.offset);
+            R alpha = a.color.a + (b.color.a - a.color.a) * w0;
+            R wa = (real(1.) - w0) * a.color.a;
+            R wb = w0 * b.color.a;
+            R sum = wa + wb;
+            Color c0 = sum > real(0.) ? Color{(a.color.r * wa + b.color.r * wb) / sum, (a.color.g * wa + b.color.g * wb) / sum, (a.color.b * wa + b.color.b * wb) / sum, alpha} : Color{a.color.r + (b.color.r - a.color.r) * w0, a.color.g + (b.color.g - a.color.g) * w0, a.color.b + (b.color.b - a.color.b) * w0, alpha};
+
+            clipped.pushBack(GradientStop{real(0.), c0, {}, real(0.5), real(0.), false});
+        }
+
+        clipped.pushBack(b);
+
+        for (size_t i = k + 1; i < stops.length(); i++) {
+            clipped.pushBack(stops[i]);
+        }
+
+        stops.xchg(clipped);
+    }
 
     R lo = stops[0].offset;
     R hi = stops.back().offset;
@@ -30917,11 +31163,11 @@ auto Render<M>::cssGradientPaint(Lowering& l, const CssGradient& g, R w, R h, co
     // a radial one's from its centre, a conic's whole turn.
     if (!g.repeating) {
         lo = g.radial ? real(0.) : minf(lo, real(0.));
-        hi = maxf(hi, real(1.));
+        hi = degenerateRx ? maxf(hi, real(0.)) : maxf(hi, real(1.));
     }
 
     if (!(hi > lo)) {
-        return flatGradient(l, g, length, vp, fs);
+        return flatGradient(l, g, length, vp, fs, degenerateRx);
     }
 
     if (g.radial && lo < real(0.)) {
@@ -30963,12 +31209,17 @@ auto Render<M>::cssGradientPaint(Lowering& l, const CssGradient& g, R w, R h, co
     }
 
     paint->spread = g.repeating ? SpreadRepeat : SpreadPad;
+    paint->premultiplied = true;
+    paint->hasHints = false;
     paint->stopCount = (u32)stops.length();
     paint->stops = (GradientStop*)l.pool->allocate(sizeof(GradientStop) * stops.length());
     memcpy(paint->stops, stops.data(), sizeof(GradientStop) * stops.length());
 
     for (u32 i = 0; i < paint->stopCount; i++) {
-        storeColor(paint->stops[i].stored, paint->stops[i].color);
+        const Color& c = paint->stops[i].color;
+
+        paint->hasHints = paint->hasHints || paint->stops[i].hasHint;
+        storeColor(paint->stops[i].stored, Color{c.r * c.a, c.g * c.a, c.b * c.a, c.a});
     }
 
     // An ellipse too thin for a float draws as one of no height.
@@ -36614,11 +36865,34 @@ void Render<M>::gradientColor(const DevicePaint& paint, R t, u16* out) {
 
         const GradientStop& a = stops[i - 1];
         const GradientStop& b = stops[i];
-        u32 f = toUnit16((t - a.offset) / (b.offset - a.offset));
+        R u = (t - a.offset) / (b.offset - a.offset);
+        R w = u;
+
+        if (b.hasHint) {
+            if (b.u0 > real(0.)) {
+                u = b.u0 + (real(1.) - b.u0) * u;
+            }
+
+            if (b.hint <= real(0.)) {
+                w = real(1.);
+            } else if (b.hint >= real(1.)) {
+                w = real(0.);
+            } else {
+                w = u <= real(0.) ? real(0.) : pow(u, log(real(0.5)) / log(b.hint));
+            }
+        }
+
+        u32 f = toUnit16(w);
 
         for (int k = 0; k < 4; k++) {
             c[k] = mix16(a.stored[k], b.stored[k], f);
         }
+    }
+
+    if (paint.premultiplied) {
+        memcpy(out, c, sizeof(c));
+
+        return;
     }
 
     // Stops blended in linear light go back to sRGB on the curve.
@@ -36647,6 +36921,22 @@ void Render<M>::gradientMean(const DevicePaint& paint, u16* out) {
     R sums[4] = {num(0), num(0), num(0), num(0)};
     auto interval = [&](const GradientStop& a, const GradientStop& b, R span) {
         if (span <= real(0.0)) {
+            return;
+        }
+
+        if (paint.premultiplied) {
+            R meanW = real(0.5);
+
+            if (b.hasHint) {
+                R h = b.hint;
+
+                meanW = h <= real(0.) ? real(1.) : (h >= real(1.) ? real(0.) : real(1.) / (log(real(0.5)) / log(h) + real(1.)));
+            }
+
+            for (int k = 0; k < 4; k++) {
+                sums[k] += span * ((real(1.) - meanW) * real(a.stored[k]) + meanW * real(b.stored[k]));
+            }
+
             return;
         }
 
@@ -36712,7 +37002,7 @@ void Render<M>::prepareGradient(const Lowering& l, DevicePaint& paint) {
     // at least a pixel's step over its growth and the focus's offset
     // somewhere along every step: an ellipse as thin as the doubles
     // hold takes its mean too, as one too thin for a float did.
-    if (paint.spread != SpreadPad && (paint.type == PaintType::Linear || paint.type == PaintType::Radial)) {
+    if (paint.spread != SpreadPad && (paint.type == PaintType::Linear || paint.type == PaintType::Radial || paint.type == PaintType::Conic)) {
         bool mean;
 
         if (paint.type == PaintType::Linear) {
@@ -36720,6 +37010,10 @@ void Render<M>::prepareGradient(const Lowering& l, DevicePaint& paint) {
             R ty = m.c * paint.ux + m.d * paint.uy;
 
             mean = fabs(tx) >= real(256.0) || fabs(ty) >= real(256.0);
+        } else if (paint.type == PaintType::Conic) {
+            R step = minf(hypot(m.a, m.b), hypot(m.c, m.d));
+
+            mean = step >= real(256.0) * paint.x2 * (paint.r - paint.fr);
         } else {
             R step = maxf(hypot(m.a, m.b), hypot(m.c, m.d));
 
@@ -36762,8 +37056,8 @@ void Render<M>::prepareGradient(const Lowering& l, DevicePaint& paint) {
     }
 
     // A step holding a stop, at either end too, is not linear in t; nor is
-    // any step of stops blended in linear light, which the sRGB curve bends.
-    memset(paint.kinks, paint.linear ? 1 : 0, size);
+    // any step of stops blended in linear light or along a CSS hint curve.
+    memset(paint.kinks, (paint.linear || paint.hasHints) ? 1 : 0, size);
 
     // A stop at an entry ends the step before it and starts the one
     // after; one within a thousandth of an entry, whose place among
@@ -36781,7 +37075,7 @@ void Render<M>::prepareGradient(const Lowering& l, DevicePaint& paint) {
         }
     }
 
-    paint.jumps = (R*)l.pool->allocate(sizeof(R) * paint.stopCount);
+    paint.jumps = (R*)l.pool->allocate(sizeof(R) * paint.stopCount * 2);
     paint.jumpCount = 0;
     paint.steep = real(0.);
 
@@ -36795,7 +37089,26 @@ void Render<M>::prepareGradient(const Lowering& l, DevicePaint& paint) {
         }
 
         if (b.offset > a.offset) {
-            paint.steep = maxf(paint.steep, rise / (b.offset - a.offset));
+            R slope = rise / (b.offset - a.offset);
+
+            if (b.hasHint && rise > real(0.)) {
+                if (b.hint <= real(0.)) {
+                    paint.jumps[paint.jumpCount++] = a.offset;
+                } else if (b.hint >= real(1.)) {
+                    paint.jumps[paint.jumpCount++] = b.offset;
+                } else {
+                    R e = log(real(0.5)) / log(b.hint);
+
+                    if (e < real(1.)) {
+                        paint.jumps[paint.jumpCount++] = a.offset;
+                        slope /= maxf(b.hint, real(1e-6));
+                    } else {
+                        slope *= e;
+                    }
+                }
+            }
+
+            paint.steep = maxf(paint.steep, slope);
         } else if (rise > real(0.)) {
             paint.jumps[paint.jumpCount++] = b.offset;
         }
