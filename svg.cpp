@@ -9199,7 +9199,6 @@ namespace {
         Vector<u8> painted;
         Vector<u32> step;
         Vector<u16> between;
-        Vector<u16> entries;
 
         explicit PaintRows(Context& ctx);
     };
@@ -9254,7 +9253,6 @@ Render<M>::PaintRows::PaintRows(Context& ctx)
     , painted(ctx)
     , step(ctx)
     , between(ctx)
-    , entries(ctx)
 {
 }
 
@@ -9755,15 +9753,12 @@ namespace {
         }
     }
 
-    // Blends of pairs of pixels side by side at a factor each, 65535 for
-    // all of the second.
-    static void mixSpan(u16* __restrict d, const u16* __restrict pairs, const u16* __restrict factor, size_t count) {
-        for (size_t p = 0; p < count; p++) {
-            for (int i = 0; i < 4; i++) {
-                u32 f = factor[p];
+    // Blends two adjacent table entries at factor f (65535 = second).
+    static inline void mixPair(u16* __restrict d, const u16* __restrict pair, u32 f) {
+        u32 inv = 65535u - f;
 
-                d[p * 4 + i] = (u16)div65535((u32)pairs[p * 8 + i] * (65535u - f) + (u32)pairs[p * 8 + 4 + i] * f);
-            }
+        for (int c = 0; c < 4; c++) {
+            d[c] = (u16)div65535((u32)pair[c] * inv + (u32)pair[4 + c] * f);
         }
     }
 }
@@ -38441,17 +38436,19 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
         return;
     }
 
-    rows.t.zero(count);
-    rows.painted.reserve(count);
+    if constexpr (RealOf<R>::keys) {
+        rows.t.reserve(count);
+    } else {
+        rows.t.zero(count);
+    }
+
     rows.step.reserve(count);
     rows.between.reserve(count);
-    rows.entries.reserve((size_t)count * 8);
 
-    R* ts = rows.t.mutData();
-    u8* painted = rows.painted.mutData();
-    u32* steps = rows.step.mutData();
-    u16* between = rows.between.mutData();
-    u16* entries = rows.entries.mutData();
+    R* __restrict ts = rows.t.mutData();
+    u8* __restrict painted = nullptr;
+    u32* __restrict steps = rows.step.mutData();
+    u16* __restrict between = rows.between.mutData();
 
     // The row's part of the map to the gradient's space, the products
     // apply forms, taken once.
@@ -38470,9 +38467,11 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
             R px = real((x + (int)i)) + real(0.5);
 
             ts[i] = linearT(x1, y1, ux, uy, m.a * px + rowX + m.e, m.b * px + rowY + m.f);
-            painted[i] = 1;
         }
     } else if (paint.type == PaintType::Radial) {
+        rows.painted.reserve(count);
+        painted = rows.painted.mutData();
+
         Radial g = radialOf(paint);
         R fx = paint.fx;
         R fy = paint.fy;
@@ -38491,7 +38490,11 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
         bool bounded = slack > real(0.) && (paint.restarts || paint.jumpCount > 0 || paint.steep > real(0.));
 
         if (bounded) {
-            rows.error.zero(count);
+            if constexpr (RealOf<R>::keys) {
+                rows.error.reserve(count);
+            } else {
+                rows.error.zero(count);
+            }
         }
 
         R* errors = bounded ? rows.error.mutData() : nullptr;
@@ -38531,7 +38534,11 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
         // the direction open, the value decides, as it does where it
         // could carry the turn across its start, a seam of the colour
         // (D61).
-        rows.error.zero(count);
+        if constexpr (RealOf<R>::keys) {
+            rows.error.reserve(count);
+        } else {
+            rows.error.zero(count);
+        }
 
         R* errors = rows.error.mutData();
         R along = real(count) + fabs(real(x)) + real(1.);
@@ -38548,6 +38555,7 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
 
             if (!(distance > reach)) {
                 unsure = true;
+                errors[i] = real(0.);
             } else {
                 R error = real(3.) * (reach / (real(2.) * pi * distance) + slack * (real(2.) + fabs(paint.x1) / real(360.)));
 
@@ -38557,7 +38565,6 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
             }
 
             ts[i] = (turn - paint.fr) / span;
-            painted[i] = 1;
         }
 
         if (unsure) {
@@ -38598,7 +38605,7 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
             const R* errors = rows.error.data();
 
             for (u32 i = 0; i < count; i++) {
-                if (!painted[i]) {
+                if (painted && !painted[i]) {
                     continue;
                 }
 
@@ -38656,54 +38663,75 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
         }
     }
 
-    // The t spread.
-    if (paint.spread == SpreadPad) {
-        for (u32 i = 0; i < count; i++) {
-            ts[i] = clampUnit(ts[i]);
-        }
-    } else {
-        for (u32 i = 0; i < count; i++) {
-            ts[i] = spreadT(ts[i], paint.spread);
-        }
-    }
-
+    // Spread t, map to table steps and blend fractions in one pass.
     R last = real((paint.tableSize - 1));
     R top = real((paint.tableSize - 2));
 
-    for (u32 i = 0; i < count; i++) {
-        R at = minf(maxf(ts[i], real(0.)), real(1.)) * last;
-        R whole = minf(floor(at), top);
+    if (paint.spread == SpreadPad) {
+        for (u32 i = 0; i < count; i++) {
+            R t = minf(maxf(ts[i], real(0.)), real(1.));
+            R at = t * last;
+            R whole = minf(floor(at), top);
 
-        between[i] = (u16)toUnit16(at - whole);
-        steps[i] = (u32)whole;
-    }
-
-    // Each pixel's two entries; one the gradient leaves out, or whose
-    // step holds a stop, takes one colour twice.
-    for (u32 i = 0; i < count; i++) {
-        u16* pair = entries + (size_t)i * 8;
-
-        if (!painted[i]) {
-            between[i] = 0;
-
-            if (paint.beyond) {
-                memcpy(pair, paint.beyond16, sizeof(paint.beyond16));
-            } else {
-                memset(pair, 0, sizeof(u16) * 4);
-                cover[i] = 0;
-            }
-        } else if (paint.kinks[steps[i]]) {
-            between[i] = 0;
-            gradientColor(paint, minf(maxf(ts[i], real(0.)), real(1.)), pair);
-        } else {
-            memcpy(pair, paint.table + (size_t)steps[i] * 4, sizeof(u16) * 8);
-            continue;
+            ts[i] = t;
+            between[i] = (u16)toUnit16(at - whole);
+            steps[i] = (u32)whole;
         }
+    } else {
+        for (u32 i = 0; i < count; i++) {
+            R t = minf(maxf(spreadT(ts[i], paint.spread), real(0.)), real(1.));
+            R at = t * last;
+            R whole = minf(floor(at), top);
 
-        memcpy(pair + 4, pair, sizeof(u16) * 4);
+            ts[i] = t;
+            between[i] = (u16)toUnit16(at - whole);
+            steps[i] = (u32)whole;
+        }
     }
 
-    mixSpan(out, entries, between, count);
+    // Blend directly from the gradient table into out without an
+    // intermediate pairs buffer.
+    const u16* __restrict table = paint.table;
+    const u8* __restrict kinks = paint.kinks;
+    u16* __restrict dstOut = out;
+
+    if (!painted) {
+        for (u32 i = 0; i < count; i++) {
+            u32 step = steps[i];
+            u16* dst = dstOut + (size_t)i * 4;
+
+            if (kinks[step]) {
+                gradientColor(paint, ts[i], dst);
+                continue;
+            }
+
+            mixPair(dst, table + (size_t)step * 4, between[i]);
+        }
+    } else {
+        for (u32 i = 0; i < count; i++) {
+            u16* dst = dstOut + (size_t)i * 4;
+
+            if (!painted[i]) {
+                if (paint.beyond) {
+                    memcpy(dst, paint.beyond16, sizeof(paint.beyond16));
+                } else {
+                    memset(dst, 0, sizeof(u16) * 4);
+                    cover[i] = 0;
+                }
+
+                continue;
+            }
+
+            u32 step = steps[i];
+
+            if (kinks[step]) {
+                gradientColor(paint, ts[i], dst);
+                continue;
+            }
+
+            mixPair(dst, table + (size_t)step * 4, between[i]);
+        }
+    }
 }
 
 // The pixels a raster paint samples, read when a fill first draws it:
