@@ -7406,7 +7406,7 @@ namespace {
         void emitContext(Lowering& l, const Context3D& context);
         void lowerContext(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& ctm, const Matrix4& own, Viewport vp);
         Matrix vectorEffectMatrix(const Matrix& host, const Matrix& m, const Matrix& own, u8 effects);
-        void paintCanvas(Lowering& l, const ComputedStyle& style, Viewport vp);
+        void paintCanvas(Lowering& l, const ComputedStyle& style, Viewport vp, const Matrix* space = nullptr);
         void lowerElement(Lowering& l, Node* node, const ComputedStyle& parent, const Matrix& ctm, Viewport vp);
         void lowerElementIn(Lowering& l, Node* node, const ComputedStyle& parent, const Matrix& ctm, Viewport vp, bool participates);
         void writeSpan(const Plane& plane, int x0, int x1, int y, const R* src);
@@ -9125,6 +9125,8 @@ namespace {
         Vector<u64> broken;
         u32 width;
         u32 height;
+        u32 canvasWidth;
+        u32 canvasHeight;
         R docWidth;
         R docHeight;
         // The document's size as read, where its root draws: the maps of
@@ -31705,6 +31707,21 @@ IntBox Render<M>::pixelBox(const Box& box, const IntBox& limit) {
     return out;
 }
 
+namespace {
+    // Decodes a single CSS identifier token from an attribute (handling CSS
+    // backslash escapes), falling back to the trimmed raw attribute text.
+    static StringView attributeIdent(const Document& doc, u32 atom) {
+        if (!atom) {
+            return StringView();
+        }
+
+        Token one;
+        const Token* t = single(attributeTokens(doc, atom, one));
+
+        return t && t->type == TokenType::Ident ? t->text : trim(textOf(doc, atom));
+    }
+}
+
 template <class M>
 int Render<M>::filterInput(const Document& doc, const Node* node, u32 name, const Vector<FilterPrimitive>& done, int fallback) {
     u32 value = attribute(node, name);
@@ -31713,7 +31730,7 @@ int Render<M>::filterInput(const Document& doc, const Node* node, u32 name, cons
         return fallback;
     }
 
-    StringView text = trim(textOf(doc, value));
+    StringView text = attributeIdent(doc, value);
 
     if (text == SV("SourceGraphic")) {
         return InputSourceGraphic;
@@ -31742,7 +31759,7 @@ int Render<M>::filterInput(const Document& doc, const Node* node, u32 name, cons
     for (size_t i = done.length(); i > 0; i--) {
         u32 result = attribute(done[i - 1].node, AtomResult);
 
-        if (result && trim(textOf(doc, result)) == text) {
+        if (result && attributeIdent(doc, result) == text) {
             return (int)(i - 1);
         }
     }
@@ -31907,31 +31924,32 @@ auto Render<M>::lowerFilter(Lowering& l, Node* element, const ComputedStyle& par
         u32 wValue = attribute(child, AtomWidth);
         u32 hValue = attribute(child, AtomHeight);
         bool boxPrimitives = filter->boxPrimitives;
+        Length subLength;
 
-        if (xValue) {
-            R x = filterLength(doc, xValue, boxPrimitives, Axis::X, vp, childStyle.fontSize, real(0.));
+        if (xValue && attributeLength(doc, xValue, subLength)) {
+            R x = boxPrimitives ? boxFraction(subLength, vp, childStyle.fontSize) : resolveLength(subLength, Axis::X, vp, childStyle.fontSize);
             R width = user.x1 - user.x0;
 
             user.x0 = boxPrimitives ? bbox.x0 + x * bw : x;
             user.x1 = user.x0 + width;
         }
 
-        if (yValue) {
-            R y = filterLength(doc, yValue, boxPrimitives, Axis::Y, vp, childStyle.fontSize, real(0.));
+        if (yValue && attributeLength(doc, yValue, subLength)) {
+            R y = boxPrimitives ? boxFraction(subLength, vp, childStyle.fontSize) : resolveLength(subLength, Axis::Y, vp, childStyle.fontSize);
             R height = user.y1 - user.y0;
 
             user.y0 = boxPrimitives ? bbox.y0 + y * bh : y;
             user.y1 = user.y0 + height;
         }
 
-        if (wValue) {
-            R width = filterLength(doc, wValue, boxPrimitives, Axis::X, vp, childStyle.fontSize, real(0.));
+        if (wValue && attributeLength(doc, wValue, subLength)) {
+            R width = boxPrimitives ? boxFraction(subLength, vp, childStyle.fontSize) : resolveLength(subLength, Axis::X, vp, childStyle.fontSize);
 
             user.x1 = user.x0 + (boxPrimitives ? width * bw : width);
         }
 
-        if (hValue) {
-            R height = filterLength(doc, hValue, boxPrimitives, Axis::Y, vp, childStyle.fontSize, real(0.));
+        if (hValue && attributeLength(doc, hValue, subLength)) {
+            R height = boxPrimitives ? boxFraction(subLength, vp, childStyle.fontSize) : resolveLength(subLength, Axis::Y, vp, childStyle.fontSize);
 
             user.y1 = user.y0 + (boxPrimitives ? height * bh : height);
         }
@@ -32049,8 +32067,8 @@ auto Render<M>::lowerFilters(Lowering& l, Node* element, const ComputedStyle& pa
 
     for (u32 i = 0; i < style.filterCount; i++) {
         const FilterItem& item = style.filters[i];
-        bool linear = last && last->count && last->primitives[last->count - 1].linear;
-        Filter* filter = item.kind == FilterFunction::Reference ? lowerFilter(l, element, parent, m, vp, targets[i]) : functionFilter(l, item, m, linear);
+        // CSS filter functions always operate in sRGB (Filter Effects 1).
+        Filter* filter = item.kind == FilterFunction::Reference ? lowerFilter(l, element, parent, m, vp, targets[i]) : functionFilter(l, item, m, false);
 
         if (!filter) {
             continue;
@@ -33132,15 +33150,15 @@ bool Render<M>::givenSide(const Document& doc, const Node* node, u32 name) {
 template <class M>
 auto Render<M>::rootContent(Lowering& l, Node* node) -> Matrix {
     Box viewBox;
-    R cw = real(l.width);
-    R ch = real(l.height);
+    R cw = real(l.canvasWidth);
+    R ch = real(l.canvasHeight);
 
     if (parseViewBox(*l.doc, node, viewBox)) {
         Wide numbers[4];
 
         // The root's viewBox onto the raster, of the numbers as read.
         if (l.docRead && node == l.doc->root && parseViewBoxNumbers(*l.doc->pool, textOf(*l.doc, attribute(node, AtomViewBox)), numbers)) {
-            return readViewBoxTransform(*l.doc, node, numbers, num((double)l.width), num((double)l.height));
+            return readViewBoxTransform(*l.doc, node, numbers, num((double)l.canvasWidth), num((double)l.canvasHeight));
         }
 
         return viewBoxTransform(*l.doc, node, viewBox, cw, ch);
@@ -33162,45 +33180,45 @@ auto Render<M>::rootStretch(const Lowering& l) -> Matrix {
     // Of the document's size as read, where it is the root's.
     if constexpr (M::narrow) {
         if (l.docRead) {
-            Wide sx = Wide(l.width) / l.docWidthRead;
-            Wide sy = Wide(l.height) / l.docHeightRead;
+            Wide sx = Wide(l.canvasWidth) / l.docWidthRead;
+            Wide sy = Wide(l.canvasHeight) / l.docHeightRead;
 
             return exactly(scaling(real(real(sx)), real(real(sy))), sx, num(0.), num(0.), sy, num(0.), num(0.));
         }
     }
 
-    return scaling(real(l.width) / l.docWidth, real(l.height) / l.docHeight);
+    return scaling(real(l.canvasWidth) / l.docWidth, real(l.canvasHeight) / l.docHeight);
 }
 
 template <class M>
 auto Render<M>::rootUnstretch(const Lowering& l) -> Matrix {
-    if (!(l.docWidth > real(0.) && l.docHeight > real(0.) && l.width > 0 && l.height > 0)) {
+    if (!(l.docWidth > real(0.) && l.docHeight > real(0.) && l.canvasWidth > 0 && l.canvasHeight > 0)) {
         return identity();
     }
 
     // Of the document's size as read, where it is the root's.
     if constexpr (M::narrow) {
         if (l.docRead) {
-            Wide sx = l.docWidthRead / Wide(l.width);
-            Wide sy = l.docHeightRead / Wide(l.height);
+            Wide sx = l.docWidthRead / Wide(l.canvasWidth);
+            Wide sy = l.docHeightRead / Wide(l.canvasHeight);
 
             return exactly(scaling(real(real(sx)), real(real(sy))), sx, num(0.), num(0.), sy, num(0.), num(0.));
         }
     }
 
-    return scaling(l.docWidth / real(l.width), l.docHeight / real(l.height));
+    return scaling(l.docWidth / real(l.canvasWidth), l.docHeight / real(l.canvasHeight));
 }
 
 template <class M>
 auto Render<M>::rootBox(const Lowering& l) -> Box {
-    return l.docWidth > real(0.) && l.docHeight > real(0.) ? Box{real(0.), real(0.), l.docWidth, l.docHeight} : Box{real(0.), real(0.), real(l.width), real(l.height)};
+    return l.docWidth > real(0.) && l.docHeight > real(0.) ? Box{real(0.), real(0.), l.docWidth, l.docHeight} : Box{real(0.), real(0.), real(l.canvasWidth), real(l.canvasHeight)};
 }
 
 template <class M>
 void Render<M>::lowerSvg(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp) {
     if (node == l.doc->root) {
-        R w = real(l.width);
-        R h = real(l.height);
+        R w = real(l.canvasWidth);
+        R h = real(l.canvasHeight);
 
         l.rootFontSize = style.fontSize;
 
@@ -33248,7 +33266,7 @@ void Render<M>::lowerSvg(Lowering& l, Node* node, const ComputedStyle& style, co
         }
 
         // The raster's own size, its place none.
-        Wide own[4] = {num(0.), num(0.), widen(real(l.width)), widen(real(l.height))};
+        Wide own[4] = {num(0.), num(0.), widen(real(l.canvasWidth)), widen(real(l.canvasHeight))};
 
         lowerViewport(l, node, style, m, vp, node, real(0.), real(0.), w, h, !style.overflowVisible, own);
 
@@ -34734,18 +34752,20 @@ bool Render<M>::primitiveReach(const Filter& f, const FilterPrimitive& p, R scal
             }
 
             break;
-        case AtomFeDropShadow:
+        case AtomFeDropShadow: {
             dx = p.node ? userX(f, numberOf(doc, p.node, AtomDx, real(2.))) : p.params[0];
             dy = p.node ? userY(f, numberOf(doc, p.node, AtomDy, real(2.))) : p.params[1];
             sx = p.node ? real(2.) : p.params[2];
             sy = sx;
 
-            if (p.node && attribute(p.node, AtomStdDeviation) && !numberPair(doc, p.node, AtomStdDeviation, sx, sy)) {
-                sx = real(0.);
-                sy = real(0.);
-            }
+            R px = real(0.);
+            R py = real(0.);
 
-            break;
+            if (p.node && attribute(p.node, AtomStdDeviation) && numberPair(doc, p.node, AtomStdDeviation, px, py)) {
+                sx = px;
+                sy = py;
+            }
+        } break;
         case AtomFeMorphology: {
             R rx = real(0.);
             R ry = real(0.);
@@ -34754,18 +34774,60 @@ bool Render<M>::primitiveReach(const Filter& f, const FilterPrimitive& p, R scal
                 reach += maxf(userX(f, rx) * scaleX, userY(f, ry) * scaleY) + real(1.);
             }
         } break;
-        case AtomFeConvolveMatrix:
-            reach += real(32.);
-            break;
+        case AtomFeConvolveMatrix: {
+            R ox = real(3.);
+            R oy = real(3.);
+
+            if (attribute(p.node, AtomOrder) && (!numberPair(doc, p.node, AtomOrder, ox, oy) || !(ox >= real(1.)) || !(oy >= real(1.)))) {
+                ox = oy = real(3.);
+            }
+
+            if (ox < real(33.) && oy < real(33.)) {
+                int orderX = (int)ox;
+                int orderY = (int)oy;
+                int targetX = integerOf(doc, p.node, AtomTargetX, orderX / 2);
+                int targetY = integerOf(doc, p.node, AtomTargetY, orderY / 2);
+
+                if (targetX < 0 || targetX >= orderX) {
+                    targetX = orderX / 2;
+                }
+
+                if (targetY < 0 || targetY >= orderY) {
+                    targetY = orderY / 2;
+                }
+
+                int spanX = targetX > orderX - 1 - targetX ? targetX : orderX - 1 - targetX;
+                int spanY = targetY > orderY - 1 - targetY ? targetY : orderY - 1 - targetY;
+                R unitX = real(1.);
+                R unitY = real(1.);
+
+                if (attribute(p.node, AtomKernelUnitLength) && numberPair(doc, p.node, AtomKernelUnitLength, unitX, unitY) && unitX > real(0.) && unitY > real(0.)) {
+                    unitX = userX(f, unitX) * scaleX;
+                    unitY = userY(f, unitY) * scaleY;
+                } else {
+                    unitX = real(1.);
+                    unitY = real(1.);
+                }
+
+                reach += maxf(real(spanX) * unitX, real(spanY) * unitY) + real(1.);
+            }
+        } break;
         case AtomFeDisplacementMap: {
             R scale = numberOf(doc, p.node, AtomScale, real(0.));
 
             reach += maxf(fabs(userX(f, scale) * scaleX), fabs(userY(f, scale) * scaleY)) * real(0.5) + real(1.);
         } break;
         case AtomFeDiffuseLighting:
-        case AtomFeSpecularLighting:
-            reach += real(1.);
-            break;
+        case AtomFeSpecularLighting: {
+            R kx = real(1.);
+            R ky = real(1.);
+
+            if (attribute(p.node, AtomKernelUnitLength) && numberPair(doc, p.node, AtomKernelUnitLength, kx, ky) && kx > real(0.) && ky > real(0.)) {
+                reach += maxf(userX(f, kx) * scaleX, userY(f, ky) * scaleY) + real(1.);
+            } else {
+                reach += real(1.);
+            }
+        } break;
         case AtomFeTile:
             return false;
         default:
@@ -34828,16 +34890,20 @@ bool Render<M>::filterOverflow(const Lowering& l, const Filter* filter, Box& out
     R reach = filterReach(filter);
 
     if (reach >= real(0.)) {
-        out.x0 = maxf(out.x0, -reach);
-        out.y0 = maxf(out.y0, -reach);
-        out.x1 = minf(out.x1, w + reach);
-        out.y1 = minf(out.y1, h + reach);
-    }
+        out.x0 = floor(maxf(maxf(out.x0, -reach), -real(2.) * w));
+        out.y0 = floor(maxf(maxf(out.y0, -reach), -real(2.) * h));
+        out.x1 = ceil(minf(minf(out.x1, w + reach), real(3.) * w));
+        out.y1 = ceil(minf(minf(out.y1, h + reach), real(3.) * h));
+    } else {
+        if (!isfinite(out.x0) || !isfinite(out.y0) || !isfinite(out.x1) || !isfinite(out.y1)) {
+            return false;
+        }
 
-    out.x0 = floor(maxf(out.x0, -real(2.) * w));
-    out.y0 = floor(maxf(out.y0, -real(2.) * h));
-    out.x1 = ceil(minf(out.x1, real(3.) * w));
-    out.y1 = ceil(minf(out.y1, real(3.) * h));
+        out.x0 = floor(out.x0);
+        out.y0 = floor(out.y0);
+        out.x1 = ceil(out.x1);
+        out.y1 = ceil(out.y1);
+    }
 
     return out.x1 > out.x0 && out.y1 > out.y0;
 }
@@ -34847,8 +34913,17 @@ bool Render<M>::filterOverflow(const Lowering& l, const Filter* filter, Box& out
 // lowered on the raster to be measured, as far as the raster's reach.
 template <class M>
 bool Render<M>::lowerFilteredLayer(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp, const Box* fixed, const Filter* measured) {
-    R sx = hypot(m.a, m.b);
-    R sy = hypot(m.c, m.d);
+    bool root = node == l.doc->root;
+    Matrix stretch = root ? rootStretch(l) : identity();
+    Matrix boxM = root ? multiply(m, stretch) : m;
+    R sx = hypot(boxM.a, boxM.b);
+    R sy = hypot(boxM.c, boxM.d);
+
+    if (boxM.b == real(0.) && boxM.d != real(0.)) {
+        sy = fabs(boxM.d);
+    } else if (boxM.c == real(0.) && boxM.a != real(0.)) {
+        sx = fabs(boxM.a);
+    }
     Matrix toLayer = identity();
     R x0;
     R y0;
@@ -34861,7 +34936,7 @@ bool Render<M>::lowerFilteredLayer(Lowering& l, Node* node, const ComputedStyle&
         lw = fixed->x1 - fixed->x0;
         lh = fixed->y1 - fixed->y0;
     } else {
-        if (sx <= real(0.) || sy <= real(0.) || !invert(multiply(m, scaling(real(1.) / sx, real(1.) / sy)), toLayer)) {
+        if (sx <= real(0.) || sy <= real(0.) || !invert(multiply(boxM, scaling(real(1.) / sx, real(1.) / sy)), toLayer)) {
             return false;
         }
 
@@ -34956,24 +35031,51 @@ bool Render<M>::lowerFilteredLayer(Lowering& l, Node* node, const ComputedStyle&
     // exactly (Matrix::wide).
     Matrix layer = multiply(exactly(translation(-x0, -y0), num(1.), num(0.), num(0.), num(1.), widen(-x0), widen(-y0)), toLayer);
     Matrix inner = multiply(layer, m);
+    Matrix innerBox = root ? multiply(inner, stretch) : inner;
+    Matrix outerHost = l.host;
     u32 width = l.width;
     u32 height = l.height;
 
     l.width = (u32)lw;
     l.height = (u32)lh;
+    l.host = multiply(layer, outerHost);
 
-    Filter* filter = lowerFilters(l, node, parent, style, inner, vp);
+    Filter* filter = lowerFilters(l, node, parent, style, innerBox, vp);
 
     Vector<Op> content(ctx);
     Vector<Op>* saved = l.out;
 
     if (filter) {
         l.out = &content;
+
+        if (root) {
+            paintCanvas(l, style, vp, &layer);
+        }
+
+        Op corner = groupOp(real(1.));
+        Box rootSize = root ? rootBox(l) : Box{};
+
+        corner.clipFirst = (u32)l.clips.length();
+        corner.clipCount = 1;
+        corner.clipped = root && rootCornerClip(l, style, innerBox, vp, real(0.), real(0.), rootSize.x1, rootSize.y1);
+
+        u32 cornerIndex = (u32)l.out->length();
+
+        if (corner.clipped) {
+            l.out->pushBack(corner);
+        }
+
         lowerContent(l, node, style, inner, vp);
         lowerOutline(l, node, parent, style, inner, vp);
+
+        if (corner.clipped) {
+            endGroup(l, cornerIndex);
+        }
+
         l.out = saved;
     }
 
+    l.host = outerHost;
     l.width = width;
     l.height = height;
 
@@ -35721,14 +35823,15 @@ auto Render<M>::vectorEffectMatrix(const Matrix& host, const Matrix& m, const Ma
 // load, or a fragment, which names an element and no image, draws
 // nothing.
 template <class M>
-void Render<M>::paintCanvas(Lowering& l, const ComputedStyle& style, Viewport vp) {
+void Render<M>::paintCanvas(Lowering& l, const ComputedStyle& style, Viewport vp, const Matrix* space) {
     Box raster{real(0.), real(0.), vp.width, vp.height};
     Box box = rootBox(l);
-    Matrix stretch = rootStretch(l);
+    Matrix base = space ? *space : identity();
+    Matrix stretch = multiply(base, rootStretch(l));
     Vector<MaskLayer> layers(ctx);
 
     if (style.background.a > real(0.)) {
-        fillBox(l, raster, identity(), solidPaint(l, style.background, real(1.)));
+        fillBox(l, raster, base, solidPaint(l, style.background, real(1.)));
     }
 
     maskLayersOf(*l.doc, style.backgroundParts, true, layers);
@@ -35915,10 +36018,18 @@ void Render<M>::lowerElementIn(Lowering& l, Node* node, const ComputedStyle& par
         resolveMask(l, node, parent, style, boxSpace, vp, op);
     }
 
+    if (style.filterCount && isShape(node->name)) {
+        Path probe(ctx);
+
+        if (!buildShape(l, node, style, vp, probe)) {
+            return;
+        }
+    }
+
     // A filter in a space turned or flipped from the device's, by more
     // than 10^-6 of its scale, is drawn in its own (D61).
-    R magnitude = fabs(m.a) + fabs(m.b) + fabs(m.c) + fabs(m.d);
-    bool complex = style.filterCount && node != l.doc->root && (above(fabs(m.b), real(1e-6) * magnitude, slack * magnitude) || above(fabs(m.c), real(1e-6) * magnitude, slack * magnitude) || m.a < real(0.) || m.d < real(0.));
+    R magnitude = fabs(boxSpace.a) + fabs(boxSpace.b) + fabs(boxSpace.c) + fabs(boxSpace.d);
+    bool complex = style.filterCount && (above(fabs(boxSpace.b), real(1e-6) * magnitude, slack * magnitude) || above(fabs(boxSpace.c), real(1e-6) * magnitude, slack * magnitude) || boxSpace.a < real(0.) || boxSpace.d < real(0.));
     bool offscreen = false;
     Box extent;
     const Filter* measured = nullptr;
@@ -35948,18 +36059,20 @@ void Render<M>::lowerElementIn(Lowering& l, Node* node, const ComputedStyle& par
         l.out->pushBack(op);
     }
 
+    bool rootOuter = node == l.doc->root && !offscreen && !complex;
+
     // The canvas, the root's background, is painted into the root
     // element group, under the root's filter, clip-path, mask and
     // opacity (compositing-1.md, pagebackdrop); the rounded corners of
     // the root's box clip the image the root draws, and not the canvas
     // past it (D52).
-    if (node == l.doc->root) {
+    if (rootOuter) {
         paintCanvas(l, style, vp);
     }
 
     u32 cornerIndex = (u32)l.out->length();
 
-    if (corner.clipped) {
+    if (rootOuter && corner.clipped) {
         l.out->pushBack(corner);
     }
 
@@ -35972,10 +36085,26 @@ void Render<M>::lowerElementIn(Lowering& l, Node* node, const ComputedStyle& par
         Op fallback = groupOp(real(1.));
         u32 fallbackIndex = (u32)l.out->length();
 
-        fallback.filter = lowerFilters(l, node, parent, style, m, vp);
+        fallback.filter = lowerFilters(l, node, parent, style, boxSpace, vp);
         l.out->pushBack(fallback);
+
+        if (root) {
+            paintCanvas(l, style, vp);
+        }
+
+        u32 fallbackCorner = (u32)l.out->length();
+
+        if (root && corner.clipped) {
+            l.out->pushBack(corner);
+        }
+
         lowerContent(l, node, style, m, vp);
         lowerOutline(l, node, parent, style, m, vp);
+
+        if (root && corner.clipped) {
+            endGroup(l, fallbackCorner);
+        }
+
         endGroup(l, fallbackIndex);
     } else if (!offscreen && !complex) {
         lowerContent(l, node, style, m, vp);
@@ -35984,7 +36113,7 @@ void Render<M>::lowerElementIn(Lowering& l, Node* node, const ComputedStyle& par
 
     l.depth--;
 
-    if (corner.clipped) {
+    if (rootOuter && corner.clipped) {
         endGroup(l, cornerIndex);
     }
 
@@ -45874,7 +46003,7 @@ void Render<M>::blurBuffer(FilterRun& run, const Plane& in, const Plane& out, co
 
     int reachX = blurReach(sigmaX);
     int reachY = blurReach(sigmaY);
-    IntBox bound = edged ? IntBox{box.x0 - reachX, box.y0 - reachY, box.x1 + reachX, box.y1 + reachY} : IntBox{0, 0, (int)run.raster->width, (int)run.raster->height};
+    IntBox bound = edged ? IntBox{box.x0 - reachX, box.y0 - reachY, box.x1 + reachX, box.y1 + reachY} : boxJoin(IntBox{0, 0, (int)run.raster->width, (int)run.raster->height}, in.box);
     int x0 = box.x0 - reachX > bound.x0 ? box.x0 - reachX : bound.x0;
     int x1 = box.x1 + reachX < bound.x1 ? box.x1 + reachX : bound.x1;
     int y0 = box.y0 - reachY > bound.y0 ? box.y0 - reachY : bound.y0;
@@ -45993,12 +46122,72 @@ u8 Render<M>::filterBlur(FilterRun& run, const FilterPrimitive& p, const Plane& 
     sy = keepY ? real(0.) : sy;
 
     if (p.in1 == InputFillPaint || p.in1 == InputStrokePaint) {
-        const DevicePaint* paint = p.in1 == InputFillPaint ? f.fillPaint : f.strokePaint;
+        DevicePaint* paint = p.in1 == InputFillPaint ? f.fillPaint : f.strokePaint;
         // These inputs have infinite extent; blurring a constant paint
         // cannot introduce transparent edges at the filter region.
         if (!paint || paint->type == PaintType::Solid) {
             copyBox(in, out, p.box);
             return 3;
+        }
+
+        // Sample the infinite paint across the full blur support around p.box
+        // so non-solid paints (such as gradients and patterns) do not bleed
+        // transparent padding from the canvas boundary.
+        constexpr u64 pixelBudget = 16ull << 20;
+        u64 boxW = p.box.x1 > p.box.x0 ? (u64)(p.box.x1 - p.box.x0) : 0;
+        u64 boxH = p.box.y1 > p.box.y0 ? (u64)(p.box.y1 - p.box.y0) : 0;
+
+        if (boxW > 0 && boxH > 0) {
+            auto capAxis = [&](R sigma, u64 span, u64 other) {
+                if (!(sigma > real(0.))) {
+                    return sigma;
+                }
+
+                u64 maxSpan = pixelBudget / (other > 0 ? other : 1);
+                u64 maxReach = maxSpan > span ? (maxSpan - span) / 2 : 0;
+
+                return minf(sigma, real((double)maxReach) / real(3.));
+            };
+
+            R psx = sx;
+            R psy = sy;
+
+            if (psx > real(0.) && psy > real(0.)) {
+                constexpr u64 side = 4096ull;
+
+                psx = capAxis(psx, boxW, boxH > side ? boxH : side);
+                psy = capAxis(psy, boxH, boxW > side ? boxW : side);
+            } else if (psx > real(0.)) {
+                psx = capAxis(psx, boxW, boxH);
+            } else if (psy > real(0.)) {
+                psy = capAxis(psy, boxH, boxW);
+            }
+
+            int rx = blurReach(psx);
+            int ry = blurReach(psy);
+            IntBox pad{p.box.x0 - rx, p.box.y0 - ry, p.box.x1 + rx, p.box.y1 + ry};
+            Plane extended = makePlane(ctx, pad);
+
+            preparePaint(*run.lowering, *paint);
+
+            for (int y = pad.y0; y < pad.y1; y++) {
+                for (int x = pad.x0; x < pad.x1; x++) {
+                    u16 color[4];
+
+                    if (paintAt(*paint, real(x) + real(.5), real(y) + real(.5), color)) {
+                        memcpy(planeAt(extended, x, y), color, sizeof(color));
+                    }
+                }
+            }
+
+            if (p.linear) {
+                convertInPlace(*run.raster, extended, true);
+            }
+
+            blurBuffer(run, extended, out, p.box, psx, psy, true, EdgeMode::None, pad, Box{real(0.), real(0.), real(0.), real(0.)});
+            releasePlane(ctx, extended);
+
+            return (keepX ? 1 : 0) | (keepY ? 2 : 0);
         }
     }
 
@@ -46024,8 +46213,14 @@ bool Render<M>::filterDropShadow(FilterRun& run, const FilterPrimitive& p, const
     if (!p.node) {
         sx = p.params[2];
         sy = p.params[2];
-    } else if (attribute(p.node, AtomStdDeviation) && !numberPair(*f.doc, p.node, AtomStdDeviation, sx, sy)) {
-        return false;
+    } else if (attribute(p.node, AtomStdDeviation)) {
+        R px = real(0.);
+        R py = real(0.);
+
+        if (numberPair(*f.doc, p.node, AtomStdDeviation, px, py)) {
+            sx = px;
+            sy = py;
+        }
     }
 
     // The deviation goes to a blur, which a negative one disables.
@@ -46166,7 +46361,7 @@ bool Render<M>::filterColorMatrix(FilterRun& run, const FilterPrimitive& p, cons
     Plane in = filterInputBuffer(run, p.in1, p.linear, &straight);
     R m[20] = {num(1), num(0), num(0), num(0), num(0), num(0), num(1), num(0), num(0), num(0), num(0), num(0), num(1), num(0), num(0), num(0), num(0), num(0), num(1), num(0)};
     u32 type = p.node ? attribute(p.node, AtomType) : 0;
-    StringView kind = type ? trim(textOf(doc, type)) : SV("matrix");
+    StringView kind = type ? attributeIdent(doc, type) : SV("matrix");
     Vector<R> values(ctx);
     bool hasValues = p.node && numberList(doc, p.node, AtomValues, values);
 
@@ -46213,7 +46408,7 @@ bool Render<M>::filterColorMatrix(FilterRun& run, const FilterPrimitive& p, cons
 
         memcpy(m, t, sizeof(m));
     } else if (kind == SV("luminanceToAlpha")) {
-        R t[20] = {num(0), num(0), num(0), num(0), num(0), num(0), num(0), num(0), num(0), num(0), num(0), num(0), num(0), num(0), num(0), decimal<R>(0.2125_d), decimal<R>(0.7154_d), decimal<R>(0.0721_d), num(0), num(0)};
+        R t[20] = {num(0), num(0), num(0), num(0), num(0), num(0), num(0), num(0), num(0), num(0), num(0), num(0), num(0), num(0), num(0), decimal<R>(0.2126_d), decimal<R>(0.7152_d), decimal<R>(0.0722_d), num(0), num(0)};
 
         memcpy(m, t, sizeof(m));
     } else if (hasValues && values.length() == 20) {
@@ -46511,18 +46706,36 @@ bool Render<M>::arithmeticOf(const Document& doc, const FilterPrimitive& p) {
 template <class M>
 bool Render<M>::keepsInvalidColor(const Filter& f, const FilterPrimitive& p) {
     int index = (int)(&p - f.primitives);
+
+    if (f.count == 0 || (u32)index + 1 >= f.count) {
+        return false;
+    }
+
+    Vector<u8> live(ctx);
+
+    live.zero(f.count);
+    live.mut(f.count - 1) = 1;
+
+    for (u32 j = f.count; j-- > (u32)index + 1;) {
+        if (!live[j]) {
+            continue;
+        }
+
+        const FilterPrimitive& q = f.primitives[j];
+
+        for (u32 i = (u32)index + 1; i < j; i++) {
+            if (readsResult(q, (int)i)) {
+                live.mut(i) = 1;
+            }
+        }
+    }
+
     bool read = false;
 
     for (u32 j = (u32)index + 1; j < f.count; j++) {
         const FilterPrimitive& q = f.primitives[j];
-        bool second = q.kind == AtomFeComposite || q.kind == AtomFeBlend || q.kind == AtomFeDisplacementMap;
-        bool reads = q.in1 == index || (second && q.in2 == index);
 
-        for (u32 k = 0; k < q.inputCount; k++) {
-            reads = reads || q.inputs[k] == index;
-        }
-
-        if (!reads) {
+        if (!live[j] || !readsResult(q, index)) {
             continue;
         }
 
@@ -47464,11 +47677,15 @@ bool Render<M>::filterConvolve(FilterRun& run, const FilterPrimitive& p, const P
     R divisor = given == given && given != real(0.) ? given : (total == real(0.) ? real(1.) : total);
 
     R bias = numberOf(doc, p.node, AtomBias, real(0.));
-    int targetX = (int)numberOf(doc, p.node, AtomTargetX, real((orderX / 2)));
-    int targetY = (int)numberOf(doc, p.node, AtomTargetY, real((orderY / 2)));
+    int targetX = integerOf(doc, p.node, AtomTargetX, orderX / 2);
+    int targetY = integerOf(doc, p.node, AtomTargetY, orderY / 2);
 
-    if (targetX < 0 || targetX >= orderX || targetY < 0 || targetY >= orderY) {
-        return false;
+    if (targetX < 0 || targetX >= orderX) {
+        targetX = orderX / 2;
+    }
+
+    if (targetY < 0 || targetY >= orderY) {
+        targetY = orderY / 2;
     }
 
     EdgeMode edge = edgeModeOf(doc, p.node, EdgeMode::Duplicate);
@@ -48122,8 +48339,14 @@ void Render<M>::filterTurbulence(FilterRun& run, const FilterPrimitive& p, const
     R fx = real(0.);
     R fy = real(0.);
 
-    if (attribute(p.node, AtomBaseFrequency) && !numberPair(doc, p.node, AtomBaseFrequency, fx, fy)) {
-        return;
+    if (attribute(p.node, AtomBaseFrequency)) {
+        R px = real(0.);
+        R py = real(0.);
+
+        if (numberPair(doc, p.node, AtomBaseFrequency, px, py)) {
+            fx = px;
+            fy = py;
+        }
     }
 
     if (fx < real(0.) || fy < real(0.)) {
@@ -48168,12 +48391,15 @@ void Render<M>::filterTurbulence(FilterRun& run, const FilterPrimitive& p, const
         seed = (long)seedValue;
     }
     u32 type = attribute(p.node, AtomType);
-    bool fractal = type && trim(textOf(doc, type)) == SV("fractalNoise");
+    bool fractal = type && attributeIdent(doc, type) == SV("fractalNoise");
     u32 stitchValue = attribute(p.node, AtomStitchTiles);
-    bool stitching = stitchValue && trim(textOf(doc, stitchValue)) == SV("stitch");
+    bool stitching = stitchValue && attributeIdent(doc, stitchValue) == SV("stitch");
+    R bw = f.bbox.x1 - f.bbox.x0;
+    R bh = f.bbox.y1 - f.bbox.y0;
+    Matrix space = f.boxPrimitives ? multiply(f.ctm, Matrix{bw, real(0.), real(0.), bh, f.bbox.x0, f.bbox.y0}) : f.ctm;
     Matrix inverse;
 
-    if (!invert(f.ctm, inverse)) {
+    if (!invert(space, inverse)) {
         return;
     }
 
@@ -48182,14 +48408,16 @@ void Render<M>::filterTurbulence(FilterRun& run, const FilterPrimitive& p, const
     turbulenceInit(*tb, seed);
 
     const IntBox& box = p.box;
-    R tileW = p.user.x1 - p.user.x0;
-    R tileH = p.user.y1 - p.user.y0;
+    R tileX0 = f.boxPrimitives ? (p.user.x0 - f.bbox.x0) / bw : p.user.x0;
+    R tileY0 = f.boxPrimitives ? (p.user.y0 - f.bbox.y0) / bh : p.user.y0;
+    R tileW = f.boxPrimitives ? (p.user.x1 - p.user.x0) / bw : p.user.x1 - p.user.x0;
+    R tileH = f.boxPrimitives ? (p.user.y1 - p.user.y0) / bh : p.user.y1 - p.user.y0;
     R frequencyX = fx;
     R frequencyY = fy;
     Stitch stitch;
 
     if (stitching) {
-        stitchTiles(frequencyX, frequencyY, p.user.x0, p.user.y0, tileW, tileH, stitch);
+        stitchTiles(frequencyX, frequencyY, tileX0, tileY0, tileW, tileH, stitch);
     }
 
     // A lattice coordinate keeps its fraction to the rounding of its own
@@ -48548,7 +48776,22 @@ void Render<M>::filterLighting(FilterRun& run, const FilterPrimitive& p, const P
         return;
     }
 
-    R constant = numberOf(doc, p.node, specular ? AtomSpecularConstant : AtomDiffuseConstant, real(1.));
+    u32 constAttr = attribute(p.node, specular ? AtomSpecularConstant : AtomDiffuseConstant);
+    R constant = real(1.);
+
+    if (constAttr) {
+        Token one;
+        Tokens tokens = trimmed(attributeTokens(doc, constAttr, one));
+        const Token* q = tokens.begin;
+        R val;
+
+        if (readMathNumber(q, tokens.end, val) && q == tokens.end) {
+            constant = val < real(0.) ? real(0.) : val;
+        } else if (parseNumber(tokens, val) && val >= real(0.)) {
+            constant = val;
+        }
+    }
+
     R shininess = numberOf(doc, p.node, AtomSpecularExponent, real(1.));
     Node* light = nullptr;
 
@@ -48563,20 +48806,25 @@ void Render<M>::filterLighting(FilterRun& run, const FilterPrimitive& p, const P
         return;
     }
 
-    constant = constant < real(0.) ? real(0.) : constant;
-    shininess = shininess < real(1.) ? real(1.) : (shininess > real(128.) ? real(128.) : shininess);
-
-    // The specular power of a cosine, tabulated over 0 to 1.
+    // The specular power of a cosine, tabulated over 0 to 1 for moderate
+    // exponents; unrestricted exponents outside [1, 128] evaluate directly.
+    bool useTable = specular && shininess >= real(1.) && shininess <= real(128.);
     constexpr int powerEntries = 2048;
     R powers[powerEntries + 2];
 
-    for (int i = 0; i <= powerEntries + 1; i++) {
-        powers[i] = pow(minf(real(i) / real(powerEntries), real(1.)), shininess);
+    if (useTable) {
+        for (int i = 0; i <= powerEntries + 1; i++) {
+            powers[i] = pow(minf(real(i) / real(powerEntries), real(1.)), shininess);
+        }
     }
 
     Color lightColor = toSpace(p.lighting, p.linear);
     R bw = f.bbox.x1 - f.bbox.x0;
     R bh = f.bbox.y1 - f.bbox.y0;
+
+    if (f.boxPrimitives) {
+        surfaceScale *= diagonalOf(bw, bh);
+    }
     auto position = [&](u32 nx, u32 ny, u32 nz) {
         R x = numberOf(doc, light, nx, real(0.));
         R y = numberOf(doc, light, ny, real(0.));
@@ -48626,8 +48874,9 @@ void Render<M>::filterLighting(FilterRun& run, const FilterPrimitive& p, const P
         }
     }
 
-    // The box lies on the raster. Its stored alphas, and a pixel around
-    // it taking the nearest in it, feed the slopes in integers.
+    // Read alphas across p.box plus its 1px border from the actual input
+    // buffer so subregion edges still see valid neighboring input pixels.
+    IntBox src = inputBox(run, p.in1);
     const IntBox& box = p.box;
     int columns = box.x1 - box.x0;
     int rows = box.y1 - box.y0;
@@ -48637,28 +48886,22 @@ void Render<M>::filterLighting(FilterRun& run, const FilterPrimitive& p, const P
     Vector<R> colors(ctx);
 
     alpha.zero(across * (size_t)(rows + 2));
-    row.zero((size_t)columns * 4);
+    row.zero(across * 4);
     colors.zero((size_t)columns * 4);
 
-    for (int y = 0; y < rows; y++) {
+    for (int y = -1; y <= rows; y++) {
         u16* a = alpha.mutData() + (size_t)(y + 1) * across;
 
-        readStored(in, box.x0, box.x1, box.y0 + y, row.mutData());
+        readStored(in, box.x0 - 1, box.x1 + 1, box.y0 + y, row.mutData());
 
-        for (int x = 0; x < columns; x++) {
-            a[x + 1] = row[(size_t)x * 4 + 3];
+        for (size_t x = 0; x < across; x++) {
+            a[x] = row[x * 4 + 3];
         }
-
-        a[0] = a[1];
-        a[columns + 1] = a[columns];
     }
-
-    memcpy(alpha.mutData(), alpha.data() + across, sizeof(u16) * across);
-    memcpy(alpha.mutData() + (size_t)(rows + 1) * across, alpha.data() + (size_t)rows * across, sizeof(u16) * across);
 
     // The kernel unit: a pixel apart the slopes take neighbours; with
     // kernelUnitLength, in primitive units and above zero, they take
-    // the alpha that far, between pixels, the nearest in the box past
+    // the alpha that far, between pixels, the nearest in the input past
     // it. Sobel differences are divided by that sample distance.
     R kernelX = real(1.);
     R kernelY = real(1.);
@@ -48674,19 +48917,22 @@ void Render<M>::filterLighting(FilterRun& run, const FilterPrimitive& p, const P
 
     // A unit within the sampling tolerance of a pixel is one (D61).
     bool spaced = !within(fabs(spanX - real(1.)), samplingTolerance, slack * spanX) || !within(fabs(spanY - real(1.)), samplingTolerance, slack * spanY);
-    auto between = [&](R bx, R by) {
-        bx = bx < real(1.0) ? real(1.0) : (bx > real(columns) ? real(columns) : bx);
-        by = by < real(1.0) ? real(1.0) : (by > real(rows) ? real(rows) : by);
+    auto between = [&](R gx, R gy) {
+        if (src.x1 <= src.x0 || src.y1 <= src.y0) {
+            return real(0.);
+        }
 
-        int x0 = (int)bx;
-        int y0 = (int)by;
-        int x1 = x0 + (x0 < columns);
-        int y1 = y0 + (y0 < rows);
-        R wx = bx - real(x0);
-        R wy = by - real(y0);
-        const u16* a = alpha.data();
-        R top = real(a[(size_t)y0 * across + (size_t)x0]) * (real(1.0) - wx) + real(a[(size_t)y0 * across + (size_t)x1]) * wx;
-        R bottom = real(a[(size_t)y1 * across + (size_t)x0]) * (real(1.0) - wx) + real(a[(size_t)y1 * across + (size_t)x1]) * wx;
+        gx = gx < real(src.x0) ? real(src.x0) : (gx > real(src.x1 - 1) ? real(src.x1 - 1) : gx);
+        gy = gy < real(src.y0) ? real(src.y0) : (gy > real(src.y1 - 1) ? real(src.y1 - 1) : gy);
+
+        int x0 = (int)floor(gx);
+        int y0 = (int)floor(gy);
+        int x1 = x0 + (x0 + 1 < src.x1);
+        int y1 = y0 + (y0 + 1 < src.y1);
+        R wx = gx - real(x0);
+        R wy = gy - real(y0);
+        R top = real(planeRead(in, x0, y0)[3]) * (real(1.0) - wx) + real(planeRead(in, x1, y0)[3]) * wx;
+        R bottom = real(planeRead(in, x0, y1)[3]) * (real(1.0) - wx) + real(planeRead(in, x1, y1)[3]) * wx;
 
         return top * (real(1.0) - wy) + bottom * wy;
     };
@@ -48806,15 +49052,15 @@ void Render<M>::filterLighting(FilterRun& run, const FilterPrimitive& p, const P
         const u16* below = middle + across;
 
         for (int x = box.x0; x < box.x1; x++) {
-            // Spaced, a sample is the box's nearest past its edges,
+            // Spaced, a sample is the input's nearest past its edges,
             // and every pixel takes the inner kernel.
-            bool left = x == box.x0 && !spaced;
-            bool right = x == box.x1 - 1 && !spaced;
-            bool top = y == box.y0 && !spaced;
-            bool bottom = y == box.y1 - 1 && !spaced;
+            bool left = x == src.x0 && !spaced;
+            bool right = x == src.x1 - 1 && !spaced;
+            bool top = y == src.y0 && !spaced;
+            bool bottom = y == src.y1 - 1 && !spaced;
             int i = x - box.x0;
-            R cx = real((i + 1));
-            R cy = real((y - box.y0 + 1));
+            R cx = real(x);
+            R cy = real(y);
             R nx;
             R ny;
             R factorX;
@@ -48829,7 +49075,7 @@ void Render<M>::filterLighting(FilterRun& run, const FilterPrimitive& p, const P
             i32 a21 = below[i + 1];
             i32 a22 = below[i + 2];
 
-            if (box.x1 - box.x0 == 1 || box.y1 - box.y0 == 1) {
+            if ((left && right) || (top && bottom)) {
                 nx = num(0);
                 ny = num(0);
                 factorX = real(0.);
@@ -48940,13 +49186,23 @@ void Render<M>::filterLighting(FilterRun& run, const FilterPrimitive& p, const P
 
             if (specular) {
                 Vector3 half = normalize3(Vector3{toLight.x, toLight.y, toLight.z + real(1.)});
-                // The power of the cosine comes from its table, between
-                // the two entries around it.
-                R at = clampUnit(dot3(normal, half)) * real(powerEntries);
-                R whole = floor(at);
-                int index = (int)whole;
+                R nh = clampUnit(dot3(normal, half));
 
-                factor = constant * (powers[index] + (powers[index + 1] - powers[index]) * (at - whole));
+                if (useTable) {
+                    // The power of the cosine comes from its table, between
+                    // the two entries around it.
+                    R at = nh * real(powerEntries);
+                    R whole = floor(at);
+                    int index = (int)whole;
+
+                    factor = constant * (powers[index] + (powers[index + 1] - powers[index]) * (at - whole));
+                } else if (shininess == real(0.)) {
+                    factor = constant;
+                } else if (nh > real(0.)) {
+                    factor = constant * minf(pow(nh, shininess), real(3e38));
+                } else {
+                    factor = shininess < real(0.) ? (constant > real(0.) ? real(3e38) : real(0.)) : real(0.);
+                }
             } else {
                 factor = constant * dot3(normal, toLight);
             }
@@ -50210,6 +50466,8 @@ void Render<M>::draw(SvgDocument& document, ObjPool& scratch, u16* base, u32 wid
     l.edgeBytes = doc.edgeBudget + (size_t)(widen(((size_t)1 << 26)) * fmax(sqrt(widen(width) * widen(height)) / 256.0, widen(1.0)));
     l.width = width;
     l.height = height;
+    l.canvasWidth = width;
+    l.canvasHeight = height;
     l.docWidth = real(real(document.width));
     l.docHeight = real(real(document.height));
     l.docWidthRead = num(document.width);
