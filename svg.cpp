@@ -7201,6 +7201,8 @@ namespace {
         DPoint powerChord(const Powers& q, R t, R h);
         Point unitOf(DPoint d);
         R lengthOf(R dx, R dy);
+        R diagonalOf(R w, R h);
+        R length3(R x, R y, R z);
         R armAt(const Flat& flat, size_t k);
         R reachAt(const Flat& flat, size_t k, Point p);
         R turnOver(R reach, R length);
@@ -10742,6 +10744,20 @@ bool Render<M>::invert(const Matrix& m, Matrix& out) {
     R det = fma(a, d, -bc) + fma(-b, c, bc);
 
     if (det == real(0.)) {
+        if constexpr (M::narrow) {
+            if (m.wide) {
+                if ((Wide)m.a != m.wa || (Wide)m.b != m.wb || (Wide)m.c != m.wc || (Wide)m.d != m.wd) {
+                    imprecise = true;
+                }
+
+                return false;
+            }
+        }
+
+        if (m.ra > real(0.) || m.rb > real(0.) || m.rc > real(0.) || m.rd > real(0.)) {
+            imprecise = true;
+        }
+
         return false;
     }
 
@@ -13808,6 +13824,7 @@ bool Render<M>::gradientShape(Tokens item, CssGradient& out) {
     u32 lengths = 0;
     bool shaped = false;
     bool sized = false;
+    bool positioned = false;
 
     out.circle = false;
     out.extent = 3;
@@ -13818,7 +13835,12 @@ bool Render<M>::gradientShape(Tokens item, CssGradient& out) {
         int extent = keywordIndex(word, extents, 4);
 
         if (isKeyword(word, SV("at"))) {
-            return !empty(Tokens{p, item.end}) && parsePosition(Tokens{p, item.end}, out.center[0], out.center[1]);
+            if (empty(Tokens{p, item.end}) || !parsePosition(Tokens{p, item.end}, out.center[0], out.center[1])) {
+                return false;
+            }
+
+            positioned = true;
+            break;
         }
 
         if (!shaped && (isKeyword(word, SV("circle")) || isKeyword(word, SV("ellipse")))) {
@@ -13846,7 +13868,7 @@ bool Render<M>::gradientShape(Tokens item, CssGradient& out) {
         out.circle = true;
     }
 
-    return !(lengths == 2 && out.circle) && !(lengths == 1 && percentLength(out.radius[0])) && (shaped || sized);
+    return !(lengths == 2 && out.circle) && !(lengths == 1 && percentLength(out.radius[0])) && (shaped || sized || positioned);
 }
 
 // A CSS gradient's function, one of the six by its name: its line,
@@ -17681,9 +17703,21 @@ auto Render<M>::mathRound(int strategy, Wide a, Wide b) -> Wide {
 
     // The multiples below and above; a zero below is 0⁺ and one above
     // 0⁻, as floor and ceil give them.
+    if (a == 0.0) {
+        return a;
+    }
+
     Wide step = fabs(b);
-    Wide lower = floor(a / step) * step;
-    Wide upper = ceil(a / step) * step;
+    Wide lower;
+    Wide upper;
+
+    if (fabs(a) < step) {
+        lower = a > 0.0 ? widen(0.0) : -step;
+        upper = a > 0.0 ? step : widen(-0.0);
+    } else {
+        lower = floor(a / step) * step;
+        upper = ceil(a / step) * step;
+    }
 
     if (lower == upper) {
         return a;
@@ -19473,11 +19507,14 @@ bool Render<M>::transformFunction(TransformBuilder& b, StringView name, const To
         R axis[3] = {name == SV("rotateX") ? real(1.) : real(0.), name == SV("rotateY") ? real(1.) : real(0.), name == SV("rotateZ") ? real(1.) : real(0.)};
         R sn;
         R cs;
-        R length = rotation ? real(1.) : sqrt(args[0] * args[0] + args[1] * args[1] + args[2] * args[2]);
 
         // An axis of no length turns nothing.
-        for (int k = 0; k < 3 && !rotation; k++) {
-            axis[k] = length > real(0.) ? args[k] / length : real(0.);
+        if (!rotation) {
+            Vector3 unit = normalize3(Vector3{args[0], args[1], args[2]});
+
+            axis[0] = unit.x;
+            axis[1] = unit.y;
+            axis[2] = unit.z;
         }
 
         R x = axis[0];
@@ -20457,8 +20494,12 @@ void Render<M>::arcTo(Path& path, Point p0, R rxIn, R ryIn, Wide angle, bool lar
         coef = -coef;
     }
 
-    R cxp = coef * rx * y1p / ry;
-    R cyp = -coef * ry * x1p / rx;
+    R cxp = coef * (rx / ry) * y1p;
+    R cyp = -coef * (ry / rx) * x1p;
+
+    if (!isfinite(cxp) || !isfinite(cyp)) {
+        imprecise = true;
+    }
     R cx = cs * cxp - sn * cyp + (p0.x + p1.x) / real(2.0);
     R cy = sn * cxp + cs * cyp + (p0.y + p1.y) / real(2.0);
     R ux = (x1p - cxp) / rx;
@@ -22316,6 +22357,46 @@ auto Render<M>::lengthOf(R dx, R dy) -> R {
     return large * sqrt(real(1.) + ratio * ratio);
 }
 
+template <class M>
+auto Render<M>::diagonalOf(R w, R h) -> R {
+    R large = maxf(fabs(w), fabs(h));
+
+    if (!isfinite(large)) {
+        imprecise = true;
+
+        return large;
+    }
+
+    if (large == real(0.)) {
+        return real(0.);
+    }
+
+    R ratio = minf(fabs(w), fabs(h)) / large;
+
+    return large * sqrt((real(1.) + ratio * ratio) / real(2.));
+}
+
+template <class M>
+auto Render<M>::length3(R x, R y, R z) -> R {
+    R large = maxf(fabs(x), maxf(fabs(y), fabs(z)));
+
+    if (!isfinite(large)) {
+        imprecise = true;
+
+        return large;
+    }
+
+    if (large == real(0.)) {
+        return real(0.);
+    }
+
+    R ax = x / large;
+    R ay = y / large;
+    R az = z / large;
+
+    return large * sqrt(ax * ax + ay * ay + az * az);
+}
+
 // The control arm a stroke's direction to point k is taken along, at a
 // cubic's end; none elsewhere.
 template <class M>
@@ -23049,6 +23130,28 @@ void Render<M>::cubicExtremes(R p0, R p1, R p2, R p3, R& lo, R& hi) {
     R a = -real(p0) + real(3.0) * p1 - real(3.0) * p2 + p3;
     R b = real(2.0) * (real(p0) - real(2.0) * p1 + p2);
     R c = real(p1) - p0;
+
+    if (!isfinite(a) || !isfinite(b) || !isfinite(c)) {
+        imprecise = true;
+
+        return;
+    }
+
+    R large = maxf(fabs(a), maxf(fabs(b), fabs(c)));
+
+    if (large == real(0.)) {
+        return;
+    }
+
+    int k = ilogb(large);
+    R sa = ldexp(a, -k);
+    R sb = ldexp(b, -k);
+    R sc = ldexp(c, -k);
+
+    if ((a != real(0.) && sa == real(0.)) || (b != real(0.) && sb == real(0.)) || (c != real(0.) && sc == real(0.))) {
+        imprecise = true;
+    }
+
     R roots[2];
     int count = 0;
 
@@ -23056,20 +23159,20 @@ void Render<M>::cubicExtremes(R p0, R p1, R p2, R p3, R& lo, R& hi) {
     // first and the other from their product, so that no scale of the
     // coordinates and no small leading term loses either; with no
     // leading term the one root of the line (D61).
-    if (a == real(0.)) {
-        if (b != real(0.)) {
-            roots[count++] = -c / b;
+    if (sa == real(0.)) {
+        if (sb != real(0.)) {
+            roots[count++] = -sc / sb;
         }
     } else {
-        R discriminant = b * b - real(4.0) * a * c;
+        R discriminant = sb * sb - real(4.0) * sa * sc;
 
         if (discriminant >= real(0.0)) {
-            R q = -(b + copysign(sqrt(discriminant), b)) / real(2.);
+            R q = -(sb + copysign(sqrt(discriminant), sb)) / real(2.);
 
-            roots[count++] = q / a;
+            roots[count++] = q / sa;
 
             if (q != real(0.)) {
-                roots[count++] = c / q;
+                roots[count++] = sc / q;
             }
         }
     }
@@ -23080,6 +23183,11 @@ void Render<M>::cubicExtremes(R p0, R p1, R p2, R p3, R& lo, R& hi) {
         if (t > real(0.0) && t < real(1.0)) {
             R u = real(1.0) - t;
             R at = (u * u * u * p0 + real(3.0) * u * u * t * p1 + real(3.0) * u * t * t * p2 + t * t * t * p3);
+
+            if (!isfinite(at)) {
+                imprecise = true;
+                continue;
+            }
 
             lo = minf(lo, at);
             hi = maxf(hi, at);
@@ -24432,6 +24540,16 @@ void Render<M>::dashPolyline(Flat& out, const StrokeParams& s, const Point* poin
         total += dashes[i];
     }
 
+    if (!isfinite(total) || !isfinite(offset)) {
+        imprecise = true;
+
+        return;
+    }
+
+    if (!(total > real(0.))) {
+        return;
+    }
+
     R extent = real(0.0);
 
     for (size_t i = 0; i + 1 < loop.length(); i++) {
@@ -24453,12 +24571,19 @@ void Render<M>::dashPolyline(Flat& out, const StrokeParams& s, const Point* poin
     // builds them; past the outline budget the stroke is solid too.
     R capPoints = s.cap == CapRound ? real((arcSegments(pi, s.half, s.tol) + 2)) : (s.cap == CapSquare ? real(4.) : real(0.));
     R visible = real(0.0);
+    R scale = tolerance / s.tol;
 
     for (int pass = 0; pass < 2; pass++) {
         R phase = fmod(offset, total);
 
         if (phase < real(0.)) {
-            phase += total;
+            R shifted = phase + total;
+
+            if (!(fabs((shifted - total) - phase) * scale <= positionTolerance)) {
+                imprecise = true;
+            }
+
+            phase = shifted;
         }
 
         u32 index = 0;
@@ -24479,7 +24604,6 @@ void Render<M>::dashPolyline(Flat& out, const StrokeParams& s, const Point* poin
         // which their lengths carry: apart from one another, they add
         // as squares, and along a straight run they cancel.
         R carried = real(0.);
-        R scale = tolerance / s.tol;
         // A dash's points, their kinds and the directions they come
         // along; its ends are cuts.
         Vector<Point> piece(ctx);
@@ -24789,6 +24913,14 @@ void Render<M>::strokePath(const Path& path, const ComputedStyle& style, R scale
 
     Flat flat(ctx);
     StrokeParams s{style.strokeWidth / real(2.), style.cap, style.join, style.miterLimit, tolerance / maxf(scale, real(1e-6))};
+
+    if (!(s.half > real(0.))) {
+        if (style.strokeWidth > real(0.)) {
+            imprecise = true;
+        }
+
+        return;
+    }
     // The offset into the dashes, its whole patterns taken off in
     // double first: a large one rounded first would move the dashes by
     // its rounding (D61).
@@ -29705,10 +29837,21 @@ void Render<M>::roundedRectPath(Path& path, R x0, R y0, R x1, R y1, R* rx, R* ry
         // never does, and against half the side gives the same
         // reduction, which still leaves a curved box.
         R sum = k % 2 ? ry[k] / real(2.) + ry[(k + 1) % 4] / real(2.) : rx[k] / real(2.) + rx[(k + 1) % 4] / real(2.);
-        R side = (k % 2 ? height : width) / real(2.);
+        R fullSide = k % 2 ? height : width;
+        R side = fullSide / real(2.);
+
+        if (fullSide > real(0.) && !(side > real(0.))) {
+            imprecise = true;
+        }
 
         if (sum > side) {
-            scale = minf(scale, side / sum);
+            R ratio = side / sum;
+
+            if (side > real(0.) && !(ratio > real(0.))) {
+                imprecise = true;
+            }
+
+            scale = minf(scale, ratio);
         }
     }
 
@@ -29802,7 +29945,7 @@ void Render<M>::shapeCommandsPath(const BasicShape& shape, R w, R h, Viewport vp
             end = subpath;
         } else if (kind == 'A') {
             // One radius is of the box's diagonal over the root of two.
-            R rx = shapeLength(c.radius[0], c.radii == 2 ? w : sqrt((w * w + h * h) / real(2.)), vp, fs);
+            R rx = shapeLength(c.radius[0], c.radii == 2 ? w : diagonalOf(w, h), vp, fs);
             R ry = c.radii == 2 ? shapeLength(c.radius[1], h, vp, fs) : rx;
 
             arcTo(path, current, rx, ry, c.angle, c.large, c.sweep, end);
@@ -29865,7 +30008,7 @@ void Render<M>::shapeClip(Lowering& l, Node* element, const ComputedStyle& paren
 
         for (int axis = 0; axis < 2; axis++) {
             const Length& r = shape.values[shape.kind == ShapeKind::Circle ? 0 : axis];
-            R reference = shape.kind == ShapeKind::Circle ? sqrt((w * w + h * h) / real(2.)) : (axis ? h : w);
+            R reference = shape.kind == ShapeKind::Circle ? diagonalOf(w, h) : (axis ? h : w);
 
             if (r.unit == Unit::Number && r.value < real(0.)) {
                 bool farthest = r.value < -real(1.5);
@@ -29947,14 +30090,18 @@ void Render<M>::shapeClip(Lowering& l, Node* element, const ComputedStyle& paren
             Point v = points[i];
             Point a{points[(i + n - 1) % n].x - v.x, points[(i + n - 1) % n].y - v.y};
             Point b{points[(i + 1) % n].x - v.x, points[(i + 1) % n].y - v.y};
-            R la = sqrt(a.x * a.x + a.y * a.y);
-            R lb = sqrt(b.x * b.x + b.y * b.y);
-            R cosine = la > real(0.) && lb > real(0.) ? (a.x * b.x + a.y * b.y) / (la * lb) : -real(1.);
+            R la = lengthOf(a.x, a.y);
+            R lb = lengthOf(b.x, b.y);
+            R ax = la > real(0.) ? a.x / la : real(0.);
+            R ay = la > real(0.) ? a.y / la : real(0.);
+            R bx = lb > real(0.) ? b.x / lb : real(0.);
+            R by = lb > real(0.) ? b.y / lb : real(0.);
+            R cosine = la > real(0.) && lb > real(0.) ? ax * bx + ay * by : -real(1.);
             R half = sqrt(maxf(real(1.) - cosine, real(0.)) / maxf(real(1.) + cosine, real(1e-12)));
             R r = minf(radius, minf(half * la, half * lb) / real(2.));
             R d = r > real(0.) ? r / half : real(0.);
-            Point t1{v.x + (la > real(0.) ? a.x / la * d : real(0.)), v.y + (la > real(0.) ? a.y / la * d : real(0.))};
-            Point t2{v.x + (lb > real(0.) ? b.x / lb * d : real(0.)), v.y + (lb > real(0.) ? b.y / lb * d : real(0.))};
+            Point t1{v.x + ax * d, v.y + ay * d};
+            Point t2{v.x + bx * d, v.y + by * d};
 
             if (i == 0) {
                 moveTo(path, t1);
@@ -29963,7 +30110,7 @@ void Render<M>::shapeClip(Lowering& l, Node* element, const ComputedStyle& paren
             }
 
             if (d > real(0.)) {
-                arcTo(path, t1, r, r, num(0.), false, a.x * b.y - a.y * b.x < real(0.), t2);
+                arcTo(path, t1, r, r, num(0.), false, ax * by - ay * bx < real(0.), t2);
             }
         }
 
@@ -33646,12 +33793,25 @@ void Render<M>::lowerImage(Lowering& l, Node* node, const ComputedStyle& style, 
     // the-object-fit; embedded.md, ImageElement).
     // Every document has a size (tst/spec/decisions.md, D10), so its
     // ratio is its size's; one of no size has none.
-    R ratio = source.width > real(0.) && source.height > real(0.) ? source.width / source.height : real(0.);
+    if (style.objectFit && source.width > real(0.) && source.height > real(0.)) {
+        R ratio = source.width / source.height;
+        R boxRatio = w / h;
 
-    if (style.objectFit && ratio > real(0.)) {
-        bool wide = w / h > ratio;
+        if (!isfinite(ratio) || !(ratio > real(0.)) || !isfinite(boxRatio) || !(boxRatio > real(0.))) {
+            imprecise = true;
+
+            return;
+        }
+
+        bool wide = boxRatio > ratio;
         R cw = (style.objectFit == 2) == wide ? w : h * ratio;
-        R ch = cw / ratio;
+        R ch = (style.objectFit == 2) == wide ? w / ratio : h;
+
+        if (!isfinite(cw) || !isfinite(ch)) {
+            imprecise = true;
+
+            return;
+        }
 
         // none takes the natural size, scale-down the smaller of it and
         // contain's.
@@ -34609,10 +34769,23 @@ void Render<M>::polygonPlane(const Piece3D& piece, R* n) {
         }
     }
 
-    R length = fmax(sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]), real(M::smallest));
+    R large = maxf(fabs(n[0]), maxf(fabs(n[1]), fabs(n[2])));
 
-    for (int k = 0; k < 3; k++) {
-        n[k] /= length;
+    if (!isfinite(large)) {
+        imprecise = true;
+    }
+
+    if (large > real(0.) && isfinite(large)) {
+        R x = n[0] / large;
+        R y = n[1] / large;
+        R z = n[2] / large;
+        R length = sqrt(x * x + y * y + z * z);
+
+        n[0] = x / length;
+        n[1] = y / length;
+        n[2] = z / length;
+    } else {
+        n[0] = n[1] = n[2] = real(0.);
     }
 
     n[3] = -(n[0] * c[0] + n[1] * c[1] + n[2] * c[2]);
@@ -34867,22 +35040,59 @@ auto Render<M>::vectorEffectMatrix(const Matrix& host, const Matrix& m, const Ma
     }
 
     Matrix ctm = multiply(hostInverse, m);
-    // Its area to the last bit, the products' difference as invert
-    // takes it: singular where that is none (D61).
-    R bc = ctm.b * ctm.c;
-    R area = fabs(fma(ctm.a, ctm.d, -bc) + fma(-ctm.b, ctm.c, bc));
-    R root = sqrt(area);
+    // Its area to the last bit, the rows scaled by powers of two as
+    // invert takes them, so no product under- or overflows (D61).
+    R top = maxf(fabs(ctm.a), fabs(ctm.c));
+    R bottom = maxf(fabs(ctm.b), fabs(ctm.d));
+
+    if (!isfinite(top) || !isfinite(bottom)) {
+        imprecise = true;
+
+        return m;
+    }
+
+    R det = real(0.);
+    int half = 0;
+    R rootUnit = real(0.);
+    R root = real(0.);
+
+    if (top > real(0.) && bottom > real(0.)) {
+        int k0 = ilogb(top);
+        int k1 = ilogb(bottom);
+        R a = ldexp(ctm.a, -k0);
+        R c = ldexp(ctm.c, -k0);
+        R b = ldexp(ctm.b, -k1);
+        R d = ldexp(ctm.d, -k1);
+        R bc = b * c;
+
+        det = fabs(fma(a, d, -bc) + fma(-b, c, bc));
+
+        if (det <= slack * (fabs(a * d) + fabs(bc)) && (det > real(0.) || ctm.ra > real(0.) || ctm.rb > real(0.) || ctm.rc > real(0.) || ctm.rd > real(0.))) {
+            imprecise = true;
+        }
+
+        int sum = k0 + k1;
+
+        half = sum >= 0 ? sum / 2 : (sum - 1) / 2;
+        rootUnit = sqrt(sum - 2 * half ? det * real(2.) : det);
+        root = ldexp(rootUnit, half);
+    }
+
     Matrix linear{ctm.a, ctm.b, ctm.c, ctm.d, real(0.), real(0.)};
 
-    if (size && !(area > real(0.))) {
+    if (size && !(det > real(0.))) {
         return m;
     }
 
     if (size && rotation) {
         linear = identity();
     } else if (size) {
-        linear = Matrix{ctm.a / root, ctm.b / root, ctm.c / root, ctm.d / root, real(0.), real(0.)};
+        linear = Matrix{ldexp(ctm.a, -half) / rootUnit, ldexp(ctm.b, -half) / rootUnit, ldexp(ctm.c, -half) / rootUnit, ldexp(ctm.d, -half) / rootUnit, real(0.), real(0.)};
     } else if (rotation) {
+        if (det > real(0.) && (!isfinite(root) || !(root > real(0.)))) {
+            imprecise = true;
+        }
+
         linear = scaling(root, root);
     }
 
@@ -35961,11 +36171,13 @@ bool Render<M>::radialT(const Radial& g, R pdx, R pdy, R& t, R& rate, bool& unsu
     } else {
         // The roots from the one whose terms add, and their product
         // c / a, rather than one whose terms cancel.
-        R disc = b * b - g.a * c;
+        R bb = b * b;
+        R ac = g.a * c;
+        R disc = bb - ac;
 
         // Whether it paints at all, at the edge of its cone, is the
         // sign of a difference its rounding can carry (D61).
-        bool tangent = fabs(disc) < slack * (b * b + fabs(g.a * c));
+        bool tangent = !isfinite(disc) || (!(fabs(disc) > slack * (bb + fabs(ac))) && (bb + fabs(ac) > real(0.) || b != real(0.) || (g.a != real(0.) && c != real(0.)) || pdx != real(0.) || pdy != real(0.)));
 
         unsure |= tangent;
 
@@ -45510,7 +45722,7 @@ u32 Render<M>::transfer(TransferFunction& f, u32 c) {
         case 4:
             if (c != f.lastIn) {
                 f.lastIn = c;
-                f.lastOut = toUnit16(f.amplitude * pow(real(c) / real(65535.), f.exponent) + f.offset);
+                f.lastOut = toUnit16(f.amplitude == real(0.) && (c > 0 || f.exponent >= real(0.)) ? f.offset : f.amplitude * pow(real(c) / real(65535.), f.exponent) + f.offset);
             }
 
             return f.lastOut;
@@ -47457,9 +47669,24 @@ namespace {
 
 template <class M>
 auto Render<M>::normalize3(Vector3 v) -> Vector3 {
-    R length = sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+    R large = maxf(fabs(v.x), maxf(fabs(v.y), fabs(v.z)));
 
-    return length > real(0.) ? Vector3{v.x / length, v.y / length, v.z / length} : Vector3{real(0.), real(0.), real(0.)};
+    if (!isfinite(large)) {
+        imprecise = true;
+
+        return Vector3{real(0.), real(0.), real(0.)};
+    }
+
+    if (large == real(0.)) {
+        return Vector3{real(0.), real(0.), real(0.)};
+    }
+
+    R x = v.x / large;
+    R y = v.y / large;
+    R z = v.z / large;
+    R length = sqrt(x * x + y * y + z * z);
+
+    return Vector3{x / length, y / length, z / length};
 }
 
 template <class M>
@@ -47517,7 +47744,7 @@ void Render<M>::filterLighting(FilterRun& run, const FilterPrimitive& p, const P
         if (f.boxPrimitives) {
             x = f.bbox.x0 + x * bw;
             y = f.bbox.y0 + y * bh;
-            z *= sqrt((bw * bw + bh * bh) / real(2.));
+            z *= diagonalOf(bw, bh);
         }
 
         return Vector3{x, y, z};
@@ -47840,7 +48067,7 @@ void Render<M>::filterLighting(FilterRun& run, const FilterPrimitive& p, const P
             if (light->name != AtomFeDistantLight) {
                 Point surface = apply(inverse, Point{real(x) + real(0.5), real(y) + real(0.5)});
                 Vector3 apart{real((lightPosition.x - surface.x)), real((lightPosition.y - surface.y)), lightPosition.z - surfaceScale * real(a11) * unit};
-                R distance = sqrt(apart.x * apart.x + apart.y * apart.y + apart.z * apart.z);
+                R distance = length3(apart.x, apart.y, apart.z);
 
                 swing = (fabs(lightPosition.x) + fabs(lightPosition.y) + fabs(lightPosition.z) + fabs(surface.x) + fabs(surface.y)) / maxf(distance, real(M::smallest));
                 toLight = normalize3(apart);
