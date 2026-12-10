@@ -504,6 +504,10 @@ namespace {
         void zero(size_t cnt) {
             buf_.zero(cnt * sizeof(T));
         }
+
+        void reserve(size_t cnt) {
+            buf_.grow(cnt * sizeof(T));
+        }
     };
 
     class StringView {
@@ -1701,6 +1705,9 @@ namespace {
     struct Decimal {
         unsigned long long digits;
         int scale;
+        float f;
+        double d;
+        long double ld;
 
         template <typename T>
         constexpr T rounded() const;
@@ -1789,15 +1796,15 @@ constexpr T Decimal::rounded() const {
 }
 
 constexpr Decimal::operator float() const {
-    return rounded<float>();
+    return f;
 }
 
 constexpr Decimal::operator double() const {
-    return rounded<double>();
+    return d;
 }
 
 constexpr Decimal::operator long double() const {
-    return rounded<long double>();
+    return ld;
 }
 
 namespace {
@@ -1812,7 +1819,7 @@ namespace {
     template <char... text>
     constexpr DecimalText decimalOf() {
         const char s[] = {text...};
-        DecimalText out{{0, 0}, true};
+        DecimalText out{{0, 0, 0.f, 0., 0.l}, true};
         bool point = false;
         int exponent = 0;
         int sign = 1;
@@ -1844,6 +1851,12 @@ namespace {
 
         out.value.scale -= sign * exponent;
         out.fits = out.fits && out.value.scale >= 0 && out.value.scale <= 22;
+
+        if (out.fits) {
+            out.value.f = out.value.rounded<float>();
+            out.value.d = out.value.rounded<double>();
+            out.value.ld = out.value.rounded<long double>();
+        }
 
         return out;
     }
@@ -9077,7 +9090,7 @@ namespace {
         // The sRGB curve each way over stored values, to sRGB and to linear
         // light, and which values of it a render has met.
         Vector<u16> curves[2];
-        Vector<u8> curvesKnown[2];
+        Vector<u64> curvesKnown[2];
 
         explicit Raster(Context& ctx);
     };
@@ -9095,7 +9108,7 @@ Render<M>::Raster::Raster(Context& ctx)
     , skipped(ctx)
     , scopes(ctx)
     , curves{Vector<u16>(ctx), Vector<u16>(ctx)}
-    , curvesKnown{Vector<u8>(ctx), Vector<u8>(ctx)} {
+    , curvesKnown{Vector<u64>(ctx), Vector<u64>(ctx)} {
 }
 
 template <class M>
@@ -41741,7 +41754,7 @@ namespace {
     // 65536 is computed once in a render, as it is first met.
     struct Curve {
         u16* values;
-        u8* known;
+        u64* known;
         bool toLinear;
     };
 }
@@ -41750,9 +41763,14 @@ template <class M>
 Curve Render<M>::curveOf(Raster& r, bool toLinear) {
     int k = toLinear ? 1 : 0;
 
-    if (r.curves[k].empty()) {
-        r.curves[k].zero(65536);
-        r.curvesKnown[k].zero(65536);
+    if (r.curvesKnown[k].empty()) {
+        if constexpr (M::exact) {
+            r.curves[k].zero(65536);
+        } else {
+            r.curves[k].reserve(65536);
+        }
+
+        r.curvesKnown[k].zero(1024);
     }
 
     return Curve{r.curves[k].mutData(), r.curvesKnown[k].mutData(), toLinear};
@@ -41760,11 +41778,13 @@ Curve Render<M>::curveOf(Raster& r, bool toLinear) {
 
 template <class M>
 u32 Render<M>::curveValue(const Curve& curve, u32 v) {
-    if (!curve.known[v]) {
+    u64 mask = (u64)1 << (v & 63);
+
+    if (!(curve.known[v >> 6] & mask)) {
         R unit = real(v) / real(65535.);
 
         curve.values[v] = (u16)toUnit16(curve.toLinear ? srgbToLinear(unit) : linearToSrgb(unit));
-        curve.known[v] = 1;
+        curve.known[v >> 6] |= mask;
     }
 
     return curve.values[v];
