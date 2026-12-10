@@ -9562,7 +9562,26 @@ u32 Render<M>::toUnit16(R v) {
 template <class M>
 void Render<M>::unpremultiplyStored(const u16* s, u32* c) {
     u32 a = s[3];
-    float inverse = a ? 65535.f / (float)a : 0.f;
+
+    if (a == 0) {
+        c[0] = 0;
+        c[1] = 0;
+        c[2] = 0;
+        c[3] = 0;
+
+        return;
+    }
+
+    if (a == 65535u) {
+        c[0] = s[0];
+        c[1] = s[1];
+        c[2] = s[2];
+        c[3] = 65535u;
+
+        return;
+    }
+
+    float inverse = 65535.f / (float)a;
 
     for (int k = 0; k < 3; k++) {
         u32 v = s[k] < a ? s[k] : a;
@@ -45035,22 +45054,42 @@ bool Render<M>::filterColorMatrix(FilterRun& run, const FilterPrimitive& p, cons
     size_t n = (size_t)(b.x1 - b.x0);
     Vector<u16> row(ctx);
 
-    row.zero(n * 4);
+    row.reserve(n * 4);
+
+    u32 zv[4];
+
+    for (int k = 0; k < 4; k++) {
+        zv[k] = fixedValue(sums[k], sums[k].constant);
+    }
+
+    u16 zeroOut[4] = {(u16)div65535(zv[0] * zv[3]), (u16)div65535(zv[1] * zv[3]), (u16)div65535(zv[2] * zv[3]), (u16)zv[3]};
 
     for (int y = b.y0; y < b.y1; y++) {
         u16* o = planeAt(out, b.x0, y);
 
         readStored(in, b.x0, b.x1, y, row.mutData());
 
+        const u16* rowData = row.data();
+
         for (size_t x = 0; x < n; x++) {
+            const u16* sp = rowData + x * 4;
+
+            if (sp[3] == 0) {
+                memcpy(o + x * 4, zeroOut, sizeof(zeroOut));
+                continue;
+            }
+
             u32 c[4];
             u32 v[4];
 
             // Not premultiplied, as it is stored or out of it.
             if (straight) {
-                straightStored(row.data() + x * 4, c);
+                c[0] = sp[0];
+                c[1] = sp[1];
+                c[2] = sp[2];
+                c[3] = sp[3];
             } else {
-                unpremultiplyStored(row.data() + x * 4, c);
+                unpremultiplyStored(sp, c);
             }
 
             for (int k = 0; k < 4; k++) {
@@ -45060,11 +45099,20 @@ bool Render<M>::filterColorMatrix(FilterRun& run, const FilterPrimitive& p, cons
                 v[k] = fixedValue(sums[k], sums[k].constant + q[0] * (i32)(c[0] >> drop) + q[1] * (i32)(c[1] >> drop) + q[2] * (i32)(c[2] >> drop) + q[3] * (i32)(c[3] >> drop));
             }
 
-            for (int k = 0; k < 3; k++) {
-                o[x * 4 + (size_t)k] = (u16)div65535(v[k] * v[3]);
-            }
+            if (v[3] == 65535u) {
+                o[x * 4 + 0] = (u16)v[0];
+                o[x * 4 + 1] = (u16)v[1];
+                o[x * 4 + 2] = (u16)v[2];
+                o[x * 4 + 3] = 65535u;
+            } else if (v[3] == 0) {
+                memset(o + x * 4, 0, sizeof(u16) * 4);
+            } else {
+                for (int k = 0; k < 3; k++) {
+                    o[x * 4 + (size_t)k] = (u16)div65535(v[k] * v[3]);
+                }
 
-            o[x * 4 + 3] = (u16)v[3];
+                o[x * 4 + 3] = (u16)v[3];
+            }
         }
     }
 
@@ -46793,8 +46841,139 @@ void Render<M>::filterTurbulence(FilterRun& run, const FilterPrimitive& p, const
     Vector<R> noise(ctx);
     Vector<R> row(ctx);
 
-    noise.zero(n * 4);
-    row.zero(n * 4);
+    if constexpr (RealOf<R>::keys) {
+        noise.reserve(n * 4);
+        row.reserve(n * 4);
+    } else {
+        noise.zero(n * 4);
+        row.zero(n * 4);
+    }
+
+    Stitch octStitch[150];
+
+    if (stitching) {
+        Stitch cur = stitch;
+
+        for (int o = 0; o < octaves; o++) {
+            octStitch[o] = cur;
+            cur.width = latticeCells(real(2.0) * real(cur.width));
+            cur.wrapX = latticeCells(real(2.0) * real(cur.wrapX) - real(0x1000));
+            cur.height = latticeCells(real(2.0) * real(cur.height));
+            cur.wrapY = latticeCells(real(2.0) * real(cur.wrapY) - real(0x1000));
+        }
+    }
+
+    if (inverse.b == real(0.)) {
+        int by0s[150];
+        int by1s[150];
+        R ry0s[150];
+        R ry1s[150];
+        R sys[150];
+        R weights[150];
+        R w = real(1.);
+
+        for (int o = 0; o < octaves; o++) {
+            weights[o] = w;
+            w *= real(0.5);
+        }
+
+        for (int y = box.y0; y < box.y1; y++) {
+            R py = real(y) + real(0.5);
+            R rowX = real(inverse.c) * py;
+            R pY = real(inverse.d) * py + inverse.f;
+            R vy = real((pY * frequencyY));
+
+            for (int o = 0; o < octaves; o++) {
+                R ry0 = real(0.);
+                int by0 = latticeCell(vy, ry0);
+                int by1 = by0 + 1;
+
+                if (stitching) {
+                    if (by0 >= octStitch[o].wrapY) {
+                        by0 = (int)(by0 - octStitch[o].height);
+                    }
+
+                    if (by1 >= octStitch[o].wrapY) {
+                        by1 = (int)(by1 - octStitch[o].height);
+                    }
+                }
+
+                by0s[o] = by0 & 0xff;
+                by1s[o] = by1 & 0xff;
+                ry0s[o] = ry0;
+                ry1s[o] = ry0 - real(1.);
+                sys[o] = sCurve(ry0);
+                vy *= real(2);
+            }
+
+            R* noiseData = noise.mutData();
+
+            for (int x = box.x0; x < box.x1; x++) {
+                R pX = real(inverse.a) * (real(x) + real(0.5)) + rowX + inverse.e;
+                R vx = real((pX * frequencyX));
+                R sum[4] = {};
+
+                for (int o = 0; o < octaves; o++) {
+                    R rx0 = real(0.);
+                    int bx0 = latticeCell(vx, rx0);
+                    int bx1 = bx0 + 1;
+                    R rx1 = rx0 - real(1.);
+
+                    if (stitching) {
+                        if (bx0 >= octStitch[o].wrapX) {
+                            bx0 = (int)(bx0 - octStitch[o].width);
+                        }
+
+                        if (bx1 >= octStitch[o].wrapX) {
+                            bx1 = (int)(bx1 - octStitch[o].width);
+                        }
+                    }
+
+                    int i = tb->lattice[bx0 & 0xff];
+                    int j = tb->lattice[bx1 & 0xff];
+                    int b00 = tb->lattice[i + by0s[o]];
+                    int b10 = tb->lattice[j + by0s[o]];
+                    int b01 = tb->lattice[i + by1s[o]];
+                    int b11 = tb->lattice[j + by1s[o]];
+                    R sx = sCurve(rx0);
+                    R sy = sys[o];
+                    R ry0 = ry0s[o];
+                    R ry1 = ry1s[o];
+                    R weight = weights[o];
+
+                    for (int channel = 0; channel < 4; channel++) {
+                        R u = rx0 * tb->gradient[b00][0][channel] + ry0 * tb->gradient[b00][1][channel];
+                        R v = rx1 * tb->gradient[b10][0][channel] + ry0 * tb->gradient[b10][1][channel];
+                        R a = lerp(sx, u, v);
+
+                        u = rx0 * tb->gradient[b01][0][channel] + ry1 * tb->gradient[b01][1][channel];
+                        v = rx1 * tb->gradient[b11][0][channel] + ry1 * tb->gradient[b11][1][channel];
+
+                        R val = lerp(sy, a, lerp(sx, u, v));
+
+                        sum[channel] += fractal ? val * weight : fabs(val) * weight;
+                    }
+
+                    vx *= real(2);
+                }
+
+                R* dst = noiseData + (size_t)(x - box.x0) * 4;
+
+                for (int channel = 0; channel < 4; channel++) {
+                    dst[channel] = fractal ? (sum[channel] + real(1.)) * real(0.5) : sum[channel];
+                }
+            }
+
+            premultiplySpan(row.mutData(), noise.data(), n);
+            writeSpan(out, box.x0, box.x1, y, row.data());
+
+            if (straight.data) {
+                writeSpan(straight, box.x0, box.x1, y, noise.data());
+            }
+        }
+
+        return;
+    }
 
     for (int y = box.y0; y < box.y1; y++) {
         for (int x = box.x0; x < box.x1; x++) {
@@ -46847,11 +47026,20 @@ void Render<M>::filterDisplacement(FilterRun& run, const FilterPrimitive& p, con
     bool samplesX = false;
     bool samplesY = false;
 
-    row.zero(n * 4);
+    row.reserve(n * 4);
+
+    int inW = (int)run.raster->width;
+    int inH = (int)run.raster->height;
+    int loX = in.box.x0 > 0 ? in.box.x0 : 0;
+    int loY = in.box.y0 > 0 ? in.box.y0 : 0;
+    int hiX = in.box.x1 < inW ? in.box.x1 : inW;
+    int hiY = in.box.y1 < inH ? in.box.y1 : inH;
+    size_t inStride = (size_t)(in.box.x1 - in.box.x0) * 4;
+    const u16* inData = in.data;
 
     // A pixel of the image, none past the raster.
     auto tap = [&](int tx, int ty) {
-        return tx < 0 || ty < 0 || tx >= (int)run.raster->width || ty >= (int)run.raster->height ? zeroStored : planeRead(in, tx, ty);
+        return !inData || tx < loX || ty < loY || tx >= hiX || ty >= hiY ? zeroStored : inData + ((size_t)(ty - in.box.y0) * (size_t)(in.box.x1 - in.box.x0) + (size_t)(tx - in.box.x0)) * 4;
     };
 
     // The map's pixel not premultiplied moves each pixel's centre; the
@@ -46860,14 +47048,18 @@ void Render<M>::filterDisplacement(FilterRun& run, const FilterPrimitive& p, con
     for (int y = box.y0; y < box.y1; y++) {
         readStored(map, box.x0, box.x1, y, row.mutData());
 
-        for (int x = box.x0; x < box.x1; x++) {
+        const u16* rowData = row.data();
+        u16* outRow = planeAt(out, box.x0, y);
+
+        for (int x = box.x0; x < box.x1; x++, outRow += 4) {
             u32 m[4];
+            const u16* mp = rowData + (size_t)(x - box.x0) * 4;
 
             // Not premultiplied, as it is stored or out of it.
             if (straight) {
-                straightStored(row.data() + (size_t)(x - box.x0) * 4, m);
+                straightStored(mp, m);
             } else {
-                unpremultiplyStored(row.data() + (size_t)(x - box.x0) * 4, m);
+                unpremultiplyStored(mp, m);
             }
 
             // Far past the raster is far enough, and an int holds it.
@@ -46882,7 +47074,16 @@ void Render<M>::filterDisplacement(FilterRun& run, const FilterPrimitive& p, con
             samplesX = samplesX || fx != x0;
             samplesY = samplesY || fy != y0;
 
-            bilinear(tap(tx, ty), tap(tx + 1, ty), tap(tx, ty + 1), tap(tx + 1, ty + 1), fx - x0, fy - y0, planeAt(out, x, y));
+            if (inData && tx >= loX && ty >= loY && tx + 1 < hiX && ty + 1 < hiY) {
+                const u16* c00 = inData + (size_t)(ty - in.box.y0) * inStride + (size_t)(tx - in.box.x0) * 4;
+                const u16* c01 = c00 + inStride;
+
+                bilinearBlend(c00, c00 + 4, c01, c01 + 4, toUnit16(fx - x0), toUnit16(fy - y0), outRow);
+            } else if (!inData || tx + 1 < loX || ty + 1 < loY || tx >= hiX || ty >= hiY) {
+                memset(outRow, 0, sizeof(u16) * 4);
+            } else {
+                bilinearBlend(tap(tx, ty), tap(tx + 1, ty), tap(tx, ty + 1), tap(tx + 1, ty + 1), toUnit16(fx - x0), toUnit16(fy - y0), outRow);
+            }
         }
     }
 
