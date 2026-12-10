@@ -9058,6 +9058,21 @@ namespace {
         IntBox box;
     };
 
+    // The rows a gradient is sampled over: each pixel's t, whether the
+    // gradient paints it, the step of the table it falls in and how far
+    // into the step.
+    template <class M>
+    struct Render<M>::PaintRows {
+        Vector<R> t;
+        Vector<R> error;
+        Vector<u8> painted;
+        Vector<u32> step;
+        Vector<u16> between;
+        Vector<u16> entries;
+
+        explicit PaintRows(Context& ctx);
+    };
+
     // The layers of a drawing in progress: the base, and one for every open
     // group, over the box its group can draw.
     template <class M>
@@ -9091,9 +9106,25 @@ namespace {
         // light, and which values of it a render has met.
         Vector<u16> curves[2];
         Vector<u64> curvesKnown[2];
+        // Scratch spans reused across fillOp calls.
+        Vector<u16> fillCover;
+        Vector<u16> fillColors;
+        Vector<u16> fillSource;
+        PaintRows fillRows;
 
         explicit Raster(Context& ctx);
     };
+}
+
+template <class M>
+Render<M>::PaintRows::PaintRows(Context& ctx)
+    : t(ctx)
+    , error(ctx)
+    , painted(ctx)
+    , step(ctx)
+    , between(ctx)
+    , entries(ctx)
+{
 }
 
 template <class M>
@@ -9108,7 +9139,12 @@ Render<M>::Raster::Raster(Context& ctx)
     , skipped(ctx)
     , scopes(ctx)
     , curves{Vector<u16>(ctx), Vector<u16>(ctx)}
-    , curvesKnown{Vector<u64>(ctx), Vector<u64>(ctx)} {
+    , curvesKnown{Vector<u64>(ctx), Vector<u64>(ctx)}
+    , fillCover(ctx)
+    , fillColors(ctx)
+    , fillSource(ctx)
+    , fillRows(ctx)
+{
 }
 
 template <class M>
@@ -9360,8 +9396,7 @@ namespace {
 
 // Pixels read into floats: 65535 is 1 exactly.
 template <class M>
-void Render<M>::loadSpan(const u16* s, R* d, size_t count)
-{
+void Render<M>::loadSpan(const u16* s, R* d, size_t count) {
     const R unit = real(1.) / real(65535.);
 
     for (size_t i = 0; i < count * 4; i++) {
@@ -37466,34 +37501,6 @@ void Render<M>::solidLayer(Raster& r, int x0, int y, const u16* color, const u16
     solidOverSpan(planeAt(r.layers.back(), x0, y), color, factor, (size_t)count);
 }
 
-namespace {
-    // The rows a gradient is sampled over: each pixel's t, whether the
-    // gradient paints it, the step of the table it falls in and how far
-    // into the step.
-    template <class M>
-    struct Render<M>::PaintRows {
-        Vector<R> t;
-        Vector<R> error;
-        Vector<u8> painted;
-        Vector<u32> step;
-        Vector<u16> between;
-        Vector<u16> entries;
-
-        explicit PaintRows(Context& ctx);
-    };
-}
-
-template <class M>
-Render<M>::PaintRows::PaintRows(Context& ctx)
-    : t(ctx)
-    , error(ctx)
-    , painted(ctx)
-    , step(ctx)
-    , between(ctx)
-    , entries(ctx)
-{
-}
-
 // The paint of count pixels from x on row y, stored premultiplied; a
 // pixel the paint leaves out gets no cover. A gradient takes the t of
 // each pixel, a linear one's in a pass the compiler vectorizes, then
@@ -37503,6 +37510,7 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
     if (paint.type != PaintType::Linear && paint.type != PaintType::Radial && paint.type != PaintType::Conic) {
         for (u32 i = 0; i < count; i++) {
             if (!paintAt(paint, real((x + (int)i)) + real(0.5), real(y) + real(0.5), out + (size_t)i * 4)) {
+                memset(out + (size_t)i * 4, 0, sizeof(u16) * 4);
                 cover[i] = 0;
             }
         }
@@ -37511,10 +37519,10 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
     }
 
     rows.t.zero(count);
-    rows.painted.zero(count);
-    rows.step.zero(count);
-    rows.between.zero(count);
-    rows.entries.zero((size_t)count * 8);
+    rows.painted.reserve(count);
+    rows.step.reserve(count);
+    rows.between.reserve(count);
+    rows.entries.reserve((size_t)count * 8);
 
     R* ts = rows.t.mutData();
     u8* painted = rows.painted.mutData();
@@ -37849,14 +37857,12 @@ auto Render<M>::fillOp(Raster& r, const Lowering& l, const Op& op) -> Box {
     IntBox fill{(int)ix0, (int)iy0, (int)(ix0 + w), (int)(iy0 + h)};
     bool solid = paint.type == PaintType::Solid;
     bool plain = solid && !op.linear;
-    Vector<u16> cover(ctx);
-    Vector<u16> colors(ctx);
-    Vector<u16> source(ctx);
-    PaintRows rows(ctx);
+    Vector<u16>& cover = r.fillCover;
+    Vector<u16>& colors = r.fillColors;
+    Vector<u16>& source = r.fillSource;
+    PaintRows& rows = r.fillRows;
 
     ensure(r.layers.back(), r.dirty.mut(r.dirty.length() - 1), fill);
-
-    source.zero((size_t)w * 4);
 
     // The pixels it covers in part are counted in its program's plane, or
     // its group's drawn apart (D64); one it covers whole with an opaque
@@ -37864,8 +37870,15 @@ auto Render<M>::fillOp(Raster& r, const Lowering& l, const Op& op) -> Box {
     ExactScope& scope = *r.scopes.back();
     bool hides = plain && paint.color16[3] == 65535 && r.layers.length() == scope.layers;
 
-    cover.zero(w);
-    colors.zero((size_t)w * 4);
+    cover.reserve(w);
+
+    if (!plain) {
+        source.reserve((size_t)w * 4);
+    }
+
+    if (!solid) {
+        colors.reserve((size_t)w * 4);
+    }
 
     // A row at a time: the coverage of each pixel stored, and for each
     // run of covered pixels the paint, its product with the coverage, and
@@ -37917,11 +37930,12 @@ auto Render<M>::fillOp(Raster& r, const Lowering& l, const Op& op) -> Box {
         };
         auto draw = [&](u32 end) {
             u32 start = end - count;
-            u16* out = source.mutData() + (size_t)start * 4;
 
             if (plain) {
                 solidLayer(r, (int)(ix0 + start), (int)(iy0 + y), paint.color16, coverRow + start, (int)count);
             } else {
+                u16* out = source.mutData() + (size_t)start * 4;
+
                 if (solid) {
                     solidSpan(out, paint.color16, coverRow + start, count);
                 } else {
