@@ -17346,6 +17346,12 @@ namespace {
             return coefficient;
         }
 
+        if ((u64)(exponent + 22) <= 44ull) {
+            static const double posPowers[23] = {1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+
+            return exponent < 0 ? coefficient / posPowers[-exponent] : coefficient * posPowers[exponent];
+        }
+
         if (exponent < -400) {
             return coefficient * 0.0;
         }
@@ -17354,16 +17360,14 @@ namespace {
             return coefficient * INFINITY;
         }
 
-        if (fabs(coefficient) > 9007199254740992.0 || exponent < -22 || exponent > 22) {
-            while (exponent < -22) {
-                coefficient /= 1e22;
-                exponent += 22;
-            }
+        while (exponent < -22) {
+            coefficient /= 1e22;
+            exponent += 22;
+        }
 
-            while (exponent > 22) {
-                coefficient *= 1e22;
-                exponent -= 22;
-            }
+        while (exponent > 22) {
+            coefficient *= 1e22;
+            exponent -= 22;
         }
 
         return exponent < 0 ? coefficient / tenTo(-exponent) : coefficient * tenTo(exponent);
@@ -20783,19 +20787,52 @@ void PathDecimal::add(PathDecimal value) {
         return;
     }
 
-    i64 power = exponent < value.exponent ? exponent : value.exponent;
+    constexpr i64 limit = 9223372036854775807ll;
     i64 a = coefficient;
     i64 b = value.coefficient;
-    constexpr i64 limit = 9223372036854775807ll;
 
-    if ((exponent != power && !scale(a, exponent - power)) || (value.exponent != power && !scale(b, value.exponent - power)) || (b > 0 && a > limit - b) || (b < 0 && a < -limit - b)) {
+    if (exponent == value.exponent) {
+        if ((b > 0 && a > limit - b) || (b < 0 && a < -limit - b)) {
+            known = false;
+            return;
+        }
+
+        coefficient = a + b;
+
+        if ((coefficient & 1) == 0) {
+            normalize();
+        }
+
+        return;
+    }
+
+    i64 power;
+
+    if (exponent > value.exponent) {
+        power = value.exponent;
+
+        if (!scale(a, exponent - power)) {
+            known = false;
+            return;
+        }
+    } else {
+        power = exponent;
+
+        if (!scale(b, value.exponent - power)) {
+            known = false;
+            return;
+        }
+    }
+
+    if ((b > 0 && a > limit - b) || (b < 0 && a < -limit - b)) {
         known = false;
         return;
     }
 
+    // One operand was scaled by 10^d (d >= 1) and the other was already
+    // normalized (not divisible by 10), so a + b is never divisible by 10.
     coefficient = a + b;
     exponent = power;
-    normalize();
 }
 
 double PathDecimal::value() const {
@@ -26964,22 +27001,53 @@ bool Render<M>::geometryWork(Lowering& l, size_t count) {
 // centres, which a hair's move may carry across an edge.
 template <class M>
 void Render<M>::emitEdges(Lowering& l, const Flat& flat, Box& bounds, bool simplify) {
+    const Point* pts = flat.points.data();
     u32 begin = 0;
+
+    if (!flat.cuts) {
+        l.edges.reserve(l.edges.length() + flat.points.length());
+    }
+
+    if (!simplify && !flat.cuts) {
+        for (u32 end : flat.ends) {
+            if (end - begin >= 2) {
+                Point p = pts[begin];
+
+                for (u32 k = begin + 1; k <= end; k++) {
+                    extend(bounds, p);
+
+                    Point q = pts[k < end ? k : begin];
+
+                    if (p.y != q.y) {
+                        l.edges.pushBack(Edge{real(p.x), real(p.y), real(q.x), real(q.y)});
+                    } else if (p.x != q.x) {
+                        l.flats.pushBack(Edge{real(p.x), real(p.y), real(q.x), real(q.y)});
+                    }
+
+                    p = q;
+                }
+            }
+
+            begin = end;
+        }
+
+        return;
+    }
 
     for (u32 end : flat.ends) {
         if (end - begin >= 2) {
             u32 a = begin;
             u32 run = 0;
+            Point p = pts[a];
 
             for (u32 k = begin + 1; k <= end; k++) {
                 if (!flat.cuts) {
-                    extend(bounds, flat.points[k - 1]);
+                    extend(bounds, pts[k - 1]);
                 }
 
                 if (simplify && k < end && run < 16) {
-                    Point p = flat.points[a];
-                    Point b = flat.points[k];
-                    Point c = flat.points[k + 1 < end ? k + 1 : begin];
+                    Point b = pts[k];
+                    Point c = pts[k + 1 < end ? k + 1 : begin];
                     R dx = c.x - p.x;
                     R dy = c.y - p.y;
                     R length = dx * dx + dy * dy;
@@ -26991,15 +27059,24 @@ void Render<M>::emitEdges(Lowering& l, const Flat& flat, Box& bounds, bool simpl
                     // A turn forward leaves the chord some length.
                     bool near = turn > real(0.0) && turn * turn >= real(0.25) * (ux * ux + uy * uy) * (vx * vx + vy * vy);
 
-                    // Between the ends when its projection along the
-                    // chord is within half the length of its middle.
-                    for (u32 j = k; near && j > a; j--) {
-                        R qx = flat.points[j].x - p.x;
-                        R qy = flat.points[j].y - p.y;
-                        R cross = qx * dy - qy * dx;
-                        R along = qx * dx + qy * dy;
+                    if (near) {
+                        if (run == 0) {
+                            R cross = ux * dy - uy * dx;
+                            R along = ux * dx + uy * dy;
 
-                        near = cross * cross <= real(0x1p-18) * length && fabs(real(2.0) * along - length) <= length;
+                            near = cross * cross <= real(0x1p-18) * length && fabs(real(2.0) * along - length) <= length;
+                        } else {
+                            // Between the ends when its projection along the
+                            // chord is within half the length of its middle.
+                            for (u32 j = k; near && j > a; j--) {
+                                R qx = pts[j].x - p.x;
+                                R qy = pts[j].y - p.y;
+                                R cross = qx * dy - qy * dx;
+                                R along = qx * dx + qy * dy;
+
+                                near = cross * cross <= real(0x1p-18) * length && fabs(real(2.0) * along - length) <= length;
+                            }
+                        }
                     }
 
                     if (near) {
@@ -27008,8 +27085,7 @@ void Render<M>::emitEdges(Lowering& l, const Flat& flat, Box& bounds, bool simpl
                     }
                 }
 
-                Point p = flat.points[a];
-                Point q = flat.points[k < end ? k : begin];
+                Point q = pts[k < end ? k : begin];
 
                 if (flat.cuts && p.y != q.y) {
                     cutEdge(l, bounds, flat.surface, p, q);
@@ -27020,6 +27096,7 @@ void Render<M>::emitEdges(Lowering& l, const Flat& flat, Box& bounds, bool simpl
                 }
 
                 a = k;
+                p = q;
                 run = 0;
             }
         }
