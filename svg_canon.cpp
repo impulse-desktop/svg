@@ -150,7 +150,7 @@ namespace {
         memset(from, 0, (u8*)to - (u8*)from);
     }
 
-    static u64 splitMix64(u64 x) noexcept {
+    static constexpr u64 splitMix64(u64 x) noexcept {
         x ^= x >> 30;
         x *= 0xbf58476d1ce4e5b9U;
         x ^= x >> 27;
@@ -160,13 +160,118 @@ namespace {
         return x;
     }
 
-    static u64 shash64(const void* data, size_t len) noexcept {
-        u64 h = 14695981039346656037ull;
-        const u8* p = (const u8*)data;
+    static constexpr u64 exactSlotHash(u32 slot) noexcept {
+        constexpr u64 table[64] = {
+            splitMix64(1),
+            splitMix64(2),
+            splitMix64(3),
+            splitMix64(4),
+            splitMix64(5),
+            splitMix64(6),
+            splitMix64(7),
+            splitMix64(8),
+            splitMix64(9),
+            splitMix64(10),
+            splitMix64(11),
+            splitMix64(12),
+            splitMix64(13),
+            splitMix64(14),
+            splitMix64(15),
+            splitMix64(16),
+            splitMix64(17),
+            splitMix64(18),
+            splitMix64(19),
+            splitMix64(20),
+            splitMix64(21),
+            splitMix64(22),
+            splitMix64(23),
+            splitMix64(24),
+            splitMix64(25),
+            splitMix64(26),
+            splitMix64(27),
+            splitMix64(28),
+            splitMix64(29),
+            splitMix64(30),
+            splitMix64(31),
+            splitMix64(32),
+            splitMix64(33),
+            splitMix64(34),
+            splitMix64(35),
+            splitMix64(36),
+            splitMix64(37),
+            splitMix64(38),
+            splitMix64(39),
+            splitMix64(40),
+            splitMix64(41),
+            splitMix64(42),
+            splitMix64(43),
+            splitMix64(44),
+            splitMix64(45),
+            splitMix64(46),
+            splitMix64(47),
+            splitMix64(48),
+            splitMix64(49),
+            splitMix64(50),
+            splitMix64(51),
+            splitMix64(52),
+            splitMix64(53),
+            splitMix64(54),
+            splitMix64(55),
+            splitMix64(56),
+            splitMix64(57),
+            splitMix64(58),
+            splitMix64(59),
+            splitMix64(60),
+            splitMix64(61),
+            splitMix64(62),
+            splitMix64(63),
+            splitMix64(64),
+        };
 
-        for (size_t i = 0; i < len; ++i) {
-            h ^= p[i];
-            h *= 1099511628211ull;
+        return slot < 64 ? table[slot] : splitMix64((u64)slot + 1);
+    }
+
+    static u64 shash64(const void* data, size_t len) noexcept {
+        u64 h = 14695981039346656037ull ^ ((u64)len * 0x9e3779b97f4a7c15ull);
+        const u8* p = (const u8*)data;
+        size_t i = 0;
+
+        while (i + 8 <= len) {
+            u64 w;
+
+            memcpy(&w, p + i, 8);
+            h = (h ^ w) * 0xbf58476d1ce4e5b9ull;
+            h ^= h >> 31;
+            i += 8;
+        }
+
+        if (i < len) {
+            u64 tail = 0;
+            size_t rem = len - i;
+
+            if (rem >= 4) {
+                u32 w;
+
+                memcpy(&w, p + i, 4);
+                tail = w;
+                i += 4;
+                rem -= 4;
+            }
+
+            if (rem >= 2) {
+                u16 w;
+
+                memcpy(&w, p + i, 2);
+                tail = (tail << 16) | w;
+                i += 2;
+                rem -= 2;
+            }
+
+            if (rem) {
+                tail = (tail << 8) | p[i];
+            }
+
+            h ^= tail;
         }
 
         return splitMix64(h);
@@ -355,6 +460,7 @@ namespace {
     private:
         Header* header() const noexcept;
         void appendUnsafe(const void* data, size_t len);
+        [[gnu::noinline]] void growSlow(size_t size);
 
     public:
         ~Buffer() noexcept;
@@ -503,6 +609,10 @@ namespace {
 
         void zero(size_t cnt) {
             buf_.zero(cnt * sizeof(T));
+        }
+
+        void reserve(size_t cnt) {
+            buf_.grow(cnt * sizeof(T));
         }
     };
 
@@ -827,7 +937,7 @@ void* Newable::operator new(size_t, void* ptr) noexcept {
     return ptr;
 }
 
-Buffer::Header* Buffer::header() const noexcept {
+inline Buffer::Header* Buffer::header() const noexcept {
     return (Header*)data_ - 1;
 }
 
@@ -868,77 +978,100 @@ Context& Buffer::context() const noexcept {
     return *ctx_;
 }
 
-void* Buffer::data() const noexcept {
+inline void* Buffer::data() const noexcept {
     return data_;
 }
 
-void* Buffer::mutData() noexcept {
+inline void* Buffer::mutData() noexcept {
     return data_;
 }
 
-void* Buffer::current() const noexcept {
+inline void* Buffer::current() const noexcept {
     return advancePtr(data(), used());
 }
 
-void* Buffer::mutCurrent() noexcept {
+inline void* Buffer::mutCurrent() noexcept {
     return current();
 }
 
-size_t Buffer::capacity() const noexcept {
+inline size_t Buffer::capacity() const noexcept {
     return header()->size;
 }
 
-size_t Buffer::used() const noexcept {
+inline size_t Buffer::used() const noexcept {
     return header()->used;
 }
 
-size_t Buffer::length() const noexcept {
+inline size_t Buffer::length() const noexcept {
     return used();
 }
 
-bool Buffer::empty() const noexcept {
+inline bool Buffer::empty() const noexcept {
     return used() == 0;
 }
 
 // The memory goes with the context it came from.
-void Buffer::xchg(Buffer& buf) noexcept {
+inline void Buffer::xchg(Buffer& buf) noexcept {
     ::xchg(data_, buf.data_);
     ::xchg(ctx_, buf.ctx_);
 }
 
-void Buffer::reset() noexcept {
+inline void Buffer::reset() noexcept {
     seekAbsolute((size_t)0);
 }
 
-void Buffer::seekAbsolute(size_t pos) noexcept {
+inline void Buffer::seekAbsolute(size_t pos) noexcept {
     if (header()->used != pos) {
         header()->used = pos;
     }
 }
 
-void Buffer::seekAbsolute(const void* ptr) noexcept {
+inline void Buffer::seekAbsolute(const void* ptr) noexcept {
     seekAbsolute(offsetOf(ptr));
 }
 
-size_t Buffer::offsetOf(const void* ptr) noexcept {
+inline size_t Buffer::offsetOf(const void* ptr) noexcept {
     return (const u8*)ptr - (const u8*)data();
 }
 
-void Buffer::grow(size_t size) {
-    if (size > capacity()) {
-        Buffer buf(*ctx_, size);
+void Buffer::growSlow(size_t size) {
+    Buffer buf(*ctx_, size);
 
-        buf.appendUnsafe(data(), used());
-        buf.xchg(*this);
+    buf.appendUnsafe(data(), used());
+    buf.xchg(*this);
+}
+
+inline void Buffer::grow(size_t size) {
+    if (size > capacity()) {
+        growSlow(size);
     }
 }
 
-void Buffer::append(const void* ptr, size_t len) {
-    growDelta(len);
-    appendUnsafe(ptr, len);
+inline void Buffer::append(const void* ptr, size_t len) {
+    if (!len) {
+        return;
+    }
+
+    Header* h = header();
+    size_t u = h->used;
+
+    if (u + len > h->size) {
+        growSlow(u + len);
+        h = header();
+    }
+
+    u8* cur = (u8*)data_ + u;
+
+    if (len == 1) {
+        *cur = *(const u8*)ptr;
+    } else {
+        memCpy(cur, ptr, len);
+    }
+
+    h->used = u + len;
 }
 
-void Buffer::appendUnsafe(const void* ptr, size_t len) {
+inline void Buffer::appendUnsafe(const void* ptr, size_t len) {
     auto cur = (u8*)mutCurrent();
 
     if (len == 1) {
@@ -950,7 +1083,7 @@ void Buffer::appendUnsafe(const void* ptr, size_t len) {
     }
 }
 
-void Buffer::growDelta(size_t len) {
+inline void Buffer::growDelta(size_t len) {
     grow(used() + len);
 }
 
@@ -1701,6 +1834,9 @@ namespace {
     struct Decimal {
         unsigned long long digits;
         int scale;
+        float f;
+        double d;
+        long double ld;
 
         template <typename T>
         constexpr T rounded() const;
@@ -1789,15 +1925,15 @@ constexpr T Decimal::rounded() const {
 }
 
 constexpr Decimal::operator float() const {
-    return rounded<float>();
+    return f;
 }
 
 constexpr Decimal::operator double() const {
-    return rounded<double>();
+    return d;
 }
 
 constexpr Decimal::operator long double() const {
-    return rounded<long double>();
+    return ld;
 }
 
 namespace {
@@ -1812,7 +1948,7 @@ namespace {
     template <char... text>
     constexpr DecimalText decimalOf() {
         const char s[] = {text...};
-        DecimalText out{{0, 0}, true};
+        DecimalText out{{0, 0, 0.f, 0., 0.l}, true};
         bool point = false;
         int exponent = 0;
         int sign = 1;
@@ -1844,6 +1980,12 @@ namespace {
 
         out.value.scale -= sign * exponent;
         out.fits = out.fits && out.value.scale >= 0 && out.value.scale <= 22;
+
+        if (out.fits) {
+            out.value.f = out.value.rounded<float>();
+            out.value.d = out.value.rounded<double>();
+            out.value.ld = out.value.rounded<long double>();
+        }
 
         return out;
     }
@@ -7038,7 +7180,7 @@ namespace {
         void closePath(Path& path);
         void closePath(Path& path, Point step, R reach);
         void arcTo(Path& path, Point p0, R rxIn, R ryIn, Wide angle, bool large, bool sweep, Point p1);
-        bool parsePathData(StringView text, Path& path);
+        bool parsePathData(StringView text, Path& path, bool needBack = false);
         void parsePoints(ObjPool& pool, StringView text, Vector<Wide>& out, Vector<PathDecimal>& decimals);
         void ellipseQuarter(Path& path, DPoint center, DPoint u, DPoint v);
         void ellipseQuarter(Path& path, DPoint center, DPoint u, DPoint v, Point end);
@@ -7059,11 +7201,12 @@ namespace {
         DPoint powerChord(const Powers& q, R t, R h);
         Point unitOf(DPoint d);
         R lengthOf(R dx, R dy);
+        R diagonalOf(R w, R h);
+        R length3(R x, R y, R z);
         R armAt(const Flat& flat, size_t k);
         R reachAt(const Flat& flat, size_t k, Point p);
         R turnOver(R reach, R length);
         R leanAt(const Flat& flat, size_t k);
-        R deviation(DPoint a, DPoint b);
         DPoint leaving(const Powers& q, R t, R side, bool cusp);
         int refinements(const Powers& q, R t, R step, R side, bool cusp, R turn, R tol);
         void bendParameters(const Powers& q, R t0, R t1, R bend, const PieceEnds& ends, int depth, Vector<R>& out);
@@ -7319,6 +7462,8 @@ namespace {
         void overLayer(Raster& r, int x0, int y, const u16* source, int count, bool linear = false);
         void colorLayer(Raster& r, int x0, int y, const u16* color, int count);
         void solidLayer(Raster& r, int x0, int y, const u16* color, const u16* factor, int count);
+        void paintMitchellSpan(const DevicePaint& paint, int x, int y, u32 count, u16* out);
+        void paintPatternSpan(const DevicePaint& paint, int x, int y, u32 count, u16* cover, u16* out);
         void paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16* cover, u16* out, PaintRows& rows);
         void prepareImage(const Lowering& l, DevicePaint& paint);
         void preparePaint(const Lowering& l, DevicePaint& paint);
@@ -7356,7 +7501,6 @@ namespace {
         void exactSplit(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y1, u32 depth, size_t edgeFirst, size_t edgeCount, size_t event, size_t eventEnd);
         void exactPixel(Raster& r, ExactPlan& plan, ExactScratch& s, int px, int py, u16* out);
         void exactRow(Raster& r, ExactPlan& plan, ExactScratch& s, const Plane& plane, Vector<u32>& row, int y, int bit, const int* cuts, size_t cutCount, size_t flatFirst, size_t flatLast);
-        void exactColumns(const u32* keys, size_t count, u32 columns, Vector<u32>& first, Vector<u32>& items);
         void exactPass(Raster& r, const Lowering& l, const Op* ops, u32 count, const Plane& plane, const IntBox& box);
         Curve curveOf(Raster& r, bool toLinear);
         u32 curveValue(const Curve& curve, u32 v);
@@ -8239,6 +8383,8 @@ namespace {
         Wide originY = Wide();
         // Its data needs more precision than this one (D61).
         bool imprecise = false;
+        // Whether back has been computed for marker placement.
+        bool hasBack = false;
 
         explicit Path(Context& ctx);
     };
@@ -9045,6 +9191,20 @@ namespace {
         IntBox box;
     };
 
+    // The rows a gradient is sampled over: each pixel's t, whether the
+    // gradient paints it, the step of the table it falls in and how far
+    // into the step.
+    template <class M>
+    struct Render<M>::PaintRows {
+        Vector<R> t;
+        Vector<R> error;
+        Vector<u8> painted;
+        Vector<u32> step;
+        Vector<u16> between;
+
+        explicit PaintRows(Context& ctx);
+    };
+
     // The layers of a drawing in progress: the base, and one for every open
     // group, over the box its group can draw.
     template <class M>
@@ -9077,10 +9237,25 @@ namespace {
         // The sRGB curve each way over stored values, to sRGB and to linear
         // light, and which values of it a render has met.
         Vector<u16> curves[2];
-        Vector<u8> curvesKnown[2];
+        Vector<u64> curvesKnown[2];
+        // Scratch spans reused across fillOp calls.
+        Vector<u16> fillCover;
+        Vector<u16> fillColors;
+        Vector<u16> fillSource;
+        PaintRows fillRows;
 
         explicit Raster(Context& ctx);
     };
+}
+
+template <class M>
+Render<M>::PaintRows::PaintRows(Context& ctx)
+    : t(ctx)
+    , error(ctx)
+    , painted(ctx)
+    , step(ctx)
+    , between(ctx)
+{
 }
 
 template <class M>
@@ -9095,7 +9270,12 @@ Render<M>::Raster::Raster(Context& ctx)
     , skipped(ctx)
     , scopes(ctx)
     , curves{Vector<u16>(ctx), Vector<u16>(ctx)}
-    , curvesKnown{Vector<u8>(ctx), Vector<u8>(ctx)} {
+    , curvesKnown{Vector<u64>(ctx), Vector<u64>(ctx)}
+    , fillCover(ctx)
+    , fillColors(ctx)
+    , fillSource(ctx)
+    , fillRows(ctx)
+{
 }
 
 template <class M>
@@ -9347,8 +9527,7 @@ namespace {
 
 // Pixels read into floats: 65535 is 1 exactly.
 template <class M>
-void Render<M>::loadSpan(const u16* s, R* d, size_t count)
-{
+void Render<M>::loadSpan(const u16* s, R* d, size_t count) {
     const R unit = real(1.) / real(65535.);
 
     for (size_t i = 0; i < count * 4; i++) {
@@ -9385,7 +9564,26 @@ u32 Render<M>::toUnit16(R v) {
 template <class M>
 void Render<M>::unpremultiplyStored(const u16* s, u32* c) {
     u32 a = s[3];
-    float inverse = a ? 65535.f / (float)a : 0.f;
+
+    if (a == 0) {
+        c[0] = 0;
+        c[1] = 0;
+        c[2] = 0;
+        c[3] = 0;
+
+        return;
+    }
+
+    if (a == 65535u) {
+        c[0] = s[0];
+        c[1] = s[1];
+        c[2] = s[2];
+        c[3] = 65535u;
+
+        return;
+    }
+
+    float inverse = 65535.f / (float)a;
 
     for (int k = 0; k < 3; k++) {
         u32 v = s[k] < a ? s[k] : a;
@@ -9439,6 +9637,15 @@ namespace {
         for (; p + 2 <= count; p += 2) {
             const u16* sp = s + p * 4;
             u16* dp = d + p * 4;
+            u64 a;
+            u64 b;
+
+            memcpy(&a, sp, sizeof(a));
+            memcpy(&b, sp + 4, sizeof(b));
+
+            if ((a | b) == 0) {
+                continue;
+            }
 
             if (sp[3] == 65535 && sp[7] == 65535) {
                 memcpy(dp, sp, sizeof(u16) * 8);
@@ -9453,6 +9660,13 @@ namespace {
         for (; p < count; p++) {
             const u16* sp = s + p * 4;
             u16* dp = d + p * 4;
+            u64 a;
+
+            memcpy(&a, sp, sizeof(a));
+
+            if (a == 0) {
+                continue;
+            }
 
             if (sp[3] == 65535) {
                 memcpy(dp, sp, sizeof(u16) * 4);
@@ -9514,11 +9728,93 @@ namespace {
     // A colour scaled by the factor of each pixel, over the pixels: as
     // solidSpan and then overSpan do, in one pass.
     static void solidOverSpan(u16* __restrict d, const u16* __restrict color, const u16* __restrict factor, size_t count) {
+        if ((color[0] | color[1] | color[2] | color[3]) == 0) {
+            return;
+        }
+
+        u16 pair[8];
+
+        memcpy(pair, color, sizeof(u16) * 4);
+        memcpy(pair + 4, color, sizeof(u16) * 4);
+
         size_t p = 0;
 
+        if (color[3] == 65535u) {
+            for (; p + 2 <= count; p += 2) {
+                u32 f0 = factor[p];
+                u32 f1 = factor[p + 1];
+
+                if ((f0 | f1) == 0) {
+                    continue;
+                }
+
+                u16* dp = d + p * 4;
+
+                if ((f0 & f1) == 65535u) {
+                    memcpy(dp, pair, sizeof(pair));
+                    continue;
+                }
+
+                u16 s[8];
+
+                for (int i = 0; i < 8; i++) {
+                    s[i] = (u16)div65535((u32)color[i & 3] * factor[p + (i >> 2)]);
+                }
+
+                for (int i = 0; i < 8; i++) {
+                    dp[i] = saturate(s[i] + div65535((u32)dp[i] * (65535u - s[(i & 4) | 3])));
+                }
+            }
+
+            for (; p < count; p++) {
+                u32 f = factor[p];
+
+                if (f == 0) {
+                    continue;
+                }
+
+                u16* dp = d + p * 4;
+
+                if (f == 65535u) {
+                    memcpy(dp, color, sizeof(u16) * 4);
+                    continue;
+                }
+
+                u16 s[4];
+
+                for (int i = 0; i < 4; i++) {
+                    s[i] = (u16)div65535((u32)color[i] * f);
+                }
+
+                for (int i = 0; i < 4; i++) {
+                    dp[i] = saturate(s[i] + div65535((u32)dp[i] * (65535u - s[3])));
+                }
+            }
+
+            return;
+        }
+
+        u32 keep = 65535u - color[3];
+
         for (; p + 2 <= count; p += 2) {
-            u16 s[8];
+            u32 f0 = factor[p];
+            u32 f1 = factor[p + 1];
+
+            if ((f0 | f1) == 0) {
+                continue;
+            }
+
             u16* dp = d + p * 4;
+
+            if ((f0 & f1) == 65535u) {
+                for (int i = 0; i < 8; i++) {
+                    dp[i] = saturate(color[i & 3] + div65535((u32)dp[i] * keep));
+                }
+
+                continue;
+            }
+
+            u16 s[8];
 
             for (int i = 0; i < 8; i++) {
                 s[i] = (u16)div65535((u32)color[i & 3] * factor[p + (i >> 2)]);
@@ -9530,11 +9826,26 @@ namespace {
         }
 
         for (; p < count; p++) {
-            u16 s[4];
+            u32 f = factor[p];
+
+            if (f == 0) {
+                continue;
+            }
+
             u16* dp = d + p * 4;
 
+            if (f == 65535u) {
+                for (int i = 0; i < 4; i++) {
+                    dp[i] = saturate(color[i] + div65535((u32)dp[i] * keep));
+                }
+
+                continue;
+            }
+
+            u16 s[4];
+
             for (int i = 0; i < 4; i++) {
-                s[i] = (u16)div65535((u32)color[i] * factor[p]);
+                s[i] = (u16)div65535((u32)color[i] * f);
             }
 
             for (int i = 0; i < 4; i++) {
@@ -9548,27 +9859,82 @@ namespace {
         size_t p = 0;
 
         for (; p + 2 <= count; p += 2) {
+            u32 f0 = factor[p];
+            u32 f1 = factor[p + 1];
+
+            if ((f0 | f1) == 0) {
+                memset(d + p * 4, 0, sizeof(u16) * 8);
+                continue;
+            }
+
+            if ((f0 & f1) == 65535u) {
+                memcpy(d + p * 4, s + p * 4, sizeof(u16) * 8);
+                continue;
+            }
+
             for (int i = 0; i < 8; i++) {
                 d[p * 4 + i] = (u16)div65535((u32)s[p * 4 + i] * factor[p + (i >> 2)]);
             }
         }
 
         for (; p < count; p++) {
+            u32 f = factor[p];
+
+            if (f == 0) {
+                memset(d + p * 4, 0, sizeof(u16) * 4);
+                continue;
+            }
+
+            if (f == 65535u) {
+                memcpy(d + p * 4, s + p * 4, sizeof(u16) * 4);
+                continue;
+            }
+
             for (int i = 0; i < 4; i++) {
-                d[p * 4 + i] = (u16)div65535((u32)s[p * 4 + i] * factor[p]);
+                d[p * 4 + i] = (u16)div65535((u32)s[p * 4 + i] * f);
             }
         }
     }
 
-    // Blends of pairs of pixels side by side at a factor each, 65535 for
-    // all of the second.
-    static void mixSpan(u16* __restrict d, const u16* __restrict pairs, const u16* __restrict factor, size_t count) {
-        for (size_t p = 0; p < count; p++) {
-            for (int i = 0; i < 4; i++) {
-                u32 f = factor[p];
+    // The pixels scaled by one constant factor, 65535 for 1.
+    static void scaleConstSpan(u16* __restrict d, const u16* __restrict s, u32 factor, size_t count) {
+        if (factor == 0) {
+            memset(d, 0, sizeof(u16) * count * 4);
 
-                d[p * 4 + i] = (u16)div65535((u32)pairs[p * 8 + i] * (65535u - f) + (u32)pairs[p * 8 + 4 + i] * f);
-            }
+            return;
+        }
+
+        if (factor == 65535u) {
+            memcpy(d, s, sizeof(u16) * count * 4);
+
+            return;
+        }
+
+        size_t total = count * 4;
+
+        for (size_t i = 0; i < total; i++) {
+            d[i] = (u16)div65535((u32)s[i] * factor);
+        }
+    }
+
+    // Blends two adjacent table entries at factor f (65535 = second).
+    static inline void mixPair(u16* __restrict d, const u16* __restrict pair, u32 f) {
+        u32 inv = 65535u - f;
+
+        for (int c = 0; c < 4; c++) {
+            d[c] = (u16)div65535((u32)pair[c] * inv + (u32)pair[4 + c] * f);
+        }
+    }
+
+    // Bilinear blend of four premultiplied stored pixels with 16-bit weights.
+    static inline void bilinearBlend(const u16* __restrict c00, const u16* __restrict c10, const u16* __restrict c01, const u16* __restrict c11, u32 wx, u32 wy, u16* __restrict out) {
+        u32 w11 = div65535(wx * wy);
+        u32 w10 = wx - w11;
+        u32 w01 = wy - w11;
+        u32 w00 = 65535u - wx - wy + w11;
+
+        for (int k = 0; k < 4; k++) {
+            out[k] = (u16)div65535((u32)c00[k] * w00 + (u32)c10[k] * w10 + (u32)c01[k] * w01 + (u32)c11[k] * w11);
         }
     }
 }
@@ -10378,6 +10744,20 @@ bool Render<M>::invert(const Matrix& m, Matrix& out) {
     R det = fma(a, d, -bc) + fma(-b, c, bc);
 
     if (det == real(0.)) {
+        if constexpr (M::narrow) {
+            if (m.wide) {
+                if ((Wide)m.a != m.wa || (Wide)m.b != m.wb || (Wide)m.c != m.wc || (Wide)m.d != m.wd) {
+                    imprecise = true;
+                }
+
+                return false;
+            }
+        }
+
+        if (m.ra > real(0.) || m.rb > real(0.) || m.rc > real(0.) || m.rd > real(0.)) {
+            imprecise = true;
+        }
+
         return false;
     }
 
@@ -13444,6 +13824,7 @@ bool Render<M>::gradientShape(Tokens item, CssGradient& out) {
     u32 lengths = 0;
     bool shaped = false;
     bool sized = false;
+    bool positioned = false;
 
     out.circle = false;
     out.extent = 3;
@@ -13454,7 +13835,12 @@ bool Render<M>::gradientShape(Tokens item, CssGradient& out) {
         int extent = keywordIndex(word, extents, 4);
 
         if (isKeyword(word, SV("at"))) {
-            return !empty(Tokens{p, item.end}) && parsePosition(Tokens{p, item.end}, out.center[0], out.center[1]);
+            if (empty(Tokens{p, item.end}) || !parsePosition(Tokens{p, item.end}, out.center[0], out.center[1])) {
+                return false;
+            }
+
+            positioned = true;
+            break;
         }
 
         if (!shaped && (isKeyword(word, SV("circle")) || isKeyword(word, SV("ellipse")))) {
@@ -13482,7 +13868,7 @@ bool Render<M>::gradientShape(Tokens item, CssGradient& out) {
         out.circle = true;
     }
 
-    return !(lengths == 2 && out.circle) && !(lengths == 1 && percentLength(out.radius[0])) && (shaped || sized);
+    return !(lengths == 2 && out.circle) && !(lengths == 1 && percentLength(out.radius[0])) && (shaped || sized || positioned);
 }
 
 // A CSS gradient's function, one of the six by its name: its line,
@@ -16982,6 +17368,12 @@ namespace {
             return coefficient;
         }
 
+        if ((u64)(exponent + 22) <= 44ull) {
+            static const double posPowers[23] = {1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+
+            return exponent < 0 ? coefficient / posPowers[-exponent] : coefficient * posPowers[exponent];
+        }
+
         if (exponent < -400) {
             return coefficient * 0.0;
         }
@@ -16990,16 +17382,14 @@ namespace {
             return coefficient * INFINITY;
         }
 
-        if (fabs(coefficient) > 9007199254740992.0 || exponent < -22 || exponent > 22) {
-            while (exponent < -22) {
-                coefficient /= 1e22;
-                exponent += 22;
-            }
+        while (exponent < -22) {
+            coefficient /= 1e22;
+            exponent += 22;
+        }
 
-            while (exponent > 22) {
-                coefficient *= 1e22;
-                exponent -= 22;
-            }
+        while (exponent > 22) {
+            coefficient *= 1e22;
+            exponent -= 22;
         }
 
         return exponent < 0 ? coefficient / tenTo(-exponent) : coefficient * tenTo(exponent);
@@ -17091,24 +17481,6 @@ namespace {
         }
 
         out = out < -3.0e38 ? -3.0e38 : (out > 3.0e38 ? 3.0e38 : out);
-
-        return true;
-    }
-
-    // A path string is SVG path syntax, not a CSS numeric token. An
-    // argument outside the supported finite float range ends its segment;
-    // path error recovery keeps the preceding complete segments. Keep
-    // the supported argument in double precision for relative arithmetic.
-    static bool readPathNumber(const u8*& p, const u8* end, double& out) {
-        const u8* s = p;
-        double value;
-
-        if (!readDoubleSyntax(s, end, value) || !isfinite((float)value)) {
-            return false;
-        }
-
-        p = s;
-        out = value;
 
         return true;
     }
@@ -17331,9 +17703,21 @@ auto Render<M>::mathRound(int strategy, Wide a, Wide b) -> Wide {
 
     // The multiples below and above; a zero below is 0⁺ and one above
     // 0⁻, as floor and ceil give them.
+    if (a == 0.0) {
+        return a;
+    }
+
     Wide step = fabs(b);
-    Wide lower = floor(a / step) * step;
-    Wide upper = ceil(a / step) * step;
+    Wide lower;
+    Wide upper;
+
+    if (fabs(a) < step) {
+        lower = a > 0.0 ? widen(0.0) : -step;
+        upper = a > 0.0 ? step : widen(-0.0);
+    } else {
+        lower = floor(a / step) * step;
+        upper = ceil(a / step) * step;
+    }
 
     if (lower == upper) {
         return a;
@@ -19123,11 +19507,14 @@ bool Render<M>::transformFunction(TransformBuilder& b, StringView name, const To
         R axis[3] = {name == SV("rotateX") ? real(1.) : real(0.), name == SV("rotateY") ? real(1.) : real(0.), name == SV("rotateZ") ? real(1.) : real(0.)};
         R sn;
         R cs;
-        R length = rotation ? real(1.) : sqrt(args[0] * args[0] + args[1] * args[1] + args[2] * args[2]);
 
         // An axis of no length turns nothing.
-        for (int k = 0; k < 3 && !rotation; k++) {
-            axis[k] = length > real(0.) ? args[k] / length : real(0.);
+        if (!rotation) {
+            Vector3 unit = normalize3(Vector3{args[0], args[1], args[2]});
+
+            axis[0] = unit.x;
+            axis[1] = unit.y;
+            axis[2] = unit.z;
         }
 
         R x = axis[0];
@@ -20107,8 +20494,12 @@ void Render<M>::arcTo(Path& path, Point p0, R rxIn, R ryIn, Wide angle, bool lar
         coef = -coef;
     }
 
-    R cxp = coef * rx * y1p / ry;
-    R cyp = -coef * ry * x1p / rx;
+    R cxp = coef * (rx / ry) * y1p;
+    R cyp = -coef * (ry / rx) * x1p;
+
+    if (!isfinite(cxp) || !isfinite(cyp)) {
+        imprecise = true;
+    }
     R cx = cs * cxp - sn * cyp + (p0.x + p1.x) / real(2.0);
     R cy = sn * cxp + cs * cyp + (p0.y + p1.y) / real(2.0);
     R ux = (x1p - cxp) / rx;
@@ -20362,19 +20753,63 @@ void PathDecimal::normalize() {
 }
 
 bool PathDecimal::scale(i64& value, i64 power) {
-    constexpr i64 limit = 9223372036854775807ll;
+    static constexpr i64 pow10[19] = {
+        1ll,
+        10ll,
+        100ll,
+        1000ll,
+        10000ll,
+        100000ll,
+        1000000ll,
+        10000000ll,
+        100000000ll,
+        1000000000ll,
+        10000000000ll,
+        100000000000ll,
+        1000000000000ll,
+        10000000000000ll,
+        100000000000000ll,
+        1000000000000000ll,
+        10000000000000000ll,
+        100000000000000000ll,
+        1000000000000000000ll,
+    };
+    static constexpr i64 bound10[19] = {
+        9223372036854775807ll,
+        922337203685477580ll,
+        92233720368547758ll,
+        9223372036854775ll,
+        922337203685477ll,
+        92233720368547ll,
+        9223372036854ll,
+        922337203685ll,
+        92233720368ll,
+        9223372036ll,
+        922337203ll,
+        92233720ll,
+        9223372ll,
+        922337ll,
+        92233ll,
+        9223ll,
+        922ll,
+        92ll,
+        9ll,
+    };
+
+    if (power <= 0) {
+        return true;
+    }
 
     if (power > 18) {
         return false;
     }
 
-    while (power-- > 0) {
-        if (value > limit / 10 || value < -limit / 10) {
-            return false;
-        }
-
-        value *= 10;
+    if (value > bound10[power] || value < -bound10[power]) {
+        return false;
     }
+
+    value *= pow10[power];
+
     return true;
 }
 
@@ -20383,6 +20818,7 @@ void PathDecimal::add(PathDecimal value) {
         known = false;
         return;
     }
+
     if (value.coefficient == 0) {
         return;
     }
@@ -20391,18 +20827,53 @@ void PathDecimal::add(PathDecimal value) {
         *this = value;
         return;
     }
-    i64 power = exponent < value.exponent ? exponent : value.exponent;
+
+    constexpr i64 limit = 9223372036854775807ll;
     i64 a = coefficient;
     i64 b = value.coefficient;
-    constexpr i64 limit = 9223372036854775807ll;
 
-    if (!scale(a, exponent - power) || !scale(b, value.exponent - power) || (b > 0 && a > limit - b) || (b < 0 && a < -limit - b)) {
+    if (exponent == value.exponent) {
+        if ((b > 0 && a > limit - b) || (b < 0 && a < -limit - b)) {
+            known = false;
+            return;
+        }
+
+        coefficient = a + b;
+
+        if ((coefficient & 1) == 0) {
+            normalize();
+        }
+
+        return;
+    }
+
+    i64 power;
+
+    if (exponent > value.exponent) {
+        power = value.exponent;
+
+        if (!scale(a, exponent - power)) {
+            known = false;
+            return;
+        }
+    } else {
+        power = exponent;
+
+        if (!scale(b, value.exponent - power)) {
+            known = false;
+            return;
+        }
+    }
+
+    if ((b > 0 && a > limit - b) || (b < 0 && a < -limit - b)) {
         known = false;
         return;
     }
+
+    // One operand was scaled by 10^d (d >= 1) and the other was already
+    // normalized (not divisible by 10), so a + b is never divisible by 10.
     coefficient = a + b;
     exponent = power;
-    normalize();
 }
 
 double PathDecimal::value() const {
@@ -20468,8 +20939,8 @@ namespace {
             }
         }
         out.coefficient *= negative ? -1 : 1;
-        out.exponent = sign * exponent - fraction + zeros;
-        out.normalize();
+        out.exponent = out.coefficient == 0 ? 0 : sign * exponent - fraction + zeros;
+
         return out;
     }
 
@@ -20491,17 +20962,122 @@ PathNumber::operator double() const {
 namespace {
     static bool readPathArgument(const u8*& p, const u8* end, PathNumber& out) {
         const u8* first = p;
+        const u8* s = p;
+        bool negative = false;
+        bool digits = false;
+        PathDecimal dec;
+        i64 fraction = 0;
+        i64 zeros = 0;
+        constexpr i64 limit = 9223372036854775807ll;
 
-        if (!readPathNumber(p, end, out.binary)) {
+        if (s < end && (*s == '+' || *s == '-')) {
+            negative = *s == '-';
+            s++;
+        }
+
+        while (s < end && *s >= '0' && *s <= '9') {
+            int digit = *s - '0';
+
+            if (digit == 0) {
+                zeros += dec.coefficient != 0;
+            } else if (dec.known) {
+                if ((zeros && !PathDecimal::scale(dec.coefficient, zeros)) || dec.coefficient > (limit - digit) / 10) {
+                    dec.known = false;
+                } else {
+                    dec.coefficient = dec.coefficient * 10 + digit;
+                }
+
+                zeros = 0;
+            }
+
+            digits = true;
+            s++;
+        }
+
+        if (at(s, end, '.') && s + 1 < end && s[1] >= '0' && s[1] <= '9') {
+            s++;
+
+            while (s < end && *s >= '0' && *s <= '9') {
+                int digit = *s - '0';
+
+                fraction++;
+
+                if (digit == 0) {
+                    zeros += dec.coefficient != 0;
+                } else if (dec.known) {
+                    if ((zeros && !PathDecimal::scale(dec.coefficient, zeros)) || dec.coefficient > (limit - digit) / 10) {
+                        dec.known = false;
+                    } else {
+                        dec.coefficient = dec.coefficient * 10 + digit;
+                    }
+
+                    zeros = 0;
+                }
+
+                digits = true;
+                s++;
+            }
+        }
+
+        if (!digits) {
             return false;
         }
 
-        out.decimal = pathDecimal(first, p);
-        out.text = StringView(first, p);
+        i64 expPart = 0;
 
-        if (out.decimal.known) {
-            out.binary = out.decimal.value();
+        if (s < end && (*s == 'e' || *s == 'E')) {
+            const u8* e = s + 1;
+            int expSign = 1;
+            int written = 0;
+            bool expDigits = false;
+
+            if (e < end && (*e == '+' || *e == '-')) {
+                expSign = *e == '-' ? -1 : 1;
+                e++;
+            }
+
+            while (e < end && *e >= '0' && *e <= '9') {
+                written = written < 10000 ? written * 10 + (*e - '0') : written;
+                expDigits = true;
+                e++;
+            }
+
+            if (expDigits) {
+                expPart = (i64)expSign * written;
+                s = e;
+            }
         }
+
+        if (dec.coefficient == 0) {
+            dec.exponent = 0;
+        } else {
+            if (negative) {
+                dec.coefficient = -dec.coefficient;
+            }
+
+            dec.exponent = expPart - fraction + zeros;
+        }
+
+        double val = 0.0;
+
+        if (dec.known) {
+            val = dec.value();
+        } else {
+            const u8* fallback = first;
+
+            if (!readDoubleSyntax(fallback, s, val)) {
+                return false;
+            }
+        }
+
+        if (!isfinite((float)val)) {
+            return false;
+        }
+
+        p = s;
+        out.binary = val;
+        out.decimal = dec;
+        out.text = StringView(first, s);
 
         return true;
     }
@@ -20610,7 +21186,8 @@ T PathCoordinate<M, T>::at(PathNumber value, T number, bool relative) const {
 // Path data into path, as far as it is good; false when it is not good
 // to its end.
 template <class M>
-bool Render<M>::parsePathData(StringView text, Path& path) {
+bool Render<M>::parsePathData(StringView text, Path& path, bool needBack) {
+    path.hasBack = needBack;
     // The data's points: in a finer mode its numbers as written, in its
     // own (D62, D67), in the others the doubles they are read as.
     using Coordinate = typename Choose<M::finer, Wide, double>::Type;
@@ -20730,7 +21307,7 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
             storedStep = Point{narrowed(widen(q.x) - widen(storedSpot.x)), narrowed(widen(q.y) - widen(storedSpot.y))};
 
             // The last point's steps are both known now.
-            if (entered) {
+            if (needBack && entered) {
                 turnedBack(storedIndex, turnsBackDecimals(priorDecimal, storedDecimal, written));
             }
 
@@ -20817,11 +21394,11 @@ bool Render<M>::parsePathData(StringView text, Path& path) {
         if (upper == 'Z') {
             // The close turns from the last step and into the first as
             // written, as the others do.
-            if (entered) {
+            if (needBack && entered) {
                 turnedBack(storedIndex, turnsBackDecimals(priorDecimal, storedDecimal, startDecimal));
             }
 
-            if (subpathPoints > 1) {
+            if (needBack && subpathPoints > 1) {
                 turnedBack(path.subpath, turnsBackDecimals(storedDecimal, startDecimal, secondDecimal));
             }
 
@@ -21272,6 +21849,7 @@ template <class M>
 bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle& style, Viewport vp, Path& path) {
     const Document& doc = *l.doc;
     R fs = style.fontSize;
+    bool needBack = style.markers[0] || style.markers[1] || style.markers[2];
 
     switch (node->name) {
         case AtomPath: {
@@ -21288,7 +21866,7 @@ bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle&
                 // one precision: its paths are parsed for each drawing.
                 Path fresh(ctx);
 
-                parsePathData(textOf(doc, d), fresh);
+                parsePathData(textOf(doc, d), fresh, needBack);
                 path.verbs.append(fresh.verbs.data(), fresh.verbs.length());
                 path.points.append(fresh.points.data(), fresh.points.length());
                 path.steps.append(fresh.steps.data(), fresh.steps.length());
@@ -21298,6 +21876,7 @@ bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle&
                 path.local.append(fresh.local.data(), fresh.local.length());
                 path.originX = fresh.originX;
                 path.originY = fresh.originY;
+                path.hasBack = fresh.hasBack;
             } else if (d) {
                 Vector<void*>& parsed = doc.paths[M::index];
 
@@ -21312,10 +21891,17 @@ bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle&
                     Path* fresh = doc.pool->template make<Path>(*doc.ctx);
 
                     imprecise = false;
-                    parsePathData(textOf(doc, d), *fresh);
+                    parsePathData(textOf(doc, d), *fresh, needBack);
                     fresh->imprecise = imprecise;
                     imprecise = before;
                     parsed.mut(d) = fresh;
+                } else if (needBack && !((Path*)parsed[d])->hasBack) {
+                    Path* cached = (Path*)parsed[d];
+                    Path withBack(*doc.ctx);
+
+                    parsePathData(textOf(doc, d), withBack, true);
+                    cached->back.xchg(withBack.back);
+                    cached->hasBack = true;
                 }
 
                 const Path& cached = *(const Path*)parsed[d];
@@ -21331,6 +21917,7 @@ bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle&
                 path.local.append(cached.local.data(), cached.local.length());
                 path.originX = cached.originX;
                 path.originY = cached.originY;
+                path.hasBack = cached.hasBack;
             }
         } break;
         case AtomRect: {
@@ -21530,19 +22117,23 @@ bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle&
             // Whether its steps turn back at its points, decided on its
             // numbers as written, as path data's are; a polygon's close's at
             // its last point and its first, where its markers take it.
-            auto spot = [&](size_t k) {
-                return PathSpot{decimals[2 * k], decimals[2 * k + 1]};
-            };
+            if (needBack) {
+                auto spot = [&](size_t k) {
+                    return PathSpot{decimals[2 * k], decimals[2 * k + 1]};
+                };
 
-            path.back.zero(count);
+                path.back.zero(count);
 
-            for (size_t i = 1; i + 1 < count; i++) {
-                path.back.mut(i) = turnsBackDecimals(spot(i - 1), spot(i), spot(i + 1));
-            }
+                for (size_t i = 1; i + 1 < count; i++) {
+                    path.back.mut(i) = turnsBackDecimals(spot(i - 1), spot(i), spot(i + 1));
+                }
 
-            if (node->name == AtomPolygon && count > 1) {
-                path.back.mut(count - 1) = turnsBackDecimals(spot(count - 2), spot(count - 1), spot(0));
-                path.back.mut(0) = turnsBackDecimals(spot(count - 1), spot(0), spot(1));
+                if (node->name == AtomPolygon && count > 1) {
+                    path.back.mut(count - 1) = turnsBackDecimals(spot(count - 2), spot(count - 1), spot(0));
+                    path.back.mut(0) = turnsBackDecimals(spot(count - 1), spot(0), spot(1));
+                }
+
+                path.hasBack = true;
             }
 
             break;
@@ -21766,6 +22357,46 @@ auto Render<M>::lengthOf(R dx, R dy) -> R {
     return large * sqrt(real(1.) + ratio * ratio);
 }
 
+template <class M>
+auto Render<M>::diagonalOf(R w, R h) -> R {
+    R large = maxf(fabs(w), fabs(h));
+
+    if (!isfinite(large)) {
+        imprecise = true;
+
+        return large;
+    }
+
+    if (large == real(0.)) {
+        return real(0.);
+    }
+
+    R ratio = minf(fabs(w), fabs(h)) / large;
+
+    return large * sqrt((real(1.) + ratio * ratio) / real(2.));
+}
+
+template <class M>
+auto Render<M>::length3(R x, R y, R z) -> R {
+    R large = maxf(fabs(x), maxf(fabs(y), fabs(z)));
+
+    if (!isfinite(large)) {
+        imprecise = true;
+
+        return large;
+    }
+
+    if (large == real(0.)) {
+        return real(0.);
+    }
+
+    R ax = x / large;
+    R ay = y / large;
+    R az = z / large;
+
+    return large * sqrt(ax * ax + ay * ay + az * az);
+}
+
 // The control arm a stroke's direction to point k is taken along, at a
 // cubic's end; none elsewhere.
 template <class M>
@@ -21803,11 +22434,6 @@ auto Render<M>::unitOf(DPoint d) -> Point {
     return Point{(d.x / length), (d.y / length)};
 }
 
-template <class M>
-auto Render<M>::deviation(DPoint a, DPoint b) -> R {
-    return fabs(atan2(a.x * b.y - a.y * b.x, a.x * b.x + a.y * b.y));
-}
-
 // The way a cubic leaves t on toward side, 1 or -1: along its velocity,
 // or where it rests, at a cusp or at an end on its control, along its
 // acceleration, which it leaves by either way.
@@ -21835,9 +22461,14 @@ int Render<M>::refinements(const Powers& q, R t, R step, R side, bool cusp, R tu
 
     while (k < 40) {
         DPoint chord = powerChord(q, t, side * step);
+        R cross = way.x * chord.y - way.y * chord.x;
 
-        if (!(deviation(way, chord) > turn || fabs(way.x * chord.y - way.y * chord.x) > real(4.0) * tol * length)) {
-            break;
+        if (!(fabs(cross) > real(4.0) * tol * length)) {
+            R dot = way.x * chord.x + way.y * chord.y;
+
+            if ((dot > real(0.0) && fabs(cross) < dot * turn * real(0.999)) || !(fabs(atan2(cross, dot)) > turn)) {
+                break;
+            }
         }
 
         step *= real(0.5);
@@ -21881,17 +22512,39 @@ namespace {
 // bound turn, where a stroke too wide for its tolerance stops.
 template <class M>
 void Render<M>::bendParameters(const Powers& q, R t0, R t1, R bend, const PieceEnds& ends, int depth, Vector<R>& out) {
-    R angle = deviation(powerVelocity(q, t0), powerVelocity(q, t1));
-    DPoint from = powerAt(q, t0);
-    DPoint to = powerAt(q, t1);
-    R toA = ends.capA ? hypot(from.x - ends.a.x, from.y - ends.a.y) : real(INFINITY);
-    R toB = ends.capB ? hypot(to.x - ends.b.x, to.y - ends.b.y) : real(INFINITY);
-    bool tight = real(2.0) * ends.half * angle > hypot(to.x - from.x, to.y - from.y);
-    R room = tight ? real(INFINITY) : fmin(ends.openA * toA, ends.openB * toB);
+    if (depth == 0) {
+        return;
+    }
+
+    DPoint v0 = powerVelocity(q, t0);
+    DPoint v1 = powerVelocity(q, t1);
+    R cross = v0.x * v1.y - v0.y * v1.x;
+    R dot = v0.x * v1.x + v0.y * v1.y;
+    bool capped = ends.capA || ends.capB;
+    R limit = capped ? fmin(bend, ends.turn) : bend;
+
+    if (dot > real(0.0) && fabs(cross) < dot * limit * real(0.999)) {
+        return;
+    }
+
+    R angle = fabs(atan2(cross, dot));
 
     // A bend past the numbers is no bend to halve.
-    if (depth == 0 || !(angle > bend || (angle > ends.turn && ends.half * angle > room + ends.tol))) {
-        return;
+    if (!(angle > bend)) {
+        if (!capped || !(angle > ends.turn)) {
+            return;
+        }
+
+        DPoint from = powerAt(q, t0);
+        DPoint to = powerAt(q, t1);
+        R toA = ends.capA ? hypot(from.x - ends.a.x, from.y - ends.a.y) : real(INFINITY);
+        R toB = ends.capB ? hypot(to.x - ends.b.x, to.y - ends.b.y) : real(INFINITY);
+        bool tight = real(2.0) * ends.half * angle > hypot(to.x - from.x, to.y - from.y);
+        R room = tight ? real(INFINITY) : fmin(ends.openA * toA, ends.openB * toB);
+
+        if (!(ends.half * angle > room + ends.tol)) {
+            return;
+        }
     }
 
     R t = (t0 + t1) / real(2.0);
@@ -22477,6 +23130,28 @@ void Render<M>::cubicExtremes(R p0, R p1, R p2, R p3, R& lo, R& hi) {
     R a = -real(p0) + real(3.0) * p1 - real(3.0) * p2 + p3;
     R b = real(2.0) * (real(p0) - real(2.0) * p1 + p2);
     R c = real(p1) - p0;
+
+    if (!isfinite(a) || !isfinite(b) || !isfinite(c)) {
+        imprecise = true;
+
+        return;
+    }
+
+    R large = maxf(fabs(a), maxf(fabs(b), fabs(c)));
+
+    if (large == real(0.)) {
+        return;
+    }
+
+    int k = ilogb(large);
+    R sa = ldexp(a, -k);
+    R sb = ldexp(b, -k);
+    R sc = ldexp(c, -k);
+
+    if ((a != real(0.) && sa == real(0.)) || (b != real(0.) && sb == real(0.)) || (c != real(0.) && sc == real(0.))) {
+        imprecise = true;
+    }
+
     R roots[2];
     int count = 0;
 
@@ -22484,20 +23159,20 @@ void Render<M>::cubicExtremes(R p0, R p1, R p2, R p3, R& lo, R& hi) {
     // first and the other from their product, so that no scale of the
     // coordinates and no small leading term loses either; with no
     // leading term the one root of the line (D61).
-    if (a == real(0.)) {
-        if (b != real(0.)) {
-            roots[count++] = -c / b;
+    if (sa == real(0.)) {
+        if (sb != real(0.)) {
+            roots[count++] = -sc / sb;
         }
     } else {
-        R discriminant = b * b - real(4.0) * a * c;
+        R discriminant = sb * sb - real(4.0) * sa * sc;
 
         if (discriminant >= real(0.0)) {
-            R q = -(b + copysign(sqrt(discriminant), b)) / real(2.);
+            R q = -(sb + copysign(sqrt(discriminant), sb)) / real(2.);
 
-            roots[count++] = q / a;
+            roots[count++] = q / sa;
 
             if (q != real(0.)) {
-                roots[count++] = c / q;
+                roots[count++] = sc / q;
             }
         }
     }
@@ -22508,6 +23183,11 @@ void Render<M>::cubicExtremes(R p0, R p1, R p2, R p3, R& lo, R& hi) {
         if (t > real(0.0) && t < real(1.0)) {
             R u = real(1.0) - t;
             R at = (u * u * u * p0 + real(3.0) * u * u * t * p1 + real(3.0) * u * t * t * p2 + t * t * t * p3);
+
+            if (!isfinite(at)) {
+                imprecise = true;
+                continue;
+            }
 
             lo = minf(lo, at);
             hi = maxf(hi, at);
@@ -23327,13 +24007,23 @@ void Render<M>::strokePolyline(Flat& out, const StrokeParams& s, const Point* po
         R twice = sumX * sumX + sumY * sumY;
         R back = twice > real(2e-6) ? real(2.) * s.half * fabs(cross) / twice : lengths[in] + real(1.);
 
+        if (!(back <= lengths[in] && back <= lengths[next])) {
+            return -real(1.);
+        }
+
         // Inside a curve tighter than the half width, h times the turn
         // past a segment's length, the crossing lies beyond the centre of
         // the curve and the inner side would turn inside out: it runs
         // through the point, and the sector covers what it leaves.
-        bool inverted = kind[k] == PointSmooth && s.half * fabs(atan2(cross, dot)) > fmin(lengths[in], lengths[next]);
+        if (kind[k] == PointSmooth) {
+            R minLen = fmin(lengths[in], lengths[next]);
 
-        return !inverted && back <= lengths[in] && back <= lengths[next] ? back : -real(1.);
+            if (!(dot > real(0.) && s.half * fabs(cross) < dot * minLen * real(0.999)) && s.half * fabs(atan2(cross, dot)) > minLen) {
+                return -real(1.);
+            }
+        }
+
+        return back;
     };
 
     // The right side is outer where the turn at k is to the left. An
@@ -23584,20 +24274,19 @@ void Render<M>::strokePolyline(Flat& out, const StrokeParams& s, const Point* po
         }
 
         R side = outer ? -real(1.) : real(1.);
-        R from = real(0.);
-        R sweep = real(0.);
-        bool arc = false;
 
         if (kind[k] == PointSmooth) {
-            sweep = normalSweep(Point{-d0.y * side, d0.x * side}, d0, d1, from);
-
             // The chord between the offset edges' ends does where it
             // keeps to the tolerance of the arc, as the bends of a
-            // curve's points mostly keep it.
-            arc = s.half * (real(1.) - cos(sweep / real(2.))) > s.tol;
+            // curve's points mostly keep it. For dot > 0, 1 - cos(t / 2)
+            // <= t^2 / 8 <= tan(t)^2 / 8 = cross^2 / (8 dot^2).
+            if (!(dot > real(0.) && s.half * (cross * cross) * real(0.1251) < (dot * dot) * s.tol)) {
+                Point n0{-d0.y * side, d0.x * side};
+                R sweep = cross == real(0.0) && dot < real(0.0) ? copysign(pi, real((d0.y * n0.x - d0.x * n0.y))) : real(atan2(cross, dot));
 
-            if (arc) {
-                addArcPoints(sides[outer], p, s.half, from, sweep, s.tol);
+                if (s.half * (real(1.) - cos(sweep / real(2.))) > s.tol) {
+                    addArcPoints(sides[outer], p, s.half, atan2(n0.y, n0.x), sweep, s.tol);
+                }
             }
         } else if (kind[k] == PointCorner) {
             size_t before = k == 0 ? n - 1 : k - 1;
@@ -23851,6 +24540,16 @@ void Render<M>::dashPolyline(Flat& out, const StrokeParams& s, const Point* poin
         total += dashes[i];
     }
 
+    if (!isfinite(total) || !isfinite(offset)) {
+        imprecise = true;
+
+        return;
+    }
+
+    if (!(total > real(0.))) {
+        return;
+    }
+
     R extent = real(0.0);
 
     for (size_t i = 0; i + 1 < loop.length(); i++) {
@@ -23872,12 +24571,19 @@ void Render<M>::dashPolyline(Flat& out, const StrokeParams& s, const Point* poin
     // builds them; past the outline budget the stroke is solid too.
     R capPoints = s.cap == CapRound ? real((arcSegments(pi, s.half, s.tol) + 2)) : (s.cap == CapSquare ? real(4.) : real(0.));
     R visible = real(0.0);
+    R scale = tolerance / s.tol;
 
     for (int pass = 0; pass < 2; pass++) {
         R phase = fmod(offset, total);
 
         if (phase < real(0.)) {
-            phase += total;
+            R shifted = phase + total;
+
+            if (!(fabs((shifted - total) - phase) * scale <= positionTolerance)) {
+                imprecise = true;
+            }
+
+            phase = shifted;
         }
 
         u32 index = 0;
@@ -23898,7 +24604,6 @@ void Render<M>::dashPolyline(Flat& out, const StrokeParams& s, const Point* poin
         // which their lengths carry: apart from one another, they add
         // as squares, and along a straight run they cancel.
         R carried = real(0.);
-        R scale = tolerance / s.tol;
         // A dash's points, their kinds and the directions they come
         // along; its ends are cuts.
         Vector<Point> piece(ctx);
@@ -24208,6 +24913,14 @@ void Render<M>::strokePath(const Path& path, const ComputedStyle& style, R scale
 
     Flat flat(ctx);
     StrokeParams s{style.strokeWidth / real(2.), style.cap, style.join, style.miterLimit, tolerance / maxf(scale, real(1e-6))};
+
+    if (!(s.half > real(0.))) {
+        if (style.strokeWidth > real(0.)) {
+            imprecise = true;
+        }
+
+        return;
+    }
     // The offset into the dashes, its whole patterns taken off in
     // double first: a large one rounded first would move the dashes by
     // its rounding (D61).
@@ -26420,22 +27133,53 @@ bool Render<M>::geometryWork(Lowering& l, size_t count) {
 // centres, which a hair's move may carry across an edge.
 template <class M>
 void Render<M>::emitEdges(Lowering& l, const Flat& flat, Box& bounds, bool simplify) {
+    const Point* pts = flat.points.data();
     u32 begin = 0;
+
+    if (!flat.cuts) {
+        l.edges.reserve(l.edges.length() + flat.points.length());
+    }
+
+    if (!simplify && !flat.cuts) {
+        for (u32 end : flat.ends) {
+            if (end - begin >= 2) {
+                Point p = pts[begin];
+
+                for (u32 k = begin + 1; k <= end; k++) {
+                    extend(bounds, p);
+
+                    Point q = pts[k < end ? k : begin];
+
+                    if (p.y != q.y) {
+                        l.edges.pushBack(Edge{real(p.x), real(p.y), real(q.x), real(q.y)});
+                    } else if (p.x != q.x) {
+                        l.flats.pushBack(Edge{real(p.x), real(p.y), real(q.x), real(q.y)});
+                    }
+
+                    p = q;
+                }
+            }
+
+            begin = end;
+        }
+
+        return;
+    }
 
     for (u32 end : flat.ends) {
         if (end - begin >= 2) {
             u32 a = begin;
             u32 run = 0;
+            Point p = pts[a];
 
             for (u32 k = begin + 1; k <= end; k++) {
                 if (!flat.cuts) {
-                    extend(bounds, flat.points[k - 1]);
+                    extend(bounds, pts[k - 1]);
                 }
 
                 if (simplify && k < end && run < 16) {
-                    Point p = flat.points[a];
-                    Point b = flat.points[k];
-                    Point c = flat.points[k + 1 < end ? k + 1 : begin];
+                    Point b = pts[k];
+                    Point c = pts[k + 1 < end ? k + 1 : begin];
                     R dx = c.x - p.x;
                     R dy = c.y - p.y;
                     R length = dx * dx + dy * dy;
@@ -26447,15 +27191,24 @@ void Render<M>::emitEdges(Lowering& l, const Flat& flat, Box& bounds, bool simpl
                     // A turn forward leaves the chord some length.
                     bool near = turn > real(0.0) && turn * turn >= real(0.25) * (ux * ux + uy * uy) * (vx * vx + vy * vy);
 
-                    // Between the ends when its projection along the
-                    // chord is within half the length of its middle.
-                    for (u32 j = k; near && j > a; j--) {
-                        R qx = flat.points[j].x - p.x;
-                        R qy = flat.points[j].y - p.y;
-                        R cross = qx * dy - qy * dx;
-                        R along = qx * dx + qy * dy;
+                    if (near) {
+                        if (run == 0) {
+                            R cross = ux * dy - uy * dx;
+                            R along = ux * dx + uy * dy;
 
-                        near = cross * cross <= real(0x1p-18) * length && fabs(real(2.0) * along - length) <= length;
+                            near = cross * cross <= real(0x1p-18) * length && fabs(real(2.0) * along - length) <= length;
+                        } else {
+                            // Between the ends when its projection along the
+                            // chord is within half the length of its middle.
+                            for (u32 j = k; near && j > a; j--) {
+                                R qx = pts[j].x - p.x;
+                                R qy = pts[j].y - p.y;
+                                R cross = qx * dy - qy * dx;
+                                R along = qx * dx + qy * dy;
+
+                                near = cross * cross <= real(0x1p-18) * length && fabs(real(2.0) * along - length) <= length;
+                            }
+                        }
                     }
 
                     if (near) {
@@ -26464,8 +27217,7 @@ void Render<M>::emitEdges(Lowering& l, const Flat& flat, Box& bounds, bool simpl
                     }
                 }
 
-                Point p = flat.points[a];
-                Point q = flat.points[k < end ? k : begin];
+                Point q = pts[k < end ? k : begin];
 
                 if (flat.cuts && p.y != q.y) {
                     cutEdge(l, bounds, flat.surface, p, q);
@@ -26476,6 +27228,7 @@ void Render<M>::emitEdges(Lowering& l, const Flat& flat, Box& bounds, bool simpl
                 }
 
                 a = k;
+                p = q;
                 run = 0;
             }
         }
@@ -29084,10 +29837,21 @@ void Render<M>::roundedRectPath(Path& path, R x0, R y0, R x1, R y1, R* rx, R* ry
         // never does, and against half the side gives the same
         // reduction, which still leaves a curved box.
         R sum = k % 2 ? ry[k] / real(2.) + ry[(k + 1) % 4] / real(2.) : rx[k] / real(2.) + rx[(k + 1) % 4] / real(2.);
-        R side = (k % 2 ? height : width) / real(2.);
+        R fullSide = k % 2 ? height : width;
+        R side = fullSide / real(2.);
+
+        if (fullSide > real(0.) && !(side > real(0.))) {
+            imprecise = true;
+        }
 
         if (sum > side) {
-            scale = minf(scale, side / sum);
+            R ratio = side / sum;
+
+            if (side > real(0.) && !(ratio > real(0.))) {
+                imprecise = true;
+            }
+
+            scale = minf(scale, ratio);
         }
     }
 
@@ -29181,7 +29945,7 @@ void Render<M>::shapeCommandsPath(const BasicShape& shape, R w, R h, Viewport vp
             end = subpath;
         } else if (kind == 'A') {
             // One radius is of the box's diagonal over the root of two.
-            R rx = shapeLength(c.radius[0], c.radii == 2 ? w : sqrt((w * w + h * h) / real(2.)), vp, fs);
+            R rx = shapeLength(c.radius[0], c.radii == 2 ? w : diagonalOf(w, h), vp, fs);
             R ry = c.radii == 2 ? shapeLength(c.radius[1], h, vp, fs) : rx;
 
             arcTo(path, current, rx, ry, c.angle, c.large, c.sweep, end);
@@ -29244,7 +30008,7 @@ void Render<M>::shapeClip(Lowering& l, Node* element, const ComputedStyle& paren
 
         for (int axis = 0; axis < 2; axis++) {
             const Length& r = shape.values[shape.kind == ShapeKind::Circle ? 0 : axis];
-            R reference = shape.kind == ShapeKind::Circle ? sqrt((w * w + h * h) / real(2.)) : (axis ? h : w);
+            R reference = shape.kind == ShapeKind::Circle ? diagonalOf(w, h) : (axis ? h : w);
 
             if (r.unit == Unit::Number && r.value < real(0.)) {
                 bool farthest = r.value < -real(1.5);
@@ -29326,14 +30090,18 @@ void Render<M>::shapeClip(Lowering& l, Node* element, const ComputedStyle& paren
             Point v = points[i];
             Point a{points[(i + n - 1) % n].x - v.x, points[(i + n - 1) % n].y - v.y};
             Point b{points[(i + 1) % n].x - v.x, points[(i + 1) % n].y - v.y};
-            R la = sqrt(a.x * a.x + a.y * a.y);
-            R lb = sqrt(b.x * b.x + b.y * b.y);
-            R cosine = la > real(0.) && lb > real(0.) ? (a.x * b.x + a.y * b.y) / (la * lb) : -real(1.);
+            R la = lengthOf(a.x, a.y);
+            R lb = lengthOf(b.x, b.y);
+            R ax = la > real(0.) ? a.x / la : real(0.);
+            R ay = la > real(0.) ? a.y / la : real(0.);
+            R bx = lb > real(0.) ? b.x / lb : real(0.);
+            R by = lb > real(0.) ? b.y / lb : real(0.);
+            R cosine = la > real(0.) && lb > real(0.) ? ax * bx + ay * by : -real(1.);
             R half = sqrt(maxf(real(1.) - cosine, real(0.)) / maxf(real(1.) + cosine, real(1e-12)));
             R r = minf(radius, minf(half * la, half * lb) / real(2.));
             R d = r > real(0.) ? r / half : real(0.);
-            Point t1{v.x + (la > real(0.) ? a.x / la * d : real(0.)), v.y + (la > real(0.) ? a.y / la * d : real(0.))};
-            Point t2{v.x + (lb > real(0.) ? b.x / lb * d : real(0.)), v.y + (lb > real(0.) ? b.y / lb * d : real(0.))};
+            Point t1{v.x + ax * d, v.y + ay * d};
+            Point t2{v.x + bx * d, v.y + by * d};
 
             if (i == 0) {
                 moveTo(path, t1);
@@ -29342,7 +30110,7 @@ void Render<M>::shapeClip(Lowering& l, Node* element, const ComputedStyle& paren
             }
 
             if (d > real(0.)) {
-                arcTo(path, t1, r, r, num(0.), false, a.x * b.y - a.y * b.x < real(0.), t2);
+                arcTo(path, t1, r, r, num(0.), false, ax * by - ay * bx < real(0.), t2);
             }
         }
 
@@ -33025,12 +33793,25 @@ void Render<M>::lowerImage(Lowering& l, Node* node, const ComputedStyle& style, 
     // the-object-fit; embedded.md, ImageElement).
     // Every document has a size (tst/spec/decisions.md, D10), so its
     // ratio is its size's; one of no size has none.
-    R ratio = source.width > real(0.) && source.height > real(0.) ? source.width / source.height : real(0.);
+    if (style.objectFit && source.width > real(0.) && source.height > real(0.)) {
+        R ratio = source.width / source.height;
+        R boxRatio = w / h;
 
-    if (style.objectFit && ratio > real(0.)) {
-        bool wide = w / h > ratio;
+        if (!isfinite(ratio) || !(ratio > real(0.)) || !isfinite(boxRatio) || !(boxRatio > real(0.))) {
+            imprecise = true;
+
+            return;
+        }
+
+        bool wide = boxRatio > ratio;
         R cw = (style.objectFit == 2) == wide ? w : h * ratio;
-        R ch = cw / ratio;
+        R ch = (style.objectFit == 2) == wide ? w / ratio : h;
+
+        if (!isfinite(cw) || !isfinite(ch)) {
+            imprecise = true;
+
+            return;
+        }
 
         // none takes the natural size, scale-down the smaller of it and
         // contain's.
@@ -33988,10 +34769,23 @@ void Render<M>::polygonPlane(const Piece3D& piece, R* n) {
         }
     }
 
-    R length = fmax(sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]), real(M::smallest));
+    R large = maxf(fabs(n[0]), maxf(fabs(n[1]), fabs(n[2])));
 
-    for (int k = 0; k < 3; k++) {
-        n[k] /= length;
+    if (!isfinite(large)) {
+        imprecise = true;
+    }
+
+    if (large > real(0.) && isfinite(large)) {
+        R x = n[0] / large;
+        R y = n[1] / large;
+        R z = n[2] / large;
+        R length = sqrt(x * x + y * y + z * z);
+
+        n[0] = x / length;
+        n[1] = y / length;
+        n[2] = z / length;
+    } else {
+        n[0] = n[1] = n[2] = real(0.);
     }
 
     n[3] = -(n[0] * c[0] + n[1] * c[1] + n[2] * c[2]);
@@ -34246,22 +35040,59 @@ auto Render<M>::vectorEffectMatrix(const Matrix& host, const Matrix& m, const Ma
     }
 
     Matrix ctm = multiply(hostInverse, m);
-    // Its area to the last bit, the products' difference as invert
-    // takes it: singular where that is none (D61).
-    R bc = ctm.b * ctm.c;
-    R area = fabs(fma(ctm.a, ctm.d, -bc) + fma(-ctm.b, ctm.c, bc));
-    R root = sqrt(area);
+    // Its area to the last bit, the rows scaled by powers of two as
+    // invert takes them, so no product under- or overflows (D61).
+    R top = maxf(fabs(ctm.a), fabs(ctm.c));
+    R bottom = maxf(fabs(ctm.b), fabs(ctm.d));
+
+    if (!isfinite(top) || !isfinite(bottom)) {
+        imprecise = true;
+
+        return m;
+    }
+
+    R det = real(0.);
+    int half = 0;
+    R rootUnit = real(0.);
+    R root = real(0.);
+
+    if (top > real(0.) && bottom > real(0.)) {
+        int k0 = ilogb(top);
+        int k1 = ilogb(bottom);
+        R a = ldexp(ctm.a, -k0);
+        R c = ldexp(ctm.c, -k0);
+        R b = ldexp(ctm.b, -k1);
+        R d = ldexp(ctm.d, -k1);
+        R bc = b * c;
+
+        det = fabs(fma(a, d, -bc) + fma(-b, c, bc));
+
+        if (det <= slack * (fabs(a * d) + fabs(bc)) && (det > real(0.) || ctm.ra > real(0.) || ctm.rb > real(0.) || ctm.rc > real(0.) || ctm.rd > real(0.))) {
+            imprecise = true;
+        }
+
+        int sum = k0 + k1;
+
+        half = sum >= 0 ? sum / 2 : (sum - 1) / 2;
+        rootUnit = sqrt(sum - 2 * half ? det * real(2.) : det);
+        root = ldexp(rootUnit, half);
+    }
+
     Matrix linear{ctm.a, ctm.b, ctm.c, ctm.d, real(0.), real(0.)};
 
-    if (size && !(area > real(0.))) {
+    if (size && !(det > real(0.))) {
         return m;
     }
 
     if (size && rotation) {
         linear = identity();
     } else if (size) {
-        linear = Matrix{ctm.a / root, ctm.b / root, ctm.c / root, ctm.d / root, real(0.), real(0.)};
+        linear = Matrix{ldexp(ctm.a, -half) / rootUnit, ldexp(ctm.b, -half) / rootUnit, ldexp(ctm.c, -half) / rootUnit, ldexp(ctm.d, -half) / rootUnit, real(0.), real(0.)};
     } else if (rotation) {
+        if (det > real(0.) && (!isfinite(root) || !(root > real(0.)))) {
+            imprecise = true;
+        }
+
         linear = scaling(root, root);
     }
 
@@ -34721,29 +35552,106 @@ void Render<M>::addLine(u64* acc, u32* reach, u32 stride, u32 width, R x0, R y0,
 
     // A line spans a band of one row of the raster, its cuts.
     R w = real(width);
-    R dxdy = (x1 - x0) / (y1 - y0);
-    R x = x0;
     u32 ystart = (u32)y0;
     u32 yend = (u32)ceil(y1);
+
+    if (ystart >= yend) {
+        return;
+    }
+
+    i64 fullTotal = dir > real(0.) ? (i64)0x100000000ll : -(i64)0x100000000ll;
+
+    if (x0 == x1) {
+        R xa = minf(maxf(x0, real(0.)), w);
+        R x0floor = floor(xa);
+        int x0i = (int)x0floor;
+        R xmf = xa - x0floor;
+        u32 u0 = (u32)x0i;
+        u32 u1 = u0 + 2;
+
+        if (ystart + 1 == yend) {
+            R dy = y1 - y0;
+            R d = dy * dir;
+            i64 total = dy == real(1.) ? fullTotal : fixedCover(d);
+            i64 first = xmf == real(0.) ? total : fixedCover(d - d * xmf);
+            u64* line = acc + (size_t)ystart * stride;
+            u32* cells = reach + (size_t)ystart * 2;
+
+            line[x0i] += (u64)first;
+            line[x0i + 1] += (u64)(total - first);
+            cells[0] = minf(cells[0], u0);
+            cells[1] = maxf(cells[1], u1);
+
+            return;
+        }
+
+        {
+            R dy = real((ystart + 1)) - y0;
+            R d = dy * dir;
+            i64 total = dy == real(1.) ? fullTotal : fixedCover(d);
+            i64 first = xmf == real(0.) ? total : fixedCover(d - d * xmf);
+            u64* line = acc + (size_t)ystart * stride;
+            u32* cells = reach + (size_t)ystart * 2;
+
+            line[x0i] += (u64)first;
+            line[x0i + 1] += (u64)(total - first);
+            cells[0] = minf(cells[0], u0);
+            cells[1] = maxf(cells[1], u1);
+        }
+
+        if (ystart + 2 < yend) {
+            i64 first = xmf == real(0.) ? fullTotal : fixedCover(dir - dir * xmf);
+            u64 ufirst = (u64)first;
+            u64 urest = (u64)(fullTotal - first);
+
+            for (u32 y = ystart + 1; y + 1 < yend; y++) {
+                u64* line = acc + (size_t)y * stride;
+                u32* cells = reach + (size_t)y * 2;
+
+                line[x0i] += ufirst;
+                line[x0i + 1] += urest;
+                cells[0] = minf(cells[0], u0);
+                cells[1] = maxf(cells[1], u1);
+            }
+        }
+
+        {
+            u32 y = yend - 1;
+            R dy = y1 - real(y);
+            R d = dy * dir;
+            i64 total = dy == real(1.) ? fullTotal : fixedCover(d);
+            i64 first = xmf == real(0.) ? total : fixedCover(d - d * xmf);
+            u64* line = acc + (size_t)y * stride;
+            u32* cells = reach + (size_t)y * 2;
+
+            line[x0i] += (u64)first;
+            line[x0i + 1] += (u64)(total - first);
+            cells[0] = minf(cells[0], u0);
+            cells[1] = maxf(cells[1], u1);
+        }
+
+        return;
+    }
+
+    R dxdy = (x1 - x0) / (y1 - y0);
+    R x = x0;
 
     for (u32 y = ystart; y < yend; y++) {
         u64* line = acc + (size_t)y * stride;
         u32* cells = reach + (size_t)y * 2;
-        R below = minf(real((y + 1)), y1);
-        R dy = below - maxf(real(y), y0);
+        R below = y + 1 < yend ? real((y + 1)) : y1;
+        R dy = below - (y > ystart ? real(y) : y0);
         R xnext = x0 + dxdy * (below - y0);
         R d = dy * dir;
         R xa = minf(maxf(minf(x, xnext), real(0.)), w);
         R xb = minf(maxf(maxf(x, xnext), real(0.)), w);
         R x0floor = floor(xa);
         int x0i = (int)x0floor;
-        R x1ceil = ceil(xb);
-        int x1i = (int)x1ceil;
-        i64 total = fixedCover(d);
+        i64 total = dy == real(1.) ? fullTotal : fixedCover(d);
 
         cells[0] = minf(cells[0], (u32)x0i);
 
-        if (x1i <= x0i + 1) {
+        if (xb <= x0floor + real(1.)) {
             R xmf = real(0.5) * (xa + xb) - x0floor;
             i64 first = fixedCover(d - d * xmf);
 
@@ -34751,6 +35659,8 @@ void Render<M>::addLine(u64* acc, u32* reach, u32 stride, u32 width, R x0, R y0,
             line[x0i + 1] += (u64)(total - first);
             cells[1] = maxf(cells[1], (u32)x0i + 2);
         } else {
+            R x1ceil = ceil(xb);
+            int x1i = (int)x1ceil;
             R s = real(1.) / (xb - xa);
             R x0f = xa - x0floor;
             R a0 = real(0.5) * s * (real(1.) - x0f) * (real(1.) - x0f);
@@ -34785,6 +35695,25 @@ void Render<M>::addLine(u64* acc, u32* reach, u32 stride, u32 width, R x0, R y0,
 template <class M>
 void Render<M>::addEdge(u64* acc, u32* reach, u32 stride, u32 width, Edge e) {
     R w = real(width);
+
+    if (e.x0 > real(0.) && e.x0 < w && e.x1 > real(0.) && e.x1 < w) {
+        addLine(acc, reach, stride, width, e.x0, e.y0, e.x1, e.y1);
+
+        return;
+    }
+
+    if (e.x0 <= real(0.) && e.x1 <= real(0.)) {
+        addLine(acc, reach, stride, width, real(0.), e.y0, real(0.), e.y1);
+
+        return;
+    }
+
+    if (e.x0 >= w && e.x1 >= w) {
+        addLine(acc, reach, stride, width, w, e.y0, w, e.y1);
+
+        return;
+    }
+
     R bounds[2] = {real(0.), w};
     R ts[2];
     u32 cuts = 0;
@@ -35242,11 +36171,13 @@ bool Render<M>::radialT(const Radial& g, R pdx, R pdy, R& t, R& rate, bool& unsu
     } else {
         // The roots from the one whose terms add, and their product
         // c / a, rather than one whose terms cancel.
-        R disc = b * b - g.a * c;
+        R bb = b * b;
+        R ac = g.a * c;
+        R disc = bb - ac;
 
         // Whether it paints at all, at the edge of its cone, is the
         // sign of a difference its rounding can carry (D61).
-        bool tangent = fabs(disc) < slack * (b * b + fabs(g.a * c));
+        bool tangent = !isfinite(disc) || (!(fabs(disc) > slack * (bb + fabs(ac))) && (bb + fabs(ac) > real(0.) || b != real(0.) || (g.a != real(0.) && c != real(0.)) || pdx != real(0.) || pdy != real(0.)));
 
         unsure |= tangent;
 
@@ -35348,10 +36279,13 @@ auto Render<M>::texelCoordinate(R v, int lo, int hi, bool wrap) -> R {
 
     v = fabs(v - knot) <= samplingTolerance ? knot : v;
 
-    R period = fmax(real((hi - lo)), real(1.0));
-    R wrapped = v - period * floor((v - real(lo)) / period);
+    if (wrap) {
+        R period = fmax(real((hi - lo)), real(1.0));
 
-    return fmin(fmax(wrap ? wrapped : v, -real(1073741824.0)), real(1073741824.0));
+        v = v - period * floor((v - real(lo)) / period);
+    }
+
+    return fmin(fmax(v, -real(1073741824.0)), real(1073741824.0));
 }
 
 // The paint at x, y stored premultiplied; false where it has none.
@@ -35560,16 +36494,21 @@ bool Render<M>::paintAt(const DevicePaint& paint, R x, R y, u16* out) {
             ys[i] = y < 0 ? 0 : (y >= (int)paint.imageHeight ? (int)paint.imageHeight - 1 : y);
         }
 
+        i32 wx255[4] = {255 * wx[0], 255 * wx[1], 255 * wx[2], 255 * wx[3]};
         i32 sum[4] = {0, 0, 0, 0};
 
         for (int j = 0; j < 4; j++) {
+            if (wy[j] == 0) {
+                continue;
+            }
+
             const u8* row = paint.image + (size_t)ys[j] * paint.imageWidth * 4;
             i32 line[4] = {0, 0, 0, 0};
 
             for (int i = 0; i < 4; i++) {
                 const u8* t = row + (size_t)xs[i] * 4;
                 i32 weight = t[3] * wx[i];
-                i32 by[4] = {weight, weight, weight, 255 * wx[i]};
+                i32 by[4] = {weight, weight, weight, wx255[i]};
 
                 for (int k = 0; k < 4; k++) {
                     line[k] += t[k] * by[k];
@@ -36113,14 +37052,15 @@ void Render<M>::sortEvents(Vector<SweepEvent>& events, Vector<SweepEvent>& scrat
         return;
     }
 
-    scratch.zero(n);
-
     // A type whose bits are no key sorts by y, comparing.
     if constexpr (!RealOf<R>::keys) {
+        scratch.zero(n);
         stableSort(v, scratch.mutData(), n, [](const SweepEvent& a, const SweepEvent& b) {
             return a.y < b.y;
         });
     } else {
+        scratch.reserve(n);
+
         SweepEvent* from = v;
         SweepEvent* to = scratch.mutData();
         using Bits = typename RealOf<R>::Bits;
@@ -36132,7 +37072,58 @@ void Render<M>::sortEvents(Vector<SweepEvent>& events, Vector<SweepEvent>& scrat
 
             return bits ^ ((Bits)0 - (bits >> (8 * sizeof(Bits) - 1)) | sign);
         };
-        size_t histogram[sizeof(Bits)][256] = {};
+
+        if constexpr (sizeof(Bits) == 4) {
+            if (n >= 512) {
+                u32 hist0[2048] = {};
+                u32 hist1[2048] = {};
+                u32 hist2[1024] = {};
+
+                for (size_t i = 0; i < n; i++) {
+                    u32 k = key(v[i]);
+
+                    hist0[k & 0x7ffu]++;
+                    hist1[(k >> 11) & 0x7ffu]++;
+                    hist2[k >> 22]++;
+                }
+
+                auto pass = [&](u32* counts, size_t buckets, u32 shift, u32 mask) {
+                    if (counts[(key(from[0]) >> shift) & mask] == (u32)n) {
+                        return;
+                    }
+
+                    u32 start = 0;
+
+                    for (size_t k = 0; k < buckets; k++) {
+                        u32 c = counts[k];
+
+                        counts[k] = start;
+                        start += c;
+                    }
+
+                    for (size_t i = 0; i < n; i++) {
+                        to[counts[(key(from[i]) >> shift) & mask]++] = from[i];
+                    }
+
+                    SweepEvent* t = from;
+
+                    from = to;
+                    to = t;
+                };
+
+                pass(hist0, 2048, 0, 0x7ffu);
+                pass(hist1, 2048, 11, 0x7ffu);
+                pass(hist2, 1024, 22, 0x3ffu);
+
+                if (from != v) {
+                    memcpy(v, from, n * sizeof(SweepEvent));
+                }
+
+                return;
+            }
+        }
+
+        u32 histogram[sizeof(Bits)][256] = {};
 
         for (size_t i = 0; i < n; i++) {
             Bits k = key(v[i]);
@@ -36143,19 +37134,19 @@ void Render<M>::sortEvents(Vector<SweepEvent>& events, Vector<SweepEvent>& scrat
         }
 
         for (u32 shift = 0; shift < 8 * sizeof(Bits); shift += 8) {
-            size_t* counts = histogram[shift / 8];
+            u32* counts = histogram[shift / 8];
             auto byte = [&](const SweepEvent& e) {
                 return (key(e) >> shift) & 0xff;
             };
 
-            if (counts[byte(from[0])] == n) {
+            if (counts[byte(from[0])] == (u32)n) {
                 continue;
             }
 
-            size_t start = 0;
+            u32 start = 0;
 
             for (size_t k = 0; k < 256; k++) {
-                size_t c = counts[k];
+                u32 c = counts[k];
 
                 counts[k] = start;
                 start += c;
@@ -36505,7 +37496,75 @@ bool Render<M>::sweepRow(u64* acc, u32* reach, u32 stride, u32 w, const BandEdge
     // edge past it finds the winding it had; between such edges nothing
     // changed. With none moved there is nothing to settle.
     auto settle = [&](R y) {
-        if (s.marked.empty()) {
+        size_t markedCount = s.marked.length();
+
+        if (markedCount == 0) {
+            return;
+        }
+
+        auto settleFrom = [&](u32 e) {
+            if (s.stamp[e] != s.settling) {
+                return;
+            }
+
+            u32 p = sweepPrevious(s, e);
+            i64 winding = p != noEdge ? s.winding[p] + edges[p].dir : 0;
+
+            do {
+                s.stamp.mut(e) = 0;
+                wind(e, winding, y);
+                winding += edges[e].dir;
+                work++;
+                e = sweepNext(s, e);
+            } while (e != noEdge && (s.stamp[e] == s.settling || s.winding[e] != winding));
+        };
+
+        if (markedCount == 1) {
+            u32 e = s.marked[0];
+
+            s.marked.clear();
+
+            if (s.block[e] != noEdge) {
+                work++;
+                settleFrom(e);
+            }
+
+            s.settling++;
+
+            return;
+        }
+
+        if (markedCount == 2) {
+            u32 e0 = s.marked[0];
+            u32 e1 = s.marked[1];
+
+            s.marked.clear();
+
+            bool live0 = s.block[e0] != noEdge;
+            bool live1 = s.block[e1] != noEdge;
+
+            if (live0 && live1) {
+                work += 4;
+
+                u64 p0 = ((u64)s.rank[s.block[e0]] << 6) | s.slot[e0];
+                u64 p1 = ((u64)s.rank[s.block[e1]] << 6) | s.slot[e1];
+
+                if (p1 < p0) {
+                    xchg(e0, e1);
+                }
+
+                settleFrom(e0);
+                settleFrom(e1);
+            } else if (live0) {
+                work++;
+                settleFrom(e0);
+            } else if (live1) {
+                work++;
+                settleFrom(e1);
+            }
+
+            s.settling++;
+
             return;
         }
 
@@ -36532,22 +37591,7 @@ bool Render<M>::sweepRow(u64* acc, u32* reach, u32 stride, u32 w, const BandEdge
         }
 
         for (const SweepKey& key : s.keys) {
-            u32 e = key.edge;
-
-            if (s.stamp[e] != s.settling) {
-                continue;
-            }
-
-            u32 p = sweepPrevious(s, e);
-            i64 winding = p != noEdge ? s.winding[p] + edges[p].dir : 0;
-
-            do {
-                s.stamp.mut(e) = 0;
-                wind(e, winding, y);
-                winding += edges[e].dir;
-                work++;
-                e = sweepNext(s, e);
-            } while (e != noEdge && (s.stamp[e] == s.settling || s.winding[e] != winding));
+            settleFrom(key.edge);
         }
 
         s.settling++;
@@ -36798,9 +37842,15 @@ bool Render<M>::sweepRow(u64* acc, u32* reach, u32 stride, u32 w, const BandEdge
             u32 i = s.slot[first];
             i64 winding = s.winding[first];
 
-            quickSort(ctx, s.group.mutBegin(), s.group.mutEnd(), [&](u32 p, u32 q) {
-                return sweepTie(s, p, q);
-            });
+            if (s.group.length() == 2) {
+                if (sweepTie(s, s.group[1], s.group[0])) {
+                    xchg(s.group.mut(0), s.group.mut(1));
+                }
+            } else {
+                quickSort(ctx, s.group.mutBegin(), s.group.mutEnd(), [&](u32 p, u32 q) {
+                    return sweepTie(s, p, q);
+                });
+            }
 
             for (u32 e : s.group) {
                 sweepPut(s, b, i, e);
@@ -36834,15 +37884,57 @@ bool Render<M>::sweepRow(u64* acc, u32* reach, u32 stride, u32 w, const BandEdge
         // order, matched by x. The sorts below break ties by index, so
         // that every run goes the same way.
         if (endsTo - nextEnd > 1 && startsTo > nextStart) {
-            quickSort(ctx, s.ending.mutData() + nextEnd, s.ending.mutData() + endsTo, [&](const SweepEvent& a, const SweepEvent& b) {
+            size_t cnt = endsTo - nextEnd;
+            SweepEvent* base = s.ending.mutData() + nextEnd;
+            auto lessEnd = [&](const SweepEvent& a, const SweepEvent& b) {
                 return edges[a.edge].x1 != edges[b.edge].x1 ? edges[a.edge].x1 < edges[b.edge].x1 : a.edge < b.edge;
-            });
+            };
+
+            if (cnt == 2) {
+                if (lessEnd(base[1], base[0])) {
+                    xchg(base[0], base[1]);
+                }
+            } else if (cnt <= 16) {
+                for (size_t i = 1; i < cnt; i++) {
+                    SweepEvent item = base[i];
+                    size_t j = i;
+
+                    for (; j > 0 && lessEnd(item, base[j - 1]); j--) {
+                        base[j] = base[j - 1];
+                    }
+
+                    base[j] = item;
+                }
+            } else {
+                quickSort(ctx, base, base + cnt, lessEnd);
+            }
         }
 
         if (startsTo - nextStart > 1 && endsTo > nextEnd) {
-            quickSort(ctx, s.starting.mutData() + nextStart, s.starting.mutData() + startsTo, [&](const SweepEvent& a, const SweepEvent& b) {
+            size_t cnt = startsTo - nextStart;
+            SweepEvent* base = s.starting.mutData() + nextStart;
+            auto lessStart = [&](const SweepEvent& a, const SweepEvent& b) {
                 return edges[a.edge].x0 != edges[b.edge].x0 ? edges[a.edge].x0 < edges[b.edge].x0 : a.edge < b.edge;
-            });
+            };
+
+            if (cnt == 2) {
+                if (lessStart(base[1], base[0])) {
+                    xchg(base[0], base[1]);
+                }
+            } else if (cnt <= 16) {
+                for (size_t i = 1; i < cnt; i++) {
+                    SweepEvent item = base[i];
+                    size_t j = i;
+
+                    for (; j > 0 && lessStart(item, base[j - 1]); j--) {
+                        base[j] = base[j - 1];
+                    }
+
+                    base[j] = item;
+                }
+            } else {
+                quickSort(ctx, base, base + cnt, lessStart);
+            }
         }
 
         for (size_t a = nextEnd, b = nextStart; a < endsTo && b < startsTo;) {
@@ -36940,6 +38032,8 @@ template <class M>
 void Render<M>::rasterizeUnion(u64* acc, u32* reach, u32 stride, u32 w, u32 h, const Lowering& l, u32 first, u32 count, R ox, R oy, u8 rule, u32 bands, bool aliased) {
     Vector<BandEdge> edges(ctx);
 
+    edges.reserve(count);
+
     // An edge level in y is no band edge.
     for (u32 i = first; i < first + count; i++) {
         Edge e = l.edges[i];
@@ -36959,58 +38053,86 @@ void Render<M>::rasterizeUnion(u64* acc, u32* reach, u32 stride, u32 w, u32 h, c
     }
 
     // Coincident edges add their windings into the first of them, and
-    // go where those cancel: each is looked up by its coordinates' bits
-    // in a table twice their number, open from the slot of its hash.
-    Vector<u32> table(ctx);
-    size_t mask = clp2(edges.length() * 2) - 1;
+    // go where those cancel: linear scan when few, else open-addressed table.
+    size_t edgeCount = edges.length();
     size_t kept = 0;
 
-    table.zero(mask + 1);
+    if (edgeCount <= 12) {
+        BandEdge* edgeData = edges.mutData();
 
-    for (size_t k = 0; k < edges.length(); k++) {
-        const BandEdge& e = edges[k];
-        // Of its coordinates' bits where those are a key, else of their
-        // nearest doubles, which equal ones share.
-        u32 bits[RealOf<R>::keys ? sizeof(R) : 8];
+        for (size_t k = 0; k < edgeCount; k++) {
+            const BandEdge& e = edgeData[k];
 
-        if constexpr (RealOf<R>::keys) {
-            memcpy(bits, &e, sizeof(R) * 4);
-        } else {
-            double near[4] = {(double)e.x0, (double)e.y0, (double)e.x1, (double)e.y1};
+            for (size_t j = 0; j < k; j++) {
+                BandEdge& f = edgeData[j];
 
-            memcpy(bits, near, sizeof(near));
-        }
-
-        size_t words = RealOf<R>::keys ? sizeof(R) : 8;
-        u32 hash = bits[0] * 0x9e3779b1u ^ bits[1] * 0x85ebca77u ^ bits[2] * 0xc2b2ae3du ^ bits[3] * 0x27d4eb2fu;
-
-        for (size_t w = 4; w < words; w++) {
-            hash = (hash << 13 | hash >> 19) ^ bits[w] * 0x165667b1u;
-        }
-
-        size_t slot = hash & mask;
-
-        for (;; slot = (slot + 1) & mask) {
-            u32 found = table[slot];
-
-            if (found == 0) {
-                table.mut(slot) = (u32)k + 1;
-                break;
-            }
-
-            BandEdge& f = edges.mut(found - 1);
-
-            if (f.x0 == e.x0 && f.y0 == e.y0 && f.x1 == e.x1 && f.y1 == e.y1) {
-                f.dir += e.dir;
-                edges.mut(k).dir = 0;
-                break;
+                if (f.x0 == e.x0 && f.y0 == e.y0 && f.x1 == e.x1 && f.y1 == e.y1) {
+                    f.dir += e.dir;
+                    edgeData[k].dir = 0;
+                    break;
+                }
             }
         }
-    }
 
-    for (size_t k = 0; k < edges.length(); k++) {
-        if (edges[k].dir) {
-            edges.mut(kept++) = edges[k];
+        for (size_t k = 0; k < edgeCount; k++) {
+            if (edgeData[k].dir) {
+                edgeData[kept++] = edgeData[k];
+            }
+        }
+    } else {
+        Vector<u32> table(ctx);
+        size_t mask = clp2(edgeCount * 2) - 1;
+
+        table.zero(mask + 1);
+
+        BandEdge* edgeData = edges.mutData();
+        u32* tableData = table.mutData();
+
+        for (size_t k = 0; k < edgeCount; k++) {
+            const BandEdge& e = edgeData[k];
+            // Of its coordinates' bits where those are a key, else of their
+            // nearest doubles, which equal ones share.
+            u32 bits[RealOf<R>::keys ? sizeof(R) : 8];
+
+            if constexpr (RealOf<R>::keys) {
+                memcpy(bits, &e, sizeof(R) * 4);
+            } else {
+                double near[4] = {(double)e.x0, (double)e.y0, (double)e.x1, (double)e.y1};
+
+                memcpy(bits, near, sizeof(near));
+            }
+
+            size_t words = RealOf<R>::keys ? sizeof(R) : 8;
+            u32 hash = bits[0] * 0x9e3779b1u ^ bits[1] * 0x85ebca77u ^ bits[2] * 0xc2b2ae3du ^ bits[3] * 0x27d4eb2fu;
+
+            for (size_t w = 4; w < words; w++) {
+                hash = (hash << 13 | hash >> 19) ^ bits[w] * 0x165667b1u;
+            }
+
+            size_t slot = hash & mask;
+
+            for (;; slot = (slot + 1) & mask) {
+                u32 found = tableData[slot];
+
+                if (found == 0) {
+                    tableData[slot] = (u32)k + 1;
+                    break;
+                }
+
+                BandEdge& f = edgeData[found - 1];
+
+                if (f.x0 == e.x0 && f.y0 == e.y0 && f.x1 == e.x1 && f.y1 == e.y1) {
+                    f.dir += e.dir;
+                    edgeData[k].dir = 0;
+                    break;
+                }
+            }
+        }
+
+        for (size_t k = 0; k < edgeCount; k++) {
+            if (edgeData[k].dir) {
+                edgeData[kept++] = edgeData[k];
+            }
         }
     }
 
@@ -37018,31 +38140,105 @@ void Render<M>::rasterizeUnion(u64* acc, u32* reach, u32 stride, u32 w, u32 h, c
         edges.popBack();
     }
 
+    if (kept == 0) {
+        for (u32 y = 0; y < h; y++) {
+            reach[y * 2] = ~0u;
+        }
+
+        return;
+    }
+
+    // Fast path for a non-crossing pair sharing [y0, y1] (rectangles, bars,
+    // quads): emit both edges directly over [max(y0, 0), min(y1, h)].
+    if (!aliased && kept == 2) {
+        BandEdge a = edges[0];
+        BandEdge b = edges[1];
+
+        if (a.y0 == b.y0 && a.y1 == b.y1) {
+            if (b.x0 < a.x0 && b.x1 < a.x1) {
+                xchg(a, b);
+            }
+
+            if (a.x0 < b.x0 && a.x1 < b.x1) {
+                for (u32 y = 0; y < h; y++) {
+                    reach[y * 2] = ~0u;
+                }
+
+                R ya = maxf(a.y0, real(0.));
+                R yb = minf(a.y1, real(h));
+
+                if (yb > ya) {
+                    int sideA = (int)insideWinding(a.dir, rule) - (int)insideWinding(0, rule);
+                    int sideB = (int)insideWinding(a.dir + b.dir, rule) - (int)insideWinding(a.dir, rule);
+
+                    if (sideA) {
+                        R x0 = bandX(a, ya);
+                        R x1 = bandX(a, yb);
+
+                        addEdge(acc, reach, stride, w, sideA > 0 ? Edge{x0, ya, x1, yb} : Edge{x1, yb, x0, ya});
+                    }
+
+                    if (sideB) {
+                        R x0 = bandX(b, ya);
+                        R x1 = bandX(b, yb);
+
+                        addEdge(acc, reach, stride, w, sideB > 0 ? Edge{x0, ya, x1, yb} : Edge{x1, yb, x0, ya});
+                    }
+                }
+
+                return;
+            }
+        }
+    }
+
     // The edges in order of their tops, and their ends in order of
     // their bottoms; where they tie, in the order of the edges.
     Vector<SweepEvent> ends(ctx);
     Vector<SweepEvent> sorting(ctx);
-    Vector<BandEdge> sorted(ctx);
 
-    for (size_t k = 0; k < edges.length(); k++) {
-        ends.pushBack(SweepEvent{edges[k].y0, (u32)k});
+    ends.reserve(kept);
+    bool y0Ordered = true;
+
+    for (size_t k = 1; k < kept; k++) {
+        if (edges[k].y0 < edges[k - 1].y0) {
+            y0Ordered = false;
+            break;
+        }
     }
 
-    sortEvents(ends, sorting);
-    sorted.zero(edges.length());
+    if (!y0Ordered) {
+        Vector<BandEdge> sorted(ctx);
 
-    for (size_t k = 0; k < edges.length(); k++) {
-        sorted.mut(k) = edges[ends[k].edge];
+        for (size_t k = 0; k < kept; k++) {
+            ends.pushBack(SweepEvent{edges[k].y0, (u32)k});
+        }
+
+        sortEvents(ends, sorting);
+        sorted.zero(kept);
+
+        for (size_t k = 0; k < kept; k++) {
+            sorted.mut(k) = edges[ends[k].edge];
+        }
+
+        edges.xchg(sorted);
+        ends.clear();
     }
 
-    edges.xchg(sorted);
-    ends.clear();
+    bool y1Ordered = true;
 
-    for (size_t k = 0; k < edges.length(); k++) {
-        ends.pushBack(SweepEvent{edges[k].y1, (u32)k});
+    for (size_t k = 0; k < kept; k++) {
+        R y1 = edges[k].y1;
+
+        if (k > 0 && y1 < edges[k - 1].y1) {
+            y1Ordered = false;
+        }
+
+        ends.pushBack(SweepEvent{y1, (u32)k});
     }
 
-    sortEvents(ends, sorting);
+    if (!y1Ordered) {
+        sortEvents(ends, sorting);
+    }
 
     Vector<u32> order(ctx);
     Vector<u32> rest(ctx);
@@ -37116,15 +38312,24 @@ void Render<M>::rasterizeUnion(u64* acc, u32* reach, u32 stride, u32 w, u32 h, c
     }
 
     RowSweep sweep(ctx);
-    sweep.block.zero(edges.length());
-    sweep.slot.zero(edges.length());
-    sweep.side.zero(edges.length());
-    sweep.from.zero(edges.length());
-    sweep.winding.zero(edges.length());
-    sweep.stamp.zero(edges.length());
-    sweep.slope.zero(edges.length());
+    size_t edgeN = edges.length();
 
-    for (size_t k = 0; k < edges.length(); k++) {
+    sweep.block.reserve(edgeN);
+    sweep.slot.reserve(edgeN);
+    sweep.side.zero(edgeN);
+
+    if constexpr (RealOf<R>::keys) {
+        sweep.from.reserve(edgeN);
+        sweep.slope.reserve(edgeN);
+    } else {
+        sweep.from.zero(edgeN);
+        sweep.slope.zero(edgeN);
+    }
+
+    sweep.winding.zero(edgeN);
+    sweep.stamp.zero(edgeN);
+
+    for (size_t k = 0; k < edgeN; k++) {
         const BandEdge& e = edges[k];
 
         sweep.block.mut(k) = noEdge;
@@ -37146,6 +38351,38 @@ void Render<M>::rasterizeUnion(u64* acc, u32* reach, u32 stride, u32 w, u32 h, c
     for (u32 row = 0; row < h; row++) {
         R top = real(row);
         R bottom = real((row + 1));
+
+        // Skip rows where the live order has no starting, ending or crossing
+        // events (or an empty inactive order before the next start).
+        if (sweep.live || sweep.carried.empty()) {
+            R nextY = real(h);
+
+            if (next < kept && edges[next].y0 < nextY) {
+                nextY = edges[next].y0;
+            }
+
+            if (nextEnd < ends.length() && ends[nextEnd].y < nextY) {
+                nextY = ends[nextEnd].y;
+            }
+
+            if (sweep.live && !sweep.heap.empty() && sweep.heap[0].y < nextY) {
+                nextY = sweep.heap[0].y;
+            }
+
+            if (!(nextY < bottom)) {
+                u32 jump = (u32)floor(nextY);
+
+                if (jump > h) {
+                    jump = h;
+                }
+
+                if (jump > row) {
+                    row = jump - 1;
+                    continue;
+                }
+            }
+        }
+
         size_t from = startAbove(bottom);
         size_t endFrom = nextEnd;
 
@@ -37453,32 +38690,395 @@ void Render<M>::solidLayer(Raster& r, int x0, int y, const u16* color, const u16
     solidOverSpan(planeAt(r.layers.back(), x0, y), color, factor, (size_t)count);
 }
 
-namespace {
-    // The rows a gradient is sampled over: each pixel's t, whether the
-    // gradient paints it, the step of the table it falls in and how far
-    // into the step.
-    template <class M>
-    struct Render<M>::PaintRows {
-        Vector<R> t;
-        Vector<R> error;
-        Vector<u8> painted;
-        Vector<u32> step;
-        Vector<u16> between;
-        Vector<u16> entries;
+// Axis-aligned Mitchell image span: vertical weights and clamped row
+// pointers are invariant along the scanline.
+template <class M>
+void Render<M>::paintMitchellSpan(const DevicePaint& paint, int x, int y, u32 count, u16* out) {
+    const R* inverse = paint.imageInverse;
+    R py = real(y) + real(0.5);
+    R rowU = inverse[2] * py;
+    R v = inverse[3] * py + inverse[5];
+    R pyTex = real(texelCoordinate(v, paint.texels.y0, paint.texels.y1, paint.wraps & 2));
+    R fy = pyTex - real(0.5);
+    R y0 = floor(fy);
+    i32 wy[4];
 
-        explicit PaintRows(Context& ctx);
-    };
+    mitchellWeights((i64)((fy - y0) * real(65536.) + real(0.5)), wy);
+
+    int imgW = (int)paint.imageWidth;
+    int imgH = (int)paint.imageHeight;
+    size_t rowBytes = (size_t)paint.imageWidth * 4;
+    const u8* activeRows[4];
+    i32 activeWy[4];
+    int activeCount = 0;
+
+    for (int j = 0; j < 4; j++) {
+        if (wy[j] == 0) {
+            continue;
+        }
+
+        int iy = (int)y0 - 1 + j;
+        int cy = iy < 0 ? 0 : (iy >= imgH ? imgH - 1 : iy);
+
+        activeRows[activeCount] = paint.image + (size_t)cy * rowBytes;
+        activeWy[activeCount] = wy[j];
+        activeCount++;
+    }
+
+    bool wrapX = (paint.wraps & 1) != 0;
+
+    for (u32 col = 0; col < count; col++) {
+        R px = real((x + (int)col)) + real(0.5);
+        R u = inverse[0] * px + rowU + inverse[4];
+        R pxTex = real(texelCoordinate(u, paint.texels.x0, paint.texels.x1, wrapX));
+        R fx = pxTex - real(0.5);
+        R x0 = floor(fx);
+        int ix = (int)x0;
+        u16* dst = out + (size_t)col * 4;
+        i32 sum[4] = {0, 0, 0, 0};
+
+        if (ix >= 1 && ix + 2 < imgW) {
+            size_t xOff = (size_t)(ix - 1) * 4;
+            u8 alphaAnd = 255;
+            u8 alphaOr = 0;
+
+            for (int j = 0; j < activeCount; j++) {
+                const u8* r = activeRows[j] + xOff;
+
+                alphaAnd &= r[3] & r[7] & r[11] & r[15];
+                alphaOr |= r[3] | r[7] | r[11] | r[15];
+            }
+
+            if (alphaOr == 0) {
+                memset(dst, 0, sizeof(u16) * 4);
+                continue;
+            }
+
+            i32 wx[4];
+
+            mitchellWeights((i64)((fx - x0) * real(65536.) + real(0.5)), wx);
+
+            i32 wx255[4] = {255 * wx[0], 255 * wx[1], 255 * wx[2], 255 * wx[3]};
+
+            if (alphaAnd == 255) {
+                for (int j = 0; j < activeCount; j++) {
+                    const u8* r = activeRows[j] + xOff;
+                    i32 line[4] = {0, 0, 0, 0};
+
+                    for (int i = 0; i < 4; i++) {
+                        const u8* t = r + (size_t)i * 4;
+                        i32 w = wx255[i];
+
+                        for (int k = 0; k < 4; k++) {
+                            line[k] += t[k] * w;
+                        }
+                    }
+
+                    for (int k = 0; k < 4; k++) {
+                        sum[k] += ((line[k] + 8192) >> 14) * activeWy[j];
+                    }
+                }
+            } else {
+                for (int j = 0; j < activeCount; j++) {
+                    const u8* r = activeRows[j] + xOff;
+                    i32 line[4] = {0, 0, 0, 0};
+
+                    for (int i = 0; i < 4; i++) {
+                        const u8* t = r + (size_t)i * 4;
+                        i32 weight = t[3] * wx[i];
+                        i32 by[4] = {weight, weight, weight, wx255[i]};
+
+                        for (int k = 0; k < 4; k++) {
+                            line[k] += t[k] * by[k];
+                        }
+                    }
+
+                    for (int k = 0; k < 4; k++) {
+                        sum[k] += ((line[k] + 8192) >> 14) * activeWy[j];
+                    }
+                }
+            }
+        } else {
+            i32 wx[4];
+
+            mitchellWeights((i64)((fx - x0) * real(65536.) + real(0.5)), wx);
+
+            i32 wx255[4] = {255 * wx[0], 255 * wx[1], 255 * wx[2], 255 * wx[3]};
+            int xs[4];
+
+            for (int i = 0; i < 4; i++) {
+                int cx = ix - 1 + i;
+
+                xs[i] = cx < 0 ? 0 : (cx >= imgW ? imgW - 1 : cx);
+            }
+
+            for (int j = 0; j < activeCount; j++) {
+                const u8* r = activeRows[j];
+                i32 line[4] = {0, 0, 0, 0};
+
+                for (int i = 0; i < 4; i++) {
+                    const u8* t = r + (size_t)xs[i] * 4;
+                    i32 weight = t[3] * wx[i];
+                    i32 by[4] = {weight, weight, weight, wx255[i]};
+
+                    for (int k = 0; k < 4; k++) {
+                        line[k] += t[k] * by[k];
+                    }
+                }
+
+                for (int k = 0; k < 4; k++) {
+                    sum[k] += ((line[k] + 8192) >> 14) * activeWy[j];
+                }
+            }
+        }
+
+        u32 c[4];
+
+        for (int k = 0; k < 4; k++) {
+            c[k] = clampStored((((sum[k] + 8192) >> 14) * 257 + 127) / 255);
+        }
+
+        for (int k = 0; k < 3; k++) {
+            dst[k] = (u16)(c[k] < c[3] ? c[k] : c[3]);
+        }
+
+        dst[3] = (u16)c[3];
+    }
 }
 
+// Pattern span: hoists row transform, avoids per-pixel modulo via
+// incremental wrapping, inlines bilinear sampling, and hoists Y setup
+// when the pattern transform is axis-aligned along rows.
 template <class M>
-Render<M>::PaintRows::PaintRows(Context& ctx)
-    : t(ctx)
-    , error(ctx)
-    , painted(ctx)
-    , step(ctx)
-    , between(ctx)
-    , entries(ctx)
-{
+void Render<M>::paintPatternSpan(const DevicePaint& paint, int x, int y, u32 count, u16* cover, u16* out) {
+    Matrix m = paint.inverse;
+    R py = real(y) + real(0.5);
+    R rowX = real(m.c) * py;
+    R rowY = real(m.d) * py;
+    const IntBox& window = paint.window;
+    int wPeriod = (int)paint.imageWidth;
+    int hPeriod = (int)paint.imageHeight;
+    size_t ww = (size_t)(window.x1 - window.x0);
+    size_t rowStride = ww * 4;
+    bool winX = window.x1 - window.x0 < wPeriod;
+    bool winY = window.y1 - window.y0 < hPeriod;
+    u32 opacity16 = paint.opacity16;
+    bool fullOpacity = opacity16 == 65535u;
+    const u16* tile = paint.tile;
+
+    auto wrapIndex = [&](R v, int period, bool& hasLast, i64& lastIv, int& lastU, int& u, int& next) {
+        if (fabs(v) < real(2147483648.0)) {
+            i64 iv = (i64)v;
+
+            if (hasLast) {
+                i64 delta = iv - lastIv;
+
+                if (delta == 0) {
+                    u = lastU;
+                } else if (delta == 1) {
+                    u = lastU + 1 == period ? 0 : lastU + 1;
+                } else if (delta > -(i64)period && delta < (i64)period) {
+                    i64 t = (i64)lastU + delta;
+
+                    if (t >= period) {
+                        t -= period;
+                    } else if (t < 0) {
+                        t += period;
+                    }
+
+                    u = (int)t;
+                } else {
+                    int i = (int)(iv % period);
+
+                    u = i < 0 ? i + period : i;
+                }
+            } else if ((u64)iv < (u64)period) {
+                u = (int)iv;
+            } else {
+                int i = (int)(iv % period);
+
+                u = i < 0 ? i + period : i;
+            }
+
+            hasLast = true;
+            lastIv = iv;
+            lastU = u;
+        } else {
+            int i = (int)fmod(v, real(period));
+
+            u = i < 0 ? i + period : i;
+            hasLast = false;
+        }
+
+        next = u + 1 == period ? 0 : u + 1;
+    };
+
+    bool hasLastX = false;
+    i64 lastIvX = 0;
+    int lastUX = 0;
+
+    if (m.b == real(0.)) {
+        R pyVal = rowY + m.f;
+
+        if (!isfinite(pyVal)) {
+            memset(out, 0, sizeof(u16) * 4 * count);
+            memset(cover, 0, sizeof(u16) * count);
+
+            return;
+        }
+
+        R fy = pyVal - real(0.5);
+        R y0 = floor(fy);
+        u32 wy = toUnit16(real((fy - y0)));
+        int uy;
+        int vy;
+
+        if (winY) {
+            uy = (int)fmin(fmax(y0 - real(window.y0), real(0.0)), real((window.y1 - window.y0 - 2)));
+            vy = uy + 1;
+        } else {
+            bool hasLastY = false;
+            i64 lastIvY = 0;
+            int lastUY = 0;
+
+            wrapIndex(y0, hPeriod, hasLastY, lastIvY, lastUY, uy, vy);
+        }
+
+        const u16* row0 = tile + (size_t)uy * rowStride;
+        const u16* row1 = tile + (size_t)vy * rowStride;
+
+        for (u32 col = 0; col < count; col++) {
+            R px = real((x + (int)col)) + real(0.5);
+            R pxVal = real(m.a) * px + rowX + m.e;
+            u16* dst = out + (size_t)col * 4;
+
+            if (!isfinite(pxVal)) {
+                memset(dst, 0, sizeof(u16) * 4);
+                cover[col] = 0;
+                continue;
+            }
+
+            R fx = pxVal - real(0.5);
+            R x0 = floor(fx);
+            u32 wx = toUnit16(real((fx - x0)));
+            int ux;
+            int vx;
+
+            if (winX) {
+                ux = (int)fmin(fmax(x0 - real(window.x0), real(0.0)), real((window.x1 - window.x0 - 2)));
+                vx = ux + 1;
+            } else {
+                wrapIndex(x0, wPeriod, hasLastX, lastIvX, lastUX, ux, vx);
+            }
+
+            const u16* c00 = row0 + (size_t)ux * 4;
+            const u16* c10 = row0 + (size_t)vx * 4;
+
+            if (wy == 0) {
+                if (wx == 0) {
+                    memcpy(dst, c00, sizeof(u16) * 4);
+                } else {
+                    u32 w00 = 65535u - wx;
+
+                    for (int k = 0; k < 4; k++) {
+                        dst[k] = (u16)div65535(c00[k] * w00 + c10[k] * wx);
+                    }
+                }
+            } else {
+                const u16* c01 = row1 + (size_t)ux * 4;
+                const u16* c11 = row1 + (size_t)vx * 4;
+                u32 w11 = div65535(wx * wy);
+                u32 w10 = wx - w11;
+                u32 w01 = wy - w11;
+                u32 w00 = 65535u - wx - wy + w11;
+
+                for (int k = 0; k < 4; k++) {
+                    dst[k] = (u16)div65535(c00[k] * w00 + c10[k] * w10 + c01[k] * w01 + c11[k] * w11);
+                }
+            }
+
+            if (!fullOpacity) {
+                for (int k = 0; k < 4; k++) {
+                    dst[k] = (u16)div65535((u32)dst[k] * opacity16);
+                }
+            }
+
+            if (dst[3] == 0) {
+                memset(dst, 0, sizeof(u16) * 4);
+                cover[col] = 0;
+            }
+        }
+
+        return;
+    }
+
+    bool hasLastY = false;
+    i64 lastIvY = 0;
+    int lastUY = 0;
+
+    for (u32 col = 0; col < count; col++) {
+        R px = real((x + (int)col)) + real(0.5);
+        R pxVal = real(m.a) * px + rowX + m.e;
+        R pyVal = real(m.b) * px + rowY + m.f;
+        u16* dst = out + (size_t)col * 4;
+
+        if (!isfinite(pxVal) || !isfinite(pyVal)) {
+            memset(dst, 0, sizeof(u16) * 4);
+            cover[col] = 0;
+            continue;
+        }
+
+        R fx = pxVal - real(0.5);
+        R fy = pyVal - real(0.5);
+        R x0 = floor(fx);
+        R y0 = floor(fy);
+        u32 wx = toUnit16(real((fx - x0)));
+        u32 wy = toUnit16(real((fy - y0)));
+        int ux;
+        int vx;
+        int uy;
+        int vy;
+
+        if (winX) {
+            ux = (int)fmin(fmax(x0 - real(window.x0), real(0.0)), real((window.x1 - window.x0 - 2)));
+            vx = ux + 1;
+        } else {
+            wrapIndex(x0, wPeriod, hasLastX, lastIvX, lastUX, ux, vx);
+        }
+
+        if (winY) {
+            uy = (int)fmin(fmax(y0 - real(window.y0), real(0.0)), real((window.y1 - window.y0 - 2)));
+            vy = uy + 1;
+        } else {
+            wrapIndex(y0, hPeriod, hasLastY, lastIvY, lastUY, uy, vy);
+        }
+
+        const u16* row0 = tile + (size_t)uy * rowStride;
+        const u16* row1 = tile + (size_t)vy * rowStride;
+        const u16* c00 = row0 + (size_t)ux * 4;
+        const u16* c10 = row0 + (size_t)vx * 4;
+        const u16* c01 = row1 + (size_t)ux * 4;
+        const u16* c11 = row1 + (size_t)vx * 4;
+        u32 w11 = div65535(wx * wy);
+        u32 w10 = wx - w11;
+        u32 w01 = wy - w11;
+        u32 w00 = 65535u - wx - wy + w11;
+
+        for (int k = 0; k < 4; k++) {
+            dst[k] = (u16)div65535(c00[k] * w00 + c10[k] * w10 + c01[k] * w01 + c11[k] * w11);
+        }
+
+        if (!fullOpacity) {
+            for (int k = 0; k < 4; k++) {
+                dst[k] = (u16)div65535((u32)dst[k] * opacity16);
+            }
+        }
+
+        if (dst[3] == 0) {
+            memset(dst, 0, sizeof(u16) * 4);
+            cover[col] = 0;
+        }
+    }
 }
 
 // The paint of count pixels from x on row y, stored premultiplied; a
@@ -37488,8 +39088,21 @@ Render<M>::PaintRows::PaintRows(Context& ctx)
 template <class M>
 void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16* cover, u16* out, PaintRows& rows) {
     if (paint.type != PaintType::Linear && paint.type != PaintType::Radial && paint.type != PaintType::Conic) {
+        if (paint.type == PaintType::Image && !(paint.sharpX > real(0.)) && paint.smooth && !paint.tent && paint.imageInverse[1] == real(0.)) {
+            paintMitchellSpan(paint, x, y, count, out);
+
+            return;
+        }
+
+        if (paint.type == PaintType::Pattern) {
+            paintPatternSpan(paint, x, y, count, cover, out);
+
+            return;
+        }
+
         for (u32 i = 0; i < count; i++) {
             if (!paintAt(paint, real((x + (int)i)) + real(0.5), real(y) + real(0.5), out + (size_t)i * 4)) {
+                memset(out + (size_t)i * 4, 0, sizeof(u16) * 4);
                 cover[i] = 0;
             }
         }
@@ -37497,17 +39110,19 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
         return;
     }
 
-    rows.t.zero(count);
-    rows.painted.zero(count);
-    rows.step.zero(count);
-    rows.between.zero(count);
-    rows.entries.zero((size_t)count * 8);
+    if constexpr (RealOf<R>::keys) {
+        rows.t.reserve(count);
+    } else {
+        rows.t.zero(count);
+    }
 
-    R* ts = rows.t.mutData();
-    u8* painted = rows.painted.mutData();
-    u32* steps = rows.step.mutData();
-    u16* between = rows.between.mutData();
-    u16* entries = rows.entries.mutData();
+    rows.step.reserve(count);
+    rows.between.reserve(count);
+
+    R* __restrict ts = rows.t.mutData();
+    u8* __restrict painted = nullptr;
+    u32* __restrict steps = rows.step.mutData();
+    u16* __restrict between = rows.between.mutData();
 
     // The row's part of the map to the gradient's space, the products
     // apply forms, taken once.
@@ -37526,9 +39141,11 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
             R px = real((x + (int)i)) + real(0.5);
 
             ts[i] = linearT(x1, y1, ux, uy, m.a * px + rowX + m.e, m.b * px + rowY + m.f);
-            painted[i] = 1;
         }
     } else if (paint.type == PaintType::Radial) {
+        rows.painted.reserve(count);
+        painted = rows.painted.mutData();
+
         Radial g = radialOf(paint);
         R fx = paint.fx;
         R fy = paint.fy;
@@ -37544,15 +39161,22 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
         // the opening of the cone: that is the worst a direction can take,
         // near the focus's side, and no bound where a focus on the circle
         // has its circles run off along the tangent through it.
-        rows.error.zero(count);
+        bool bounded = slack > real(0.) && (paint.restarts || paint.jumpCount > 0 || paint.steep > real(0.));
 
-        R* errors = rows.error.mutData();
+        if (bounded) {
+            if constexpr (RealOf<R>::keys) {
+                rows.error.reserve(count);
+            } else {
+                rows.error.zero(count);
+            }
+        }
+
+        R* errors = bounded ? rows.error.mutData() : nullptr;
         R along = real(count) + fabs(real(x)) + real(1.);
         R ex = slack * (fabs(m.a) * along + fabs(rowX) + fabs(m.e) + fabs(fx));
         R ey = slack * (fabs(m.b) * along + fabs(rowY) + fabs(m.f) + fabs(fy));
         R ea = g.beyond ? real(0.) : slack * (g.cdx * g.cdx + g.cdy * g.cdy + g.dr * g.dr);
         R lead = fabs(g.a);
-        bool bounded = slack > real(0.);
 
         for (u32 i = 0; i < count; i++) {
             R px = real((x + (int)i)) + real(0.5);
@@ -37562,7 +39186,7 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
 
             painted[i] = radialT(g, pdx, pdy, ts[i], rate, unsure);
 
-            if (bounded) {
+            if (bounded && painted[i]) {
                 R t = fabs(ts[i]);
                 R eb = slack * (fabs(pdx * g.cdx) + fabs(pdy * g.cdy) + fabs(g.fr * g.dr)) + fabs(g.cdx) * ex + fabs(g.cdy) * ey;
                 R ec = slack * (pdx * pdx + pdy * pdy + g.fr * g.fr) + real(2.) * (fabs(pdx) * ex + fabs(pdy) * ey) + ex * ex + ey * ey;
@@ -37584,7 +39208,11 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
         // the direction open, the value decides, as it does where it
         // could carry the turn across its start, a seam of the colour
         // (D61).
-        rows.error.zero(count);
+        if constexpr (RealOf<R>::keys) {
+            rows.error.reserve(count);
+        } else {
+            rows.error.zero(count);
+        }
 
         R* errors = rows.error.mutData();
         R along = real(count) + fabs(real(x)) + real(1.);
@@ -37601,6 +39229,7 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
 
             if (!(distance > reach)) {
                 unsure = true;
+                errors[i] = real(0.);
             } else {
                 R error = real(3.) * (reach / (real(2.) * pi * distance) + slack * (real(2.) + fabs(paint.x1) / real(360.)));
 
@@ -37610,7 +39239,6 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
             }
 
             ts[i] = (turn - paint.fr) / span;
-            painted[i] = 1;
         }
 
         if (unsure) {
@@ -37625,60 +39253,82 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
     R spanError = real(0.);
 
     if (slack > real(0.)) {
-        R along = real(count) + fabs(real(x)) + real(1.);
-        R far = fabs(m.a) * along + fabs(rowX) + fabs(m.e);
-        R down = fabs(m.b) * along + fabs(rowY) + fabs(m.f);
-
-        if (paint.type == PaintType::Linear) {
-            spanError = real(3.) * slack * (fabs(paint.ux) * (far + fabs(paint.x1)) + fabs(paint.uy) * (down + fabs(paint.y1)));
-        }
-
-        bool unsure = false;
         // A colour moved by as much as a pixel at an edge moves when the
         // edge moves by the position tolerance: that share of the whole,
         // a stop between two colours being an edge between them where it
         // is that steep (D61).
         R steepLimit = positionTolerance * real(65535.);
+        bool checkRestarts = paint.restarts;
+        bool hasJumps = paint.jumpCount > 0;
+        bool needLoop = false;
 
-        for (u32 i = 0; i < count; i++) {
-            if (!painted[i]) {
-                continue;
-            }
+        if (paint.type == PaintType::Linear) {
+            R along = real(count) + fabs(real(x)) + real(1.);
+            R far = fabs(m.a) * along + fabs(rowX) + fabs(m.e);
+            R down = fabs(m.b) * along + fabs(rowY) + fabs(m.f);
 
-            R error = paint.type == PaintType::Linear ? spanError : rows.error[i];
+            spanError = real(3.) * slack * (fabs(paint.ux) * (far + fabs(paint.x1)) + fabs(paint.uy) * (down + fabs(paint.y1)));
+            needLoop = checkRestarts || hasJumps || spanError * paint.steep > steepLimit;
+        } else {
+            needLoop = checkRestarts || hasJumps || paint.steep > real(0.);
+        }
 
-            // Its t as the stops take it: a padded one past the ends is
-            // clamped there exactly, and needs none of this.
-            R t = paint.spread == SpreadPad ? ts[i] : spreadT(ts[i], paint.spread);
+        bool unsure = false;
 
-            unsure |= paint.restarts && fabs(ts[i] - round(ts[i])) <= error;
+        if (needLoop) {
+            const R* errors = rows.error.data();
 
-            // And at a jump: t moved by as much as t as the stops take it
-            // is off, a repeat's across its restart.
-            for (u32 k = 0; k < paint.jumpCount; k++) {
-                R off = fabs(t - paint.jumps[k]);
-
-                if (paint.spread == SpreadRepeat) {
-                    off = minf(off, real(1.) - off);
+            for (u32 i = 0; i < count; i++) {
+                if (painted && !painted[i]) {
+                    continue;
                 }
 
-                unsure |= off <= error;
-            }
+                R error = paint.type == PaintType::Linear ? spanError : errors[i];
+                bool checkSteep = error * paint.steep > steepLimit;
 
-            // And where the error could move its colour by more than the
-            // limit along the stops it reaches on either side, as a pad or
-            // a reflection takes t no further than it moves, a repeat on
-            // across its restart, its jump there above.
-            if (error * paint.steep > steepLimit) {
-                R below = stopsRise(paint, t - error, t);
-                R above = stopsRise(paint, t, t + error);
-
-                if (paint.spread == SpreadRepeat) {
-                    below += t - error < real(0.) ? stopsRise(paint, real(1.) + (t - error), real(1.)) : real(0.);
-                    above += t + error > real(1.) ? stopsRise(paint, real(0.), t + error - real(1.)) : real(0.);
+                if (!checkRestarts && !hasJumps && !checkSteep) {
+                    continue;
                 }
 
-                unsure |= maxf(below, above) > steepLimit;
+                if (checkRestarts) {
+                    unsure |= fabs(ts[i] - round(ts[i])) <= error;
+                }
+
+                if (!hasJumps && !checkSteep) {
+                    continue;
+                }
+
+                // Its t as the stops take it: a padded one past the ends is
+                // clamped there exactly, and needs none of this.
+                R t = paint.spread == SpreadPad ? ts[i] : spreadT(ts[i], paint.spread);
+
+                // And at a jump: t moved by as much as t as the stops take it
+                // is off, a repeat's across its restart.
+                for (u32 k = 0; k < paint.jumpCount; k++) {
+                    R off = fabs(t - paint.jumps[k]);
+
+                    if (paint.spread == SpreadRepeat) {
+                        off = minf(off, real(1.) - off);
+                    }
+
+                    unsure |= off <= error;
+                }
+
+                // And where the error could move its colour by more than the
+                // limit along the stops it reaches on either side, as a pad or
+                // a reflection takes t no further than it moves, a repeat on
+                // across its restart, its jump there above.
+                if (checkSteep) {
+                    R below = stopsRise(paint, t - error, t);
+                    R above = stopsRise(paint, t, t + error);
+
+                    if (paint.spread == SpreadRepeat) {
+                        below += t - error < real(0.) ? stopsRise(paint, real(1.) + (t - error), real(1.)) : real(0.);
+                        above += t + error > real(1.) ? stopsRise(paint, real(0.), t + error - real(1.)) : real(0.);
+                    }
+
+                    unsure |= maxf(below, above) > steepLimit;
+                }
             }
         }
 
@@ -37687,54 +39337,75 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
         }
     }
 
-    // The t spread.
-    if (paint.spread == SpreadPad) {
-        for (u32 i = 0; i < count; i++) {
-            ts[i] = clampUnit(ts[i]);
-        }
-    } else {
-        for (u32 i = 0; i < count; i++) {
-            ts[i] = spreadT(ts[i], paint.spread);
-        }
-    }
-
+    // Spread t, map to table steps and blend fractions in one pass.
     R last = real((paint.tableSize - 1));
     R top = real((paint.tableSize - 2));
 
-    for (u32 i = 0; i < count; i++) {
-        R at = minf(maxf(ts[i], real(0.)), real(1.)) * last;
-        R whole = minf(floor(at), top);
+    if (paint.spread == SpreadPad) {
+        for (u32 i = 0; i < count; i++) {
+            R t = minf(maxf(ts[i], real(0.)), real(1.));
+            R at = t * last;
+            R whole = minf(floor(at), top);
 
-        between[i] = (u16)toUnit16(at - whole);
-        steps[i] = (u32)whole;
-    }
-
-    // Each pixel's two entries; one the gradient leaves out, or whose
-    // step holds a stop, takes one colour twice.
-    for (u32 i = 0; i < count; i++) {
-        u16* pair = entries + (size_t)i * 8;
-
-        if (!painted[i]) {
-            between[i] = 0;
-
-            if (paint.beyond) {
-                memcpy(pair, paint.beyond16, sizeof(paint.beyond16));
-            } else {
-                memset(pair, 0, sizeof(u16) * 4);
-                cover[i] = 0;
-            }
-        } else if (paint.kinks[steps[i]]) {
-            between[i] = 0;
-            gradientColor(paint, minf(maxf(ts[i], real(0.)), real(1.)), pair);
-        } else {
-            memcpy(pair, paint.table + (size_t)steps[i] * 4, sizeof(u16) * 8);
-            continue;
+            ts[i] = t;
+            between[i] = (u16)toUnit16(at - whole);
+            steps[i] = (u32)whole;
         }
+    } else {
+        for (u32 i = 0; i < count; i++) {
+            R t = minf(maxf(spreadT(ts[i], paint.spread), real(0.)), real(1.));
+            R at = t * last;
+            R whole = minf(floor(at), top);
 
-        memcpy(pair + 4, pair, sizeof(u16) * 4);
+            ts[i] = t;
+            between[i] = (u16)toUnit16(at - whole);
+            steps[i] = (u32)whole;
+        }
     }
 
-    mixSpan(out, entries, between, count);
+    // Blend directly from the gradient table into out without an
+    // intermediate pairs buffer.
+    const u16* __restrict table = paint.table;
+    const u8* __restrict kinks = paint.kinks;
+    u16* __restrict dstOut = out;
+
+    if (!painted) {
+        for (u32 i = 0; i < count; i++) {
+            u32 step = steps[i];
+            u16* dst = dstOut + (size_t)i * 4;
+
+            if (kinks[step]) {
+                gradientColor(paint, ts[i], dst);
+                continue;
+            }
+
+            mixPair(dst, table + (size_t)step * 4, between[i]);
+        }
+    } else {
+        for (u32 i = 0; i < count; i++) {
+            u16* dst = dstOut + (size_t)i * 4;
+
+            if (!painted[i]) {
+                if (paint.beyond) {
+                    memcpy(dst, paint.beyond16, sizeof(paint.beyond16));
+                } else {
+                    memset(dst, 0, sizeof(u16) * 4);
+                    cover[i] = 0;
+                }
+
+                continue;
+            }
+
+            u32 step = steps[i];
+
+            if (kinks[step]) {
+                gradientColor(paint, ts[i], dst);
+                continue;
+            }
+
+            mixPair(dst, table + (size_t)step * 4, between[i]);
+        }
+    }
 }
 
 // The pixels a raster paint samples, read when a fill first draws it:
@@ -37836,14 +39507,12 @@ auto Render<M>::fillOp(Raster& r, const Lowering& l, const Op& op) -> Box {
     IntBox fill{(int)ix0, (int)iy0, (int)(ix0 + w), (int)(iy0 + h)};
     bool solid = paint.type == PaintType::Solid;
     bool plain = solid && !op.linear;
-    Vector<u16> cover(ctx);
-    Vector<u16> colors(ctx);
-    Vector<u16> source(ctx);
-    PaintRows rows(ctx);
+    Vector<u16>& cover = r.fillCover;
+    Vector<u16>& colors = r.fillColors;
+    Vector<u16>& source = r.fillSource;
+    PaintRows& rows = r.fillRows;
 
     ensure(r.layers.back(), r.dirty.mut(r.dirty.length() - 1), fill);
-
-    source.zero((size_t)w * 4);
 
     // The pixels it covers in part are counted in its program's plane, or
     // its group's drawn apart (D64); one it covers whole with an opaque
@@ -37851,8 +39520,15 @@ auto Render<M>::fillOp(Raster& r, const Lowering& l, const Op& op) -> Box {
     ExactScope& scope = *r.scopes.back();
     bool hides = plain && paint.color16[3] == 65535 && r.layers.length() == scope.layers;
 
-    cover.zero(w);
-    colors.zero((size_t)w * 4);
+    cover.reserve(w);
+
+    if (!plain) {
+        source.reserve((size_t)w * 4);
+    }
+
+    if (!solid) {
+        colors.reserve((size_t)w * 4);
+    }
 
     // A row at a time: the coverage of each pixel stored, and for each
     // run of covered pixels the paint, its product with the coverage, and
@@ -37904,11 +39580,12 @@ auto Render<M>::fillOp(Raster& r, const Lowering& l, const Op& op) -> Box {
         };
         auto draw = [&](u32 end) {
             u32 start = end - count;
-            u16* out = source.mutData() + (size_t)start * 4;
 
             if (plain) {
                 solidLayer(r, (int)(ix0 + start), (int)(iy0 + y), paint.color16, coverRow + start, (int)count);
             } else {
+                u16* out = source.mutData() + (size_t)start * 4;
+
                 if (solid) {
                     solidSpan(out, paint.color16, coverRow + start, count);
                 } else {
@@ -38357,6 +40034,12 @@ namespace {
         explicit ExactPlan(Context& ctx);
     };
 
+    // A column-keyed row item in exactRow, sorted sparsely by column.
+    struct ExactColItem {
+        u32 col;
+        u32 item;
+    };
+
     // What cutting a program's pixels reuses.
     // For each region: its slot at the pixel where it varies across it, or
     // none; the stamp of the pixel it last reached, and there, where it does
@@ -38405,20 +40088,15 @@ namespace {
         Vector<u8> regionPainted;
         Vector<u32> regions;
         Vector<u32> rowEdges;
-        Vector<R> rowLow;
-        Vector<R> rowHigh;
         Vector<u8> rowFar;
-        Vector<u32> keys;
-        Vector<u32> nearItems;
-        Vector<u32> nearFirst;
-        Vector<u32> farItems;
-        Vector<u32> farFirst;
-        Vector<u32> enterItems;
-        Vector<u32> enterFirst;
+        Vector<ExactColItem> nearCols;
+        Vector<ExactColItem> farCols;
+        Vector<ExactColItem> enterCols;
+        Vector<ExactColItem> flatCols;
+        Vector<u32> colCounts;
+        Vector<ExactColItem> colScratch;
         Vector<u32> rowFlats;
         Vector<int> flatPast;
-        Vector<u32> flatItems;
-        Vector<u32> flatFirst;
         Vector<u32> liveRegions;
         Vector<u32> liveEdges;
         Vector<u32> liveFlats;
@@ -38549,20 +40227,15 @@ Render<M>::ExactScratch::ExactScratch(Context& ctx)
     , regionPainted(ctx)
     , regions(ctx)
     , rowEdges(ctx)
-    , rowLow(ctx)
-    , rowHigh(ctx)
     , rowFar(ctx)
-    , keys(ctx)
-    , nearItems(ctx)
-    , nearFirst(ctx)
-    , farItems(ctx)
-    , farFirst(ctx)
-    , enterItems(ctx)
-    , enterFirst(ctx)
+    , nearCols(ctx)
+    , farCols(ctx)
+    , enterCols(ctx)
+    , flatCols(ctx)
+    , colCounts(ctx)
+    , colScratch(ctx)
     , rowFlats(ctx)
     , flatPast(ctx)
-    , flatItems(ctx)
-    , flatFirst(ctx)
     , liveRegions(ctx)
     , liveEdges(ctx)
     , liveFlats(ctx)
@@ -39131,12 +40804,18 @@ u32 Render<M>::exactMaskValue(Raster& r, ExactPlan& plan, ExactScratch& s, const
 // where the paint leaves the pixel out.
 template <class M>
 const u16* Render<M>::exactPaint(ExactPlan& plan, ExactScratch& s, u32 region, int px, int py) {
+    const DevicePaint& dp = *plan.regions[region].fill->paint;
+
+    if (dp.type == PaintType::Solid) {
+        return dp.color16;
+    }
+
     u16* paint = s.regionPaints.mutData() + (size_t)region * 4;
 
     if (s.paintStamp[region] != s.pixel) {
         u16 cover = 65535;
 
-        paintSpan(*plan.regions[region].fill->paint, px, py, 1, &cover, paint, s.rows);
+        paintSpan(dp, px, py, 1, &cover, paint, s.rows);
         s.regionPainted.mut(region) = cover ? 1 : 2;
         s.paintStamp.mut(region) = s.pixel;
     }
@@ -39190,6 +40869,30 @@ namespace {
         memcpy((void*)grown.mutData(), (const void*)stack.data(), sizeof(T) * stack.length());
         stack.xchg(grown);
     }
+
+    // Single-pixel premultiplied Porter-Duff source-over.
+    static inline void overOne(u16* __restrict d, const u16* __restrict s) {
+        u32 a = s[3];
+
+        if (a == 65535u) {
+            d[0] = s[0];
+            d[1] = s[1];
+            d[2] = s[2];
+            d[3] = 65535u;
+
+            return;
+        }
+
+        if ((s[0] | s[1] | s[2] | a) == 0) {
+            return;
+        }
+
+        u32 inv = 65535u - a;
+
+        for (int i = 0; i < 4; i++) {
+            d[i] = saturate(s[i] + div65535((u32)d[i] * inv));
+        }
+    }
 }
 
 // A group's content on the piece laid over the colour atop the groups'
@@ -39209,20 +40912,31 @@ void Render<M>::exactLay(Raster& r, ExactPlan& plan, ExactScratch& s, const Exac
         factor = div65535(factor * exactMaskValue(r, plan, s, group, px, py));
     }
 
-    u16 scale = (u16)factor;
+    if (factor == 0 && !op.blend && !op.linear) {
+        return;
+    }
+
     u16 scaled[4];
+    const u16* src = content;
+
+    if (factor != 65535u) {
+        for (int i = 0; i < 4; i++) {
+            scaled[i] = (u16)div65535((u32)content[i] * factor);
+        }
+
+        src = scaled;
+    }
+
     u16* top = s.groups.mutData() + s.depth - 4;
 
-    scaleSpan(scaled, content, &scale, 1);
-
     if (op.linear) {
-        blendLinear(r, op.blend, top, scaled, 1);
+        blendLinear(r, op.blend, top, src, 1);
     } else if (!op.blend) {
-        overSpan(top, scaled, 1);
+        overOne(top, src);
     } else {
         u16 blended[4];
 
-        blendSpan<true>(op.blend, blended, scaled, top, 1);
+        blendSpan<true>(op.blend, blended, src, top, 1);
         memcpy(top, blended, sizeof(blended));
     }
 }
@@ -39238,12 +40952,13 @@ void Render<M>::exactColor(Raster& r, ExactPlan& plan, ExactScratch& s, const Ex
 
     exactRoom(s.groups, base + ((size_t)count + 1) * 4, ctx);
     exactRoom(s.opened, opened + (size_t)count + 1, ctx);
-    memset(s.groups.mutData() + base, 0, sizeof(u16) * 4);
+    u16* top = s.groups.mutData() + base;
+
+    memset(top, 0, sizeof(u16) * 4);
     s.depth = base + 4;
 
     for (u32 k = 0; k < count; k++) {
         const ExactStep& step = steps[k];
-        u16* top = s.groups.mutData() + s.depth - 4;
 
         if (step.kind == ExactKind::Fill) {
             if (!exactInside(plan, s, step.region)) {
@@ -39259,7 +40974,7 @@ void Render<M>::exactColor(Raster& r, ExactPlan& plan, ExactScratch& s, const Ex
             if (step.op->linear) {
                 blendLinear(r, 0, top, paint, 1);
             } else {
-                overSpan(top, paint, 1);
+                overOne(top, paint);
             }
         } else if (step.kind == ExactKind::Raster) {
             const ExactSource& source = *step.source;
@@ -39271,13 +40986,15 @@ void Render<M>::exactColor(Raster& r, ExactPlan& plan, ExactScratch& s, const Ex
             const u16* pixel = source.pixels + ((size_t)(py - source.box.y0) * (size_t)(source.box.x1 - source.box.x0) + (size_t)(px - source.box.x0)) * 4;
 
             if (step.op->kind == OpKind::Layer) {
-                overSpan(top, pixel, 1);
+                overOne(top, pixel);
             } else {
                 exactLay(r, plan, s, step, pixel, px, py);
+                top = s.groups.mutData() + s.depth - 4;
             }
         } else if (step.kind == ExactKind::Begin) {
             memset(top + 4, 0, sizeof(u16) * 4);
             s.depth += 4;
+            top += 4;
             s.opened.mut(s.openedDepth++) = &step;
         } else {
             const ExactStep& group = *s.opened[--s.openedDepth];
@@ -39286,6 +41003,7 @@ void Render<M>::exactColor(Raster& r, ExactPlan& plan, ExactScratch& s, const Ex
             memcpy(content, top, sizeof(content));
             s.depth -= 4;
             exactLay(r, plan, s, group, content, px, py);
+            top = s.groups.mutData() + s.depth - 4;
         }
     }
 
@@ -39503,7 +41221,15 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
     size_t changeFirst = s.changeTop;
     i64* left = s.left.mutData();
 
-    memcpy(left, s.cutBase.data() + baseFirst, sizeof(i64) * slots);
+    const i64* baseSrc = s.cutBase.data() + baseFirst;
+
+    if (slots <= 16) {
+        for (size_t i = 0; i < slots; i++) {
+            left[i] = baseSrc[i];
+        }
+    } else {
+        memcpy(left, baseSrc, sizeof(i64) * slots);
+    }
 
     // Where each edge is within the part, and the changes of the windings
     // left of it: the other edges', and each edge's where it begins and ends
@@ -39537,37 +41263,59 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
         }
 
         // Going right down the part, an edge crosses x0 and then x1; going
-        // left, x1 and then x0.
+        // left, x1 and then x0. Skip runs division when the edge lies
+        // wholly left or right of [x0, x1].
         R ia = ta;
         R ib = tb;
         R la = ta;
         R lb = ta;
 
-        if (e.x0 != e.x1 && !runKnown[k]) {
-            runs[k] = (e.y1 - e.y0) / (e.x1 - e.x0);
-            runKnown[k] = 1;
-        }
-
         if (e.x1 > e.x0) {
-            R c0 = e.y0 + (x0 - e.x0) * runs[k];
-            R c1 = e.y0 + (x1 - e.x0) * runs[k];
+            if (e.x0 >= x1) {
+                continue;
+            }
 
-            lb = minf(c0, tb);
-            ia = maxf(c0, ta);
-            ib = minf(c1, tb);
+            if (x0 - e.x1 > (e.x1 - e.x0) * real(1e-4)) {
+                lb = tb;
+                ib = ta;
+            } else {
+                if (!runKnown[k]) {
+                    runs[k] = (e.y1 - e.y0) / (e.x1 - e.x0);
+                    runKnown[k] = 1;
+                }
+
+                R c0 = e.y0 + (x0 - e.x0) * runs[k];
+                R c1 = e.y0 + (x1 - e.x0) * runs[k];
+
+                lb = minf(c0, tb);
+                ia = maxf(c0, ta);
+                ib = minf(c1, tb);
+            }
         } else if (e.x1 < e.x0) {
-            R c0 = e.y0 + (x0 - e.x0) * runs[k];
-            R c1 = e.y0 + (x1 - e.x0) * runs[k];
+            if (e.x0 <= x0) {
+                lb = tb;
+                ib = ta;
+            } else if (e.x1 - x1 > (e.x0 - e.x1) * real(1e-4)) {
+                continue;
+            } else {
+                if (!runKnown[k]) {
+                    runs[k] = (e.y1 - e.y0) / (e.x1 - e.x0);
+                    runKnown[k] = 1;
+                }
 
-            ia = maxf(c1, ta);
-            ib = minf(c0, tb);
-            la = maxf(c0, ta);
-            lb = tb;
+                R c0 = e.y0 + (x0 - e.x0) * runs[k];
+                R c1 = e.y0 + (x1 - e.x0) * runs[k];
+
+                ia = maxf(c1, ta);
+                ib = minf(c0, tb);
+                la = maxf(c0, ta);
+                lb = tb;
+            }
         } else if (e.x0 < x0) {
             lb = tb;
             ib = ta;
         } else if (e.x0 > x1) {
-            ib = ta;
+            continue;
         }
 
         if (lb > la) {
@@ -39591,28 +41339,90 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
 
     // The changes by their heights, those of a slot at one height summed,
     // and gone where they cancel.
-    exactSortRange(changes, changeCount, s.cutChangeScratch, [](const ExactEvent& a, const ExactEvent& b) {
-        return a.y < b.y || (a.y == b.y && a.slot < b.slot);
-    });
+    if (changeCount > 1) {
+        exactSortRange(changes, changeCount, s.cutChangeScratch, [](const ExactEvent& a, const ExactEvent& b) {
+            return a.y < b.y || (a.y == b.y && a.slot < b.slot);
+        });
 
-    size_t merged = 0;
+        size_t merged = 0;
 
-    for (size_t v = 0; v < changeCount; v++) {
-        if (merged > 0 && changes[merged - 1].y == changes[v].y && changes[merged - 1].slot == changes[v].slot) {
-            changes[merged - 1].dir += changes[v].dir;
+        for (size_t v = 0; v < changeCount; v++) {
+            if (merged > 0 && changes[merged - 1].y == changes[v].y && changes[merged - 1].slot == changes[v].slot) {
+                changes[merged - 1].dir += changes[v].dir;
 
-            if (changes[merged - 1].dir == 0) {
-                merged--;
+                if (changes[merged - 1].dir == 0) {
+                    merged--;
+                }
+            } else {
+                changes[merged++] = changes[v];
             }
-        } else {
-            changes[merged++] = changes[v];
         }
+
+        changeCount = merged;
     }
 
-    changeCount = merged;
-    exactSortRange(within, withinCount, s.cutWithinScratch, [](const ExactWithin& a, const ExactWithin& b) {
-        return a.top < b.top;
-    });
+    if (withinCount > 1) {
+        exactSortRange(within, withinCount, s.cutWithinScratch, [](const ExactWithin& a, const ExactWithin& b) {
+            return a.top < b.top;
+        });
+    }
+
+    // Whether a piece is in a slot's region, by its winding.
+    auto inside = [&](size_t slot, i64 w) {
+        return aliased[slot] ? centre[slot] != 0 : insideWinding(w, rule[slot]);
+    };
+
+    // Fast path when no edges cross and no windings change inside the part.
+    if (withinCount == 0 && changeCount == 0) {
+        u64* bits = s.bits.mutData();
+        u64 hash = 0;
+
+        if (words == 1) {
+            u64 b = 0;
+
+            for (size_t slot = 0; slot < slots; slot++) {
+                if (inside(slot, left[slot])) {
+                    b |= (u64)1 << slot;
+                    hash ^= exactSlotHash((u32)slot);
+                }
+            }
+
+            bits[0] = b;
+        } else {
+            memset(bits, 0, sizeof(u64) * words);
+
+            for (size_t slot = 0; slot < slots; slot++) {
+                if (inside(slot, left[slot])) {
+                    bits[slot / 64] ^= (u64)1 << (slot % 64);
+                    hash ^= exactSlotHash((u32)slot);
+                }
+            }
+        }
+
+        s.hash = hash;
+
+        R half = (y1 - y0) * real(0.5);
+        R area = half * ((x1 - x0) + (x1 - x0));
+
+        if (area > real(0.)) {
+            size_t count = s.keyHashes.length();
+            const u64* hashes = s.keyHashes.data();
+
+            if (count <= 8) {
+                for (size_t key = 0; key < count; key++) {
+                    if (hashes[key] == hash && (words == 1 ? s.keyBits[key] == bits[0] : memcmp(s.keyBits.data() + key * words, bits, sizeof(u64) * words) == 0)) {
+                        s.keyAreas.mut(key) += widen(area);
+
+                        return;
+                    }
+                }
+            }
+
+            exactPiece(s, area);
+        }
+
+        return;
+    }
 
     // A part many edges of a few slots reach is swept, the rest of it past
     // the sweep's share cut as four: each gap of the sweep keeps the
@@ -39650,40 +41460,44 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
         }
     }
 
-    exactSortRange(bottoms, bottomCount, s.cutLevelScratch, [](const R& a, const R& b) {
-        return a < b;
-    });
-
-    size_t fromTop = 0;
-    size_t fromBottom = 0;
-    size_t fromChange = 0;
-
     levels[levelCount++] = y0;
 
-    for (;;) {
-        for (; fromTop < withinCount && !(within[fromTop].top > y0); fromTop++) {
+    if (bottomCount > 0 || changeCount > 0 || (withinCount > 0 && within[withinCount - 1].top > y0)) {
+        if (bottomCount > 1) {
+            exactSortRange(bottoms, bottomCount, s.cutLevelScratch, [](const R& a, const R& b) {
+                return a < b;
+            });
         }
 
-        for (; fromChange < changeCount && !(changes[fromChange].y < y1); fromChange++) {
-        }
+        size_t fromTop = 0;
+        size_t fromBottom = 0;
+        size_t fromChange = 0;
 
-        R a = fromTop < withinCount ? within[fromTop].top : y1;
-        R b = fromBottom < bottomCount ? bottoms[fromBottom] : y1;
-        R c = fromChange < changeCount ? changes[fromChange].y : y1;
+        for (;;) {
+            for (; fromTop < withinCount && !(within[fromTop].top > y0); fromTop++) {
+            }
 
-        if (!(a < y1) && !(b < y1) && !(c < y1)) {
-            break;
-        }
+            for (; fromChange < changeCount && !(changes[fromChange].y < y1); fromChange++) {
+            }
 
-        if (!(b < a) && !(c < a)) {
-            levels[levelCount++] = a;
-            fromTop++;
-        } else if (!(c < b)) {
-            levels[levelCount++] = b;
-            fromBottom++;
-        } else {
-            levels[levelCount++] = c;
-            fromChange++;
+            R a = fromTop < withinCount ? within[fromTop].top : y1;
+            R b = fromBottom < bottomCount ? bottoms[fromBottom] : y1;
+            R c = fromChange < changeCount ? changes[fromChange].y : y1;
+
+            if (!(a < y1) && !(b < y1) && !(c < y1)) {
+                break;
+            }
+
+            if (!(b < a) && !(c < a)) {
+                levels[levelCount++] = a;
+                fromTop++;
+            } else if (!(c < b)) {
+                levels[levelCount++] = b;
+                fromBottom++;
+            } else {
+                levels[levelCount++] = c;
+                fromChange++;
+            }
         }
     }
 
@@ -39711,10 +41525,6 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
 
     budget = budget < 65536 ? budget : 65536;
 
-    // Whether a piece is in a slot's region, by its winding.
-    auto inside = [&](size_t slot, i64 w) {
-        return aliased[slot] ? centre[slot] != 0 : insideWinding(w, rule[slot]);
-    };
     // A piece's area to its set of slots, found among the pixel's few by
     // their hashes and, where there are more, in a table.
     auto piece = [&](R area) {
@@ -39725,10 +41535,18 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
         size_t count = s.keyHashes.length();
         const u64* hashes = s.keyHashes.data();
         u64 hash = s.hash;
+        size_t last = s.lastKey;
+
+        if (last < count && hashes[last] == hash && (words == 1 ? s.keyBits[last] == bits[0] : memcmp(s.keyBits.data() + last * words, bits, sizeof(u64) * words) == 0)) {
+            s.keyAreas.mut(last) += widen(area);
+
+            return;
+        }
 
         if (count <= 8) {
             for (size_t key = 0; key < count; key++) {
                 if (hashes[key] == hash && (words == 1 ? s.keyBits[key] == bits[0] : memcmp(s.keyBits.data() + key * words, bits, sizeof(u64) * words) == 0)) {
+                    s.lastKey = key;
                     s.keyAreas.mut(key) += widen(area);
 
                     return;
@@ -39738,16 +41556,64 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
 
         exactPiece(s, area);
     };
+    auto piece1 = [&](R area, u64 b, u64 h) {
+        if (!(area > real(0.))) {
+            return;
+        }
+
+        size_t count = s.keyHashes.length();
+        const u64* hashes = s.keyHashes.data();
+        const u64* kbits = s.keyBits.data();
+        size_t last = s.lastKey;
+
+        if (last < count && hashes[last] == h && kbits[last] == b) {
+            s.keyAreas.mut(last) += widen(area);
+
+            return;
+        }
+
+        if (count <= 8) {
+            for (size_t key = 0; key < count; key++) {
+                if (hashes[key] == h && kbits[key] == b) {
+                    s.lastKey = key;
+                    s.keyAreas.mut(key) += widen(area);
+
+                    return;
+                }
+            }
+        }
+
+        bits[0] = b;
+        s.hash = h;
+        exactPiece(s, area);
+    };
 
     // The slots the part's left side is in at its top.
-    memset(baseBits, 0, sizeof(u64) * words);
+    if (words == 1) {
+        u64 b = 0;
 
-    for (size_t slot = 0; slot < slots; slot++) {
-        baseIn[slot] = inside(slot, left[slot]) ? 1 : 0;
+        for (size_t slot = 0; slot < slots; slot++) {
+            u8 is = inside(slot, left[slot]) ? 1 : 0;
 
-        if (baseIn[slot]) {
-            baseBits[slot / 64] ^= (u64)1 << (slot % 64);
-            baseHash ^= splitMix64((u64)slot + 1);
+            baseIn[slot] = is;
+
+            if (is) {
+                b |= (u64)1 << slot;
+                baseHash ^= exactSlotHash((u32)slot);
+            }
+        }
+
+        baseBits[0] = b;
+    } else {
+        memset(baseBits, 0, sizeof(u64) * words);
+
+        for (size_t slot = 0; slot < slots; slot++) {
+            baseIn[slot] = inside(slot, left[slot]) ? 1 : 0;
+
+            if (baseIn[slot]) {
+                baseBits[slot / 64] ^= (u64)1 << (slot % 64);
+                baseHash ^= exactSlotHash((u32)slot);
+            }
         }
     }
 
@@ -39769,7 +41635,7 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
             if (is != baseIn[slot]) {
                 baseIn[slot] = is;
                 baseBits[slot / 64] ^= (u64)1 << (slot % 64);
-                baseHash ^= splitMix64((u64)slot + 1);
+                baseHash ^= exactSlotHash(slot);
             }
         }
 
@@ -39808,97 +41674,180 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
         spanCount = kept;
         work += kept + 1;
 
-        for (size_t n = 1; n < kept; n++) {
-            ExactSpan span = spans[n];
-            size_t at = n;
+        if (kept == 2) {
+            if (spans[1].key < spans[0].key) {
+                ExactSpan tmp = spans[0];
 
-            for (; at > 0 && span.key < spans[at - 1].key; at--) {
-                spans[at] = spans[at - 1];
+                spans[0] = spans[1];
+                spans[1] = tmp;
             }
+        } else if (kept > 2) {
+            for (size_t n = 1; n < kept; n++) {
+                ExactSpan span = spans[n];
+                size_t at = n;
 
-            spans[at] = span;
+                for (; at > 0 && span.key < spans[at - 1].key; at--) {
+                    spans[at] = spans[at - 1];
+                }
+
+                spans[at] = span;
+            }
         }
 
         // Crossings of neighbours become levels, among those below in
         // order, and the sweep takes the part above the first of them
         // again.
-        size_t found = levelCount;
+        if (kept > 1) {
+            size_t found = levelCount;
 
-        if (kept > 1 && s.cutLevels.length() < levelFirst + levelCount + kept) {
-            exactRoom(s.cutLevels, levelFirst + levelCount + kept, ctx);
-            levels = s.cutLevels.mutData() + levelFirst;
-        }
-
-        for (size_t n = 0; n + 1 < kept; n++) {
-            const ExactSpan& a = spans[n];
-            const ExactSpan& b = spans[n + 1];
-            R top = b.xa - a.xa;
-            R bottom = b.xb - a.xb;
-
-            if (((top < real(0.) && bottom > real(0.)) || (top > real(0.) && bottom < real(0.))) && levelCount < most) {
-                R y = ya + (yb - ya) * (top / (top - bottom));
-
-                if (y > ya && y < yb) {
-                    levels[levelCount++] = y;
-                }
-            }
-        }
-
-        if (levelCount > found) {
-            for (size_t n = found; n < levelCount; n++) {
-                R y = levels[n];
-                size_t at = n;
-
-                for (; at > level && y < levels[at - 1]; at--) {
-                    levels[at] = levels[at - 1];
-                }
-
-                levels[at] = y;
+            if (s.cutLevels.length() < levelFirst + levelCount + kept) {
+                exactRoom(s.cutLevels, levelFirst + levelCount + kept, ctx);
+                levels = s.cutLevels.mutData() + levelFirst;
             }
 
-            s.levelTop = levelFirst + levelCount;
-            continue;
+            for (size_t n = 0; n + 1 < kept; n++) {
+                const ExactSpan& a = spans[n];
+                const ExactSpan& b = spans[n + 1];
+                R top = b.xa - a.xa;
+                R bottom = b.xb - a.xb;
+
+                if (((top < real(0.) && bottom > real(0.)) || (top > real(0.) && bottom < real(0.))) && levelCount < most) {
+                    R y = ya + (yb - ya) * (top / (top - bottom));
+
+                    if (y > ya && y < yb) {
+                        levels[levelCount++] = y;
+                    }
+                }
+            }
+
+            if (levelCount > found) {
+                for (size_t n = found; n < levelCount; n++) {
+                    R y = levels[n];
+                    size_t at = n;
+
+                    for (; at > level && y < levels[at - 1]; at--) {
+                        levels[at] = levels[at - 1];
+                    }
+
+                    levels[at] = y;
+                }
+
+                s.levelTop = levelFirst + levelCount;
+                continue;
+            }
         }
 
         level++;
 
+        R half = (yb - ya) * real(0.5);
+
+        if (kept == 0) {
+            if (words == 1) {
+                piece1(half * ((x1 - x0) + (x1 - x0)), baseBits[0], baseHash);
+            } else {
+                memcpy(bits, baseBits, sizeof(u64) * words);
+                s.hash = baseHash;
+                piece(half * ((x1 - x0) + (x1 - x0)));
+            }
+
+            ya = yb;
+            continue;
+        }
+
         // The pieces along the level from the part's left side, in the
         // slots its windings say there, each edge changing its slot's
         // winding past it; pieces in the same slots go as one.
-        memcpy(winding, left, sizeof(i64) * slots);
-        memcpy(in, baseIn, slots);
-        memcpy(bits, baseBits, sizeof(u64) * words);
-        s.hash = baseHash;
+        if (words == 1) {
+            u64 curBits = baseBits[0];
+            u64 curHash = baseHash;
 
-        R half = (yb - ya) * real(0.5);
-        R pa = x0;
-        R pb = x0;
-        R area = real(0.);
+            if (kept == 1) {
+                u32 k = spans[0].edge;
+                R xa = minf(maxf(spans[0].xa, x0), x1);
+                R xb = minf(maxf(spans[0].xb, x0), x1);
+                u32 slot = slotOf[owners[k]];
+                R area = half * ((xa - x0) + (xb - x0));
+                u8 is = inside(slot, left[slot] + edges[k].dir) ? 1 : 0;
 
-        for (size_t n = 0; n < kept; n++) {
-            u32 k = spans[n].edge;
-            R xa = minf(maxf(spans[n].xa, x0), x1);
-            R xb = minf(maxf(spans[n].xb, x0), x1);
-            u32 slot = slotOf[owners[k]];
+                if (is != ((curBits >> slot) & 1)) {
+                    piece1(area, curBits, curHash);
+                    area = real(0.);
+                    curBits ^= (u64)1 << slot;
+                    curHash ^= exactSlotHash(slot);
+                }
 
-            area += half * ((xa - pa) + (xb - pb));
-            winding[slot] += edges[k].dir;
-
-            u8 is = inside(slot, winding[slot]) ? 1 : 0;
-
-            if (is != in[slot]) {
-                piece(area);
-                area = real(0.);
-                in[slot] = is;
-                bits[slot / 64] ^= (u64)1 << (slot % 64);
-                s.hash ^= splitMix64((u64)slot + 1);
+                piece1(area + half * ((x1 - xa) + (x1 - xb)), curBits, curHash);
+                spans[0].xa = spans[0].xb;
+                ya = yb;
+                continue;
             }
 
-            pa = xa;
-            pb = xb;
-        }
+            for (size_t i = 0; i < slots; i++) {
+                winding[i] = left[i];
+            }
 
-        piece(area + half * ((x1 - pa) + (x1 - pb)));
+            R pa = x0;
+            R pb = x0;
+            R area = real(0.);
+
+            for (size_t n = 0; n < kept; n++) {
+                u32 k = spans[n].edge;
+                R xa = minf(maxf(spans[n].xa, x0), x1);
+                R xb = minf(maxf(spans[n].xb, x0), x1);
+                u32 slot = slotOf[owners[k]];
+
+                area += half * ((xa - pa) + (xb - pb));
+                winding[slot] += edges[k].dir;
+
+                u8 is = inside(slot, winding[slot]) ? 1 : 0;
+
+                if (is != ((curBits >> slot) & 1)) {
+                    piece1(area, curBits, curHash);
+                    area = real(0.);
+                    curBits ^= (u64)1 << slot;
+                    curHash ^= exactSlotHash(slot);
+                }
+
+                pa = xa;
+                pb = xb;
+            }
+
+            piece1(area + half * ((x1 - pa) + (x1 - pb)), curBits, curHash);
+        } else {
+            memcpy(winding, left, sizeof(i64) * slots);
+            memcpy(in, baseIn, slots);
+            memcpy(bits, baseBits, sizeof(u64) * words);
+            s.hash = baseHash;
+
+            R pa = x0;
+            R pb = x0;
+            R area = real(0.);
+
+            for (size_t n = 0; n < kept; n++) {
+                u32 k = spans[n].edge;
+                R xa = minf(maxf(spans[n].xa, x0), x1);
+                R xb = minf(maxf(spans[n].xb, x0), x1);
+                u32 slot = slotOf[owners[k]];
+
+                area += half * ((xa - pa) + (xb - pb));
+                winding[slot] += edges[k].dir;
+
+                u8 is = inside(slot, winding[slot]) ? 1 : 0;
+
+                if (is != in[slot]) {
+                    piece(area);
+                    area = real(0.);
+                    in[slot] = is;
+                    bits[slot / 64] ^= (u64)1 << (slot % 64);
+                    s.hash ^= exactSlotHash(slot);
+                }
+
+                pa = xa;
+                pb = xb;
+            }
+
+            piece(area + half * ((x1 - pa) + (x1 - pb)));
+        }
 
         for (size_t m = 0; m < kept; m++) {
             spans[m].xa = spans[m].xb;
@@ -40040,7 +41989,7 @@ auto Render<M>::exactSweep(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R
         for (size_t slot = 0; slot < slots; slot++) {
             if (aliased[slot] ? centre[slot] != 0 : insideWinding(w[slot], rule[slot])) {
                 bits[slot / 64] |= (u64)1 << (slot % 64);
-                s.hash ^= splitMix64((u64)slot + 1);
+                s.hash ^= exactSlotHash((u32)slot);
             }
         }
 
@@ -40058,7 +42007,7 @@ auto Render<M>::exactSweep(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R
 
         if (is != (((set >> slot) & 1) != 0)) {
             set ^= (u64)1 << slot;
-            hash ^= splitMix64((u64)slot + 1);
+            hash ^= exactSlotHash((u32)slot);
         }
 
         gapBits[g] = set;
@@ -40512,7 +42461,15 @@ void Render<M>::exactRest(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R 
     const ExactEvent* inputs = s.cutEvents.data() + eventFirst;
     i64* left = s.left.mutData();
 
-    memcpy(left, s.cutBase.data() + baseFirst, sizeof(i64) * slots);
+    const i64* baseSrc = s.cutBase.data() + baseFirst;
+
+    if (slots <= 16) {
+        for (size_t i = 0; i < slots; i++) {
+            left[i] = baseSrc[i];
+        }
+    } else {
+        memcpy(left, baseSrc, sizeof(i64) * slots);
+    }
 
     size_t input = 0;
 
@@ -41096,6 +43053,18 @@ void Render<M>::exactPixel(Raster& r, ExactPlan& plan, ExactScratch& s, int px, 
         s.compact.pushBack(close);
     }
 
+    // No steps reach the pixel (e.g. all clipped out): every piece is
+    // transparent, so cutting adds nothing.
+    if (s.compact.empty()) {
+        memset(out, 0, sizeof(u16) * 4);
+
+        for (u32 g : s.active) {
+            slotOf[g] = noExact;
+        }
+
+        return;
+    }
+
     // The pixel cut, from its near edges, its slots' windings left of it at
     // its top and where those change down it.
     s.hash = 0;
@@ -41174,40 +43143,60 @@ void Render<M>::exactPixel(Raster& r, ExactPlan& plan, ExactScratch& s, int px, 
     }
 }
 
-// Items by the column each comes in at, count keys of none left out:
-// first holds where each of the columns' items begin in items, and its
-// end, as a count sort leaves them, each column's in their order.
-template <class M>
-void Render<M>::exactColumns(const u32* keys, size_t count, u32 columns, Vector<u32>& first, Vector<u32>& items) {
-    first.zero((size_t)columns + 1);
-
-    u32* starts = first.mutData();
-
-    for (size_t i = 0; i < count; i++) {
-        if (keys[i] != noExact) {
-            starts[keys[i] + 1]++;
+namespace {
+    // Sorts column-keyed row items stably by col: insertion sort when few,
+    // stableSort when sparse against the row's width, else count sort.
+    static void exactSortColumns(ExactColItem* data, size_t n, u32 columns, Vector<u32>& counts, Vector<ExactColItem>& scratch) {
+        if (n <= 1) {
+            return;
         }
-    }
 
-    for (u32 c = 0; c < columns; c++) {
-        starts[c + 1] += starts[c];
-    }
+        if (n <= 24) {
+            for (size_t i = 1; i < n; i++) {
+                ExactColItem v = data[i];
+                size_t j = i;
 
-    exactRoom(items, starts[columns], ctx);
+                for (; j > 0 && v.col < data[j - 1].col; j--) {
+                    data[j] = data[j - 1];
+                }
 
-    u32* at = items.mutData();
+                data[j] = v;
+            }
 
-    for (size_t i = 0; i < count; i++) {
-        if (keys[i] != noExact) {
-            at[starts[keys[i]]++] = (u32)i;
+            return;
         }
-    }
 
-    for (u32 c = columns; c > 0; c--) {
-        starts[c] = starts[c - 1];
-    }
+        if (n * 4 < (size_t)columns) {
+            scratch.reserve(n);
+            stableSort(data, scratch.mutData(), n, [](const ExactColItem& a, const ExactColItem& b) {
+                return a.col < b.col;
+            });
 
-    starts[0] = 0;
+            return;
+        }
+
+        counts.zero((size_t)columns + 1);
+
+        u32* starts = counts.mutData();
+
+        for (size_t i = 0; i < n; i++) {
+            starts[data[i].col + 1]++;
+        }
+
+        for (u32 c = 0; c < columns; c++) {
+            starts[c + 1] += starts[c];
+        }
+
+        scratch.reserve(n);
+
+        ExactColItem* out = scratch.mutData();
+
+        for (size_t i = 0; i < n; i++) {
+            out[starts[data[i].col]++] = data[i];
+        }
+
+        memcpy(data, out, sizeof(ExactColItem) * n);
+    }
 }
 
 // The row y of the rows cut together (D64), its pixels to cut the count
@@ -41243,21 +43232,21 @@ void Render<M>::exactRow(Raster& r, ExactPlan& plan, ExactScratch& s, const Plan
     // begins right of the last reaches none.
     exactRoom(s.regions, total, ctx);
     exactRoom(s.rowEdges, total, ctx);
-    exactRoom(s.rowLow, total, ctx);
-    exactRoom(s.rowHigh, total, ctx);
     exactRoom(s.rowFar, total, ctx);
-    exactRoom(s.keys, total, ctx);
+    exactRoom(s.nearCols, total, ctx);
+    exactRoom(s.farCols, total, ctx);
 
     u32* regions = s.regions.mutData();
     u32* rowEdges = s.rowEdges.mutData();
-    R* rowLow = s.rowLow.mutData();
-    R* rowHigh = s.rowHigh.mutData();
     u8* rowFar = s.rowFar.mutData();
-    u32* keys = s.keys.mutData();
+    ExactColItem* nearCols = s.nearCols.mutData();
+    ExactColItem* farCols = s.farCols.mutData();
     int* heldRow = s.heldRow.mutData();
     u8* held = s.held.mutData();
     i64* farTop = s.farTop.mutData();
     size_t regionCount = 0;
+    size_t nearCount = 0;
+    size_t farCount = 0;
     size_t n = 0;
     size_t kept = 0;
 
@@ -41296,16 +43285,21 @@ void Render<M>::exactRow(Raster& r, ExactPlan& plan, ExactScratch& s, const Plan
         int past = (int)minf(maxf(floor(high) + real(1.), real(lo)), real(hi));
 
         rowEdges[n] = k;
-        rowLow[n] = low;
-        rowHigh[n] = high;
         rowFar[n] = 0;
 
         if (past <= lo) {
             rowFar[n] = 1;
             exactFarEdge(plan, s, k, top);
+        } else {
+            if (reach < hi) {
+                nearCols[nearCount++] = ExactColItem{(u32)(reach - lo), (u32)n};
+            }
+
+            if (past < hi) {
+                farCols[farCount++] = ExactColItem{(u32)(past - lo), (u32)n};
+            }
         }
 
-        keys[n] = past > lo && reach < hi ? (u32)(reach - lo) : noExact;
         n++;
     }
 
@@ -41318,114 +43312,121 @@ void Render<M>::exactRow(Raster& r, ExactPlan& plan, ExactScratch& s, const Plan
     size_t flatCount = flatLast - flatFirst;
     const ExactFlat* flats = plan.flats.data();
 
-    exactRoom(s.regions, regionCount + flatCount, ctx);
-    regions = s.regions.mutData();
+    if (flatCount) {
+        exactRoom(s.regions, regionCount + flatCount, ctx);
+        regions = s.regions.mutData();
 
-    for (size_t f = flatFirst; f < flatLast; f++) {
-        u32 g = flats[f].owner;
+        for (size_t f = flatFirst; f < flatLast; f++) {
+            u32 g = flats[f].owner;
 
-        if (heldRow[g] != y) {
-            heldRow[g] = y;
-            held[g] = 1;
-            regions[regionCount++] = g;
-            farTop[g] = 0;
+            if (heldRow[g] != y) {
+                heldRow[g] = y;
+                held[g] = 1;
+                regions[regionCount++] = g;
+                farTop[g] = 0;
+            }
         }
     }
 
-    exactRoom(s.keys, regionCount > flatCount ? regionCount : flatCount, ctx);
-    keys = s.keys.mutData();
-    exactColumns(keys, n, columns, s.nearFirst, s.nearItems);
-
-    for (size_t i = 0; i < n; i++) {
-        int past = (int)minf(maxf(floor(rowHigh[i]) + real(1.), real(lo)), real(hi));
-
-        keys[i] = past > lo && past < hi ? (u32)(past - lo) : noExact;
-    }
-
-    exactColumns(keys, n, columns, s.farFirst, s.farItems);
+    exactSortColumns(nearCols, nearCount, columns, s.colCounts, s.colScratch);
+    exactSortColumns(farCols, farCount, columns, s.colCounts, s.colScratch);
 
     // The regions by the columns their bounds come into.
-    for (size_t m = 0; m < regionCount; m++) {
-        int in = (int)minf(maxf(floor(all[regions[m]].bounds.x0), real(lo)), real(hi));
+    exactRoom(s.enterCols, regionCount, ctx);
 
-        keys[m] = in < hi ? (u32)(in - lo) : noExact;
+    ExactColItem* enterCols = s.enterCols.mutData();
+    size_t enterCount = 0;
+
+    for (size_t m = 0; m < regionCount; m++) {
+        u32 g = regions[m];
+        int in = (int)minf(maxf(floor(all[g].bounds.x0), real(lo)), real(hi));
+
+        if (in < hi) {
+            enterCols[enterCount++] = ExactColItem{(u32)(in - lo), g};
+        }
     }
 
-    exactColumns(keys, regionCount, columns, s.enterFirst, s.enterItems);
+    exactSortColumns(enterCols, enterCount, columns, s.colCounts, s.colScratch);
 
     // The level edges by the columns of the first pixels whose left sides
     // they cross.
-    exactRoom(s.rowFlats, flatCount, ctx);
-    exactRoom(s.flatPast, flatCount, ctx);
-
-    u32* rowFlats = s.rowFlats.mutData();
-    int* flatPast = s.flatPast.mutData();
     size_t flatTaken = 0;
+    int* flatPast = nullptr;
+    ExactColItem* flatCols = nullptr;
 
-    for (size_t f = flatFirst; f < flatLast; f++) {
-        R low = minf(flats[f].x0, flats[f].x1);
-        R high = maxf(flats[f].x0, flats[f].x1);
-        int from = (int)minf(maxf(floor(low) + real(1.), real(lo)), real(hi));
-        int past = (int)minf(maxf(floor(high) + real(1.), real(lo)), real(hi));
+    if (flatCount) {
+        exactRoom(s.rowFlats, flatCount, ctx);
+        exactRoom(s.flatPast, flatCount, ctx);
+        exactRoom(s.flatCols, flatCount, ctx);
 
-        if (from < past) {
-            rowFlats[flatTaken] = (u32)f;
-            flatPast[flatTaken] = past;
-            keys[flatTaken] = (u32)(from - lo);
-            flatTaken++;
+        u32* rowFlats = s.rowFlats.mutData();
+
+        flatPast = s.flatPast.mutData();
+        flatCols = s.flatCols.mutData();
+
+        for (size_t f = flatFirst; f < flatLast; f++) {
+            R low = minf(flats[f].x0, flats[f].x1);
+            R high = maxf(flats[f].x0, flats[f].x1);
+            int from = (int)minf(maxf(floor(low) + real(1.), real(lo)), real(hi));
+            int past = (int)minf(maxf(floor(high) + real(1.), real(lo)), real(hi));
+
+            if (from < past) {
+                rowFlats[flatTaken] = (u32)f;
+                flatPast[flatTaken] = past;
+                flatCols[flatTaken] = ExactColItem{(u32)(from - lo), (u32)flatTaken};
+                flatTaken++;
+            }
         }
+
+        exactSortColumns(flatCols, flatTaken, columns, s.colCounts, s.colScratch);
     }
-
-    exactColumns(keys, flatTaken, columns, s.flatFirst, s.flatItems);
-
-    const u32* nearFirst = s.nearFirst.data();
-    const u32* nearItems = s.nearItems.data();
-    const u32* farFirst = s.farFirst.data();
-    const u32* farItems = s.farItems.data();
-    const u32* enterFirst = s.enterFirst.data();
-    const u32* enterItems = s.enterItems.data();
-    const u32* flatFirsts = s.flatFirst.data();
-    const u32* flatItems = s.flatItems.data();
-    u32 column = 0;
 
     exactRoom(s.liveRegions, regionCount, ctx);
     exactRoom(s.liveEdges, n, ctx);
-    exactRoom(s.liveFlats, flatTaken, ctx);
+
+    if (flatTaken) {
+        exactRoom(s.liveFlats, flatTaken, ctx);
+    }
 
     u32* liveRegions = s.liveRegions.mutData();
     u32* liveEdges = s.liveEdges.mutData();
-    u32* liveFlats = s.liveFlats.mutData();
+    u32* liveFlats = flatTaken ? s.liveFlats.mutData() : nullptr;
 
     s.liveRegionCount = 0;
     s.liveEdgeCount = 0;
     s.liveFlatCount = 0;
 
+    size_t farAt = 0;
+    size_t nearAt = 0;
+    size_t enterAt = 0;
+    size_t flatAt = 0;
+
     for (size_t c = 0; c < cutCount; c++) {
         int x = cuts[c];
+        u32 col = (u32)(x - lo);
         R left = real(x);
 
-        for (; column <= (u32)(x - lo); column++) {
-            for (u32 at = farFirst[column]; at < farFirst[column + 1]; at++) {
-                u32 k = rowEdges[farItems[at]];
+        while (farAt < farCount && farCols[farAt].col <= col) {
+            u32 idx = farCols[farAt++].item;
+            u32 k = rowEdges[idx];
 
-                rowFar[farItems[at]] = 1;
+            rowFar[idx] = 1;
 
-                if (all[owners[k]].bounds.x1 > left) {
-                    exactFarEdge(plan, s, k, top);
-                }
+            if (all[owners[k]].bounds.x1 > left) {
+                exactFarEdge(plan, s, k, top);
             }
+        }
 
-            for (u32 at = nearFirst[column]; at < nearFirst[column + 1]; at++) {
-                liveEdges[s.liveEdgeCount++] = nearItems[at];
-            }
+        while (nearAt < nearCount && nearCols[nearAt].col <= col) {
+            liveEdges[s.liveEdgeCount++] = nearCols[nearAt++].item;
+        }
 
-            for (u32 at = enterFirst[column]; at < enterFirst[column + 1]; at++) {
-                liveRegions[s.liveRegionCount++] = regions[enterItems[at]];
-            }
+        while (enterAt < enterCount && enterCols[enterAt].col <= col) {
+            liveRegions[s.liveRegionCount++] = enterCols[enterAt++].item;
+        }
 
-            for (u32 at = flatFirsts[column]; at < flatFirsts[column + 1]; at++) {
-                liveFlats[s.liveFlatCount++] = flatItems[at];
-            }
+        while (flatAt < flatTaken && flatCols[flatAt].col <= col) {
+            liveFlats[s.liveFlatCount++] = flatCols[flatAt++].item;
         }
 
         size_t live = 0;
@@ -41446,15 +43447,19 @@ void Render<M>::exactRow(Raster& r, ExactPlan& plan, ExactScratch& s, const Plan
         }
 
         s.liveRegionCount = live;
-        live = 0;
 
-        for (size_t m = 0; m < s.liveFlatCount; m++) {
-            if (flatPast[liveFlats[m]] > x) {
-                liveFlats[live++] = liveFlats[m];
+        if (s.liveFlatCount) {
+            live = 0;
+
+            for (size_t m = 0; m < s.liveFlatCount; m++) {
+                if (flatPast[liveFlats[m]] > x) {
+                    liveFlats[live++] = liveFlats[m];
+                }
             }
+
+            s.liveFlatCount = live;
         }
 
-        s.liveFlatCount = live;
         exactPixel(r, plan, s, x, y, planeAt(plane, x, y));
     }
 }
@@ -41475,14 +43480,67 @@ void Render<M>::exactPass(Raster& r, const Lowering& l, const Op* ops, u32 count
     Vector<int> cuts(ctx);
     Vector<u32> cutFirst(ctx);
 
+    int span = within.x1 - within.x0;
+    constexpr u64 cutMask = 0xfefefefefefefefeULL;
+
     for (int y = within.y0; y < within.y1; y++) {
-        const u8* partial = scope.partial + (size_t)(y - scope.box.y0) * (size_t)width;
+        const u8* partial = scope.partial + (size_t)(y - scope.box.y0) * (size_t)width + (size_t)(within.x0 - scope.box.x0);
+        int i = 0;
 
         cutFirst.pushBack((u32)cuts.length());
 
-        for (int x = within.x0; x < within.x1; x++) {
-            if (partial[x - scope.box.x0] >= 2) {
-                cuts.pushBack(x);
+        while (i + 32 <= span) {
+            u64 w0;
+            u64 w1;
+            u64 w2;
+            u64 w3;
+
+            memcpy(&w0, partial + i, 8);
+            memcpy(&w1, partial + i + 8, 8);
+            memcpy(&w2, partial + i + 16, 8);
+            memcpy(&w3, partial + i + 24, 8);
+
+            if (((w0 | w1 | w2 | w3) & cutMask) == 0) {
+                i += 32;
+                continue;
+            }
+
+            const u64 ws[4] = {w0, w1, w2, w3};
+
+            for (int q = 0; q < 4; q++) {
+                if ((ws[q] & cutMask) != 0) {
+                    int base = i + q * 8;
+
+                    for (int k = 0; k < 8; k++) {
+                        if (partial[base + k] >= 2) {
+                            cuts.pushBack(within.x0 + base + k);
+                        }
+                    }
+                }
+            }
+
+            i += 32;
+        }
+
+        while (i + 8 <= span) {
+            u64 w;
+
+            memcpy(&w, partial + i, 8);
+
+            if ((w & cutMask) != 0) {
+                for (int k = 0; k < 8; k++) {
+                    if (partial[i + k] >= 2) {
+                        cuts.pushBack(within.x0 + i + k);
+                    }
+                }
+            }
+
+            i += 8;
+        }
+
+        for (; i < span; i++) {
+            if (partial[i] >= 2) {
+                cuts.pushBack(within.x0 + i);
             }
         }
     }
@@ -41741,7 +43799,7 @@ namespace {
     // 65536 is computed once in a render, as it is first met.
     struct Curve {
         u16* values;
-        u8* known;
+        u64* known;
         bool toLinear;
     };
 }
@@ -41750,9 +43808,14 @@ template <class M>
 Curve Render<M>::curveOf(Raster& r, bool toLinear) {
     int k = toLinear ? 1 : 0;
 
-    if (r.curves[k].empty()) {
-        r.curves[k].zero(65536);
-        r.curvesKnown[k].zero(65536);
+    if (r.curvesKnown[k].empty()) {
+        if constexpr (M::exact) {
+            r.curves[k].zero(65536);
+        } else {
+            r.curves[k].reserve(65536);
+        }
+
+        r.curvesKnown[k].zero(1024);
     }
 
     return Curve{r.curves[k].mutData(), r.curvesKnown[k].mutData(), toLinear};
@@ -41760,11 +43823,13 @@ Curve Render<M>::curveOf(Raster& r, bool toLinear) {
 
 template <class M>
 u32 Render<M>::curveValue(const Curve& curve, u32 v) {
-    if (!curve.known[v]) {
+    u64 mask = (u64)1 << (v & 63);
+
+    if (!(curve.known[v >> 6] & mask)) {
         R unit = real(v) / real(65535.);
 
         curve.values[v] = (u16)toUnit16(curve.toLinear ? srgbToLinear(unit) : linearToSrgb(unit));
-        curve.known[v] = 1;
+        curve.known[v >> 6] |= mask;
     }
 
     return curve.values[v];
@@ -42677,6 +44742,117 @@ namespace {
         u32 window = (u32)(left + right + 1);
         u64 multiplier = ((1ull << 32) + window / 2) / window;
 
+        // A window of up to 65536 stored values sums within 32 bits, so the
+        // middle stretch fuses output and window update with 32-bit lanes.
+        if (window > 1 && window <= 65536 && left < count - right - 1) {
+            u64 mul = multiplier;
+            int midEnd = count - right - 1;
+
+            if (lanes == 32) {
+                u32 s[32] = {};
+
+                for (int i = 0; i <= right; i++) {
+                    const u32* __restrict row = in + (size_t)i * 32;
+
+                    for (size_t c = 0; c < 32; c++) {
+                        s[c] += row[c];
+                    }
+                }
+
+                for (int i = 0; i < left; i++) {
+                    u32* __restrict outRow = out + (size_t)i * 32;
+                    const u32* __restrict nextRow = in + (size_t)(i + right + 1) * 32;
+
+                    for (size_t c = 0; c < 32; c++) {
+                        u32 v = s[c];
+
+                        outRow[c] = (u32)(((u64)v * mul + (1ull << 31)) >> 32);
+                        s[c] = v + nextRow[c];
+                    }
+                }
+
+                for (int i = left; i < midEnd; i++) {
+                    u32* __restrict outRow = out + (size_t)i * 32;
+                    const u32* __restrict goneRow = in + (size_t)(i - left) * 32;
+                    const u32* __restrict nextRow = in + (size_t)(i + right + 1) * 32;
+
+                    for (size_t c = 0; c < 32; c++) {
+                        u32 v = s[c];
+
+                        outRow[c] = (u32)(((u64)v * mul + (1ull << 31)) >> 32);
+                        s[c] = (v - goneRow[c]) + nextRow[c];
+                    }
+                }
+
+                for (int i = midEnd; i < count; i++) {
+                    u32* __restrict outRow = out + (size_t)i * 32;
+                    const u32* __restrict goneRow = in + (size_t)(i - left) * 32;
+
+                    for (size_t c = 0; c < 32; c++) {
+                        u32 v = s[c];
+
+                        outRow[c] = (u32)(((u64)v * mul + (1ull << 31)) >> 32);
+                        s[c] = v - goneRow[c];
+                    }
+                }
+
+                return;
+            }
+
+            u32* __restrict sum32 = (u32*)sum;
+
+            for (size_t c = 0; c < lanes; c++) {
+                sum32[c] = 0;
+            }
+
+            for (int i = 0; i <= right; i++) {
+                const u32* __restrict row = in + (size_t)i * lanes;
+
+                for (size_t c = 0; c < lanes; c++) {
+                    sum32[c] += row[c];
+                }
+            }
+
+            for (int i = 0; i < left; i++) {
+                u32* __restrict outRow = out + (size_t)i * lanes;
+                const u32* __restrict nextRow = in + (size_t)(i + right + 1) * lanes;
+
+                for (size_t c = 0; c < lanes; c++) {
+                    u32 v = sum32[c];
+
+                    outRow[c] = (u32)(((u64)v * mul + (1ull << 31)) >> 32);
+                    sum32[c] = v + nextRow[c];
+                }
+            }
+
+            for (int i = left; i < midEnd; i++) {
+                u32* __restrict outRow = out + (size_t)i * lanes;
+                const u32* __restrict goneRow = in + (size_t)(i - left) * lanes;
+                const u32* __restrict nextRow = in + (size_t)(i + right + 1) * lanes;
+
+                for (size_t c = 0; c < lanes; c++) {
+                    u32 v = sum32[c];
+
+                    outRow[c] = (u32)(((u64)v * mul + (1ull << 31)) >> 32);
+                    sum32[c] = (v - goneRow[c]) + nextRow[c];
+                }
+            }
+
+            for (int i = midEnd; i < count; i++) {
+                u32* __restrict outRow = out + (size_t)i * lanes;
+                const u32* __restrict goneRow = in + (size_t)(i - left) * lanes;
+
+                for (size_t c = 0; c < lanes; c++) {
+                    u32 v = sum32[c];
+
+                    outRow[c] = (u32)(((u64)v * mul + (1ull << 31)) >> 32);
+                    sum32[c] = v - goneRow[c];
+                }
+            }
+
+            return;
+        }
+
         for (size_t c = 0; c < lanes; c++) {
             sum[c] = 0;
         }
@@ -42823,22 +44999,45 @@ void Render<M>::blurLine(const u16* src, LineLayout from, u16* dst, LineLayout t
     int pad = boxes ? 3 * (d / 2 + 1) : 0;
     int total = count + 2 * pad;
 
-    scratch.first.zero((size_t)total * lanes);
-    scratch.second.zero((size_t)total * lanes);
-    scratch.sum.zero(lanes);
+    scratch.first.reserve((size_t)total * lanes);
 
-    u32* first = scratch.first.mutData();
-    u32* second = scratch.second.mutData();
+    if (boxes) {
+        scratch.second.reserve((size_t)total * lanes);
+        scratch.sum.reserve(lanes);
+    } else if (sigma < real(2.) && lanes > 32) {
+        scratch.second.reserve(lanes);
+    }
 
-    for (int i = 0; i < count; i++) {
-        for (int g = 0; g < groups; g++) {
-            const u16* in = src + i * from.position + g * from.group;
-            u32* lane = first + (size_t)(i + pad) * lanes + (size_t)g * 4;
+    u32* __restrict first = scratch.first.mutData();
+    u32* __restrict second = scratch.second.mutData();
 
-            lane[0] = in[0];
-            lane[1] = in[1];
-            lane[2] = in[2];
-            lane[3] = in[3];
+    if (pad > 0) {
+        memset(first, 0, sizeof(u32) * (size_t)pad * lanes);
+        memset(first + (size_t)(pad + count) * lanes, 0, sizeof(u32) * (size_t)pad * lanes);
+    }
+
+    if (from.group == 4) {
+        for (int i = 0; i < count; i++) {
+            const u16* __restrict inRow = src + i * from.position;
+            u32* __restrict outRow = first + (size_t)(i + pad) * lanes;
+
+            for (size_t c = 0; c < lanes; c++) {
+                outRow[c] = inRow[c];
+            }
+        }
+    } else {
+        for (int i = 0; i < count; i++) {
+            u32* __restrict outRow = first + (size_t)(i + pad) * lanes;
+
+            for (int g = 0; g < groups; g++) {
+                const u16* in = src + i * from.position + g * from.group;
+                u32* lane = outRow + (size_t)g * 4;
+
+                lane[0] = in[0];
+                lane[1] = in[1];
+                lane[2] = in[2];
+                lane[3] = in[3];
+            }
         }
     }
 
@@ -42847,14 +45046,54 @@ void Render<M>::blurLine(const u16* src, LineLayout from, u16* dst, LineLayout t
         u32 weights[13];
         int radius = gaussianWeights(sigma, weights);
 
+        if (lanes == 32) {
+            for (int i = 0; i < count; i++) {
+                int k0 = i < radius ? -i : -radius;
+                int k1 = i + radius < count ? radius : count - 1 - i;
+                u32 acc[32] = {};
+
+                for (int k = k0; k <= k1; k++) {
+                    const u32* __restrict tap = first + (size_t)(i + k) * 32;
+                    u32 w = weights[k + radius];
+
+                    for (size_t c = 0; c < 32; c++) {
+                        acc[c] += tap[c] * w;
+                    }
+                }
+
+                if (to.group == 4) {
+                    u16* __restrict dstRow = dst + i * to.position;
+
+                    for (size_t c = 0; c < 32; c++) {
+                        dstRow[c] = (u16)((acc[c] + 32768u) >> 16);
+                    }
+                } else {
+                    for (int g = 0; g < 8; g++) {
+                        u16* __restrict dstG = dst + i * to.position + g * to.group;
+
+                        for (int ch = 0; ch < 4; ch++) {
+                            dstG[ch] = (u16)((acc[(size_t)g * 4 + (size_t)ch] + 32768u) >> 16);
+                        }
+                    }
+                }
+            }
+
+            return;
+        }
+
+        u32 accBuf[32];
+        u32* __restrict acc = lanes <= 32 ? accBuf : second;
+
         for (int i = 0; i < count; i++) {
-            // The taps within the line.
             int k0 = i < radius ? -i : -radius;
             int k1 = i + radius < count ? radius : count - 1 - i;
-            u32* acc = second + (size_t)i * lanes;
+
+            for (size_t c = 0; c < lanes; c++) {
+                acc[c] = 0;
+            }
 
             for (int k = k0; k <= k1; k++) {
-                const u32* tap = first + (size_t)(i + k) * lanes;
+                const u32* __restrict tap = first + (size_t)(i + k) * lanes;
                 u32 w = weights[k + radius];
 
                 for (size_t c = 0; c < lanes; c++) {
@@ -42862,8 +45101,20 @@ void Render<M>::blurLine(const u16* src, LineLayout from, u16* dst, LineLayout t
                 }
             }
 
-            for (size_t c = 0; c < lanes; c++) {
-                store(i, c, (acc[c] + 32768u) >> 16);
+            if (to.group == 4) {
+                u16* __restrict dstRow = dst + i * to.position;
+
+                for (size_t c = 0; c < lanes; c++) {
+                    dstRow[c] = (u16)((acc[c] + 32768u) >> 16);
+                }
+            } else {
+                for (int g = 0; g < groups; g++) {
+                    u16* __restrict dstG = dst + i * to.position + g * to.group;
+
+                    for (int ch = 0; ch < 4; ch++) {
+                        dstG[ch] = (u16)((acc[(size_t)g * 4 + (size_t)ch] + 32768u) >> 16);
+                    }
+                }
             }
         }
 
@@ -42912,9 +45163,28 @@ void Render<M>::blurLine(const u16* src, LineLayout from, u16* dst, LineLayout t
         boxPass(first, second, total, lanes, d / 2, d / 2, sum);
     }
 
-    for (int i = 0; i < count; i++) {
-        for (size_t c = 0; c < lanes; c++) {
-            store(i, c, second[(size_t)(i + pad) * lanes + c]);
+    if (to.group == 4) {
+        for (int i = 0; i < count; i++) {
+            u16* __restrict dstRow = dst + i * to.position;
+            const u32* __restrict srcRow = second + (size_t)(i + pad) * lanes;
+
+            for (size_t c = 0; c < lanes; c++) {
+                dstRow[c] = (u16)srcRow[c];
+            }
+        }
+    } else {
+        for (int i = 0; i < count; i++) {
+            const u32* __restrict srcRow = second + (size_t)(i + pad) * lanes;
+
+            for (int g = 0; g < groups; g++) {
+                u16* __restrict dstG = dst + i * to.position + g * to.group;
+                const u32* srcG = srcRow + (size_t)g * 4;
+
+                dstG[0] = (u16)srcG[0];
+                dstG[1] = (u16)srcG[1];
+                dstG[2] = (u16)srcG[2];
+                dstG[3] = (u16)srcG[3];
+            }
         }
     }
 }
@@ -42975,47 +45245,54 @@ void Render<M>::blurBuffer(FilterRun& run, const Plane& in, const Plane& out, co
     size_t rowLength = (size_t)(x1 - x0) * 4;
     ptrdiff_t across = (ptrdiff_t)planeWidth(horizontal) * 4;
 
-    rows.zero(rowLength * 8);
-    columns.zero((size_t)(y1 - y0) * 32);
+    if (sigmaX > real(0.) || !inPlace) {
+        rows.reserve(rowLength * 8);
 
-    // The rows are read first: the horizontal plane may be the input.
-    for (int y = y0; y < y1; y += 8) {
-        int group = y1 - y < 8 ? y1 - y : 8;
+        // The rows are read first: the horizontal plane may be the input.
+        for (int y = y0; y < y1; y += 8) {
+            int group = y1 - y < 8 ? y1 - y : 8;
 
-        for (int g = 0; g < group; g++) {
-            u16* row = rows.mutData() + rowLength * (size_t)g;
-            int sy = edgeFold(y + g, src.y0, src.y1, edge);
+            for (int g = 0; g < group; g++) {
+                u16* row = rows.mutData() + rowLength * (size_t)g;
+                int sy = edgeFold(y + g, src.y0, src.y1, edge);
 
-            if (!edged) {
-                readStored(in, x0, x1, y + g, row);
-                continue;
-            }
+                if (!edged) {
+                    readStored(in, x0, x1, y + g, row);
+                    continue;
+                }
 
-            for (int x = x0; x < x1; x++) {
-                u16* t = row + (size_t)(x - x0) * 4;
-                int fx = edgeFold(x, src.x0, src.x1, edge);
+                for (int x = x0; x < x1; x++) {
+                    u16* t = row + (size_t)(x - x0) * 4;
+                    int fx = edgeFold(x, src.x0, src.x1, edge);
 
-                if (edge == EdgeMode::Duplicate) {
-                    // An identity axis keeps its stored fractional edge;
-                    // only axes which blur extend the held colour.
-                    readHeld(in, fx, sy, support, t, (sigmaX > real(0.) ? 1 : 0) | (sigmaY > real(0.) ? 2 : 0));
-                } else {
-                    memcpy(t, planeRead(in, fx, sy), sizeof(u16) * 4);
+                    if (edge == EdgeMode::Duplicate) {
+                        // An identity axis keeps its stored fractional edge;
+                        // only axes which blur extend the held colour.
+                        readHeld(in, fx, sy, support, t, (sigmaX > real(0.) ? 1 : 0) | (sigmaY > real(0.) ? 2 : 0));
+                    } else {
+                        memcpy(t, planeRead(in, fx, sy), sizeof(u16) * 4);
+                    }
                 }
             }
-        }
 
-        blurLine(rows.data(), LineLayout{4, (ptrdiff_t)rowLength}, planeAt(horizontal, x0, y), LineLayout{4, across}, x1 - x0, group, sigmaX, scratch);
+            blurLine(rows.data(), LineLayout{4, (ptrdiff_t)rowLength}, planeAt(horizontal, x0, y), LineLayout{4, across}, x1 - x0, group, sigmaX, scratch);
+        }
     }
 
-    for (int x = box.x0; x < box.x1; x += 8) {
-        int group = box.x1 - x < 8 ? box.x1 - x : 8;
-        size_t lanes = (size_t)group * 4;
+    if (!(sigmaY > real(0.))) {
+        copyBox(horizontal, out, box);
+    } else {
+        columns.reserve((size_t)(y1 - y0) * 32);
 
-        blurLine(planeAt(horizontal, x, y0), LineLayout{across, 4}, columns.mutData(), LineLayout{(ptrdiff_t)lanes, 4}, y1 - y0, group, sigmaY, scratch);
+        for (int x = box.x0; x < box.x1; x += 8) {
+            int group = box.x1 - x < 8 ? box.x1 - x : 8;
+            size_t lanes = (size_t)group * 4;
 
-        for (int y = box.y0; y < box.y1; y++) {
-            memcpy(planeAt(out, x, y), columns.data() + (size_t)(y - y0) * lanes, sizeof(u16) * lanes);
+            blurLine(planeAt(horizontal, x, y0), LineLayout{across, 4}, columns.mutData(), LineLayout{(ptrdiff_t)lanes, 4}, y1 - y0, group, sigmaY, scratch);
+
+            for (int y = box.y0; y < box.y1; y++) {
+                memcpy(planeAt(out, x, y), columns.data() + (size_t)(y - y0) * lanes, sizeof(u16) * lanes);
+            }
         }
     }
 
@@ -43313,22 +45590,42 @@ bool Render<M>::filterColorMatrix(FilterRun& run, const FilterPrimitive& p, cons
     size_t n = (size_t)(b.x1 - b.x0);
     Vector<u16> row(ctx);
 
-    row.zero(n * 4);
+    row.reserve(n * 4);
+
+    u32 zv[4];
+
+    for (int k = 0; k < 4; k++) {
+        zv[k] = fixedValue(sums[k], sums[k].constant);
+    }
+
+    u16 zeroOut[4] = {(u16)div65535(zv[0] * zv[3]), (u16)div65535(zv[1] * zv[3]), (u16)div65535(zv[2] * zv[3]), (u16)zv[3]};
 
     for (int y = b.y0; y < b.y1; y++) {
         u16* o = planeAt(out, b.x0, y);
 
         readStored(in, b.x0, b.x1, y, row.mutData());
 
+        const u16* rowData = row.data();
+
         for (size_t x = 0; x < n; x++) {
+            const u16* sp = rowData + x * 4;
+
+            if (sp[3] == 0) {
+                memcpy(o + x * 4, zeroOut, sizeof(zeroOut));
+                continue;
+            }
+
             u32 c[4];
             u32 v[4];
 
             // Not premultiplied, as it is stored or out of it.
             if (straight) {
-                straightStored(row.data() + x * 4, c);
+                c[0] = sp[0];
+                c[1] = sp[1];
+                c[2] = sp[2];
+                c[3] = sp[3];
             } else {
-                unpremultiplyStored(row.data() + x * 4, c);
+                unpremultiplyStored(sp, c);
             }
 
             for (int k = 0; k < 4; k++) {
@@ -43338,11 +45635,20 @@ bool Render<M>::filterColorMatrix(FilterRun& run, const FilterPrimitive& p, cons
                 v[k] = fixedValue(sums[k], sums[k].constant + q[0] * (i32)(c[0] >> drop) + q[1] * (i32)(c[1] >> drop) + q[2] * (i32)(c[2] >> drop) + q[3] * (i32)(c[3] >> drop));
             }
 
-            for (int k = 0; k < 3; k++) {
-                o[x * 4 + (size_t)k] = (u16)div65535(v[k] * v[3]);
-            }
+            if (v[3] == 65535u) {
+                o[x * 4 + 0] = (u16)v[0];
+                o[x * 4 + 1] = (u16)v[1];
+                o[x * 4 + 2] = (u16)v[2];
+                o[x * 4 + 3] = 65535u;
+            } else if (v[3] == 0) {
+                memset(o + x * 4, 0, sizeof(u16) * 4);
+            } else {
+                for (int k = 0; k < 3; k++) {
+                    o[x * 4 + (size_t)k] = (u16)div65535(v[k] * v[3]);
+                }
 
-            o[x * 4 + 3] = (u16)v[3];
+                o[x * 4 + 3] = (u16)v[3];
+            }
         }
     }
 
@@ -43416,7 +45722,7 @@ u32 Render<M>::transfer(TransferFunction& f, u32 c) {
         case 4:
             if (c != f.lastIn) {
                 f.lastIn = c;
-                f.lastOut = toUnit16(f.amplitude * pow(real(c) / real(65535.), f.exponent) + f.offset);
+                f.lastOut = toUnit16(f.amplitude == real(0.) && (c > 0 || f.exponent >= real(0.)) ? f.offset : f.amplitude * pow(real(c) / real(65535.), f.exponent) + f.offset);
             }
 
             return f.lastOut;
@@ -45071,8 +47377,139 @@ void Render<M>::filterTurbulence(FilterRun& run, const FilterPrimitive& p, const
     Vector<R> noise(ctx);
     Vector<R> row(ctx);
 
-    noise.zero(n * 4);
-    row.zero(n * 4);
+    if constexpr (RealOf<R>::keys) {
+        noise.reserve(n * 4);
+        row.reserve(n * 4);
+    } else {
+        noise.zero(n * 4);
+        row.zero(n * 4);
+    }
+
+    Stitch octStitch[150];
+
+    if (stitching) {
+        Stitch cur = stitch;
+
+        for (int o = 0; o < octaves; o++) {
+            octStitch[o] = cur;
+            cur.width = latticeCells(real(2.0) * real(cur.width));
+            cur.wrapX = latticeCells(real(2.0) * real(cur.wrapX) - real(0x1000));
+            cur.height = latticeCells(real(2.0) * real(cur.height));
+            cur.wrapY = latticeCells(real(2.0) * real(cur.wrapY) - real(0x1000));
+        }
+    }
+
+    if (inverse.b == real(0.)) {
+        int by0s[150];
+        int by1s[150];
+        R ry0s[150];
+        R ry1s[150];
+        R sys[150];
+        R weights[150];
+        R w = real(1.);
+
+        for (int o = 0; o < octaves; o++) {
+            weights[o] = w;
+            w *= real(0.5);
+        }
+
+        for (int y = box.y0; y < box.y1; y++) {
+            R py = real(y) + real(0.5);
+            R rowX = real(inverse.c) * py;
+            R pY = real(inverse.d) * py + inverse.f;
+            R vy = real((pY * frequencyY));
+
+            for (int o = 0; o < octaves; o++) {
+                R ry0 = real(0.);
+                int by0 = latticeCell(vy, ry0);
+                int by1 = by0 + 1;
+
+                if (stitching) {
+                    if (by0 >= octStitch[o].wrapY) {
+                        by0 = (int)(by0 - octStitch[o].height);
+                    }
+
+                    if (by1 >= octStitch[o].wrapY) {
+                        by1 = (int)(by1 - octStitch[o].height);
+                    }
+                }
+
+                by0s[o] = by0 & 0xff;
+                by1s[o] = by1 & 0xff;
+                ry0s[o] = ry0;
+                ry1s[o] = ry0 - real(1.);
+                sys[o] = sCurve(ry0);
+                vy *= real(2);
+            }
+
+            R* noiseData = noise.mutData();
+
+            for (int x = box.x0; x < box.x1; x++) {
+                R pX = real(inverse.a) * (real(x) + real(0.5)) + rowX + inverse.e;
+                R vx = real((pX * frequencyX));
+                R sum[4] = {};
+
+                for (int o = 0; o < octaves; o++) {
+                    R rx0 = real(0.);
+                    int bx0 = latticeCell(vx, rx0);
+                    int bx1 = bx0 + 1;
+                    R rx1 = rx0 - real(1.);
+
+                    if (stitching) {
+                        if (bx0 >= octStitch[o].wrapX) {
+                            bx0 = (int)(bx0 - octStitch[o].width);
+                        }
+
+                        if (bx1 >= octStitch[o].wrapX) {
+                            bx1 = (int)(bx1 - octStitch[o].width);
+                        }
+                    }
+
+                    int i = tb->lattice[bx0 & 0xff];
+                    int j = tb->lattice[bx1 & 0xff];
+                    int b00 = tb->lattice[i + by0s[o]];
+                    int b10 = tb->lattice[j + by0s[o]];
+                    int b01 = tb->lattice[i + by1s[o]];
+                    int b11 = tb->lattice[j + by1s[o]];
+                    R sx = sCurve(rx0);
+                    R sy = sys[o];
+                    R ry0 = ry0s[o];
+                    R ry1 = ry1s[o];
+                    R weight = weights[o];
+
+                    for (int channel = 0; channel < 4; channel++) {
+                        R u = rx0 * tb->gradient[b00][0][channel] + ry0 * tb->gradient[b00][1][channel];
+                        R v = rx1 * tb->gradient[b10][0][channel] + ry0 * tb->gradient[b10][1][channel];
+                        R a = lerp(sx, u, v);
+
+                        u = rx0 * tb->gradient[b01][0][channel] + ry1 * tb->gradient[b01][1][channel];
+                        v = rx1 * tb->gradient[b11][0][channel] + ry1 * tb->gradient[b11][1][channel];
+
+                        R val = lerp(sy, a, lerp(sx, u, v));
+
+                        sum[channel] += fractal ? val * weight : fabs(val) * weight;
+                    }
+
+                    vx *= real(2);
+                }
+
+                R* dst = noiseData + (size_t)(x - box.x0) * 4;
+
+                for (int channel = 0; channel < 4; channel++) {
+                    dst[channel] = fractal ? (sum[channel] + real(1.)) * real(0.5) : sum[channel];
+                }
+            }
+
+            premultiplySpan(row.mutData(), noise.data(), n);
+            writeSpan(out, box.x0, box.x1, y, row.data());
+
+            if (straight.data) {
+                writeSpan(straight, box.x0, box.x1, y, noise.data());
+            }
+        }
+
+        return;
+    }
 
     for (int y = box.y0; y < box.y1; y++) {
         for (int x = box.x0; x < box.x1; x++) {
@@ -45125,11 +47562,20 @@ void Render<M>::filterDisplacement(FilterRun& run, const FilterPrimitive& p, con
     bool samplesX = false;
     bool samplesY = false;
 
-    row.zero(n * 4);
+    row.reserve(n * 4);
+
+    int inW = (int)run.raster->width;
+    int inH = (int)run.raster->height;
+    int loX = in.box.x0 > 0 ? in.box.x0 : 0;
+    int loY = in.box.y0 > 0 ? in.box.y0 : 0;
+    int hiX = in.box.x1 < inW ? in.box.x1 : inW;
+    int hiY = in.box.y1 < inH ? in.box.y1 : inH;
+    size_t inStride = (size_t)(in.box.x1 - in.box.x0) * 4;
+    const u16* inData = in.data;
 
     // A pixel of the image, none past the raster.
     auto tap = [&](int tx, int ty) {
-        return tx < 0 || ty < 0 || tx >= (int)run.raster->width || ty >= (int)run.raster->height ? zeroStored : planeRead(in, tx, ty);
+        return !inData || tx < loX || ty < loY || tx >= hiX || ty >= hiY ? zeroStored : inData + ((size_t)(ty - in.box.y0) * (size_t)(in.box.x1 - in.box.x0) + (size_t)(tx - in.box.x0)) * 4;
     };
 
     // The map's pixel not premultiplied moves each pixel's centre; the
@@ -45138,14 +47584,18 @@ void Render<M>::filterDisplacement(FilterRun& run, const FilterPrimitive& p, con
     for (int y = box.y0; y < box.y1; y++) {
         readStored(map, box.x0, box.x1, y, row.mutData());
 
-        for (int x = box.x0; x < box.x1; x++) {
+        const u16* rowData = row.data();
+        u16* outRow = planeAt(out, box.x0, y);
+
+        for (int x = box.x0; x < box.x1; x++, outRow += 4) {
             u32 m[4];
+            const u16* mp = rowData + (size_t)(x - box.x0) * 4;
 
             // Not premultiplied, as it is stored or out of it.
             if (straight) {
-                straightStored(row.data() + (size_t)(x - box.x0) * 4, m);
+                straightStored(mp, m);
             } else {
-                unpremultiplyStored(row.data() + (size_t)(x - box.x0) * 4, m);
+                unpremultiplyStored(mp, m);
             }
 
             // Far past the raster is far enough, and an int holds it.
@@ -45160,7 +47610,16 @@ void Render<M>::filterDisplacement(FilterRun& run, const FilterPrimitive& p, con
             samplesX = samplesX || fx != x0;
             samplesY = samplesY || fy != y0;
 
-            bilinear(tap(tx, ty), tap(tx + 1, ty), tap(tx, ty + 1), tap(tx + 1, ty + 1), fx - x0, fy - y0, planeAt(out, x, y));
+            if (inData && tx >= loX && ty >= loY && tx + 1 < hiX && ty + 1 < hiY) {
+                const u16* c00 = inData + (size_t)(ty - in.box.y0) * inStride + (size_t)(tx - in.box.x0) * 4;
+                const u16* c01 = c00 + inStride;
+
+                bilinearBlend(c00, c00 + 4, c01, c01 + 4, toUnit16(fx - x0), toUnit16(fy - y0), outRow);
+            } else if (!inData || tx + 1 < loX || ty + 1 < loY || tx >= hiX || ty >= hiY) {
+                memset(outRow, 0, sizeof(u16) * 4);
+            } else {
+                bilinearBlend(tap(tx, ty), tap(tx + 1, ty), tap(tx, ty + 1), tap(tx + 1, ty + 1), toUnit16(fx - x0), toUnit16(fy - y0), outRow);
+            }
         }
     }
 
@@ -45210,9 +47669,24 @@ namespace {
 
 template <class M>
 auto Render<M>::normalize3(Vector3 v) -> Vector3 {
-    R length = sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+    R large = maxf(fabs(v.x), maxf(fabs(v.y), fabs(v.z)));
 
-    return length > real(0.) ? Vector3{v.x / length, v.y / length, v.z / length} : Vector3{real(0.), real(0.), real(0.)};
+    if (!isfinite(large)) {
+        imprecise = true;
+
+        return Vector3{real(0.), real(0.), real(0.)};
+    }
+
+    if (large == real(0.)) {
+        return Vector3{real(0.), real(0.), real(0.)};
+    }
+
+    R x = v.x / large;
+    R y = v.y / large;
+    R z = v.z / large;
+    R length = sqrt(x * x + y * y + z * z);
+
+    return Vector3{x / length, y / length, z / length};
 }
 
 template <class M>
@@ -45270,7 +47744,7 @@ void Render<M>::filterLighting(FilterRun& run, const FilterPrimitive& p, const P
         if (f.boxPrimitives) {
             x = f.bbox.x0 + x * bw;
             y = f.bbox.y0 + y * bh;
-            z *= sqrt((bw * bw + bh * bh) / real(2.));
+            z *= diagonalOf(bw, bh);
         }
 
         return Vector3{x, y, z};
@@ -45593,7 +48067,7 @@ void Render<M>::filterLighting(FilterRun& run, const FilterPrimitive& p, const P
             if (light->name != AtomFeDistantLight) {
                 Point surface = apply(inverse, Point{real(x) + real(0.5), real(y) + real(0.5)});
                 Vector3 apart{real((lightPosition.x - surface.x)), real((lightPosition.y - surface.y)), lightPosition.z - surfaceScale * real(a11) * unit};
-                R distance = sqrt(apart.x * apart.x + apart.y * apart.y + apart.z * apart.z);
+                R distance = length3(apart.x, apart.y, apart.z);
 
                 swing = (fabs(lightPosition.x) + fabs(lightPosition.y) + fabs(lightPosition.z) + fabs(surface.x) + fabs(surface.y)) / maxf(distance, real(M::smallest));
                 toLight = normalize3(apart);
@@ -46075,7 +48549,9 @@ auto Render<M>::applyFilter(Raster& r, const Lowering& l, const Filter& lowered,
     const FilterResult& last = run.results.back();
     IntBox kept = boxInside(last.plane.box, layer.box);
 
-    memset(layer.data, 0, sizeof(u16) * size * 4);
+    if (!last.plane.data || kept.x0 != layer.box.x0 || kept.y0 != layer.box.y0 || kept.x1 != layer.box.x1 || kept.y1 != layer.box.y1) {
+        memset(layer.data, 0, sizeof(u16) * size * 4);
+    }
 
     if (last.plane.data && last.linear) {
         convertRows(r, last.plane, layer, kept, false);
@@ -46240,12 +48716,118 @@ auto Render<M>::compositeLayer(Raster& r, const Lowering& l, const Op& op) -> Bo
         return bounds;
     }
 
-    sample.zero((size_t)count * 4);
+    if (count <= 0) {
+        return bounds;
+    }
+
+    sample.reserve((size_t)count * 4);
 
     // A tap of the layer, zero outside it.
     auto texel = [&](int x, int y) {
         return x < 0 || y < 0 || x >= lw || y >= lh ? zeroStored : content.data + ((size_t)y * lw + x) * 4;
     };
+
+    if (!maps && op.cutCount == 0) {
+        const u16* basePixels = content.data;
+        size_t rowStride = (size_t)lw * 4;
+
+        if (lm.b == real(0.)) {
+            for (int y = drawn.y0; y < drawn.y1; y++) {
+                R py = real(y) + real(0.5);
+                R rowX = real(lm.c) * py;
+                R pY = real(lm.d) * py + lm.f;
+                R fy = pY - real(0.5);
+                R by = floor(fy);
+                u16* out = sample.mutData();
+
+                if (by < -real(1.) || by >= real(lh)) {
+                    if (kept) {
+                        memset(out, 0, sizeof(u16) * 4 * (size_t)count);
+                        exactKeep(kept, drawn.x0, y, out, count);
+                    }
+
+                    continue;
+                }
+
+                int iy = (int)by;
+                u32 wy = toUnit16(fy - by);
+                bool y0In = iy >= 0 && iy < lh;
+                bool y1In = iy + 1 >= 0 && iy + 1 < lh;
+                const u16* row0 = y0In ? basePixels + (size_t)iy * rowStride : nullptr;
+                const u16* row1 = y1In ? basePixels + (size_t)(iy + 1) * rowStride : nullptr;
+
+                for (int x = drawn.x0; x < drawn.x1; x++, out += 4) {
+                    R px = real(x) + real(0.5);
+                    R fx = real(lm.a) * px + rowX + lm.e - real(0.5);
+                    R bx = floor(fx);
+
+                    if (bx < -real(1.) || bx >= real(lw)) {
+                        memset(out, 0, sizeof(u16) * 4);
+                        continue;
+                    }
+
+                    int ix = (int)bx;
+                    u32 wx = toUnit16(fx - bx);
+
+                    if (y0In && y1In && ix >= 0 && ix + 1 < lw) {
+                        const u16* c00 = row0 + (size_t)ix * 4;
+                        const u16* c01 = row1 + (size_t)ix * 4;
+
+                        bilinearBlend(c00, c00 + 4, c01, c01 + 4, wx, wy, out);
+                    } else {
+                        const u16* c00 = y0In && ix >= 0 && ix < lw ? row0 + (size_t)ix * 4 : zeroStored;
+                        const u16* c10 = y0In && ix + 1 >= 0 && ix + 1 < lw ? row0 + (size_t)(ix + 1) * 4 : zeroStored;
+                        const u16* c01 = y1In && ix >= 0 && ix < lw ? row1 + (size_t)ix * 4 : zeroStored;
+                        const u16* c11 = y1In && ix + 1 >= 0 && ix + 1 < lw ? row1 + (size_t)(ix + 1) * 4 : zeroStored;
+
+                        bilinearBlend(c00, c10, c01, c11, wx, wy, out);
+                    }
+                }
+
+                exactKeep(kept, drawn.x0, y, sample.data(), count);
+                overLayer(r, drawn.x0, y, sample.data(), count);
+            }
+        } else {
+            for (int y = drawn.y0; y < drawn.y1; y++) {
+                R py = real(y) + real(0.5);
+                R rowX = real(lm.c) * py;
+                R rowY = real(lm.d) * py;
+                u16* out = sample.mutData();
+
+                for (int x = drawn.x0; x < drawn.x1; x++, out += 4) {
+                    R px = real(x) + real(0.5);
+                    R fx = real(lm.a) * px + rowX + lm.e - real(0.5);
+                    R fy = real(lm.b) * px + rowY + lm.f - real(0.5);
+                    R bx = floor(fx);
+                    R by = floor(fy);
+
+                    if (bx < -real(1.) || by < -real(1.) || bx >= real(lw) || by >= real(lh)) {
+                        memset(out, 0, sizeof(u16) * 4);
+                        continue;
+                    }
+
+                    int ix = (int)bx;
+                    int iy = (int)by;
+                    u32 wx = toUnit16(fx - bx);
+                    u32 wy = toUnit16(fy - by);
+
+                    if (ix >= 0 && iy >= 0 && ix + 1 < lw && iy + 1 < lh) {
+                        const u16* c00 = basePixels + (size_t)iy * rowStride + (size_t)ix * 4;
+                        const u16* c01 = c00 + rowStride;
+
+                        bilinearBlend(c00, c00 + 4, c01, c01 + 4, wx, wy, out);
+                    } else {
+                        bilinearBlend(texel(ix, iy), texel(ix + 1, iy), texel(ix, iy + 1), texel(ix + 1, iy + 1), wx, wy, out);
+                    }
+                }
+
+                exactKeep(kept, drawn.x0, y, sample.data(), count);
+                overLayer(r, drawn.x0, y, sample.data(), count);
+            }
+        }
+
+        return bounds;
+    }
 
     // A centre within the rounding of a cut, of its terms and of the
     // planes it was made from, could fall to either piece (D61).
@@ -46300,20 +48882,40 @@ auto Render<M>::compositeLayer(Raster& r, const Lowering& l, const Op& op) -> Bo
 namespace {
     // The factor of each pixel of a group's row: its opacity times its clip
     // and mask, where it has them.
-    static void factorRow(u16* factor, u32 opacity, const u16* clip, const u16* mask, size_t count) {
-        for (size_t k = 0; k < count; k++) {
-            factor[k] = (u16)opacity;
-        }
-
-        if (clip) {
-            for (size_t k = 0; k < count; k++) {
-                factor[k] = (u16)div65535((u32)factor[k] * clip[k]);
+    static void factorRow(u16* __restrict factor, u32 opacity, const u16* __restrict clip, const u16* __restrict mask, size_t count) {
+        if (opacity == 65535u) {
+            if (clip && mask) {
+                for (size_t k = 0; k < count; k++) {
+                    factor[k] = (u16)div65535((u32)clip[k] * mask[k]);
+                }
+            } else if (clip) {
+                memcpy(factor, clip, sizeof(u16) * count);
+            } else if (mask) {
+                memcpy(factor, mask, sizeof(u16) * count);
+            } else {
+                for (size_t k = 0; k < count; k++) {
+                    factor[k] = 65535u;
+                }
             }
+
+            return;
         }
 
-        if (mask) {
+        if (clip && mask) {
             for (size_t k = 0; k < count; k++) {
-                factor[k] = (u16)div65535((u32)factor[k] * mask[k]);
+                factor[k] = (u16)div65535(div65535(opacity * clip[k]) * mask[k]);
+            }
+        } else if (clip) {
+            for (size_t k = 0; k < count; k++) {
+                factor[k] = (u16)div65535(opacity * clip[k]);
+            }
+        } else if (mask) {
+            for (size_t k = 0; k < count; k++) {
+                factor[k] = (u16)div65535(opacity * mask[k]);
+            }
+        } else {
+            for (size_t k = 0; k < count; k++) {
+                factor[k] = (u16)opacity;
             }
         }
     }
@@ -46424,14 +49026,6 @@ auto Render<M>::runProgram(Raster& r, const Lowering& l, const Op* ops, u32 coun
                 }
                 // The layer is scaled by its opacity, clip and mask, a factor a pixel.
                 bool scaled = opacity < 65535 || clip || mask;
-                Vector<u16> factor(ctx);
-                Vector<u16> scaledRow(ctx);
-                Vector<u16> blended(ctx);
-
-                factor.zero((size_t)width);
-                scaledRow.zero((size_t)width * 4);
-                blended.zero((size_t)width * 4);
-
                 const Plane& parent = r.layers.back();
                 IntBox target = boxInside(box, parent.box);
                 int n = target.x1 - target.x0;
@@ -46442,56 +49036,86 @@ auto Render<M>::runProgram(Raster& r, const Lowering& l, const Op* ops, u32 coun
                 bool counted = (clip && !baked) || kept;
                 ExactSource* source = raster ? exactSource(r, begin, target) : nullptr;
 
-                ensure(parent, r.dirty.mut(r.dirty.length() - 1), target);
+                if (n > 0 && target.y1 > target.y0) {
+                    bool needFactor = scaled && !((opacity == 65535u && (!clip || !mask)) || (opacity < 65535u && !clip && !mask));
+                    bool needScaledRow = scaled || (source && baked);
+                    bool needBlended = begin->blend && !begin->linear;
 
-                for (int y = target.y0; y < target.y1; y++) {
-                    size_t i = (size_t)(y - layer.box.y0) * width + (size_t)(target.x0 - layer.box.x0);
-                    const u16* row = planeAt(layer, target.x0, y);
-                    u16* out = planeAt(parent, target.x0, y);
+                    if (needFactor) {
+                        r.fillCover.reserve((size_t)n);
+                    }
 
-                    if (counted) {
-                        for (int x = 0; x < n; x++) {
-                            const u16* p = row + (size_t)x * 4;
+                    if (needScaledRow) {
+                        r.fillSource.reserve((size_t)n * 4);
+                    }
 
-                            if (!(p[0] | p[1] | p[2] | p[3])) {
-                                continue;
-                            }
+                    if (needBlended) {
+                        r.fillColors.reserve((size_t)n * 4);
+                    }
 
-                            // A clip of shapes counts each shape that
-                            // covers the pixel in part, as shapes meeting
-                            // in it may cover it whole.
-                            u16 c = clip && !baked ? clip[i + (size_t)x] : 0;
-                            u32 parts = c && c < 65535 ? (clipParts ? clipParts[i + (size_t)x] : 1) : 0;
+                    u16* factor = needFactor ? r.fillCover.mutData() : nullptr;
+                    u16* scaledRow = needScaledRow ? r.fillSource.mutData() : nullptr;
+                    u16* blended = needBlended ? r.fillColors.mutData() : nullptr;
 
-                            parts += kept ? kept->partial[i + (size_t)x] : 0;
+                    ensure(parent, r.dirty.mut(r.dirty.length() - 1), target);
 
-                            if (parts) {
-                                exactCount(scope, target.x0 + x, y, parts);
+                    for (int y = target.y0; y < target.y1; y++) {
+                        size_t i = (size_t)(y - layer.box.y0) * width + (size_t)(target.x0 - layer.box.x0);
+                        const u16* row = planeAt(layer, target.x0, y);
+                        u16* out = planeAt(parent, target.x0, y);
+
+                        if (counted) {
+                            for (int x = 0; x < n; x++) {
+                                const u16* p = row + (size_t)x * 4;
+
+                                if (!(p[0] | p[1] | p[2] | p[3])) {
+                                    continue;
+                                }
+
+                                // A clip of shapes counts each shape that
+                                // covers the pixel in part, as shapes meeting
+                                // in it may cover it whole.
+                                u16 c = clip && !baked ? clip[i + (size_t)x] : 0;
+                                u32 parts = c && c < 65535 ? (clipParts ? clipParts[i + (size_t)x] : 1) : 0;
+
+                                parts += kept ? kept->partial[i + (size_t)x] : 0;
+
+                                if (parts) {
+                                    exactCount(scope, target.x0 + x, y, parts);
+                                }
                             }
                         }
-                    }
 
-                    if (source && baked) {
-                        factorRow(factor.mutData(), 65535, clip + i, nullptr, (size_t)n);
-                        scaleSpan(scaledRow.mutData(), row, factor.data(), (size_t)n);
-                        exactKeep(source, target.x0, y, scaledRow.data(), n);
-                    } else if (source) {
-                        exactKeep(source, target.x0, y, row, n);
-                    }
+                        if (source && baked) {
+                            scaleSpan(scaledRow, row, clip + i, (size_t)n);
+                            exactKeep(source, target.x0, y, scaledRow, n);
+                        } else if (source) {
+                            exactKeep(source, target.x0, y, row, n);
+                        }
 
-                    if (scaled) {
-                        factorRow(factor.mutData(), opacity, clip ? clip + i : nullptr, mask ? mask + i : nullptr, (size_t)n);
-                        scaleSpan(scaledRow.mutData(), row, factor.data(), (size_t)n);
-                        row = scaledRow.data();
-                    }
+                        if (scaled) {
+                            if (opacity == 65535u && clip && !mask) {
+                                scaleSpan(scaledRow, row, clip + i, (size_t)n);
+                            } else if (opacity == 65535u && !clip && mask) {
+                                scaleSpan(scaledRow, row, mask + i, (size_t)n);
+                            } else if (opacity < 65535u && !clip && !mask) {
+                                scaleConstSpan(scaledRow, row, opacity, (size_t)n);
+                            } else {
+                                factorRow(factor, opacity, clip ? clip + i : nullptr, mask ? mask + i : nullptr, (size_t)n);
+                                scaleSpan(scaledRow, row, factor, (size_t)n);
+                            }
 
-                    if (begin->linear) {
-                        blendLinear(r, begin->blend, out, row, (size_t)n);
-                    } else if (!begin->blend) {
-                        overSpan(out, row, (size_t)n);
-                    } else {
-                        blendSpan(begin->blend, blended.mutData(), row, out, (size_t)n);
-                        memcpy(out, blended.data(), sizeof(u16) * 4 * (size_t)n);
+                            row = scaledRow;
+                        }
+
+                        if (begin->linear) {
+                            blendLinear(r, begin->blend, out, row, (size_t)n);
+                        } else if (!begin->blend) {
+                            overSpan(out, row, (size_t)n);
+                        } else {
+                            blendSpan(begin->blend, blended, row, out, (size_t)n);
+                            memcpy(out, blended, sizeof(u16) * 4 * (size_t)n);
+                        }
                     }
                 }
 
@@ -46932,6 +49556,89 @@ namespace {
 
         fail(document.fail, SVG_RENDER_UNSTABLE);
     }
+
+    // Bytes not premultiplied, by runs over the rows end to end: a run of
+    // no alpha is none; an opaque run takes every channel times 65281, with
+    // which it comes out rounded as c 255 / 65535 does, the alpha too; any
+    // other pixel has each channel, clamped to its alpha, over it through
+    // 255 2^24 / alpha, divided once for a run of one alpha.
+    static void unpremultiplyToBytes(u8* __restrict pixels, const u16* __restrict base, size_t size) {
+        u32 last = 0;
+        u32 inverse = 0;
+
+        for (size_t p = 0; p < size;) {
+            const u16* s = base + p * 4;
+            u8* d = pixels + p * 4;
+            u32 a = s[3];
+
+            if (a == 0) {
+                size_t end = p + 1;
+
+                while (end + 4 <= size) {
+                    u64 w0;
+                    u64 w1;
+                    u64 w2;
+                    u64 w3;
+
+                    memcpy(&w0, base + end * 4, sizeof(w0));
+                    memcpy(&w1, base + (end + 1) * 4, sizeof(w1));
+                    memcpy(&w2, base + (end + 2) * 4, sizeof(w2));
+                    memcpy(&w3, base + (end + 3) * 4, sizeof(w3));
+
+                    if ((w0 | w1 | w2 | w3) != 0) {
+                        break;
+                    }
+
+                    end += 4;
+                }
+
+                while (end < size && base[end * 4 + 3] == 0) {
+                    end++;
+                }
+
+                memset(d, 0, (end - p) * 4);
+                p = end;
+                continue;
+            }
+
+            if (a == 65535) {
+                size_t end = p + 1;
+
+                while (end + 4 <= size && ((base[end * 4 + 3] ^ 65535u) | (base[end * 4 + 7] ^ 65535u) | (base[end * 4 + 11] ^ 65535u) | (base[end * 4 + 15] ^ 65535u)) == 0) {
+                    end += 4;
+                }
+
+                while (end < size && base[end * 4 + 3] == 65535) {
+                    end++;
+                }
+
+                size_t n = (end - p) * 4;
+                u8* __restrict dst = d;
+                const u16* __restrict src = s;
+
+                for (size_t i = 0; i < n; i++) {
+                    dst[i] = (u8)((src[i] * 65281u + (1u << 23)) >> 24);
+                }
+
+                p = end;
+                continue;
+            }
+
+            if (a != last) {
+                last = a;
+                inverse = (255u << 24) / a;
+            }
+
+            for (int c = 0; c < 3; c++) {
+                u32 v = s[c] < a ? s[c] : a;
+
+                d[c] = (u8)((v * inverse + (1u << 23)) >> 24);
+            }
+
+            d[3] = (u8)((a * 65281u + (1u << 23)) >> 24);
+            p++;
+        }
+    }
 }
 
 SvgImage* svg_document_render(SvgDocument* document, uint32_t width, uint32_t height, SvgPrecision precision) {
@@ -46947,7 +49654,9 @@ SvgImage* svg_document_render(SvgDocument* document, uint32_t width, uint32_t he
     size_t size = (size_t)width * height;
     u16* base = (u16*)scratch.allocate(sizeof(u16) * size * 4);
 
-    memset(base, 0, sizeof(u16) * size * 4);
+    if (precision != SVG_PRECISION_PRECISE) {
+        memset(base, 0, sizeof(u16) * size * 4);
+    }
 
     switch (precision) {
         case SVG_PRECISION_FLOAT:
@@ -46971,57 +49680,7 @@ SvgImage* svg_document_render(SvgDocument* document, uint32_t width, uint32_t he
     ObjPool* pool = guard.pool;
     u8* pixels = (u8*)pool->allocate(size * 4);
 
-    // Bytes not premultiplied, by runs over the rows end to end: a run of
-    // no alpha is none; an opaque run takes every channel times 65281, with
-    // which it comes out rounded as c 255 / 65535 does, the alpha too; any
-    // other pixel has each channel, clamped to its alpha, over it through
-    // 255 2^24 / alpha, divided once for a run of one alpha.
-    u32 last = 0;
-    u32 inverse = 0;
-
-    for (size_t p = 0; p < size;) {
-        const u16* s = base + p * 4;
-        u8* d = pixels + p * 4;
-        u32 a = s[3];
-
-        if (a == 0 || a == 65535) {
-            size_t end = p + 1;
-
-            // Four alphas a step while they all hold, then one.
-            while (end + 4 <= size && ((base[end * 4 + 3] ^ a) | (base[end * 4 + 7] ^ a) | (base[end * 4 + 11] ^ a) | (base[end * 4 + 15] ^ a)) == 0) {
-                end += 4;
-            }
-
-            while (end < size && base[end * 4 + 3] == a) {
-                end++;
-            }
-
-            if (a == 0) {
-                memset(d, 0, (end - p) * 4);
-            } else {
-                for (size_t i = p * 4; i < end * 4; i++) {
-                    pixels[i] = (u8)((base[i] * 65281u + (1u << 23)) >> 24);
-                }
-            }
-
-            p = end;
-            continue;
-        }
-
-        if (a != last) {
-            last = a;
-            inverse = (255u << 24) / a;
-        }
-
-        for (int c = 0; c < 3; c++) {
-            u32 v = s[c] < a ? s[c] : a;
-
-            d[c] = (u8)((v * inverse + (1u << 23)) >> 24);
-        }
-
-        d[3] = (u8)((a * 65281u + (1u << 23)) >> 24);
-        p++;
-    }
+    unpremultiplyToBytes(pixels, base, size);
 
     SvgImage* image = &pool->make<RenderedImage>(guard.ctx, pool, pixels, width, height)->image;
 
