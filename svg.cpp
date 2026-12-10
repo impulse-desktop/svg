@@ -7176,9 +7176,12 @@ namespace {
         bool parseViewBoxText(ObjPool& pool, StringView text, Box& out);
         bool parseViewBox(const Document& doc, const Node* node, Box& out);
         bool parseViewBoxNumbers(ObjPool& pool, StringView text, Wide (&out)[4]);
+        void aspectText(StringView text, int& alignX, int& alignY, bool& slice, bool& none);
         void aspectOf(const Document& doc, const Node* node, int& alignX, int& alignY, bool& slice, bool& none);
         Matrix readViewBoxTransform(const Document& doc, const Node* node, const Wide (&numbers)[4], Wide width, Wide height);
+        Matrix viewBoxFit(const Box& viewBox, R width, R height, int alignX, int alignY, bool slice, bool none);
         Matrix viewBoxTransform(const Document& doc, const Node* node, const Box& viewBox, R width, R height);
+        Matrix viewBoxTransform(StringView aspect, const Box& viewBox, R width, R height);
         void moveTo(Path& path, Point p);
         void lineTo(Path& path, Point p);
         void lineTo(Path& path, Point p, Point step, R reach);
@@ -7368,8 +7371,11 @@ namespace {
         ComputedStyle authorDashes(Lowering& l, const Node* node, const Path& path, const ComputedStyle& style, Viewport vp);
         void lowerShape(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp);
         void lowerViewport(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp, Node* content, R x, R y, R w, R h, bool clip, const Wide* own = nullptr);
+        R rootFontSizeOf(const Document& doc, const Node* root);
+        void rootGivenSides(const Document& doc, const Node* root, R& width, R& height, bool& hasWidth, bool& hasHeight);
         void givenSize(const Document& doc, const Node* root, R& width, R& height);
         bool explicitSide(const Document& doc, const Node* root, u32 name);
+        bool isAuto(const Document& doc, const Node* node, u32 name, const u32* const* instance = nullptr);
         bool givenSide(const Document& doc, const Node* node, u32 name, const u32* const* instance = nullptr);
         Matrix rootContent(Lowering& l, Node* node);
         Matrix rootStretch(const Lowering& l);
@@ -7377,7 +7383,7 @@ namespace {
         Box rootBox(const Lowering& l);
         void lowerSvg(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp);
         void lowerUse(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp);
-        bool fragmentView(ObjPool& pool, StringView view, Box& viewBox, Matrix& transform);
+        bool fragmentView(ObjPool& pool, StringView view, Box& viewBox, Matrix& transform, StringView& aspect, bool& setsBox);
         bool loadImageFrom(Pass& l, const void* key, StringView reference, ImageSource& out);
         bool loadImage(Pass& l, Node* node, ImageSource& out);
         void releaseImage(ImageSource& source);
@@ -9028,6 +9034,8 @@ namespace {
         R height;
         Box viewBox;
         Node* ratio;
+        StringView aspect;
+        bool hasViewBox;
         // The transform an svgView() fragment adds after the viewBox.
         Matrix transform;
     };
@@ -11372,7 +11380,7 @@ namespace {
     static u32 fragmentAtom(const Document& doc, StringView fragment) {
         u32 atom = lookup(doc.atoms, fragment);
 
-        if (atom || !memchr(fragment.data(), '%', fragment.length())) {
+        if ((atom && elementById(doc, atom)) || !memchr(fragment.data(), '%', fragment.length())) {
             return atom;
         }
 
@@ -11394,7 +11402,9 @@ namespace {
             }
         }
 
-        return lookup(doc.atoms, StringView(decoded));
+        u32 decodedAtom = lookup(doc.atoms, StringView(decoded));
+
+        return decodedAtom && elementById(doc, decodedAtom) ? decodedAtom : atom;
     }
 
     static u32 hrefAttribute(const Node* node) {
@@ -20868,17 +20878,11 @@ namespace {
 }
 
 template <class M>
-auto Render<M>::viewBoxTransform(const Document& doc, const Node* node, const Box& viewBox, R width, R height) -> Matrix {
+auto Render<M>::viewBoxFit(const Box& viewBox, R width, R height, int alignX, int alignY, bool slice, bool none) -> Matrix {
     R vw = viewBox.x1 - viewBox.x0;
     R vh = viewBox.y1 - viewBox.y0;
     R sx = real(width) / vw;
     R sy = real(height) / vh;
-    int alignX = 1;
-    int alignY = 1;
-    bool slice = false;
-    bool none = false;
-
-    aspectOf(doc, node, alignX, alignY, slice, none);
 
     // A box's size is as exact as the difference of its sides, and so
     // is the scale it gives, which its terms' magnitudes carry (D61).
@@ -20895,6 +20899,30 @@ auto Render<M>::viewBoxTransform(const Document& doc, const Node* node, const Bo
     R offsetY = s == sy ? real(0.0) : (height - vh * s) * alignY * real(0.5);
 
     return Matrix{s, real(0.), real(0.), s, -real(viewBox.x0) * s + offsetX, -real(viewBox.y0) * s + offsetY, s * spread, real(0.), real(0.), s * spread, fabs(viewBox.x0 * s) * spread + fabs(offsetX), fabs(viewBox.y0 * s) * spread + fabs(offsetY)};
+}
+
+template <class M>
+auto Render<M>::viewBoxTransform(const Document& doc, const Node* node, const Box& viewBox, R width, R height) -> Matrix {
+    int alignX = 1;
+    int alignY = 1;
+    bool slice = false;
+    bool none = false;
+
+    aspectOf(doc, node, alignX, alignY, slice, none);
+
+    return viewBoxFit(viewBox, width, height, alignX, alignY, slice, none);
+}
+
+template <class M>
+auto Render<M>::viewBoxTransform(StringView aspect, const Box& viewBox, R width, R height) -> Matrix {
+    int alignX = 1;
+    int alignY = 1;
+    bool slice = false;
+    bool none = false;
+
+    aspectText(aspect, alignX, alignY, slice, none);
+
+    return viewBoxFit(viewBox, width, height, alignX, alignY, slice, none);
 }
 
 // The map of a viewBox of numbers as read, x, y, width and height, onto a
@@ -20950,9 +20978,8 @@ auto Render<M>::readViewBoxTransform(const Document& doc, const Node* node, cons
 
 // How a box fits a viewBox, as its preserveAspectRatio says.
 template <class M>
-void Render<M>::aspectOf(const Document& doc, const Node* node, int& alignX, int& alignY, bool& slice, bool& none) {
-    u32 value = attribute(node, AtomPreserveAspectRatio);
-    StringView text = value ? trim(textOf(doc, value)) : StringView();
+void Render<M>::aspectText(StringView text, int& alignX, int& alignY, bool& slice, bool& none) {
+    text = trim(text);
 
     // SVG 1.1's defer, heeded by images alone, may come first.
     if (startsWith(text, SV("defer")) && text.length() > 5 && isSpace(text[5])) {
@@ -20973,6 +21000,15 @@ void Render<M>::aspectOf(const Document& doc, const Node* node, int& alignX, int
         }
 
         slice = text.length() > 8 && StringView(text.end() - 5, text.end()) == SV("slice");
+    }
+}
+
+template <class M>
+void Render<M>::aspectOf(const Document& doc, const Node* node, int& alignX, int& alignY, bool& slice, bool& none) {
+    u32 value = attribute(node, AtomPreserveAspectRatio);
+
+    if (value) {
+        aspectText(textOf(doc, value), alignX, alignY, slice, none);
     }
 }
 
@@ -30090,7 +30126,6 @@ namespace {
     };
 
     static bool imageReachable(const Document& doc, const Node* node);
-    static bool isAuto(const Document& doc, const Node* node, u32 name, const u32* const* instance = nullptr);
     static bool transformed(const Node* node, const u32* const* instance = nullptr);
 }
 
@@ -33833,14 +33868,9 @@ void Render<M>::lowerViewport(Lowering& l, Node* node, const ComputedStyle& styl
     }
 }
 
-// The size a root gives itself: its width and height, one of them with
-// the viewBox's ratio, or the viewBox's size. A side it does not give,
-// or gives as a percentage, is zero.
 template <class M>
-void Render<M>::givenSize(const Document& doc, const Node* root, R& width, R& height) {
+auto Render<M>::rootFontSizeOf(const Document& doc, const Node* root) -> R {
     Viewport none{real(0.), real(0.), real(0.), real(0.), real(16.)};
-    Length w;
-    Length h;
     Length size;
     u32 sizeValue = root->style[AtomFontSize - firstProperty];
     Token one;
@@ -33850,17 +33880,37 @@ void Render<M>::givenSize(const Document& doc, const Node* root, R& width, R& he
         fontSize = resolveAgainst(size, real(16.), none, real(16.));
     }
 
-    none.rootFontSize = fontSize;
+    return fontSize;
+}
+
+template <class M>
+void Render<M>::rootGivenSides(const Document& doc, const Node* root, R& width, R& height, bool& hasWidth, bool& hasHeight) {
+    R fontSize = rootFontSizeOf(doc, root);
+    Viewport none{real(0.), real(0.), real(0.), real(0.), fontSize};
+    Length w;
+    Length h;
     u32 widthValue = attribute(root, AtomWidth);
     u32 heightValue = attribute(root, AtomHeight);
-    bool hasWidth = widthValue && attributeLength(doc, widthValue, w) && !percentLength(w) && written(w) > widen(0.);
-    bool hasHeight = heightValue && attributeLength(doc, heightValue, h) && !percentLength(h) && written(h) > widen(0.);
+
+    width = widthValue && attributeLength(doc, widthValue, w) && !percentLength(w) && nonNegative(w) ? resolveLength(w, Axis::X, none, widen(fontSize)) : real(0.);
+    height = heightValue && attributeLength(doc, heightValue, h) && !percentLength(h) && nonNegative(h) ? resolveLength(h, Axis::Y, none, widen(fontSize)) : real(0.);
+    hasWidth = width > real(0.);
+    hasHeight = height > real(0.);
+}
+
+// The size a root gives itself: its width and height, one of them with
+// the viewBox's ratio, or the viewBox's size. A side it does not give,
+// or gives as a percentage, is zero.
+template <class M>
+void Render<M>::givenSize(const Document& doc, const Node* root, R& width, R& height) {
+    bool hasWidth = false;
+    bool hasHeight = false;
+
+    rootGivenSides(doc, root, width, height, hasWidth, hasHeight);
+
     Box viewBox;
     bool hasViewBox = parseViewBox(doc, root, viewBox) && viewBox.x1 > viewBox.x0 && viewBox.y1 > viewBox.y0;
     R ratio = hasViewBox ? (viewBox.x1 - viewBox.x0) / (viewBox.y1 - viewBox.y0) : real(0.);
-
-    width = hasWidth ? resolveLength(w, Axis::X, none, fontSize) : real(0.);
-    height = hasHeight ? resolveLength(h, Axis::Y, none, fontSize) : real(0.);
 
     if (hasWidth && !hasHeight && ratio > real(0.)) {
         height = width / ratio;
@@ -33877,7 +33927,22 @@ bool Render<M>::explicitSide(const Document& doc, const Node* root, u32 name) {
     u32 value = attribute(root, name);
     Length length;
 
-    return value && attributeLength(doc, value, length) && !percentLength(length) && written(length) > widen(0.);
+    if (!value || !attributeLength(doc, value, length) || percentLength(length) || !nonNegative(length)) {
+        return false;
+    }
+
+    R fontSize = rootFontSizeOf(doc, root);
+    Viewport none{real(0.), real(0.), real(0.), real(0.), fontSize};
+
+    return resolveLength(length, name == AtomWidth ? Axis::X : Axis::Y, none, widen(fontSize)) > real(0.);
+}
+
+template <class M>
+bool Render<M>::isAuto(const Document& doc, const Node* node, u32 name, const u32* const* instance) {
+    u32 value = styledAttr(node, name, instance);
+    Length length;
+
+    return !(value && attributeLength(doc, value, length) && nonNegative(length));
 }
 
 // Whether an element gives a side as a length of its own, zero too,
@@ -34179,7 +34244,16 @@ namespace {
         }
 
         StringView header(text.begin() + 5, comma);
-        bool base64 = header.length() >= 7 && equalsIgnoreCase(StringView(header.end() - 7, header.end()), SV(";base64"));
+        const u8* lastSemicolon = header.end();
+
+        for (const u8* s = header.end(); s > header.begin(); s--) {
+            if (s[-1] == ';') {
+                lastSemicolon = s - 1;
+                break;
+            }
+        }
+
+        bool base64 = lastSemicolon < header.end() && equalsIgnoreCase(trim(StringView(lastSemicolon + 1, header.end())), SV("base64"));
         const u8* semicolon = header.begin();
 
         while (semicolon < header.end() && *semicolon != ';') {
@@ -34193,6 +34267,8 @@ namespace {
         if (base64) {
             u32 bits = 0;
             int count = 0;
+            u32 chars = 0;
+            u32 pad = 0;
 
             for (; p < text.end(); p++) {
                 u8 c = *p;
@@ -34201,20 +34277,33 @@ namespace {
                     p += 2;
                 }
 
-                if (isSpace(c) || c == '=') {
+                if (isSpace(c)) {
+                    continue;
+                }
+
+                if (c == '=') {
+                    pad++;
+
+                    if (pad > 2) {
+                        out.reset();
+
+                        return false;
+                    }
+
                     continue;
                 }
 
                 int value = base64Value(c);
 
-                // A body that is no base64 is no image, whatever came
-                // before.
-                if (value < 0) {
+                // A body that is no base64, or has data after padding, is no
+                // image, whatever came before.
+                if (value < 0 || pad > 0) {
                     out.reset();
 
                     return false;
                 }
 
+                chars++;
                 bits = (bits << 6) | (u32)value;
                 count += 6;
 
@@ -34225,6 +34314,12 @@ namespace {
 
                     out.append(&byte, 1);
                 }
+            }
+
+            if ((pad > 0 && ((chars + pad) & 3) != 0) || (chars & 3) == 1) {
+                out.reset();
+
+                return false;
             }
 
             return true;
@@ -34243,13 +34338,6 @@ namespace {
         }
 
         return true;
-    }
-
-    static bool isAuto(const Document& doc, const Node* node, u32 name, const u32* const* instance) {
-        u32 value = styledAttr(node, name, instance);
-        Token one;
-
-        return !value || isKeyword(attributeTokens(doc, value, one), SV("auto"));
     }
 
     // Holds a decoded raster image for the pool of the render that uses it.
@@ -34351,11 +34439,12 @@ namespace {
 // (tst/spec/decisions.md, D19). A malformed one is no view. False where
 // the view given has no width or height, so nothing draws.
 template <class M>
-bool Render<M>::fragmentView(ObjPool& pool, StringView view, Box& viewBox, Matrix& transform) {
+bool Render<M>::fragmentView(ObjPool& pool, StringView view, Box& viewBox, Matrix& transform, StringView& aspect, bool& setsBox) {
     if (startsWith(view, SV("svgView(")) && view.back() == ')') {
         StringView rest(view.begin() + 8, view.end() - 1);
         Box given = viewBox;
         Matrix m = transform;
+        StringView givenAspect;
         bool seen[3] = {false, false, false};
         bool more = true;
 
@@ -34385,10 +34474,22 @@ bool Render<M>::fragmentView(ObjPool& pool, StringView view, Box& viewBox, Matri
             if (kind == 0 ? !parseViewBoxText(pool, inner, given) : kind == 1 ? !validAspect(inner) : !parseTransform(Tokens{tokens.data(), tokens.data() + tokens.length()}, m, TransformGrammar::Either)) {
                 return true;
             }
+
+            if (kind == 1) {
+                givenAspect = trim(inner);
+            }
         }
 
         viewBox = given;
         transform = num(m);
+
+        if (seen[0]) {
+            setsBox = true;
+        }
+
+        if (seen[1]) {
+            aspect = givenAspect;
+        }
 
         return !seen[0] || (viewBox.x1 > viewBox.x0 && viewBox.y1 > viewBox.y0);
     }
@@ -34413,6 +34514,7 @@ bool Render<M>::fragmentView(ObjPool& pool, StringView view, Box& viewBox, Matri
         R oy = percent ? viewBox.y0 : real(0.);
 
         viewBox = Box{ox + box.x0 * sx, oy + box.y0 * sy, ox + box.x1 * sx, oy + box.y1 * sy};
+        setsBox = true;
 
         return viewBox.x1 > viewBox.x0 && viewBox.y1 > viewBox.y0;
     }
@@ -34439,7 +34541,11 @@ bool Render<M>::loadImageFrom(Pass& l, const void* key, StringView reference, Im
     out.decoded = nullptr;
     out.cached = nullptr;
     out.ratio = nullptr;
+    out.aspect = StringView();
+    out.hasViewBox = false;
     out.transform = identity();
+
+    reference = trim(reference);
 
     bool remote = startsWithIgnoreCase(reference, SV("http:")) || startsWithIgnoreCase(reference, SV("https:"));
     // A fragment alone names the document itself, drawn again as an
@@ -34453,12 +34559,11 @@ bool Render<M>::loadImageFrom(Pass& l, const void* key, StringView reference, Im
     }
 
     if (startsWithIgnoreCase(reference, SV("data:"))) {
-        for (const u8* p = reference.end(); p > reference.begin(); p--) {
-            if (p[-1] == '#') {
-                fragment = StringView(p, reference.end());
-                reference = StringView(reference.begin(), p - 1);
-                break;
-            }
+        const u8* hash = (const u8*)memchr(reference.data(), '#', reference.length());
+
+        if (hash) {
+            fragment = StringView(hash + 1, reference.end());
+            reference = StringView(reference.begin(), hash);
         }
     }
 
@@ -34492,28 +34597,88 @@ bool Render<M>::loadImageFrom(Pass& l, const void* key, StringView reference, Im
 
             out.nested = nested;
 
-            // The document's size, a side it leaves open zero: the
-            // image's box fills it in, or, for an image of no size of
-            // its own, a measure of what the document draws.
-            givenSize(*nested, nested->root, out.width, out.height);
+            bool hasWidth = false;
+            bool hasHeight = false;
+
+            rootGivenSides(*nested, nested->root, out.width, out.height, hasWidth, hasHeight);
 
             StringView named = viewPart(fragment);
-            Node* view = named.empty() ? nullptr : elementById(*nested, lookup(nested->atoms, named));
-            Node* boxed = view && view->name == AtomView && parseViewBox(*nested, view, out.viewBox) ? view : nullptr;
+            Node* view = named.empty() ? nullptr : elementById(*nested, fragmentAtom(*nested, named));
+
+            if (view && view->name != AtomView) {
+                view = nullptr;
+            }
+
+            if (!view && memchr(named.data(), '%', named.length())) {
+                Buffer decoded(ctx);
+                const u8* p = named.begin();
+
+                while (p < named.end()) {
+                    u8 byte;
+
+                    if (percentByte(p, named.end(), byte)) {
+                        decoded.append(&byte, 1);
+                        p += 3;
+                    } else {
+                        decoded.append(p, 1);
+                        p++;
+                    }
+                }
+
+                named = keep(*l.pool, decoded.data(), decoded.length());
+            }
+
+            bool hasViewBox = false;
+            Box rootBoxBox;
+            bool hasRootViewBox = parseViewBox(*nested, nested->root, rootBoxBox);
 
             // The view's viewBox, else the root's, else the size; one
             // of no width or height disables rendering (svg2/coords.md,
             // ViewBoxAttribute).
-            if (!boxed && !parseViewBox(*nested, nested->root, out.viewBox)) {
+            if (view && parseViewBox(*nested, view, out.viewBox)) {
+                hasViewBox = true;
+            } else if (hasRootViewBox) {
+                out.viewBox = rootBoxBox;
+                hasViewBox = true;
+            } else {
                 out.viewBox = Box{real(0.), real(0.), out.width, out.height};
-            } else if (!(out.viewBox.x1 > out.viewBox.x0) || !(out.viewBox.y1 > out.viewBox.y0)) {
+            }
+
+            if (view && attribute(view, AtomPreserveAspectRatio)) {
+                out.ratio = view;
+            }
+
+            bool viewSetBox = false;
+
+            if (!view && !fragmentView(*l.pool, named, out.viewBox, out.transform, out.aspect, viewSetBox)) {
                 return false;
             }
 
-            out.ratio = boxed;
+            if (viewSetBox) {
+                hasViewBox = true;
+            }
 
-            if (!boxed && !fragmentView(*l.pool, named, out.viewBox, out.transform)) {
+            if (hasViewBox && (!(out.viewBox.x1 > out.viewBox.x0) || !(out.viewBox.y1 > out.viewBox.y0))) {
                 return false;
+            }
+
+            out.hasViewBox = hasViewBox;
+
+            // Fill any missing side from the active view's aspect ratio
+            // (svg2/coords.md, SizingSVGInCSS).
+            if (hasViewBox) {
+                R vw = out.viewBox.x1 - out.viewBox.x0;
+                R vh = out.viewBox.y1 - out.viewBox.y0;
+                R ratio = vw / vh;
+
+                if (hasWidth && !hasHeight) {
+                    out.height = out.width / ratio;
+                } else if (hasHeight && !hasWidth) {
+                    out.width = out.height * ratio;
+                } else if (!hasWidth && !hasHeight) {
+                    out.width = vw;
+                    out.height = vh;
+                }
             }
 
             return true;
@@ -34748,24 +34913,27 @@ auto Render<M>::rasterPaint(Lowering& l, CachedImage* cached, const Matrix& plac
         return nullptr;
     }
 
-    R scale = minf(hypot(place.a, place.b), hypot(place.c, place.d));
+    R sx = hypot(place.a, place.b);
+    R sy = hypot(place.c, place.d);
     // A unit scale, as a rotation's is, does not shrink, whatever its
     // computed length a hair below one (D61).
-    bool shrinks = above(real(1.) - scale, samplingTolerance, slack * scale);
-    int levels = shrinks ? (int)floor(maxf(-log2(scale) - real(0.5), real(0.)) + real(0.5)) : 0;
+    bool shrinksX = above(real(1.) - sx, samplingTolerance, slack * sx);
+    bool shrinksY = above(real(1.) - sy, samplingTolerance, slack * sy);
+    bool shrinks = shrinksX || shrinksY;
+    int levelsX = shrinksX ? (int)floor(maxf(-log2(sx) - real(0.5), real(0.)) + real(0.5)) : 0;
+    int levelsY = shrinksY ? (int)floor(maxf(-log2(sy) - real(0.5), real(0.)) + real(0.5)) : 0;
     // At its own size on whole pixels each device pixel is a texel,
     // which any filter is to give back as it is: the nearest does.
     bool onPixels = wholePlacement(place, part.x1 - part.x0, part.y1 - part.y0, samplingTolerance);
 
     paint->smooth = !onPixels && (rendering == 0 || (rendering == 2 && shrinks)) && (tent || !imageNativeGrid(inverse, place, part));
-    levels = paint->smooth ? levels : 0;
+    levelsX = paint->smooth ? levelsX : 0;
+    levelsY = paint->smooth ? levelsY : 0;
 
     // pixelated takes each axis to its nearest whole multiple by nearest
     // neighbour, then smooths the rest of the way (css-images-3.md,
     // valdef-image-rendering-pixelated).
     if (rendering == 2 && !paint->smooth) {
-        R sx = hypot(place.a, place.b);
-        R sy = hypot(place.c, place.d);
         // A whole multiple within the sampling tolerance over the part
         // (D61).
         R w = part.x1 - part.x0;
@@ -34776,16 +34944,16 @@ auto Render<M>::rasterPaint(Lowering& l, CachedImage* cached, const Matrix& plac
         paint->sharpY = whole ? real(0.) : round(sy);
     }
 
-    // Each side halves as many of the levels as it has pixels to: a side
-    // of one stays.
+    // Each side halves as many of its own axis's levels as it has pixels
+    // to: a side of one stays.
     u32 kx = 0;
     u32 ky = 0;
 
-    while (kx < (u32)levels && ((u64)1 << kx) < paint->imageWidth) {
+    while (kx < (u32)levelsX && ((u64)1 << kx) < paint->imageWidth) {
         kx++;
     }
 
-    while (ky < (u32)levels && ((u64)1 << ky) < paint->imageHeight) {
+    while (ky < (u32)levelsY && ((u64)1 << ky) < paint->imageHeight) {
         ky++;
     }
 
@@ -34829,7 +34997,7 @@ auto Render<M>::rasterPaint(Lowering& l, CachedImage* cached, const Matrix& plac
 // fits it; of none, a CSS image, a raster stretched over the box and a
 // document as its own root fits it.
 template <class M>
-void Render<M>::drawImage(Lowering& l, Node* node, const ImageSource& source, const Matrix& m, Viewport vp, R x, R y, R w, R h, u8 rendering, const Box* concrete, bool clip) {
+void Render<M>::drawImage(Lowering& l, Node* node, const ImageSource& source, const Matrix& m, Viewport, R x, R y, R w, R h, u8 rendering, const Box* concrete, bool clip) {
     const Document& doc = *l.doc;
     Box viewBox = source.viewBox;
 
@@ -34845,8 +35013,8 @@ void Render<M>::drawImage(Lowering& l, Node* node, const ImageSource& source, co
     // An image element fits what it draws by its own
     // preserveAspectRatio, a document's root and view taking none
     // (embedded.md, ImageElement); a CSS image of a document by the
-    // document's.
-    Matrix fit = multiply(translation(x, y), node ? viewBoxTransform(doc, node, viewBox, w, h) : (source.nested ? viewBoxTransform(*source.nested, source.ratio ? source.ratio : source.nested->root, viewBox, w, h) : scaling(w / viewBox.x1, h / viewBox.y1)));
+    // document's or its view's.
+    Matrix fit = multiply(translation(x, y), node ? viewBoxTransform(doc, node, viewBox, w, h) : (source.nested ? (!source.aspect.empty() ? viewBoxTransform(source.aspect, viewBox, w, h) : viewBoxTransform(*source.nested, source.ratio ? source.ratio : source.nested->root, viewBox, w, h)) : scaling(w / viewBox.x1, h / viewBox.y1)));
 
     // object-fit set the rectangle the image fills, of its own ratio, so
     // preserveAspectRatio does nothing; the box still cuts it.
@@ -34938,72 +35106,141 @@ void Render<M>::drawImage(Lowering& l, Node* node, const ImageSource& source, co
     l.doc = nested;
     l.imageDepth++;
 
-    ComputedStyle rootStyle = computeStyle(l, nested->root, initialStyle(), vp);
+    R innerW = source.width > real(0.) ? source.width : w;
+    R innerH = source.height > real(0.) ? source.height : h;
+    Viewport rootVp{w, h, innerW, innerH, real(16.)};
     R outerFontSize = l.rootFontSize;
     R outerDocWidth = l.docWidth;
     bool outerDocRead = l.docRead;
     R outerDocHeight = l.docHeight;
 
-    // The image-rendering rectangle is the embedded document's
-    // viewport. Its root transforms in that box, before the fitted
-    // viewBox content, as a standalone root does in its viewport.
-    if (transformed(nested->root)) {
-        Point a = apply(fit, Point{viewBox.x0, viewBox.y0});
-        Point b = apply(fit, Point{viewBox.x1, viewBox.y1});
-        Viewport frame{b.x - a.x, b.y - a.y, source.width > real(0.) ? source.width : w, source.height > real(0.) ? source.height : h, rootStyle.fontSize};
-        Matrix root = boxTransform(l, nested->root, initialStyle(), frame);
+    l.docWidth = innerW;
+    l.docHeight = innerH;
+    l.docRead = false;
 
-        root = multiply(multiply(translation(a.x, a.y), root), translation(-a.x, -a.y));
-        place = multiply(multiply(m, root), fit);
-    }
+    ComputedStyle rootStyle = computeStyle(l, nested->root, initialStyle(), rootVp);
 
-    // The image clips to its positioning rectangle; its document's
-    // root independently clips to the fitted image-rendering rectangle.
-    // Both rectangles share the image's axes, so intersect them before
-    // making the clip (the shapes of one clip path otherwise unite).
-    Box cut{x, y, x + w, y + h};
+    l.rootFontSize = rootStyle.fontSize;
+    rootVp.rootFontSize = rootStyle.fontSize;
 
-    if (!rootStyle.overflowVisible) {
+    if (!rootStyle.displayNone && rootStyle.opacity > real(0.)) {
         Point a = apply(fit, Point{viewBox.x0, viewBox.y0});
         Point b = apply(fit, Point{viewBox.x1, viewBox.y1});
         Box fitted{minf(a.x, b.x), minf(a.y, b.y), maxf(a.x, b.x), maxf(a.y, b.y)};
+        Matrix root = identity();
 
-        cut = clip ? Box{maxf(cut.x0, fitted.x0), maxf(cut.y0, fitted.y0), minf(cut.x1, fitted.x1), minf(cut.y1, fitted.y1)} : fitted;
-        op.clipped = true;
-    }
+        // The image-rendering rectangle is the embedded document's
+        // viewport. Its root transforms in that box, before the fitted
+        // viewBox content, as a standalone root does in its viewport.
+        if (transformed(nested->root)) {
+            Viewport frame{b.x - a.x, b.y - a.y, innerW, innerH, rootStyle.fontSize};
 
-    if (op.clipped) {
-        addRectClip(l, m, cut.x0, cut.y0, maxf(cut.x1 - cut.x0, real(0.)), maxf(cut.y1 - cut.y0, real(0.)));
-        op.clipCount = 1;
-    }
+            root = boxTransform(l, nested->root, initialStyle(), frame);
+            root = multiply(multiply(translation(a.x, a.y), root), translation(-a.x, -a.y));
+            place = multiply(multiply(m, root), fit);
+        }
 
-    // The nested root's content, for its filters, stretches a side it
-    // gives; a side it leaves open is the box's.
-    l.docWidth = real(explicitSide(*nested, nested->root, AtomWidth) ? source.width : real(l.width));
-    l.docHeight = real(explicitSide(*nested, nested->root, AtomHeight) ? source.height : real(l.height));
-    l.docRead = false;
+        // The image clips to its positioning rectangle; its document's
+        // root independently clips to the fitted image-rendering rectangle.
+        // Both rectangles share the image's axes, so intersect them before
+        // making the clip (the shapes of one clip path otherwise unite).
+        Box cut{x, y, x + w, y + h};
 
-    l.backgroundInputs = l.backgroundInputs || usesBackground(*nested, nested->root);
+        if (!rootStyle.overflowVisible) {
+            cut = clip ? Box{maxf(cut.x0, fitted.x0), maxf(cut.y0, fitted.y0), minf(cut.x1, fitted.x1), minf(cut.y1, fitted.y1)} : fitted;
+            op.clipped = true;
+        }
 
-    u32 imageIndex = (u32)l.out->length();
+        if (op.clipped) {
+            addRectClip(l, m, cut.x0, cut.y0, maxf(cut.x1 - cut.x0, real(0.)), maxf(cut.y1 - cut.y0, real(0.)));
+            op.clipCount = 1;
+        }
 
-    l.out->pushBack(op);
-    l.rootFontSize = rootStyle.fontSize;
-    u32 cornerIndex = (u32)l.out->length();
-    Op corner = groupOp(real(1.));
+        l.backgroundInputs = l.backgroundInputs || usesBackground(*nested, nested->root);
 
-    corner.clipFirst = (u32)l.clips.length();
-    corner.clipCount = 1;
-    corner.clipped = rootCornerClip(l, rootStyle, m, vp, x, y, w, h);
+        u32 imageIndex = (u32)l.out->length();
 
-    if (corner.clipped) {
-        l.out->pushBack(corner);
-    }
+        l.out->pushBack(op);
 
-    lowerChildren(l, nested->root, rootStyle, multiply(place, source.transform), Viewport{viewBox.x1 - viewBox.x0, viewBox.y1 - viewBox.y0, source.width > real(0.) ? source.width : w, source.height > real(0.) ? source.height : h, rootStyle.fontSize});
+        R boxW = b.x - a.x;
+        R boxH = b.y - a.y;
+        Matrix rootM = multiply(m, root);
+        Matrix boxSpace = multiply(rootM, translation(a.x, a.y));
 
-    if (corner.clipped) {
-        endGroup(l, cornerIndex);
+        if (boxW > real(0.) && boxH > real(0.) && innerW > real(0.) && innerH > real(0.)) {
+            boxSpace = multiply(boxSpace, scaling(boxW / innerW, boxH / innerH));
+        }
+
+        Op rootOp = groupOp(rootStyle.opacity);
+
+        rootOp.blend = rootStyle.blend;
+
+        if (rootStyle.clipPath) {
+            rootOp.clipped = resolveClip(l, nested->root, initialStyle(), rootStyle, boxSpace, rootVp, rootOp);
+        } else if (rootStyle.clipShape) {
+            shapeClip(l, nested->root, initialStyle(), rootStyle, boxSpace, rootVp, rootOp);
+            rootOp.clipped = true;
+        }
+
+        if (rootStyle.maskParts[MaskPartImage] || rootStyle.maskBorder[MaskBorderPartSource]) {
+            resolveMask(l, nested->root, initialStyle(), rootStyle, boxSpace, rootVp, rootOp);
+        }
+
+        if (rootStyle.filterCount) {
+            rootOp.filter = lowerFilters(l, nested->root, initialStyle(), rootStyle, boxSpace, rootVp);
+        }
+
+        bool rootLayer = rootOp.clipped || rootOp.masked || rootOp.filter || rootStyle.opacity < real(1.) || rootStyle.blend || rootStyle.isolate;
+        u32 rootIndex = (u32)l.out->length();
+
+        if (rootLayer) {
+            l.out->pushBack(rootOp);
+        }
+
+        if (rootStyle.background.a > real(0.)) {
+            fillBox(l, Box{x, y, x + w, y + h}, rootM, solidPaint(l, rootStyle.background, real(1.)));
+        }
+
+        if (rootStyle.backgroundParts[MaskPartImage]) {
+            Vector<MaskLayer> layers(ctx);
+            Box bgBox = rootBox(l);
+
+            maskLayersOf(*nested, rootStyle.backgroundParts, true, layers);
+
+            for (size_t k = layers.length(); k-- > 0;) {
+                const MaskLayer& layer = layers[k];
+                ImageSource bgImage;
+
+                if (layer.source == MaskSource::Gradient) {
+                    drawLayer(l, rootStyle, layer, nullptr, boxSpace, rootVp, bgBox, bgBox);
+                } else if (layer.source != MaskSource::None && !startsWith(layer.url, SV("#")) && loadImageFrom(l, layer.url.data(), layer.url, bgImage)) {
+                    drawLayer(l, rootStyle, layer, &bgImage, boxSpace, rootVp, bgBox, bgBox);
+                }
+            }
+        }
+
+        u32 cornerIndex = (u32)l.out->length();
+        Op corner = groupOp(real(1.));
+
+        corner.clipFirst = (u32)l.clips.length();
+        corner.clipCount = 1;
+        corner.clipped = rootCornerClip(l, rootStyle, rootM, rootVp, x, y, w, h);
+
+        if (corner.clipped) {
+            l.out->pushBack(corner);
+        }
+
+        lowerChildren(l, nested->root, rootStyle, multiply(place, source.transform), Viewport{viewBox.x1 - viewBox.x0, viewBox.y1 - viewBox.y0, innerW, innerH, rootStyle.fontSize});
+
+        if (corner.clipped) {
+            endGroup(l, cornerIndex);
+        }
+
+        if (rootLayer) {
+            endGroup(l, rootIndex);
+        }
+
+        endGroup(l, imageIndex);
     }
 
     l.rootFontSize = outerFontSize;
@@ -35026,7 +35263,6 @@ void Render<M>::drawImage(Lowering& l, Node* node, const ImageSource& source, co
     l.sized = outerSized;
     l.marker = outerMarker;
     l.instance = outerInstance;
-    endGroup(l, imageIndex);
     l.bindingScope = outerBinding;
 }
 
@@ -35042,8 +35278,12 @@ bool Render<M>::imageRect(Pass& p, Node* node, const ComputedStyle& style, Viewp
     }
 
     R fs = style.fontSize;
-    bool autoWidth = isAuto(doc, node, AtomWidth, p.instance);
-    bool autoHeight = isAuto(doc, node, AtomHeight, p.instance);
+    u32 widthAtom = styledAttr(node, AtomWidth, p.instance);
+    u32 heightAtom = styledAttr(node, AtomHeight, p.instance);
+    Length widthLen;
+    Length heightLen;
+    bool autoWidth = !(widthAtom && attributeLength(doc, widthAtom, widthLen) && nonNegative(widthLen));
+    bool autoHeight = !(heightAtom && attributeLength(doc, heightAtom, heightLen) && nonNegative(heightLen));
 
     if (source.nested && (autoWidth || autoHeight) && (source.width <= real(0.) || source.height <= real(0.))) {
         Pass inner(ctx);
@@ -35055,15 +35295,15 @@ bool Render<M>::imageRect(Pass& p, Node* node, const ComputedStyle& style, Viewp
         measureRoot(inner, source.width, source.height);
         p.work = inner.work;
 
-        if (!source.ratio) {
+        if (!source.hasViewBox) {
             source.viewBox = Box{real(0.), real(0.), source.width, source.height};
         }
     }
 
     x = lengthOr(doc, node, AtomX, Axis::X, vp, fs, real(0.), p.instance);
     y = lengthOr(doc, node, AtomY, Axis::Y, vp, fs, real(0.), p.instance);
-    w = autoWidth ? source.width : lengthOr(doc, node, AtomWidth, Axis::X, vp, fs, real(0.), p.instance);
-    h = autoHeight ? source.height : lengthOr(doc, node, AtomHeight, Axis::Y, vp, fs, real(0.), p.instance);
+    w = autoWidth ? source.width : resolveLength(widthLen, Axis::X, vp, widen(fs));
+    h = autoHeight ? source.height : resolveLength(heightLen, Axis::Y, vp, widen(fs));
 
     // A source of a size keeps its ratio.
     if (autoWidth && !autoHeight && source.height > real(0.)) {

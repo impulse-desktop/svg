@@ -21,11 +21,11 @@ The checker uses `tst/oracle.py` and its usual two-level premultiplied RGBA
 tolerance. It exits 1 while differences remain, writes cell reports to
 `.build/broken/`, and reports a case as PASS once it matches. These known
 failures are separate from the passing `unit`/`tests` build groups.
-The `image-uri-leading-space-view.svg` and `xml-utf16-document.svg` cases
-currently unwind via D65 to a 1x1 fallback PNG. The checker reports these process failures instead of
+The `xml-utf16-document.svg` case
+currently unwinds via D65 to a 1x1 fallback PNG. The checker reports these process failures instead of
 cell reports and continues with the remaining cases.
 
-## Classification (29 remaining)
+## Classification (16 remaining)
 
 ### 3. XML 1.0 well-formedness, encodings, DTD & XInclude (16)
 - **XML 1.0 / Namespaces well-formedness (11; note D65 unwind interaction when embedded SVG fails XML parse):** `xml-chardata-cdata-close.svg`, `xml-comment-double-hyphen.svg`, `xml-empty-processing-target.svg`, `xml-entity-value-percent.svg`, `xml-expanded-attribute-duplicate.svg`, `xml-forbidden-character-reference.svg`, `xml-ignored-attribute-entity.svg`, `xml-multiple-doctypes.svg`, `xml-qualified-name-grammar.svg`, `xml-reserved-prefix-binding.svg`, `xml-unparsed-entity-reference.svg`
@@ -33,31 +33,15 @@ cell reports and continues with the remaining cases.
 - **XInclude (3):** `xinclude-discarded-fallback-style.svg`, `xinclude-language-fixup.svg`, `xinclude-text-encoding.svg`
 
 
-### 7. Images, Data URI, SVG views, `viewBox` & raster sampling (13)
-- **Data URI & fragment resolution (6):** `data-base64-header-whitespace.svg`, `data-base64-invalid-padding.svg`, `fragment-atom-without-target.svg`, `image-multiple-fragment-separators.svg`, `image-uri-leading-space-view.svg` (unwinds via D65 to 1x1), `image-view-percent-escape.svg`
-- **Embedded SVG sizing, effects, views, `viewBox` & raster scaling (7):** `anisotropic-raster-minification.svg`, `css-svg-view-aspect-ratio.svg`, `embedded-svg-root-effects.svg`, `embedded-svg-root-viewport.svg`, `image-invalid-size-auto.svg`, `image-relative-calc-natural-size.svg`, `image-view-natural-ratio.svg`
 
 ## Cases
 
-Remaining 29 confirmed failures:
+Remaining 16 confirmed failures:
 
 | Input | Expected behavior | Observed failure | Code hypothesis |
 | --- | --- | --- | --- |
-| `embedded-svg-root-effects.svg` | An image's SVG root applies opacity, clipping and filtering; its canvas paints its background. | 896 pixels differ across four cells. | `drawImage` lowers the nested root's children directly, skipping root effects and canvas painting. |
-| `anisotropic-raster-minification.svg` | Shrinking identical rows preserves the red and blue interiors of magnified columns. | All 192 interior pixels become purple. | `rasterPaint` chooses both prefilter levels from the most minified axis, collapsing the 8px-wide source to one texel. |
-| `data-base64-invalid-padding.svg` | Interior or excessive base64 padding makes an image resource invalid. | Both invalid resources draw, adding 512 pixels. | `decodeDataUri` skips every equals sign instead of validating its position and count. |
-| `image-view-percent-escape.svg` | A `%3B` separator selects the same SVG view as a literal semicolon. | The whole red/green image is fitted instead, 192 wrong pixels. | `loadImageFrom` passes an undecoded fragment to `viewPart` and `fragmentView`. |
-| `fragment-atom-without-target.svg` | An unrelated attribute must not block a local href's percent-decoded ID lookup. | All 256 expected green pixels disappear. | `fragmentAtom` treats an interned string as an existing target and returns before checking the decoded ID. |
-| `image-relative-calc-natural-size.svg` | The embedded root's `calc(2em)` width is 32px; the image's half-width clip retains all 8px of green content. | Half the green rectangle disappears, 64 missing pixels. | `givenSize` and `explicitSide` test the unresolved `Length.value`, zero for relative calculations, before resolving the positive size. |
-| `embedded-svg-root-viewport.svg` | The embedded root's `50vw` font is 16px, so its `1em` rectangle is 16px wide. | The rectangle is 32px wide, adding 256 pixels. | `drawImage` computes the nested root's style with the outer viewport before entering the nested document's length context. |
-| `image-multiple-fragment-separators.svg` | The PNG body ends at the first `#`; the complete `part#tail` fragment leaves its green pixels intact. | All 256 expected pixels disappear. | `loadImageFrom` searches backward for the last `#`, leaving `#part` in the data body and invalidating its decoding. |
-| `data-base64-header-whitespace.svg` | Spaces before the base64 keyword or at the end of the MIME header still select base64 decoding. | Both 256-pixel images disappear. | `decodeDataUri` checks the untrimmed header for the literal seven-character suffix `;base64`. |
-| `css-svg-view-aspect-ratio.svg` | Both fragment forms override preserveAspectRatio to none while retaining the root's viewBox, stretching each white half to 16px. | Each square loses its left 8px, 256 missing pixels in total. | `fragmentView` validates but discards preserveAspectRatio, and `loadImageFrom` retains a named view only when it supplies its own viewBox. |
-| `image-view-natural-ratio.svg` | A selected 32-by-16 view supplies aspect ratio 2, so natural width 16 gives height 8. | Both 8px-high green images move down by 4px, 256 wrong pixels in total. | `loadImageFrom` calls `givenSize` before selecting the view, retaining the 16px height inferred from the root's square viewBox. |
 | `xml-internal-default-attribute.svg` | The internal attribute-list declaration supplies the rectangle's lime fill. | The 256-pixel square is black. | `parseDoctype` handles entity declarations but skips ATTLIST declarations, so `parseElement` never receives the default attribute. |
-| `image-uri-leading-space-view.svg` | URL parsing removes the surrounding spaces before selecting the embedded SVG view, retaining the green square. | All 256 expected pixels disappear. | `loadImageFrom` checks the untrimmed reference before splitting data-URI fragments; `decodeDataUri` trims later and leaves #square inside the XML body. |
 | `xml-forbidden-character-reference.svg` | The embedded XML 1.0 resource is not well formed because it references U+0001, so the image is empty. | 256 extra opaque pixels from the invalid image. | `characterReference` rejects zero and surrogates but accepts other code points outside XML 1.0's Char production. |
-| `image-invalid-size-auto.svg` | The invalid width presentation attribute is ignored; initial auto uses the image's 16px natural width. | All 256 expected pixels disappear. | `isAuto` tests the raw attribute's presence and literal keyword; `imageRect` then treats its invalid length as an explicit zero size. |
 | `xml-expanded-attribute-duplicate.svg` | Two attributes with the same namespace URI and local name invalidate the embedded SVG. | The invalid image draws a green square, 256 extra pixels. | `parseElement` checks raw attribute names for duplicates before resolving their namespace prefixes. |
 | `xinclude-text-encoding.svg` | The UTF-16 stylesheet, or the identical fallback if that encoding is unavailable, makes the rectangle lime. | All 256 pixels remain red. | `include` ignores encoding, appends the fetched bytes as text and reports success, suppressing fallback. |
 | `xml-reserved-prefix-binding.svg` | Rebinding the reserved xml prefix invalidates the embedded SVG, leaving the image empty. | The invalid resource draws all 256 green pixels. | `parseElement` records namespace declarations without validating reserved bindings; `resolvePrefix` silently supplies xml's built-in URI. |
