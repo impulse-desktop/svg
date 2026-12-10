@@ -6943,6 +6943,7 @@ namespace {
         struct Pass;
         struct PatternProgramKey;
         struct PatternProgram;
+        struct ContextFrame;
         struct Lowering;
         struct Raster;
         struct TransformBasis;
@@ -7015,15 +7016,15 @@ namespace {
         void storePixel(u16* p, const R* c);
         Matrix identity();
         Matrix translation(R x, R y);
-        Matrix placeTranslation(const Document& doc, const Node* node, Viewport vp, R fontSize);
-        bool ownLength(const Document& doc, const Node* node, u32 name, Wide& out);
+        Matrix placeTranslation(const Document& doc, const Node* node, Viewport vp, R fontSize, const u32* const* instance = nullptr);
+        bool ownLength(const Document& doc, const Node* node, u32 name, Wide& out, const u32* const* instance = nullptr);
         static bool absolute(const Length& length);
         bool gradientOwn(Lowering& l, Node* gradient, u32 name, bool fallback);
         bool placedFrom(Matrix& space, Wide x, Wide y, R extent, R reach, DevicePaint* paint);
         R surfaceReach(const Lowering& l, const Matrix& inverse, R extent);
         bool stopsOff(const Lowering& l, const DevicePaint* paint, const Matrix& space, R extent);
         bool surfaceMiddle(const Lowering& l, const Matrix& plain, Point& middle, Matrix& moved, Matrix& inverse);
-        bool ownPlace(const Document& doc, const Node* node, Wide& x, Wide& y);
+        bool ownPlace(const Document& doc, const Node* node, Wide& x, Wide& y, const u32* const* instance = nullptr);
         Matrix scaling(R x, R y);
         Matrix multiply(const Matrix& m, const Matrix& n);
         R linearReach(const Matrix& m);
@@ -7133,8 +7134,8 @@ namespace {
         Wide boxFraction(Length length, Viewport vp, Wide fontSize);
         bool attributeLength(const Document& doc, u32 atom, Length& out);
         template <typename Number>
-        bool lengthAttribute(const Document& doc, const Node* node, u32 name, Axis axis, Viewport vp, R fontSize, Number& out);
-        R lengthOr(const Document& doc, const Node* node, u32 name, Axis axis, Viewport vp, R fontSize, R fallback);
+        bool lengthAttribute(const Document& doc, const Node* node, u32 name, Axis axis, Viewport vp, R fontSize, Number& out, const u32* const* instance = nullptr);
+        R lengthOr(const Document& doc, const Node* node, u32 name, Axis axis, Viewport vp, R fontSize, R fallback, const u32* const* instance = nullptr);
         R computedFontSize(const Document& doc, u32 value, R parent, Viewport vp);
         bool referenceOf(const Document& doc, const Node* node, u32 name, Axis axis, Viewport vp, R fontSize, R size, R& out);
 
@@ -7346,7 +7347,7 @@ namespace {
         int filterInput(const Document& doc, const Node* node, u32 name, const Vector<FilterPrimitive>& done, int fallback);
         Filter* lowerFilter(Lowering& l, Node* element, const ComputedStyle& parent, const Matrix& m, Viewport vp, Node* filterNode);
         Filter* functionFilter(Lowering& l, const FilterItem& item, const Matrix& m, bool linear);
-        Box contextBoxOf(Lowering& l);
+        Box contextBoxOf(Lowering& l, ContextFrame& frame);
         Filter* lowerFilters(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp);
         void lowerChildren(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& ctm, Viewport vp);
         u32** instanceStyles(Pass& l, Node* target, Node* host);
@@ -7366,7 +7367,7 @@ namespace {
         void lowerViewport(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp, Node* content, R x, R y, R w, R h, bool clip, const Wide* own = nullptr);
         void givenSize(const Document& doc, const Node* root, R& width, R& height);
         bool explicitSide(const Document& doc, const Node* root, u32 name);
-        bool givenSide(const Document& doc, const Node* node, u32 name);
+        bool givenSide(const Document& doc, const Node* node, u32 name, const u32* const* instance = nullptr);
         Matrix rootContent(Lowering& l, Node* node);
         Matrix rootStretch(const Lowering& l);
         Matrix rootUnstretch(const Lowering& l);
@@ -7386,8 +7387,8 @@ namespace {
         R transformFont(const Pass& l, const Node* node, u32 property, Viewport vp, R fallback);
         bool transformAnchor(Pass& l, Node* node, const ComputedStyle& parent, Viewport vp, Point& o, TransformBasis& basis, R* z = nullptr);
         Point perspectiveOriginOf(Pass& l, Node* node, const ComputedStyle& parent, Viewport vp, const ComputedStyle& style);
-        void elementTransform(const Document& doc, const Node* node, const TransformBasis* basis, TransformBuilder& b, u32 transform);
-        Matrix evaluateTransform(const Document& doc, const Node* node, const TransformBasis& basis, Projective* perspective, Matrix4* full, u32 transform);
+        void elementTransform(const Document& doc, const Node* node, const TransformBasis* basis, TransformBuilder& b, u32 transform, const u32* const* instance = nullptr);
+        Matrix evaluateTransform(const Document& doc, const Node* node, const TransformBasis& basis, Projective* perspective, Matrix4* full, u32 transform, const u32* const* instance = nullptr);
         Matrix boxTransform(Pass& p, Node* node, const ComputedStyle& parent, Viewport vp);
         void lowerImageContent(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp, R x, R y, R w, R h, R unitX, R unitY);
         void lowerContent(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp);
@@ -8000,9 +8001,6 @@ namespace {
         u32* classes;
         u32 classCount;
         bool classesReady;
-        // Geometry declarations that explicitly inherit. Their parent can
-        // change when this element is cloned into a use shadow tree.
-        u32 inheritedShapeGeometry;
         // Whether a child element or text, white space too, is in it.
         bool filled;
     };
@@ -8049,9 +8047,10 @@ namespace {
         Vector<Layer> layers;
         bool structural;
         // Whether a selector has :lang(), whose instances' language is
-        // their host's; the host of the instance being cascaded.
+        // their host's; the resolved host language of the instance being
+        // cascaded.
         bool languages;
-        const Node* instanceHost;
+        StringView instanceLanguage;
         // The geometry values of declarations, by node in document order.
         Vector<GeometryValue> geometry;
         // The values of declarations and of attributes read as CSS, 0 none;
@@ -8328,7 +8327,7 @@ namespace {
         u32 server;
         PaintKind fallback;
         Color fallbackColor;
-        bool context;
+        u8 context;
     };
 
     enum Verb : u8 {
@@ -9059,7 +9058,7 @@ namespace {
         PaintValue contextStroke;
         u32** instance;
         Vector<Node*> instanceTargets;
-        Vector<Node*> instanceHosts;
+        Vector<u32> instanceLanguages;
         Vector<u32> instanceSets;
         Vector<u32**> instanceMaps;
         Vector<CachedImage*> images;
@@ -9085,7 +9084,7 @@ Render<M>::Pass::Pass(Context& ctx)
     , hosts(ctx)
     , documentStyles(ctx)
     , instanceTargets(ctx)
-    , instanceHosts(ctx)
+    , instanceLanguages(ctx)
     , instanceSets(ctx)
     , instanceMaps(ctx)
     , images(ctx)
@@ -9118,6 +9117,18 @@ namespace {
         u32 first;
         u32 count;
         u32 next;
+    };
+
+    template <class M>
+    struct Render<M>::ContextFrame {
+        Matrix matrix;
+        Box box;
+        Node* target;
+        const ComputedStyle* style;
+        Viewport viewport;
+        R width;
+        R height;
+        u32** instance;
     };
 
     template <class M>
@@ -9160,16 +9171,13 @@ namespace {
         Matrix planeFromLayer;
         bool extends;
         // The space and the box context paints refer to: given, or, while
-        // contextTarget is set, the box of the element a use instances, which
-        // is measured, in the use's style, viewport and instance size, when
-        // a context paint first asks for it.
-        Matrix contextMatrix;
-        Box contextBox;
-        Node* contextTarget;
-        const ComputedStyle* contextStyle;
-        Viewport contextViewport;
-        R contextWidth;
-        R contextHeight;
+        // target is set, the box of the element a use instances, which is
+        // measured, in the use's style, viewport and instance size, when
+        // a context paint first asks for it. Fill and stroke keep separate
+        // frames so recursive context-fill/context-stroke retain their own
+        // originating host's frame.
+        ContextFrame contextFillFrame;
+        ContextFrame contextStrokeFrame;
         // How deep in patterns' content the lowering is: that content is
         // drawn again for each piece of a tile.
         u32 patternDepth;
@@ -11270,6 +11278,82 @@ namespace {
         }
 
         return 0;
+    }
+
+    static constexpr u32 geometryCount = 19;
+    static constexpr u32 geomFlag = 0x80000000u;
+
+    static int geometrySlot(u32 attr) {
+        switch (attr) {
+            case AtomX:
+                return 0;
+            case AtomY:
+                return 1;
+            case AtomWidth:
+                return 2;
+            case AtomHeight:
+                return 3;
+            case AtomCx:
+                return 4;
+            case AtomCy:
+                return 5;
+            case AtomR:
+                return 6;
+            case AtomRx:
+                return 7;
+            case AtomRy:
+                return 8;
+            case AtomD:
+                return 9;
+            case AtomTransform:
+                return 10;
+            case AtomTransformOrigin:
+                return 11;
+            case AtomTransformBox:
+                return 12;
+            case AtomTranslateProperty:
+                return 13;
+            case AtomRotateProperty:
+                return 14;
+            case AtomScaleProperty:
+                return 15;
+            case AtomPathLength:
+                return 16;
+            case AtomGradientTransform:
+                return 17;
+            case AtomPatternTransform:
+                return 18;
+            default:
+                return -1;
+        }
+    }
+
+    static u32 styleGeometry(const u32* style, u32 attr) {
+        if (style && (style[propertyCount + 1] & geomFlag)) {
+            int slot = geometrySlot(attr);
+
+            if (slot >= 0) {
+                return style[propertyCount + 2 + (u32)slot];
+            }
+        }
+
+        return 0;
+    }
+
+    static u32 styledAttr(const Node* node, u32 name, const u32* const* instance = nullptr) {
+        const u32* style = instance && instance[node->index] ? instance[node->index] : node->style;
+
+        if (u32 over = styleGeometry(style, name)) {
+            return over;
+        }
+
+        return attribute(node, name);
+    }
+
+    static u32 inheritedGeometryBits(const Node* node, const u32* const* instance = nullptr) {
+        const u32* style = instance && instance[node->index] ? instance[node->index] : node->style;
+
+        return style ? (style[propertyCount + 1] & ~geomFlag) : 0;
     }
 
     static Node* elementById(const Document& doc, u32 atom) {
@@ -16083,10 +16167,12 @@ namespace {
             }
         }
 
-        for (Node* sibling = anchor->next; sibling; sibling = sibling->next) {
-            for (Node* node = sibling; node; node = nextNode(node, sibling)) {
-                if (matchList(doc, node, condition, anchor, boundary)) {
-                    return true;
+        if (anchor != boundary) {
+            for (Node* sibling = anchor->next; sibling; sibling = sibling->next) {
+                for (Node* node = sibling; node; node = nextNode(node, sibling)) {
+                    if (matchList(doc, node, condition, anchor, boundary)) {
+                        return true;
+                    }
                 }
             }
         }
@@ -16197,7 +16283,11 @@ namespace {
                 return textOf(doc, value);
             }
 
-            node = node == boundary ? doc.instanceHost : node->parent;
+            if (node == boundary) {
+                return doc.instanceLanguage;
+            }
+
+            node = node->parent;
         }
 
         return StringView();
@@ -16218,11 +16308,11 @@ namespace {
 
                 return false;
             case Test::FirstChild:
-                return !node->prev;
+                return node == boundary || !node->prev;
             case Test::LastChild:
-                return !node->next;
+                return node == boundary || !node->next;
             case Test::OnlyChild:
-                return !node->prev && !node->next;
+                return node == boundary || (!node->prev && !node->next);
             case Test::NthChild:
             case Test::NthOfType: {
                 // A child's index among its siblings, of its type or that
@@ -16234,15 +16324,17 @@ namespace {
                     return false;
                 }
 
-                for (Node* sibling = condition.last ? node->next : node->prev; sibling; sibling = condition.last ? sibling->next : sibling->prev) {
-                    index += typed ? sibling->name == node->name : (!condition.listCount || matchList(doc, sibling, condition, scope, boundary));
+                if (node != boundary) {
+                    for (Node* sibling = condition.last ? node->next : node->prev; sibling; sibling = condition.last ? sibling->next : sibling->prev) {
+                        index += typed ? sibling->name == node->name : (!condition.listCount || matchList(doc, sibling, condition, scope, boundary));
+                    }
                 }
 
                 return nthIndex(condition, index);
             }
             case Test::Root:
                 // An instance's nodes are never the root.
-                return node == doc.root;
+                return !boundary && node == doc.root;
             case Test::Empty:
                 return !node->filled;
             case Test::Scope:
@@ -16369,26 +16461,6 @@ namespace {
 
                 return false;
         }
-    }
-
-    static void setAttribute(Document& doc, Node* node, u32 name, u32 value) {
-        for (u32 i = 0; i < node->count; i++) {
-            if (node->attributes[i].name == name) {
-                node->attributes[i].value = value;
-
-                return;
-            }
-        }
-
-        Attribute* attributes = (Attribute*)doc.pool->allocate(sizeof(Attribute) * (node->count + 1));
-
-        if (node->count) {
-            memcpy(attributes, node->attributes, sizeof(Attribute) * node->count);
-        }
-
-        attributes[node->count] = Attribute{name, value};
-        node->attributes = attributes;
-        node->count++;
     }
 
     // A declaration of a geometry property, the last of the highest
@@ -17302,18 +17374,23 @@ u32* Render<M>::cascadeNode(Document& doc, Node* node, const Node* boundary, u32
     }
 
     u32 set = customs.empty() ? inherited : declareCustom(doc, applied, customs, inherited);
+    u32 geom[geometryCount];
+    bool hasGeom = false;
+    u32 inheritedShape = 0;
+
+    memset(geom, 0, sizeof(geom));
 
     for (u32 index : geometry) {
         const Applied declaration = applied[index];
         // The d and transform attributes are read by SVG's grammars,
         // which take no var() (D30).
         bool own = declaration.rule == presentationRule && (declaration.property == AtomD || declaration.property == AtomTransform);
-        u32 value = boundary ? 0 : (own ? declaration.value : resolvedValue(doc, applied, index, set));
+        u32 value = own ? declaration.value : resolvedValue(doc, applied, index, set);
         CssKeyword keyword = value ? valueKeyword(doc, value) : CssNone;
         u32 shapeBit = shapeGeometryBit(declaration.property);
 
         // A presentation attribute that wins is the attribute already.
-        if (boundary || (declaration.rule == presentationRule && value == declaration.value && (!shapeBit || keyword == CssNone))) {
+        if (declaration.rule == presentationRule && value == declaration.value && (!shapeBit || keyword == CssNone)) {
             continue;
         }
 
@@ -17322,32 +17399,45 @@ u32* Render<M>::cascadeNode(Document& doc, Node* node, const Node* boundary, u32
         // initial and unset, as no geometry property inherits, the
         // initial one.
         if (keyword == CssInherit) {
-            node->inheritedShapeGeometry |= shapeBit;
+            inheritedShape |= shapeBit;
         }
 
         if (keyword == CssInherit && declaration.property != AtomD) {
-            value = inheritedGeometry(doc, node->parent, declaration.property);
+            value = inheritedGeometry(doc, boundary && node == boundary ? nullptr : node->parent, declaration.property);
         } else if (keyword == CssInitial || keyword == CssUnset) {
             value = 0;
         }
 
-        doc.geometry.pushBack(GeometryValue{node->index, declaration.property, value});
+        if (!boundary) {
+            doc.geometry.pushBack(GeometryValue{node->index, declaration.property, value});
+        }
 
         bool transforming = declaration.property == AtomTransform || declaration.property == AtomTransformOrigin || declaration.property == AtomTranslate || declaration.property == AtomRotate || declaration.property == AtomScale;
         bool outer = node == doc.root && !transforming;
 
-        if ((geometryApplies(node->name, declaration.property) || declaration.property == AtomD) && !outer) {
-            setAttribute(doc, node, geometryAttribute(node->name, declaration.property), value ? geometryAtom(doc, declaration.property, value) : intern(doc.atoms, geometryInitial(declaration.property)));
+        if (!outer && (geometryApplies(node->name, declaration.property) || declaration.property == AtomD || node->name == AtomG || node->name == AtomA || node->name == AtomSwitch)) {
+            int slot = geometrySlot(geometryAttribute(node->name, declaration.property));
+
+            if (slot >= 0) {
+                geom[slot] = value ? geometryAtom(doc, declaration.property, value) : intern(doc.atoms, geometryInitial(declaration.property));
+                hasGeom = true;
+            }
         }
     }
 
-    u32* style = (u32*)doc.pool->allocate(sizeof(u32) * (propertyCount + 1));
+    size_t words = propertyCount + 2 + (hasGeom ? geometryCount : 0);
+    u32* style = (u32*)doc.pool->allocate(sizeof(u32) * words);
 
     for (u32 i = 0; i < propertyCount; i++) {
         style[i] = best[i].value ? resolvedValue(doc, applied, best[i].applied, set) : 0;
     }
 
     style[propertyCount] = set;
+    style[propertyCount + 1] = inheritedShape | (hasGeom ? geomFlag : 0u);
+
+    if (hasGeom) {
+        memcpy(style + propertyCount + 2, geom, sizeof(geom));
+    }
 
     return style;
 }
@@ -17378,7 +17468,7 @@ void Render<M>::cascade(Document& doc) {
 
     doc.layers.pushBack(Layer{0, 0, 0});
     doc.languages = false;
-    doc.instanceHost = nullptr;
+    doc.instanceLanguage = StringView();
     doc.variables = false;
     doc.substitutionBudget = 1 << 19;
     doc.customSets.pushBack(CustomSet{0, 0, 0});
@@ -18593,8 +18683,8 @@ bool Render<M>::attributeLength(const Document& doc, u32 atom, Length& out) {
 
 template <class M>
 template <typename Number>
-bool Render<M>::lengthAttribute(const Document& doc, const Node* node, u32 name, Axis axis, Viewport vp, R fontSize, Number& out) {
-    u32 value = attribute(node, name);
+bool Render<M>::lengthAttribute(const Document& doc, const Node* node, u32 name, Axis axis, Viewport vp, R fontSize, Number& out, const u32* const* instance) {
+    u32 value = styledAttr(node, name, instance);
     Length length;
 
     if (!value || !attributeLength(doc, value, length)) {
@@ -18611,8 +18701,8 @@ bool Render<M>::lengthAttribute(const Document& doc, const Node* node, u32 name,
 // relative unit, a percentage or a math function, none; a narrower mode
 // keeps the maps it makes exact (Matrix::wide).
 template <class M>
-bool Render<M>::ownLength(const Document& doc, const Node* node, u32 name, Wide& out) {
-    u32 value = attribute(node, name);
+bool Render<M>::ownLength(const Document& doc, const Node* node, u32 name, Wide& out, const u32* const* instance) {
+    u32 value = styledAttr(node, name, instance);
     Length length;
 
     if (!value || !attributeLength(doc, value, length) || !absolute(length)) {
@@ -18648,28 +18738,28 @@ bool Render<M>::absolute(const Length& length) {
 }
 
 template <class M>
-auto Render<M>::lengthOr(const Document& doc, const Node* node, u32 name, Axis axis, Viewport vp, R fontSize, R fallback) -> R {
+auto Render<M>::lengthOr(const Document& doc, const Node* node, u32 name, Axis axis, Viewport vp, R fontSize, R fallback, const u32* const* instance) -> R {
     R value;
 
-    return lengthAttribute(doc, node, name, axis, vp, fontSize, value) ? value : fallback;
+    return lengthAttribute(doc, node, name, axis, vp, fontSize, value, instance) ? value : fallback;
 }
 
 // The translation by an element's x and y; of the document's own lengths
 // or of none, exact (Matrix::wide).
 template <class M>
-auto Render<M>::placeTranslation(const Document& doc, const Node* node, Viewport vp, R fontSize) -> Matrix {
-    Matrix out = translation(lengthOr(doc, node, AtomX, Axis::X, vp, fontSize, real(0.)), lengthOr(doc, node, AtomY, Axis::Y, vp, fontSize, real(0.)));
+auto Render<M>::placeTranslation(const Document& doc, const Node* node, Viewport vp, R fontSize, const u32* const* instance) -> Matrix {
+    Matrix out = translation(lengthOr(doc, node, AtomX, Axis::X, vp, fontSize, real(0.), instance), lengthOr(doc, node, AtomY, Axis::Y, vp, fontSize, real(0.), instance));
     Wide x = num(0.);
     Wide y = num(0.);
 
-    return ownPlace(doc, node, x, y) ? exactly(out, num(1.), num(0.), num(0.), num(1.), x, y) : out;
+    return ownPlace(doc, node, x, y, instance) ? exactly(out, num(1.), num(0.), num(0.), num(1.), x, y) : out;
 }
 
 // Whether an element's x and y are the document's own lengths or none,
 // and those.
 template <class M>
-bool Render<M>::ownPlace(const Document& doc, const Node* node, Wide& x, Wide& y) {
-    return (!attribute(node, AtomX) || ownLength(doc, node, AtomX, x)) && (!attribute(node, AtomY) || ownLength(doc, node, AtomY, y));
+bool Render<M>::ownPlace(const Document& doc, const Node* node, Wide& x, Wide& y, const u32* const* instance) {
+    return (!styledAttr(node, AtomX, instance) || ownLength(doc, node, AtomX, x, instance)) && (!styledAttr(node, AtomY, instance) || ownLength(doc, node, AtomY, y, instance));
 }
 
 template <class M>
@@ -19361,7 +19451,7 @@ bool Render<M>::parsePaint(const Document& doc, Tokens value, PaintValue& out) {
 
     out.server = 0;
     out.fallback = PaintKind::None;
-    out.context = false;
+    out.context = 0;
 
     if (isKeyword(value, SV("none"))) {
         out.kind = PaintKind::None;
@@ -22026,12 +22116,27 @@ bool Render<M>::shapeLengthOf(const Pass& l, const Node* node, u32 property, Axi
     const Node* source = node;
     u32 bit = shapeGeometryBit(property);
 
-    for (u32 depth = 0; source && (source->inheritedShapeGeometry & bit); depth++) {
+    for (u32 depth = 0; source && (inheritedGeometryBits(source, l.instance) & bit); depth++) {
         source = depth < 256 ? geometryParent(l, source) : nullptr;
     }
 
-    u32 atom = attribute(node, property);
-    u32 value = source == node ? (atom ? atomValue | atom : 0) : inheritedGeometry(*l.doc, source, property);
+    u32 value = 0;
+
+    if (source == node) {
+        u32 atom = styledAttr(node, property, l.instance);
+
+        value = atom ? atomValue | atom : 0;
+    } else if (source) {
+        const u32* sourceStyle = l.instance && l.instance[source->index] ? l.instance[source->index] : source->style;
+        u32 atom = styleGeometry(sourceStyle, property);
+
+        if (!atom && geometryApplies(source->name, property)) {
+            atom = attribute(source, property);
+        }
+
+        value = atom ? atomValue | atom : inheritedGeometry(*l.doc, source, property);
+    }
+
     Token one;
     Length length;
 
@@ -22063,12 +22168,27 @@ bool Render<M>::shapeOwn(const Pass& l, const Node* node, u32 property, Wide& ou
     const Node* source = node;
     u32 bit = shapeGeometryBit(property);
 
-    for (u32 depth = 0; source && (source->inheritedShapeGeometry & bit); depth++) {
+    for (u32 depth = 0; source && (inheritedGeometryBits(source, l.instance) & bit); depth++) {
         source = depth < 256 ? geometryParent(l, source) : nullptr;
     }
 
-    u32 atom = attribute(node, property);
-    u32 value = source == node ? (atom ? atomValue | atom : 0) : inheritedGeometry(*l.doc, source, property);
+    u32 value = 0;
+
+    if (source == node) {
+        u32 atom = styledAttr(node, property, l.instance);
+
+        value = atom ? atomValue | atom : 0;
+    } else if (source) {
+        const u32* sourceStyle = l.instance && l.instance[source->index] ? l.instance[source->index] : source->style;
+        u32 atom = styleGeometry(sourceStyle, property);
+
+        if (!atom && geometryApplies(source->name, property)) {
+            atom = attribute(source, property);
+        }
+
+        value = atom ? atomValue | atom : inheritedGeometry(*l.doc, source, property);
+    }
+
     Token one;
     Length length;
 
@@ -22110,12 +22230,12 @@ bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle&
 
     switch (node->name) {
         case AtomPath: {
-            u32 d = attribute(node, AtomD);
+            u32 d = styledAttr(node, AtomD, l.instance);
             const Node* at = node;
 
             for (u32 hops = 0; d && hops < 64 && equalsIgnoreCase(trim(textOf(doc, d)), SV("inherit")); hops++) {
                 at = geometryParent(l, at);
-                d = at ? attribute(at, AtomD) : 0;
+                d = at ? styledAttr(at, AtomD, l.instance) : 0;
             }
 
             if (d && M::exact) {
@@ -26706,7 +26826,7 @@ auto Render<M>::computeStyle(Pass& l, const Node* node, const ComputedStyle& par
 
                     if (l.hasContext) {
                         target = contextFill ? l.contextFill : l.contextStroke;
-                        target.context = true;
+                        target.context = contextFill ? 1 : 2;
                     }
                 } else {
                     // The cascade keeps the paints that parse.
@@ -27430,14 +27550,40 @@ auto Render<M>::computeStyle(Pass& l, const Node* node, const ComputedStyle& par
 
 template <class M>
 auto Render<M>::documentStyle(Pass& l, Node* node, Viewport vp) -> const ComputedStyle& {
-    if (ComputedStyle* known = l.documentStyles[node->index]) {
-        return *known;
+    bool instanced = l.instance && l.instance[node->index];
+    Node* up = instanced ? const_cast<Node*>(geometryParent(l, node)) : node->parent;
+
+    if (!instanced && !l.hosts.empty()) {
+        for (Node* p = node; p; p = p->parent) {
+            for (size_t k = l.hosts.length(); k >= 2; k -= 2) {
+                if (l.hosts[k - 2] == p) {
+                    instanced = true;
+                    break;
+                }
+            }
+
+            if (instanced) {
+                break;
+            }
+        }
+
+        if (instanced) {
+            up = const_cast<Node*>(geometryParent(l, node));
+        }
     }
 
-    ComputedStyle parent = node->parent ? documentStyle(l, node->parent, vp) : initialStyle();
+    if (!instanced) {
+        if (ComputedStyle* known = l.documentStyles[node->index]) {
+            return *known;
+        }
+    }
+
+    ComputedStyle parent = up ? documentStyle(l, up, vp) : initialStyle();
     ComputedStyle* style = l.pool->template make<ComputedStyle>(computeStyle(l, node, parent, vp));
 
-    l.documentStyles.mut(node->index) = style;
+    if (!instanced) {
+        l.documentStyles.mut(node->index) = style;
+    }
 
     return *style;
 }
@@ -27659,11 +27805,11 @@ auto Render<M>::solidPaint(Lowering& l, Color color, R opacity) -> DevicePaint* 
 }
 
 namespace {
-    static u32 patternAttribute(const Document& doc, Node* pattern, u32 name, Node** owner) {
+    static u32 patternAttribute(const Document& doc, Node* pattern, u32 name, Node** owner, const u32* const* instance = nullptr) {
         Node* node = pattern;
 
         for (u32 hops = 0; hops < 16; hops++) {
-            if (u32 value = attribute(node, name)) {
+            if (u32 value = styledAttr(node, name, instance)) {
                 if (owner) {
                     *owner = node;
                 }
@@ -27768,8 +27914,8 @@ bool Render<M>::clipCut(const ComputedStyle& style, R w, R h, Viewport vp, Box& 
 }
 
 namespace {
-    static bool hasResourceTransform(const Node* node, u32 transform) {
-        return transform || attribute(node, AtomTranslateProperty) || attribute(node, AtomRotateProperty) || attribute(node, AtomScaleProperty);
+    static bool hasResourceTransform(const Node* node, u32 transform, const u32* const* instance = nullptr) {
+        return transform || styledAttr(node, AtomTranslateProperty, instance) || styledAttr(node, AtomRotateProperty, instance) || styledAttr(node, AtomScaleProperty, instance);
     }
 }
 
@@ -27783,13 +27929,13 @@ auto Render<M>::referencedTransform(Pass& l, Node* node, u32 transform, Box box,
     Viewport ref{box.x1 - box.x0, box.y1 - box.y0, vp.screenWidth, vp.screenHeight, vp.rootFontSize};
     TransformBasis basis{ref, ownFont, {transformFont(l, node, AtomTranslate, vp, ownFont), transformFont(l, node, AtomRotate, vp, ownFont), transformFont(l, node, AtomScale, vp, ownFont), transformFont(l, node, AtomTransform, vp, ownFont)}, true};
     Projective solid{{}, false, false, false};
-    Matrix m = evaluateTransform(*l.doc, node, basis, &solid, nullptr, transform);
+    Matrix m = evaluateTransform(*l.doc, node, basis, &solid, nullptr, transform, l.instance);
 
     if (solid.solid) {
         m = identity();
     }
 
-    u32 origin = attribute(node, AtomTransformOrigin);
+    u32 origin = styledAttr(node, AtomTransformOrigin, l.instance);
     Token one;
 
     if (!origin) {
@@ -27981,10 +28127,10 @@ auto Render<M>::patternPaint(Lowering& l, Node* pattern, R opacity, Box bbox, co
         space = multiply(space, Matrix{bw, real(0.), real(0.), bh, bbox.x0, bbox.y0});
     }
 
-    u32 transform = patternAttribute(doc, pattern, AtomPatternTransform, nullptr);
+    u32 transform = patternAttribute(doc, pattern, AtomPatternTransform, nullptr, l.instance);
     Matrix local;
 
-    if (hasResourceTransform(pattern, transform)) {
+    if (hasResourceTransform(pattern, transform, l.instance)) {
         local = referencedTransform(l, pattern, transform, boxUnits ? Box{real(0.), real(0.), real(1.), real(1.)} : Box{real(0.), real(0.), vp.width, vp.height}, vp);
         space = multiply(space, local);
     }
@@ -28165,12 +28311,12 @@ auto Render<M>::patternPaint(Lowering& l, Node* pattern, R opacity, Box bbox, co
 }
 
 namespace {
-    static u32 gradientAttribute(const Document& doc, Node* gradient, u32 name, Node** owner = nullptr) {
+    static u32 gradientAttribute(const Document& doc, Node* gradient, u32 name, Node** owner = nullptr, const u32* const* instance = nullptr) {
         Node* node = gradient;
         bool specific = name == AtomX1 || name == AtomY1 || name == AtomX2 || name == AtomY2 || name == AtomCx || name == AtomCy || name == AtomR || name == AtomFx || name == AtomFy || name == AtomFr;
 
         for (u32 hops = 0; hops < 16; hops++) {
-            if (u32 value = attribute(node, name); value && (!specific || node->name == gradient->name)) {
+            if (u32 value = styledAttr(node, name, instance); value && (!specific || node->name == gradient->name)) {
                 if (owner) {
                     *owner = node;
                 }
@@ -28428,9 +28574,9 @@ template <class M>
 bool Render<M>::singularTransform(Pass& l, Node* server, Viewport vp) {
     const Document& doc = *l.doc;
     bool pattern = server->name == AtomPattern;
-    u32 transform = pattern ? patternAttribute(doc, server, AtomPatternTransform, nullptr) : gradientAttribute(doc, server, AtomGradientTransform);
+    u32 transform = pattern ? patternAttribute(doc, server, AtomPatternTransform, nullptr, l.instance) : gradientAttribute(doc, server, AtomGradientTransform, nullptr, l.instance);
 
-    if (!hasResourceTransform(server, transform)) {
+    if (!hasResourceTransform(server, transform, l.instance)) {
         return false;
     }
 
@@ -28446,13 +28592,13 @@ bool Render<M>::singularTransform(Pass& l, Node* server, Viewport vp) {
         using Parse = Render<ParseMode>;
         typename Parse::TransformBasis given{viewportAs<typename Parse::Viewport>(basis.box), widen(basis.fontSize), {widen(basis.propFont[0]), widen(basis.propFont[1]), widen(basis.propFont[2]), widen(basis.propFont[3])}, true};
         typename Parse::Projective solid{{}, false, false, false};
-        typename Parse::Matrix m = reader().evaluateTransform(doc, server, given, &solid, nullptr, transform);
+        typename Parse::Matrix m = reader().evaluateTransform(doc, server, given, &solid, nullptr, transform, l.instance);
         typename Parse::Matrix inverse;
 
         return !solid.solid && !reader().invert(m, inverse);
     } else {
         Projective solid{{}, false, false, false};
-        Matrix m = evaluateTransform(doc, server, basis, &solid, nullptr, transform);
+        Matrix m = evaluateTransform(doc, server, basis, &solid, nullptr, transform, l.instance);
         Matrix inverse;
 
         return !solid.solid && !invert(m, inverse);
@@ -28526,11 +28672,11 @@ auto Render<M>::gradientPaint(Lowering& l, Node* gradient, R opacity, Box bbox, 
 
     Matrix space = ctm;
     Matrix gradientMatrix = identity();
-    u32 transform = gradientAttribute(doc, gradient, AtomGradientTransform);
+    u32 transform = gradientAttribute(doc, gradient, AtomGradientTransform, nullptr, l.instance);
 
     // In bounding box units the transform works in the box's own
     // space, where it is the unit square.
-    if (hasResourceTransform(gradient, transform)) {
+    if (hasResourceTransform(gradient, transform, l.instance)) {
         gradientMatrix = referencedTransform(l, gradient, transform, boxUnits ? Box{real(0.), real(0.), real(1.), real(1.)} : Box{real(0.), real(0.), vp.width, vp.height}, vp);
     }
 
@@ -28766,11 +28912,11 @@ auto Render<M>::gradientPaint(Lowering& l, Node* gradient, R opacity, Box bbox, 
 }
 
 namespace {
-    static u32 meshAttribute(const Document& doc, Node* mesh, u32 name, Node** owner = nullptr) {
+    static u32 meshAttribute(const Document& doc, Node* mesh, u32 name, Node** owner = nullptr, const u32* const* instance = nullptr) {
         Node* node = mesh;
 
         for (u32 hops = 0; hops < 16; hops++) {
-            if (u32 value = attribute(node, name)) {
+            if (u32 value = styledAttr(node, name, instance)) {
                 if (owner) {
                     *owner = node;
                 }
@@ -29179,13 +29325,13 @@ auto Render<M>::meshPaint(Lowering& l, Node* mesh, R opacity, Box bbox, const Ma
     // The 2016 draft names a mesh's own transform transform; the other
     // gradients' name for it, gradientTransform, means the same plainly
     // (README, the goal, rule 3), where transform is not given.
-    u32 transform = meshAttribute(doc, mesh, AtomTransform);
+    u32 transform = meshAttribute(doc, mesh, AtomTransform, nullptr, l.instance);
 
     if (!transform) {
-        transform = meshAttribute(doc, mesh, AtomGradientTransform);
+        transform = meshAttribute(doc, mesh, AtomGradientTransform, nullptr, l.instance);
     }
 
-    if (hasResourceTransform(mesh, transform)) {
+    if (hasResourceTransform(mesh, transform, l.instance)) {
         Matrix m = referencedTransform(l, mesh, transform, boxUnits ? Box{real(0.), real(0.), real(1.), real(1.)} : Box{real(0.), real(0.), vp.width, vp.height}, vp);
 
         space = multiply(space, m);
@@ -29637,8 +29783,8 @@ namespace {
     };
 
     static bool imageReachable(const Document& doc, const Node* node);
-    static bool isAuto(const Document& doc, const Node* node, u32 name);
-    static bool transformed(const Node* node);
+    static bool isAuto(const Document& doc, const Node* node, u32 name, const u32* const* instance = nullptr);
+    static bool transformed(const Node* node, const u32* const* instance = nullptr);
 }
 
 // Adds a box, through a matrix, to another.
@@ -29657,7 +29803,10 @@ void Render<M>::childExtent(Pass& p, Node* child, const Matrix& m, const Compute
     Matrix full = multiply(m, boxTransform(p, child, inherited, vp));
 
     if (child->name == AtomUse) {
-        full = multiply(full, placeTranslation(*p.doc, child, vp, inherited.fontSize));
+        const u32* values = p.instance && p.instance[child->index] ? p.instance[child->index] : child->style;
+        R fs = computedFontSize(*p.doc, values[AtomFontSize - firstProperty], inherited.fontSize, vp);
+
+        full = multiply(full, placeTranslation(*p.doc, child, vp, fs, p.instance));
     }
 
     if (how.tight) {
@@ -29778,10 +29927,10 @@ void Render<M>::elementExtent(Pass& p, Node* node, const ComputedStyle& parent, 
     }
 
     if (symbol) {
-        R w = p.sizedWidth >= real(0.) ? p.sizedWidth : lengthOr(doc, node, AtomWidth, Axis::X, vp, fs, vp.width);
-        R h = p.sizedHeight >= real(0.) ? p.sizedHeight : lengthOr(doc, node, AtomHeight, Axis::Y, vp, fs, vp.height);
+        R w = p.sizedWidth >= real(0.) ? p.sizedWidth : lengthOr(doc, node, AtomWidth, Axis::X, vp, fs, vp.width, p.instance);
+        R h = p.sizedHeight >= real(0.) ? p.sizedHeight : lengthOr(doc, node, AtomHeight, Axis::Y, vp, fs, vp.height, p.instance);
 
-        viewportExtent(p, node, style, m, vp, lengthOr(doc, node, AtomX, Axis::X, vp, fs, real(0.)), lengthOr(doc, node, AtomY, Axis::Y, vp, fs, real(0.)), w, h, false, false, how, depth, box);
+        viewportExtent(p, node, style, m, vp, lengthOr(doc, node, AtomX, Axis::X, vp, fs, real(0.), p.instance), lengthOr(doc, node, AtomY, Axis::Y, vp, fs, real(0.), p.instance), w, h, false, false, how, depth, box);
 
         return;
     }
@@ -29849,13 +29998,13 @@ void Render<M>::elementExtent(Pass& p, Node* node, const ComputedStyle& parent, 
     }
 
     if (node->name == AtomImage) {
-        R x = lengthOr(doc, node, AtomX, Axis::X, vp, fs, real(0.));
-        R y = lengthOr(doc, node, AtomY, Axis::Y, vp, fs, real(0.));
-        R w = lengthOr(doc, node, AtomWidth, Axis::X, vp, fs, real(0.));
-        R h = lengthOr(doc, node, AtomHeight, Axis::Y, vp, fs, real(0.));
+        R x = lengthOr(doc, node, AtomX, Axis::X, vp, fs, real(0.), p.instance);
+        R y = lengthOr(doc, node, AtomY, Axis::Y, vp, fs, real(0.), p.instance);
+        R w = lengthOr(doc, node, AtomWidth, Axis::X, vp, fs, real(0.), p.instance);
+        R h = lengthOr(doc, node, AtomHeight, Axis::Y, vp, fs, real(0.), p.instance);
 
         // A side left auto is the source's.
-        if (isAuto(doc, node, AtomWidth) || isAuto(doc, node, AtomHeight)) {
+        if (isAuto(doc, node, AtomWidth, p.instance) || isAuto(doc, node, AtomHeight, p.instance)) {
             ImageSource source;
 
             if (!imageReachable(doc, node) || !imageRect(p, node, style, vp, source, x, y, w, h)) {
@@ -29876,10 +30025,10 @@ void Render<M>::elementExtent(Pass& p, Node* node, const ComputedStyle& parent, 
     }
 
     if (node->name == AtomSvg && node != doc.root) {
-        R w = p.sized == node && p.sizedWidth >= real(0.) ? p.sizedWidth : lengthOr(doc, node, AtomWidth, Axis::X, vp, fs, vp.width);
-        R h = p.sized == node && p.sizedHeight >= real(0.) ? p.sizedHeight : lengthOr(doc, node, AtomHeight, Axis::Y, vp, fs, vp.height);
+        R w = p.sized == node && p.sizedWidth >= real(0.) ? p.sizedWidth : lengthOr(doc, node, AtomWidth, Axis::X, vp, fs, vp.width, p.instance);
+        R h = p.sized == node && p.sizedHeight >= real(0.) ? p.sizedHeight : lengthOr(doc, node, AtomHeight, Axis::Y, vp, fs, vp.height, p.instance);
 
-        viewportExtent(p, node, style, m, vp, lengthOr(doc, node, AtomX, Axis::X, vp, fs, real(0.)), lengthOr(doc, node, AtomY, Axis::Y, vp, fs, real(0.)), w, h, vp.width <= real(0.) && !givenSide(doc, node, AtomWidth), vp.height <= real(0.) && !givenSide(doc, node, AtomHeight), how, depth, box);
+        viewportExtent(p, node, style, m, vp, lengthOr(doc, node, AtomX, Axis::X, vp, fs, real(0.), p.instance), lengthOr(doc, node, AtomY, Axis::Y, vp, fs, real(0.), p.instance), w, h, vp.width <= real(0.) && !givenSide(doc, node, AtomWidth, p.instance), vp.height <= real(0.) && !givenSide(doc, node, AtomHeight, p.instance), how, depth, box);
 
         return;
     }
@@ -29896,6 +30045,12 @@ void Render<M>::elementExtent(Pass& p, Node* node, const ComputedStyle& parent, 
             return;
         }
 
+        u32** outerInstance = p.instance;
+
+        if (doc.structural || doc.variables || doc.languages) {
+            p.instance = instanceStyles(p, target, node);
+        }
+
         p.active.pushBack(target);
         p.hosts.pushBack(target);
         p.hosts.pushBack(node);
@@ -29905,14 +30060,14 @@ void Render<M>::elementExtent(Pass& p, Node* node, const ComputedStyle& parent, 
             ComputedStyle targetStyle = computeStyle(p, target, style, vp);
             R tfs = targetStyle.fontSize;
             bool svg = target->name == AtomSvg;
-            R w = lengthOr(doc, node, AtomWidth, Axis::X, vp, fs, lengthOr(doc, target, AtomWidth, Axis::X, vp, tfs, vp.width));
-            R h = lengthOr(doc, node, AtomHeight, Axis::Y, vp, fs, lengthOr(doc, target, AtomHeight, Axis::Y, vp, tfs, vp.height));
+            R w = lengthOr(doc, node, AtomWidth, Axis::X, vp, fs, lengthOr(doc, target, AtomWidth, Axis::X, vp, tfs, vp.width, p.instance), outerInstance);
+            R h = lengthOr(doc, node, AtomHeight, Axis::Y, vp, fs, lengthOr(doc, target, AtomHeight, Axis::Y, vp, tfs, vp.height, p.instance), outerInstance);
 
             if ((!targetStyle.displayNone || !svg) && passesConditions(doc, target)) {
-                bool openWidth = vp.width <= real(0.) && !givenSide(doc, node, AtomWidth) && !givenSide(doc, target, AtomWidth);
-                bool openHeight = vp.height <= real(0.) && !givenSide(doc, node, AtomHeight) && !givenSide(doc, target, AtomHeight);
+                bool openWidth = vp.width <= real(0.) && !givenSide(doc, node, AtomWidth, outerInstance) && !givenSide(doc, target, AtomWidth, p.instance);
+                bool openHeight = vp.height <= real(0.) && !givenSide(doc, node, AtomHeight, outerInstance) && !givenSide(doc, target, AtomHeight, p.instance);
 
-                viewportExtent(p, target, targetStyle, multiply(m, boxTransform(p, target, style, vp)), vp, lengthOr(doc, target, AtomX, Axis::X, vp, tfs, real(0.)), lengthOr(doc, target, AtomY, Axis::Y, vp, tfs, real(0.)), w, h, openWidth, openHeight, how, depth, box);
+                viewportExtent(p, target, targetStyle, multiply(m, boxTransform(p, target, style, vp)), vp, lengthOr(doc, target, AtomX, Axis::X, vp, tfs, real(0.), p.instance), lengthOr(doc, target, AtomY, Axis::Y, vp, tfs, real(0.), p.instance), w, h, openWidth, openHeight, how, depth, box);
             }
         } else {
             childExtent(p, target, m, style, vp, how, depth, box);
@@ -29921,6 +30076,7 @@ void Render<M>::elementExtent(Pass& p, Node* node, const ComputedStyle& parent, 
         p.hosts.popBack();
         p.hosts.popBack();
         p.active.popBack();
+        p.instance = outerInstance;
 
         return;
     }
@@ -30121,11 +30277,14 @@ bool Render<M>::clipChild(Lowering& l, Node* child, const Matrix& space, Viewpor
             return false;
         }
 
+        Matrix place = placeTranslation(doc, child, vp, useStyle.fontSize, l.instance);
+
+        childOwn = multiply(childOwn, place);
+        out.own = multiply(out.own, place);
+
         if (useStyle.vectorEffects) {
             out.own = vectorEffectMatrix(l.host, out.own, childOwn, useStyle.vectorEffects);
         }
-
-        out.own = multiply(out.own, placeTranslation(doc, child, vp, useStyle.fontSize));
 
         Matrix targetOwn = boxTransform(l, out.shape, useStyle, vp);
 
@@ -30226,7 +30385,7 @@ bool Render<M>::resolveClip(Lowering& l, Node* element, const ComputedStyle& par
 
     u32 units = attribute(clip, AtomClipPathUnits);
     bool boxUnits = units && textOf(doc, units) == SV("objectBoundingBox");
-    u32 transform = attribute(clip, AtomTransform);
+    u32 transform = styledAttr(clip, AtomTransform, l.instance);
     Box box{real(0.), real(0.), vp.width, vp.height};
 
     op.clipProgram = false;
@@ -30244,7 +30403,7 @@ bool Render<M>::resolveClip(Lowering& l, Node* element, const ComputedStyle& par
     }
 
     // The parse took the attribute whole.
-    Matrix space = hasResourceTransform(clip, transform) ? multiply(m, referencedTransform(l, clip, transform, box, vp)) : m;
+    Matrix space = hasResourceTransform(clip, transform, l.instance) ? multiply(m, referencedTransform(l, clip, transform, box, vp)) : m;
 
     if (boxUnits) {
         space = multiply(space, Matrix{box.x1 - box.x0, real(0.), real(0.), box.y1 - box.y0, box.x0, box.y0});
@@ -32269,32 +32428,35 @@ auto Render<M>::functionFilter(Lowering& l, const FilterItem& item, const Matrix
 // time one asks for it: a use instancing a use measures nothing it
 // draws no context paint in.
 template <class M>
-auto Render<M>::contextBoxOf(Lowering& l) -> Box {
-    Node* target = l.contextTarget;
+auto Render<M>::contextBoxOf(Lowering& l, ContextFrame& frame) -> Box {
+    Node* target = frame.target;
     Box box;
 
     if (target) {
         Node* sized = l.sized;
         R width = l.sizedWidth;
         R height = l.sizedHeight;
+        u32** savedInstance = l.instance;
 
-        l.contextTarget = nullptr;
+        frame.target = nullptr;
         // Drawing has entered the viewport already. Measure the same
         // instance, including the size its use gives it.
         l.sized = target;
-        l.sizedWidth = l.contextWidth;
-        l.sizedHeight = l.contextHeight;
+        l.sizedWidth = frame.width;
+        l.sizedHeight = frame.height;
+        l.instance = frame.instance;
 
-        if (elementBox(l, target, *l.contextStyle, l.contextViewport, box, 0)) {
-            l.contextBox = deviceBox(boxTransform(l, target, *l.contextStyle, l.contextViewport), box);
+        if (elementBox(l, target, *frame.style, frame.viewport, box, 0)) {
+            frame.box = deviceBox(boxTransform(l, target, *frame.style, frame.viewport), box);
         }
 
         l.sized = sized;
         l.sizedWidth = width;
         l.sizedHeight = height;
+        l.instance = savedInstance;
     }
 
-    return l.contextBox;
+    return frame.box;
 }
 
 template <class M>
@@ -32336,8 +32498,11 @@ auto Render<M>::lowerFilters(Lowering& l, Node* element, const ComputedStyle& pa
                 stroke = stroke || p.inputs[j] == InputStrokePaint;
             }
         }
-        filter->fillPaint = fill ? devicePaint(l, element, AtomFill, style.fill, style.fillOpacity, style, style.fill.context ? contextBoxOf(l) : filter->bbox, style.fill.context ? l.contextMatrix : m, vp) : nullptr;
-        filter->strokePaint = stroke ? devicePaint(l, element, AtomStroke, style.stroke, style.strokeOpacity, style, style.stroke.context ? contextBoxOf(l) : filter->bbox, style.stroke.context ? l.contextMatrix : m, vp) : nullptr;
+        ContextFrame& fillFrame = style.fill.context == 1 ? l.contextFillFrame : l.contextStrokeFrame;
+        ContextFrame& strokeFrame = style.stroke.context == 1 ? l.contextFillFrame : l.contextStrokeFrame;
+
+        filter->fillPaint = fill ? devicePaint(l, element, AtomFill, style.fill, style.fillOpacity, style, style.fill.context ? contextBoxOf(l, fillFrame) : filter->bbox, style.fill.context ? fillFrame.matrix : m, vp) : nullptr;
+        filter->strokePaint = stroke ? devicePaint(l, element, AtomStroke, style.stroke, style.strokeOpacity, style, style.stroke.context ? contextBoxOf(l, strokeFrame) : filter->bbox, style.stroke.context ? strokeFrame.matrix : m, vp) : nullptr;
 
         // A paint a filter reads is sampled over the whole canvas.
         DevicePaint* const read[] = {filter->fillPaint, filter->strokePaint};
@@ -32369,32 +32534,52 @@ void Render<M>::lowerChildren(Lowering& l, Node* node, const ComputedStyle& styl
 
 template <class M>
 u32** Render<M>::instanceStyles(Pass& l, Node* target, Node* host) {
-    // Past the instance's root a language is its host's, so a document
-    // with :lang() keeps each host's styles apart; so are its custom
-    // properties, which the instance inherits.
-    Node* keyHost = l.doc->languages ? host : nullptr;
+    // Past the instance's root a language is its host's (following nested
+    // use host chains), so a document with :lang() keeps each resolved host
+    // language apart; so are its custom properties, which the instance inherits.
+    Document& doc = *l.doc;
+    StringView hostLang;
+    u32 langAtom = 0;
+
+    if (doc.languages) {
+        const Node* up = host;
+
+        for (u32 hops = 0; up && hops < 256; hops++) {
+            u32 value = attribute(up, AtomXmlLang);
+
+            value = value ? value : attribute(up, AtomLang);
+
+            if (value) {
+                hostLang = textOf(doc, value);
+                langAtom = value;
+                break;
+            }
+
+            up = geometryParent(l, up);
+        }
+    }
+
     const u32* hostStyle = l.instance && l.instance[host->index] ? l.instance[host->index] : host->style;
     u32 set = hostStyle[propertyCount];
 
     for (size_t i = 0; i < l.instanceTargets.length(); i++) {
-        if (l.instanceTargets[i] == target && l.instanceHosts[i] == keyHost && l.instanceSets[i] == set) {
+        if (l.instanceTargets[i] == target && l.instanceLanguages[i] == langAtom && l.instanceSets[i] == set) {
             return l.instanceMaps[i];
         }
     }
 
-    Document& doc = *l.doc;
     u32** map = (u32**)l.pool->allocate(sizeof(u32*) * (doc.nodeCount + 1));
 
     memset(map, 0, sizeof(u32*) * (doc.nodeCount + 1));
-    doc.instanceHost = host;
+    doc.instanceLanguage = hostLang;
 
     for (Node* node = target; node; node = nextNode(node, target)) {
         map[node->index] = cascadeNode(doc, node, target, node == target ? set : map[node->parent->index][propertyCount]);
     }
 
-    doc.instanceHost = nullptr;
+    doc.instanceLanguage = StringView();
     l.instanceTargets.pushBack(target);
-    l.instanceHosts.pushBack(keyHost);
+    l.instanceLanguages.pushBack(langAtom);
     l.instanceSets.pushBack(set);
     l.instanceMaps.pushBack(map);
 
@@ -32405,7 +32590,7 @@ template <class M>
 auto Render<M>::contextPaint(const PaintValue& paint, const ComputedStyle& style) -> PaintValue {
     PaintValue out = paint;
 
-    out.context = false;
+    out.context = 0;
 
     if (out.kind == PaintKind::CurrentColor) {
         out.kind = PaintKind::Color;
@@ -33077,7 +33262,7 @@ auto Render<M>::pathLength(const Path& path, R& error) -> R {
 template <class M>
 auto Render<M>::authorDashes(Lowering& l, const Node* node, const Path& path, const ComputedStyle& style, Viewport vp) -> ComputedStyle {
     ComputedStyle dashed = style;
-    u32 value = attribute(node, AtomPathLength);
+    u32 value = styledAttr(node, AtomPathLength, l.instance);
     Length length;
 
     if (!style.dashCount || !value || !attributeLength(*l.doc, value, length) || !nonNegative(length)) {
@@ -33135,7 +33320,9 @@ void Render<M>::lowerShape(Lowering& l, Node* node, const ComputedStyle& style, 
 
     for (u8 layer : style.paintOrder) {
         if (layer == 0 && style.visible) {
-            if (DevicePaint* fill = devicePaint(l, node, AtomFill, style.fill, style.fillOpacity, style, style.fill.context ? contextBoxOf(l) : box, style.fill.context ? l.contextMatrix : m, vp)) {
+            ContextFrame& fillFrame = style.fill.context == 1 ? l.contextFillFrame : l.contextStrokeFrame;
+
+            if (DevicePaint* fill = devicePaint(l, node, AtomFill, style.fill, style.fillOpacity, style, style.fill.context ? contextBoxOf(l, fillFrame) : box, style.fill.context ? fillFrame.matrix : m, vp)) {
                 Flat flat(ctx);
                 Box surface{real(0.), real(0.), real(l.width), real(l.height)};
 
@@ -33143,7 +33330,9 @@ void Render<M>::lowerShape(Lowering& l, Node* node, const ComputedStyle& style, 
                 emitFill(l, flat, style.fillRule, fill, style.aliased, style.linearColors);
             }
         } else if (layer == 1 && style.visible && style.strokeWidth > real(0.)) {
-            if (DevicePaint* stroke = devicePaint(l, node, AtomStroke, style.stroke, style.strokeOpacity, style, style.stroke.context ? contextBoxOf(l) : box, style.stroke.context ? l.contextMatrix : m, vp)) {
+            ContextFrame& strokeFrame = style.stroke.context == 1 ? l.contextFillFrame : l.contextStrokeFrame;
+
+            if (DevicePaint* stroke = devicePaint(l, node, AtomStroke, style.stroke, style.strokeOpacity, style, style.stroke.context ? contextBoxOf(l, strokeFrame) : box, style.stroke.context ? strokeFrame.matrix : m, vp)) {
                 ComputedStyle dashed = authorDashes(l, node, path, style, vp);
                 Flat outline(ctx);
                 Flat device(ctx);
@@ -33246,17 +33435,15 @@ void Render<M>::lowerShape(Lowering& l, Node* node, const ComputedStyle& style, 
                 emitFill(l, device, WindingNonZero, stroke, aliased, style.linearColors, true);
             }
         } else if (layer == 2 && style.visible) {
-            Matrix outerMatrix = l.contextMatrix;
-            Box outerBox = l.contextBox;
-            Node* outerTarget = l.contextTarget;
+            ContextFrame outerFillFrame = l.contextFillFrame;
+            ContextFrame outerStrokeFrame = l.contextStrokeFrame;
+            ContextFrame here{m, box, nullptr, nullptr, vp, real(-1.), real(-1.), l.instance};
 
-            l.contextMatrix = m;
-            l.contextBox = box;
-            l.contextTarget = nullptr;
+            l.contextFillFrame = style.fill.context == 1 ? outerFillFrame : (style.fill.context == 2 ? outerStrokeFrame : here);
+            l.contextStrokeFrame = style.stroke.context == 1 ? outerFillFrame : (style.stroke.context == 2 ? outerStrokeFrame : here);
             lowerMarkers(l, node, path, style, drawn, vp);
-            l.contextMatrix = outerMatrix;
-            l.contextBox = outerBox;
-            l.contextTarget = outerTarget;
+            l.contextFillFrame = outerFillFrame;
+            l.contextStrokeFrame = outerStrokeFrame;
         }
     }
 }
@@ -33389,8 +33576,8 @@ bool Render<M>::explicitSide(const Document& doc, const Node* root, u32 name) {
 // Whether an element gives a side as a length of its own, zero too,
 // rather than leaving it to its box: absent or a percentage.
 template <class M>
-bool Render<M>::givenSide(const Document& doc, const Node* node, u32 name) {
-    u32 value = attribute(node, name);
+bool Render<M>::givenSide(const Document& doc, const Node* node, u32 name, const u32* const* instance) {
+    u32 value = styledAttr(node, name, instance);
     Length length;
 
     return value && attributeLength(doc, value, length) && !percentLength(length);
@@ -33525,8 +33712,8 @@ void Render<M>::lowerSvg(Lowering& l, Node* node, const ComputedStyle& style, co
     }
 
     R fs = style.fontSize;
-    R w = lengthOr(*l.doc, node, AtomWidth, Axis::X, vp, fs, vp.width);
-    R h = lengthOr(*l.doc, node, AtomHeight, Axis::Y, vp, fs, vp.height);
+    R w = lengthOr(*l.doc, node, AtomWidth, Axis::X, vp, fs, vp.width, l.instance);
+    R h = lengthOr(*l.doc, node, AtomHeight, Axis::Y, vp, fs, vp.height, l.instance);
 
     bool sized = l.sized == node;
     Node* savedSized = l.sized;
@@ -33538,9 +33725,9 @@ void Render<M>::lowerSvg(Lowering& l, Node* node, const ComputedStyle& style, co
     }
 
     Wide own[4] = {num(0.), num(0.), num(0.), num(0.)};
-    bool exact = !sized && ownPlace(*l.doc, node, own[0], own[1]) && ownLength(*l.doc, node, AtomWidth, own[2]) && ownLength(*l.doc, node, AtomHeight, own[3]);
+    bool exact = !sized && ownPlace(*l.doc, node, own[0], own[1], l.instance) && ownLength(*l.doc, node, AtomWidth, own[2], l.instance) && ownLength(*l.doc, node, AtomHeight, own[3], l.instance);
 
-    lowerViewport(l, node, style, m, vp, node, lengthOr(*l.doc, node, AtomX, Axis::X, vp, fs, real(0.)), lengthOr(*l.doc, node, AtomY, Axis::Y, vp, fs, real(0.)), w, h, !style.overflowVisible, exact ? own : nullptr);
+    lowerViewport(l, node, style, m, vp, node, lengthOr(*l.doc, node, AtomX, Axis::X, vp, fs, real(0.), l.instance), lengthOr(*l.doc, node, AtomY, Axis::Y, vp, fs, real(0.), l.instance), w, h, !style.overflowVisible, exact ? own : nullptr);
     l.sized = savedSized;
 }
 
@@ -33575,46 +33762,42 @@ void Render<M>::lowerUse(Lowering& l, Node* node, const ComputedStyle& style, co
 
     R fs = style.fontSize;
     const Matrix& placed = m;
+    R useWidth = -real(1.);
+    R useHeight = -real(1.);
+
+    if (target->name == AtomSymbol || target->name == AtomSvg) {
+        useWidth = lengthOr(*l.doc, node, AtomWidth, Axis::X, vp, fs, -real(1.), l.instance);
+        useHeight = lengthOr(*l.doc, node, AtomHeight, Axis::Y, vp, fs, -real(1.), l.instance);
+    }
 
     u64 outerBinding = l.bindingScope;
     l.bindingScope = ++l.nextBindingScope;
     bool hadContext = l.hasContext;
     PaintValue outerFill = l.contextFill;
     PaintValue outerStroke = l.contextStroke;
-
-    Matrix outerMatrix = l.contextMatrix;
-    Box outerBox = l.contextBox;
-    Node* outerTarget = l.contextTarget;
-    const ComputedStyle* outerStyle = l.contextStyle;
-    Viewport outerViewport = l.contextViewport;
-    R outerWidth = l.contextWidth;
-    R outerHeight = l.contextHeight;
+    ContextFrame outerFillFrame = l.contextFillFrame;
+    ContextFrame outerStrokeFrame = l.contextStrokeFrame;
     u32** outerInstance = l.instance;
 
-    if (l.doc->structural || l.doc->variables) {
+    if (l.doc->structural || l.doc->variables || l.doc->languages) {
         l.instance = instanceStyles(l, target, node);
     }
+
+    ContextFrame here{num(m), emptyBox(), target, &style, vp, useWidth, useHeight, l.instance};
 
     l.hasContext = true;
     l.contextFill = contextPaint(style.fill, style);
     l.contextStroke = contextPaint(style.stroke, style);
-    l.contextMatrix = num(m);
-    l.contextBox = emptyBox();
-    l.contextTarget = target;
-    l.contextStyle = &style;
-    l.contextViewport = vp;
-    l.contextWidth = -real(1.);
-    l.contextHeight = -real(1.);
+    l.contextFillFrame = style.fill.context == 1 ? outerFillFrame : (style.fill.context == 2 ? outerStrokeFrame : here);
+    l.contextStrokeFrame = style.stroke.context == 1 ? outerFillFrame : (style.stroke.context == 2 ? outerStrokeFrame : here);
     l.active.pushBack(target);
     l.hosts.pushBack(target);
     l.hosts.pushBack(node);
 
     if (target->name == AtomSymbol || target->name == AtomSvg) {
         l.sized = target;
-        l.sizedWidth = lengthOr(*l.doc, node, AtomWidth, Axis::X, vp, fs, -real(1.));
-        l.sizedHeight = lengthOr(*l.doc, node, AtomHeight, Axis::Y, vp, fs, -real(1.));
-        l.contextWidth = l.sizedWidth;
-        l.contextHeight = l.sizedHeight;
+        l.sizedWidth = useWidth;
+        l.sizedHeight = useHeight;
     }
 
     lowerElement(l, target, style, placed, vp);
@@ -33626,13 +33809,8 @@ void Render<M>::lowerUse(Lowering& l, Node* node, const ComputedStyle& style, co
     l.hasContext = hadContext;
     l.contextFill = outerFill;
     l.contextStroke = outerStroke;
-    l.contextMatrix = num(outerMatrix);
-    l.contextBox = outerBox;
-    l.contextTarget = outerTarget;
-    l.contextStyle = outerStyle;
-    l.contextViewport = outerViewport;
-    l.contextWidth = outerWidth;
-    l.contextHeight = outerHeight;
+    l.contextFillFrame = outerFillFrame;
+    l.contextStrokeFrame = outerStrokeFrame;
     l.instance = outerInstance;
     l.bindingScope = outerBinding;
 }
@@ -33760,8 +33938,8 @@ namespace {
         return true;
     }
 
-    static bool isAuto(const Document& doc, const Node* node, u32 name) {
-        u32 value = attribute(node, name);
+    static bool isAuto(const Document& doc, const Node* node, u32 name, const u32* const* instance) {
+        u32 value = styledAttr(node, name, instance);
         Token one;
 
         return !value || isKeyword(attributeTokens(doc, value, one), SV("auto"));
@@ -34423,16 +34601,32 @@ void Render<M>::drawImage(Lowering& l, Node* node, const ImageSource& source, co
 
     u32** outerInstance = l.instance;
     Vector<Node*> outerTargets(ctx);
-    Vector<Node*> outerHosts(ctx);
+    Vector<u32> outerLanguages(ctx);
     Vector<u32> outerSets(ctx);
     Vector<u32**> outerMaps(ctx);
+    Vector<Node*> outerUseHosts(ctx);
+    bool hadContext = l.hasContext;
+    PaintValue outerFill = l.contextFill;
+    PaintValue outerStroke = l.contextStroke;
+    ContextFrame outerFillFrame = l.contextFillFrame;
+    ContextFrame outerStrokeFrame = l.contextStrokeFrame;
+    Node* outerSized = l.sized;
+    Node* outerMarker = l.marker;
 
     outerStyles.xchg(l.documentStyles);
     outerTargets.xchg(l.instanceTargets);
-    outerHosts.xchg(l.instanceHosts);
+    outerLanguages.xchg(l.instanceLanguages);
     outerSets.xchg(l.instanceSets);
     outerMaps.xchg(l.instanceMaps);
+    outerUseHosts.xchg(l.hosts);
     l.instance = nullptr;
+    l.hasContext = false;
+    l.contextFill = PaintValue{};
+    l.contextStroke = PaintValue{};
+    l.contextFillFrame = ContextFrame{identity(), emptyBox(), nullptr, nullptr, Viewport{}, real(-1.), real(-1.), nullptr};
+    l.contextStrokeFrame = ContextFrame{identity(), emptyBox(), nullptr, nullptr, Viewport{}, real(-1.), real(-1.), nullptr};
+    l.sized = nullptr;
+    l.marker = nullptr;
     l.documentStyles.zero(nested->nodeCount);
     l.doc = nested;
     l.imageDepth++;
@@ -34513,9 +34707,17 @@ void Render<M>::drawImage(Lowering& l, Node* node, const ImageSource& source, co
     l.doc = outer;
     l.documentStyles.xchg(outerStyles);
     l.instanceTargets.xchg(outerTargets);
-    l.instanceHosts.xchg(outerHosts);
+    l.instanceLanguages.xchg(outerLanguages);
     l.instanceSets.xchg(outerSets);
     l.instanceMaps.xchg(outerMaps);
+    l.hosts.xchg(outerUseHosts);
+    l.hasContext = hadContext;
+    l.contextFill = outerFill;
+    l.contextStroke = outerStroke;
+    l.contextFillFrame = outerFillFrame;
+    l.contextStrokeFrame = outerStrokeFrame;
+    l.sized = outerSized;
+    l.marker = outerMarker;
     l.instance = outerInstance;
     endGroup(l, imageIndex);
     l.bindingScope = outerBinding;
@@ -34533,8 +34735,8 @@ bool Render<M>::imageRect(Pass& p, Node* node, const ComputedStyle& style, Viewp
     }
 
     R fs = style.fontSize;
-    bool autoWidth = isAuto(doc, node, AtomWidth);
-    bool autoHeight = isAuto(doc, node, AtomHeight);
+    bool autoWidth = isAuto(doc, node, AtomWidth, p.instance);
+    bool autoHeight = isAuto(doc, node, AtomHeight, p.instance);
 
     if (source.nested && (autoWidth || autoHeight) && (source.width <= real(0.) || source.height <= real(0.))) {
         Pass inner(ctx);
@@ -34551,10 +34753,10 @@ bool Render<M>::imageRect(Pass& p, Node* node, const ComputedStyle& style, Viewp
         }
     }
 
-    x = lengthOr(doc, node, AtomX, Axis::X, vp, fs, real(0.));
-    y = lengthOr(doc, node, AtomY, Axis::Y, vp, fs, real(0.));
-    w = autoWidth ? source.width : lengthOr(doc, node, AtomWidth, Axis::X, vp, fs, real(0.));
-    h = autoHeight ? source.height : lengthOr(doc, node, AtomHeight, Axis::Y, vp, fs, real(0.));
+    x = lengthOr(doc, node, AtomX, Axis::X, vp, fs, real(0.), p.instance);
+    y = lengthOr(doc, node, AtomY, Axis::Y, vp, fs, real(0.), p.instance);
+    w = autoWidth ? source.width : lengthOr(doc, node, AtomWidth, Axis::X, vp, fs, real(0.), p.instance);
+    h = autoHeight ? source.height : lengthOr(doc, node, AtomHeight, Axis::Y, vp, fs, real(0.), p.instance);
 
     // A source of a size keeps its ratio.
     if (autoWidth && !autoHeight && source.height > real(0.)) {
@@ -34634,7 +34836,7 @@ auto Render<M>::transformFont(const Pass& l, const Node* node, u32 property, Vie
     const Node* source = node;
     u32 bit = shapeGeometryBit(property);
 
-    for (u32 depth = 0; source && (source->inheritedShapeGeometry & bit); depth++) {
+    for (u32 depth = 0; source && (inheritedGeometryBits(source, l.instance) & bit); depth++) {
         source = depth < 256 ? geometryParent(l, source) : nullptr;
     }
 
@@ -34648,17 +34850,18 @@ auto Render<M>::transformFont(const Pass& l, const Node* node, u32 property, Vie
 template <class M>
 bool Render<M>::transformAnchor(Pass& l, Node* node, const ComputedStyle& parent, Viewport vp, Point& o, TransformBasis& basis, R* z) {
     const Document& doc = *l.doc;
-    u32 kind = attribute(node, AtomTransformBox);
+    u32 kind = styledAttr(node, AtomTransformBox, l.instance);
     Token one;
     Tokens box = kind ? attributeTokens(doc, kind, one) : Tokens{&one, &one};
-    u32 origin = attribute(node, AtomTransformOrigin);
+    u32 origin = styledAttr(node, AtomTransformOrigin, l.instance);
     Box bounds;
 
     // An SVG element has no CSS box: content-box is its fill box and
     // border-box its stroke box.
     bool fill = isKeyword(box, SV("fill-box")) || isKeyword(box, SV("content-box"));
     bool stroke = isKeyword(box, SV("stroke-box")) || isKeyword(box, SV("border-box"));
-    R ownFont = documentStyle(l, node, vp).fontSize;
+    const u32* values = l.instance && l.instance[node->index] ? l.instance[node->index] : node->style;
+    R ownFont = computedFontSize(doc, values[AtomFontSize - firstProperty], parent.fontSize, vp);
 
     basis = TransformBasis{vp, ownFont, {transformFont(l, node, AtomTranslate, vp, ownFont), transformFont(l, node, AtomRotate, vp, ownFont), transformFont(l, node, AtomScale, vp, ownFont), transformFont(l, node, AtomTransform, vp, ownFont)}, true};
 
@@ -34699,7 +34902,7 @@ bool Render<M>::transformAnchor(Pass& l, Node* node, const ComputedStyle& parent
 // (css-transforms-2.md, perspective-origin-property).
 template <class M>
 auto Render<M>::perspectiveOriginOf(Pass& l, Node* node, const ComputedStyle& parent, Viewport vp, const ComputedStyle& style) -> Point {
-    u32 kind = attribute(node, AtomTransformBox);
+    u32 kind = styledAttr(node, AtomTransformBox, l.instance);
     Token named;
     Tokens boxName = kind ? attributeTokens(*l.doc, kind, named) : Tokens{&named, &named};
     bool fill = isKeyword(boxName, SV("fill-box")) || isKeyword(boxName, SV("content-box"));
@@ -34724,8 +34927,8 @@ auto Render<M>::perspectiveOriginOf(Pass& l, Node* node, const ComputedStyle& pa
 namespace {
     // Whether an element has a transform: a translate, rotate, scale or
     // transform.
-    static bool transformed(const Node* node) {
-        return attribute(node, AtomTransform) || attribute(node, AtomTranslateProperty) || attribute(node, AtomRotateProperty) || attribute(node, AtomScaleProperty);
+    static bool transformed(const Node* node, const u32* const* instance) {
+        return styledAttr(node, AtomTransform, instance) || styledAttr(node, AtomTranslateProperty, instance) || styledAttr(node, AtomRotateProperty, instance) || styledAttr(node, AtomScaleProperty, instance);
     }
 }
 
@@ -34733,12 +34936,12 @@ namespace {
 // scale, then its transform (css-transforms-2.md,
 // transformation-matrix-computation).
 template <class M>
-void Render<M>::elementTransform(const Document& doc, const Node* node, const TransformBasis* basis, TransformBuilder& b, u32 transform) {
+void Render<M>::elementTransform(const Document& doc, const Node* node, const TransformBasis* basis, TransformBuilder& b, u32 transform, const u32* const* instance) {
     static const u32 kept[] = {AtomTranslateProperty, AtomRotateProperty, AtomScaleProperty};
     static const u32 properties[] = {AtomTranslate, AtomRotate, AtomScale};
 
     for (int k = 0; k < 3; k++) {
-        u32 value = attribute(node, kept[k]);
+        u32 value = styledAttr(node, kept[k], instance);
         Vector<Token> scratch(ctx);
         Tokens tokens = value ? readTokens(doc, value, scratch) : Tokens{nullptr, nullptr};
 
@@ -34773,13 +34976,13 @@ void Render<M>::elementTransform(const Document& doc, const Node* node, const Tr
 // asked: evaluated in the parse precision in every mode and rounded to
 // the mode's once (D61).
 template <class M>
-auto Render<M>::evaluateTransform(const Document& doc, const Node* node, const TransformBasis& basis, Projective* perspective, Matrix4* full, u32 transform) -> Matrix {
+auto Render<M>::evaluateTransform(const Document& doc, const Node* node, const TransformBasis& basis, Projective* perspective, Matrix4* full, u32 transform, const u32* const* instance) -> Matrix {
     if constexpr (M::narrow) {
         using Parse = Render<ParseMode>;
         typename Parse::Projective kind{};
         typename Parse::Matrix4 whole;
         typename Parse::TransformBasis given{viewportAs<typename Parse::Viewport>(basis.box), widen(basis.fontSize), {widen(basis.propFont[0]), widen(basis.propFont[1]), widen(basis.propFont[2]), widen(basis.propFont[3])}, basis.hasPropFont};
-        Matrix m = matrixFrom(reader().evaluateTransform(doc, node, given, perspective ? &kind : nullptr, full ? &whole : nullptr, transform));
+        Matrix m = matrixFrom(reader().evaluateTransform(doc, node, given, perspective ? &kind : nullptr, full ? &whole : nullptr, transform, instance));
 
         if (perspective) {
             settle(*perspective, kind);
@@ -34793,7 +34996,7 @@ auto Render<M>::evaluateTransform(const Document& doc, const Node* node, const T
     } else {
         TransformBuilder b{identity(), false, {}};
 
-        elementTransform(doc, node, &basis, b, transform);
+        elementTransform(doc, node, &basis, b, transform, instance);
 
         return finishTransform(b, perspective, full);
     }
@@ -34804,12 +35007,12 @@ auto Render<M>::boxTransform(Pass& l, Node* node, const ComputedStyle& parent, V
     Point o;
     TransformBasis basis;
 
-    if (!transformed(node)) {
+    if (!transformed(node, l.instance)) {
         return identity();
     }
 
     bool anchored = transformAnchor(l, node, parent, vp, o, basis);
-    Matrix m = evaluateTransform(*l.doc, node, basis, nullptr, nullptr, attribute(node, AtomTransform));
+    Matrix m = evaluateTransform(*l.doc, node, basis, nullptr, nullptr, styledAttr(node, AtomTransform, l.instance), l.instance);
 
     if (!anchored) {
         return m;
@@ -34856,8 +35059,6 @@ void Render<M>::lowerImageContent(Lowering& l, Node* node, const ComputedStyle& 
             }
         }
 
-        l.active.pushBack(target);
-
         // The element draws as a use of it would (filter-effects-1.md,
         // feImage), the subregion the use's x, y, width and height, in
         // the user space primitiveUnits gives (unitX and unitY, the
@@ -34865,16 +35066,59 @@ void Render<M>::lowerImageContent(Lowering& l, Node* node, const ComputedStyle& 
         // of the subregion, anything else moves to its corner; it
         // inherits from the feImage.
         Matrix place = multiply(multiply(m, translation(x, y)), scaling(unitX, unitY));
+        bool sizedTarget = target->name == AtomSymbol || target->name == AtomSvg;
+        bool hostLink = !isAncestor(target, node);
+        R targetW = sizedTarget ? w / unitX : -real(1.);
+        R targetH = sizedTarget ? h / unitY : -real(1.);
 
-        if (target->name == AtomSymbol || target->name == AtomSvg) {
+        u64 outerBinding = l.bindingScope;
+        l.bindingScope = ++l.nextBindingScope;
+        bool hadContext = l.hasContext;
+        PaintValue outerFill = l.contextFill;
+        PaintValue outerStroke = l.contextStroke;
+        ContextFrame outerFillFrame = l.contextFillFrame;
+        ContextFrame outerStrokeFrame = l.contextStrokeFrame;
+        u32** outerInstance = l.instance;
+
+        if (l.doc->structural || l.doc->variables || l.doc->languages) {
+            l.instance = instanceStyles(l, target, node);
+        }
+
+        ContextFrame here{num(place), emptyBox(), target, &style, vp, targetW, targetH, l.instance};
+
+        l.hasContext = true;
+        l.contextFill = contextPaint(style.fill, style);
+        l.contextStroke = contextPaint(style.stroke, style);
+        l.contextFillFrame = style.fill.context == 1 ? outerFillFrame : (style.fill.context == 2 ? outerStrokeFrame : here);
+        l.contextStrokeFrame = style.stroke.context == 1 ? outerFillFrame : (style.stroke.context == 2 ? outerStrokeFrame : here);
+        l.active.pushBack(target);
+
+        if (hostLink) {
+            l.hosts.pushBack(target);
+            l.hosts.pushBack(node);
+        }
+
+        if (sizedTarget) {
             l.sized = target;
-            l.sizedWidth = w / unitX;
-            l.sizedHeight = h / unitY;
+            l.sizedWidth = targetW;
+            l.sizedHeight = targetH;
         }
 
         lowerElement(l, target, style, place, vp);
         l.sized = nullptr;
+
+        if (hostLink) {
+            l.hosts.popBack();
+            l.hosts.popBack();
+        }
         l.active.popBack();
+        l.hasContext = hadContext;
+        l.contextFill = outerFill;
+        l.contextStroke = outerStroke;
+        l.contextFillFrame = outerFillFrame;
+        l.contextStrokeFrame = outerStrokeFrame;
+        l.instance = outerInstance;
+        l.bindingScope = outerBinding;
 
         return;
     }
@@ -34944,13 +35188,13 @@ void Render<M>::lowerContent(Lowering& l, Node* node, const ComputedStyle& style
             break;
         case AtomSymbol: {
             R fs = style.fontSize;
-            R w = l.sizedWidth >= real(0.) ? l.sizedWidth : lengthOr(*l.doc, node, AtomWidth, Axis::X, vp, fs, vp.width);
-            R h = l.sizedHeight >= real(0.) ? l.sizedHeight : lengthOr(*l.doc, node, AtomHeight, Axis::Y, vp, fs, vp.height);
+            R w = l.sizedWidth >= real(0.) ? l.sizedWidth : lengthOr(*l.doc, node, AtomWidth, Axis::X, vp, fs, vp.width, l.instance);
+            R h = l.sizedHeight >= real(0.) ? l.sizedHeight : lengthOr(*l.doc, node, AtomHeight, Axis::Y, vp, fs, vp.height, l.instance);
 
-            R x = lengthOr(*l.doc, node, AtomX, Axis::X, vp, fs, real(0.));
-            R y = lengthOr(*l.doc, node, AtomY, Axis::Y, vp, fs, real(0.));
+            R x = lengthOr(*l.doc, node, AtomX, Axis::X, vp, fs, real(0.), l.instance);
+            R y = lengthOr(*l.doc, node, AtomY, Axis::Y, vp, fs, real(0.), l.instance);
             Wide own[4] = {num(0.), num(0.), num(0.), num(0.)};
-            bool exact = l.sizedWidth < real(0.) && l.sizedHeight < real(0.) && ownPlace(*l.doc, node, own[0], own[1]) && ownLength(*l.doc, node, AtomWidth, own[2]) && ownLength(*l.doc, node, AtomHeight, own[3]);
+            bool exact = l.sizedWidth < real(0.) && l.sizedHeight < real(0.) && ownPlace(*l.doc, node, own[0], own[1], l.instance) && ownLength(*l.doc, node, AtomWidth, own[2], l.instance) && ownLength(*l.doc, node, AtomHeight, own[3], l.instance);
 
             Node* savedSized = l.sized;
 
@@ -35566,10 +35810,10 @@ bool Render<M>::elementMatrix4(Pass& l, Node* node, const ComputedStyle& parent,
     solid = false;
     out = identity4();
 
-    if (transformed(node)) {
+    if (transformed(node, l.instance)) {
         bool anchored = transformAnchor(l, node, parent, vp, o, basis, &z);
 
-        evaluateTransform(*l.doc, node, basis, &kind, &out, attribute(node, AtomTransform));
+        evaluateTransform(*l.doc, node, basis, &kind, &out, styledAttr(node, AtomTransform, l.instance), l.instance);
         solid = kind.solid;
 
         if (anchored) {
@@ -35581,7 +35825,7 @@ bool Render<M>::elementMatrix4(Pass& l, Node* node, const ComputedStyle& parent,
         out = multiply4(perspectiveMatrix(parent), out);
     }
 
-    return transformed(node);
+    return transformed(node, l.instance);
 }
 
 // The perspective matrix an element's perspective gives its children
@@ -36247,12 +36491,15 @@ void Render<M>::lowerElementIn(Lowering& l, Node* node, const ComputedStyle& par
     corner.clipCount = 1;
     corner.clipped = root && rootCornerClip(l, style, multiply(m, stretch), vp, real(0.), real(0.), rootSize.x1, rootSize.y1);
 
-    if (style.vectorEffects && (isShape(node->name) || node->name == AtomImage || node->name == AtomUse)) {
-        m = vectorEffectMatrix(l.host, m, own, style.vectorEffects);
+    if (node->name == AtomUse) {
+        Matrix place = placeTranslation(*l.doc, node, vp, style.fontSize, l.instance);
+
+        own = multiply(own, place);
+        m = multiply(m, place);
     }
 
-    if (node->name == AtomUse) {
-        m = multiply(m, placeTranslation(*l.doc, node, vp, style.fontSize));
+    if (style.vectorEffects && (isShape(node->name) || node->name == AtomImage || node->name == AtomUse)) {
+        m = vectorEffectMatrix(l.host, m, own, style.vectorEffects);
     }
 
     // The space of the element's own boxes, the root's its CSS box.
@@ -50795,13 +51042,8 @@ void Render<M>::draw(SvgDocument& document, ObjPool& scratch, u16* base, u32 wid
     l.flattened = nullptr;
     l.context3d = nullptr;
     l.extends = false;
-    l.contextMatrix = identity();
-    l.contextBox = emptyBox();
-    l.contextTarget = nullptr;
-    l.contextStyle = nullptr;
-    l.contextViewport = Viewport{};
-    l.contextWidth = real(-1.);
-    l.contextHeight = real(-1.);
+    l.contextFillFrame = ContextFrame{identity(), emptyBox(), nullptr, nullptr, Viewport{}, real(-1.), real(-1.), nullptr};
+    l.contextStrokeFrame = ContextFrame{identity(), emptyBox(), nullptr, nullptr, Viewport{}, real(-1.), real(-1.), nullptr};
     l.screen = identity();
     l.host = identity();
     // The viewport units are of the document's size, which a drawing at
