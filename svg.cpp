@@ -37565,15 +37565,18 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
         // the opening of the cone: that is the worst a direction can take,
         // near the focus's side, and no bound where a focus on the circle
         // has its circles run off along the tangent through it.
-        rows.error.zero(count);
+        bool bounded = slack > real(0.) && (paint.restarts || paint.jumpCount > 0 || paint.steep > real(0.));
 
-        R* errors = rows.error.mutData();
+        if (bounded) {
+            rows.error.zero(count);
+        }
+
+        R* errors = bounded ? rows.error.mutData() : nullptr;
         R along = real(count) + fabs(real(x)) + real(1.);
         R ex = slack * (fabs(m.a) * along + fabs(rowX) + fabs(m.e) + fabs(fx));
         R ey = slack * (fabs(m.b) * along + fabs(rowY) + fabs(m.f) + fabs(fy));
         R ea = g.beyond ? real(0.) : slack * (g.cdx * g.cdx + g.cdy * g.cdy + g.dr * g.dr);
         R lead = fabs(g.a);
-        bool bounded = slack > real(0.);
 
         for (u32 i = 0; i < count; i++) {
             R px = real((x + (int)i)) + real(0.5);
@@ -37583,7 +37586,7 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
 
             painted[i] = radialT(g, pdx, pdy, ts[i], rate, unsure);
 
-            if (bounded) {
+            if (bounded && painted[i]) {
                 R t = fabs(ts[i]);
                 R eb = slack * (fabs(pdx * g.cdx) + fabs(pdy * g.cdy) + fabs(g.fr * g.dr)) + fabs(g.cdx) * ex + fabs(g.cdy) * ey;
                 R ec = slack * (pdx * pdx + pdy * pdy + g.fr * g.fr) + real(2.) * (fabs(pdx) * ex + fabs(pdy) * ey) + ex * ex + ey * ey;
@@ -37646,60 +37649,82 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
     R spanError = real(0.);
 
     if (slack > real(0.)) {
-        R along = real(count) + fabs(real(x)) + real(1.);
-        R far = fabs(m.a) * along + fabs(rowX) + fabs(m.e);
-        R down = fabs(m.b) * along + fabs(rowY) + fabs(m.f);
-
-        if (paint.type == PaintType::Linear) {
-            spanError = real(3.) * slack * (fabs(paint.ux) * (far + fabs(paint.x1)) + fabs(paint.uy) * (down + fabs(paint.y1)));
-        }
-
-        bool unsure = false;
         // A colour moved by as much as a pixel at an edge moves when the
         // edge moves by the position tolerance: that share of the whole,
         // a stop between two colours being an edge between them where it
         // is that steep (D61).
         R steepLimit = positionTolerance * real(65535.);
+        bool checkRestarts = paint.restarts;
+        bool hasJumps = paint.jumpCount > 0;
+        bool needLoop = false;
 
-        for (u32 i = 0; i < count; i++) {
-            if (!painted[i]) {
-                continue;
-            }
+        if (paint.type == PaintType::Linear) {
+            R along = real(count) + fabs(real(x)) + real(1.);
+            R far = fabs(m.a) * along + fabs(rowX) + fabs(m.e);
+            R down = fabs(m.b) * along + fabs(rowY) + fabs(m.f);
 
-            R error = paint.type == PaintType::Linear ? spanError : rows.error[i];
+            spanError = real(3.) * slack * (fabs(paint.ux) * (far + fabs(paint.x1)) + fabs(paint.uy) * (down + fabs(paint.y1)));
+            needLoop = checkRestarts || hasJumps || spanError * paint.steep > steepLimit;
+        } else {
+            needLoop = checkRestarts || hasJumps || paint.steep > real(0.);
+        }
 
-            // Its t as the stops take it: a padded one past the ends is
-            // clamped there exactly, and needs none of this.
-            R t = paint.spread == SpreadPad ? ts[i] : spreadT(ts[i], paint.spread);
+        bool unsure = false;
 
-            unsure |= paint.restarts && fabs(ts[i] - round(ts[i])) <= error;
+        if (needLoop) {
+            const R* errors = rows.error.data();
 
-            // And at a jump: t moved by as much as t as the stops take it
-            // is off, a repeat's across its restart.
-            for (u32 k = 0; k < paint.jumpCount; k++) {
-                R off = fabs(t - paint.jumps[k]);
-
-                if (paint.spread == SpreadRepeat) {
-                    off = minf(off, real(1.) - off);
+            for (u32 i = 0; i < count; i++) {
+                if (!painted[i]) {
+                    continue;
                 }
 
-                unsure |= off <= error;
-            }
+                R error = paint.type == PaintType::Linear ? spanError : errors[i];
+                bool checkSteep = error * paint.steep > steepLimit;
 
-            // And where the error could move its colour by more than the
-            // limit along the stops it reaches on either side, as a pad or
-            // a reflection takes t no further than it moves, a repeat on
-            // across its restart, its jump there above.
-            if (error * paint.steep > steepLimit) {
-                R below = stopsRise(paint, t - error, t);
-                R above = stopsRise(paint, t, t + error);
-
-                if (paint.spread == SpreadRepeat) {
-                    below += t - error < real(0.) ? stopsRise(paint, real(1.) + (t - error), real(1.)) : real(0.);
-                    above += t + error > real(1.) ? stopsRise(paint, real(0.), t + error - real(1.)) : real(0.);
+                if (!checkRestarts && !hasJumps && !checkSteep) {
+                    continue;
                 }
 
-                unsure |= maxf(below, above) > steepLimit;
+                if (checkRestarts) {
+                    unsure |= fabs(ts[i] - round(ts[i])) <= error;
+                }
+
+                if (!hasJumps && !checkSteep) {
+                    continue;
+                }
+
+                // Its t as the stops take it: a padded one past the ends is
+                // clamped there exactly, and needs none of this.
+                R t = paint.spread == SpreadPad ? ts[i] : spreadT(ts[i], paint.spread);
+
+                // And at a jump: t moved by as much as t as the stops take it
+                // is off, a repeat's across its restart.
+                for (u32 k = 0; k < paint.jumpCount; k++) {
+                    R off = fabs(t - paint.jumps[k]);
+
+                    if (paint.spread == SpreadRepeat) {
+                        off = minf(off, real(1.) - off);
+                    }
+
+                    unsure |= off <= error;
+                }
+
+                // And where the error could move its colour by more than the
+                // limit along the stops it reaches on either side, as a pad or
+                // a reflection takes t no further than it moves, a repeat on
+                // across its restart, its jump there above.
+                if (checkSteep) {
+                    R below = stopsRise(paint, t - error, t);
+                    R above = stopsRise(paint, t, t + error);
+
+                    if (paint.spread == SpreadRepeat) {
+                        below += t - error < real(0.) ? stopsRise(paint, real(1.) + (t - error), real(1.)) : real(0.);
+                        above += t + error > real(1.) ? stopsRise(paint, real(0.), t + error - real(1.)) : real(0.);
+                    }
+
+                    unsure |= maxf(below, above) > steepLimit;
+                }
             }
         }
 
