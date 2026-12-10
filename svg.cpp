@@ -9753,12 +9753,33 @@ namespace {
         }
     }
 
+    // The pixels scaled by one constant factor, 65535 for 1.
+    static void scaleConstSpan(u16* __restrict d, const u16* __restrict s, u32 factor, size_t count) {
+        size_t total = count * 4;
+
+        for (size_t i = 0; i < total; i++) {
+            d[i] = (u16)div65535((u32)s[i] * factor);
+        }
+    }
+
     // Blends two adjacent table entries at factor f (65535 = second).
     static inline void mixPair(u16* __restrict d, const u16* __restrict pair, u32 f) {
         u32 inv = 65535u - f;
 
         for (int c = 0; c < 4; c++) {
             d[c] = (u16)div65535((u32)pair[c] * inv + (u32)pair[4 + c] * f);
+        }
+    }
+
+    // Bilinear blend of four premultiplied stored pixels with 16-bit weights.
+    static inline void bilinearBlend(const u16* __restrict c00, const u16* __restrict c10, const u16* __restrict c01, const u16* __restrict c11, u32 wx, u32 wy, u16* __restrict out) {
+        u32 w11 = div65535(wx * wy);
+        u32 w10 = wx - w11;
+        u32 w01 = wy - w11;
+        u32 w00 = 65535u - wx - wy + w11;
+
+        for (int k = 0; k < 4; k++) {
+            out[k] = (u16)div65535((u32)c00[k] * w00 + (u32)c10[k] * w10 + (u32)c01[k] * w01 + (u32)c11[k] * w11);
         }
     }
 }
@@ -47776,7 +47797,9 @@ auto Render<M>::applyFilter(Raster& r, const Lowering& l, const Filter& lowered,
     const FilterResult& last = run.results.back();
     IntBox kept = boxInside(last.plane.box, layer.box);
 
-    memset(layer.data, 0, sizeof(u16) * size * 4);
+    if (!last.plane.data || kept.x0 != layer.box.x0 || kept.y0 != layer.box.y0 || kept.x1 != layer.box.x1 || kept.y1 != layer.box.y1) {
+        memset(layer.data, 0, sizeof(u16) * size * 4);
+    }
 
     if (last.plane.data && last.linear) {
         convertRows(r, last.plane, layer, kept, false);
@@ -47941,12 +47964,118 @@ auto Render<M>::compositeLayer(Raster& r, const Lowering& l, const Op& op) -> Bo
         return bounds;
     }
 
-    sample.zero((size_t)count * 4);
+    if (count <= 0) {
+        return bounds;
+    }
+
+    sample.reserve((size_t)count * 4);
 
     // A tap of the layer, zero outside it.
     auto texel = [&](int x, int y) {
         return x < 0 || y < 0 || x >= lw || y >= lh ? zeroStored : content.data + ((size_t)y * lw + x) * 4;
     };
+
+    if (!maps && op.cutCount == 0) {
+        const u16* basePixels = content.data;
+        size_t rowStride = (size_t)lw * 4;
+
+        if (lm.b == real(0.)) {
+            for (int y = drawn.y0; y < drawn.y1; y++) {
+                R py = real(y) + real(0.5);
+                R rowX = real(lm.c) * py;
+                R pY = real(lm.d) * py + lm.f;
+                R fy = pY - real(0.5);
+                R by = floor(fy);
+                u16* out = sample.mutData();
+
+                if (by < -real(1.) || by >= real(lh)) {
+                    if (kept) {
+                        memset(out, 0, sizeof(u16) * 4 * (size_t)count);
+                        exactKeep(kept, drawn.x0, y, out, count);
+                    }
+
+                    continue;
+                }
+
+                int iy = (int)by;
+                u32 wy = toUnit16(fy - by);
+                bool y0In = iy >= 0 && iy < lh;
+                bool y1In = iy + 1 >= 0 && iy + 1 < lh;
+                const u16* row0 = y0In ? basePixels + (size_t)iy * rowStride : nullptr;
+                const u16* row1 = y1In ? basePixels + (size_t)(iy + 1) * rowStride : nullptr;
+
+                for (int x = drawn.x0; x < drawn.x1; x++, out += 4) {
+                    R px = real(x) + real(0.5);
+                    R fx = real(lm.a) * px + rowX + lm.e - real(0.5);
+                    R bx = floor(fx);
+
+                    if (bx < -real(1.) || bx >= real(lw)) {
+                        memset(out, 0, sizeof(u16) * 4);
+                        continue;
+                    }
+
+                    int ix = (int)bx;
+                    u32 wx = toUnit16(fx - bx);
+
+                    if (y0In && y1In && ix >= 0 && ix + 1 < lw) {
+                        const u16* c00 = row0 + (size_t)ix * 4;
+                        const u16* c01 = row1 + (size_t)ix * 4;
+
+                        bilinearBlend(c00, c00 + 4, c01, c01 + 4, wx, wy, out);
+                    } else {
+                        const u16* c00 = y0In && ix >= 0 && ix < lw ? row0 + (size_t)ix * 4 : zeroStored;
+                        const u16* c10 = y0In && ix + 1 >= 0 && ix + 1 < lw ? row0 + (size_t)(ix + 1) * 4 : zeroStored;
+                        const u16* c01 = y1In && ix >= 0 && ix < lw ? row1 + (size_t)ix * 4 : zeroStored;
+                        const u16* c11 = y1In && ix + 1 >= 0 && ix + 1 < lw ? row1 + (size_t)(ix + 1) * 4 : zeroStored;
+
+                        bilinearBlend(c00, c10, c01, c11, wx, wy, out);
+                    }
+                }
+
+                exactKeep(kept, drawn.x0, y, sample.data(), count);
+                overLayer(r, drawn.x0, y, sample.data(), count);
+            }
+        } else {
+            for (int y = drawn.y0; y < drawn.y1; y++) {
+                R py = real(y) + real(0.5);
+                R rowX = real(lm.c) * py;
+                R rowY = real(lm.d) * py;
+                u16* out = sample.mutData();
+
+                for (int x = drawn.x0; x < drawn.x1; x++, out += 4) {
+                    R px = real(x) + real(0.5);
+                    R fx = real(lm.a) * px + rowX + lm.e - real(0.5);
+                    R fy = real(lm.b) * px + rowY + lm.f - real(0.5);
+                    R bx = floor(fx);
+                    R by = floor(fy);
+
+                    if (bx < -real(1.) || by < -real(1.) || bx >= real(lw) || by >= real(lh)) {
+                        memset(out, 0, sizeof(u16) * 4);
+                        continue;
+                    }
+
+                    int ix = (int)bx;
+                    int iy = (int)by;
+                    u32 wx = toUnit16(fx - bx);
+                    u32 wy = toUnit16(fy - by);
+
+                    if (ix >= 0 && iy >= 0 && ix + 1 < lw && iy + 1 < lh) {
+                        const u16* c00 = basePixels + (size_t)iy * rowStride + (size_t)ix * 4;
+                        const u16* c01 = c00 + rowStride;
+
+                        bilinearBlend(c00, c00 + 4, c01, c01 + 4, wx, wy, out);
+                    } else {
+                        bilinearBlend(texel(ix, iy), texel(ix + 1, iy), texel(ix, iy + 1), texel(ix + 1, iy + 1), wx, wy, out);
+                    }
+                }
+
+                exactKeep(kept, drawn.x0, y, sample.data(), count);
+                overLayer(r, drawn.x0, y, sample.data(), count);
+            }
+        }
+
+        return bounds;
+    }
 
     // A centre within the rounding of a cut, of its terms and of the
     // planes it was made from, could fall to either piece (D61).
@@ -48001,20 +48130,40 @@ auto Render<M>::compositeLayer(Raster& r, const Lowering& l, const Op& op) -> Bo
 namespace {
     // The factor of each pixel of a group's row: its opacity times its clip
     // and mask, where it has them.
-    static void factorRow(u16* factor, u32 opacity, const u16* clip, const u16* mask, size_t count) {
-        for (size_t k = 0; k < count; k++) {
-            factor[k] = (u16)opacity;
-        }
-
-        if (clip) {
-            for (size_t k = 0; k < count; k++) {
-                factor[k] = (u16)div65535((u32)factor[k] * clip[k]);
+    static void factorRow(u16* __restrict factor, u32 opacity, const u16* __restrict clip, const u16* __restrict mask, size_t count) {
+        if (opacity == 65535u) {
+            if (clip && mask) {
+                for (size_t k = 0; k < count; k++) {
+                    factor[k] = (u16)div65535((u32)clip[k] * mask[k]);
+                }
+            } else if (clip) {
+                memcpy(factor, clip, sizeof(u16) * count);
+            } else if (mask) {
+                memcpy(factor, mask, sizeof(u16) * count);
+            } else {
+                for (size_t k = 0; k < count; k++) {
+                    factor[k] = 65535u;
+                }
             }
+
+            return;
         }
 
-        if (mask) {
+        if (clip && mask) {
             for (size_t k = 0; k < count; k++) {
-                factor[k] = (u16)div65535((u32)factor[k] * mask[k]);
+                factor[k] = (u16)div65535(div65535(opacity * clip[k]) * mask[k]);
+            }
+        } else if (clip) {
+            for (size_t k = 0; k < count; k++) {
+                factor[k] = (u16)div65535(opacity * clip[k]);
+            }
+        } else if (mask) {
+            for (size_t k = 0; k < count; k++) {
+                factor[k] = (u16)div65535(opacity * mask[k]);
+            }
+        } else {
+            for (size_t k = 0; k < count; k++) {
+                factor[k] = (u16)opacity;
             }
         }
     }
@@ -48125,14 +48274,6 @@ auto Render<M>::runProgram(Raster& r, const Lowering& l, const Op* ops, u32 coun
                 }
                 // The layer is scaled by its opacity, clip and mask, a factor a pixel.
                 bool scaled = opacity < 65535 || clip || mask;
-                Vector<u16> factor(ctx);
-                Vector<u16> scaledRow(ctx);
-                Vector<u16> blended(ctx);
-
-                factor.zero((size_t)width);
-                scaledRow.zero((size_t)width * 4);
-                blended.zero((size_t)width * 4);
-
                 const Plane& parent = r.layers.back();
                 IntBox target = boxInside(box, parent.box);
                 int n = target.x1 - target.x0;
@@ -48143,56 +48284,86 @@ auto Render<M>::runProgram(Raster& r, const Lowering& l, const Op* ops, u32 coun
                 bool counted = (clip && !baked) || kept;
                 ExactSource* source = raster ? exactSource(r, begin, target) : nullptr;
 
-                ensure(parent, r.dirty.mut(r.dirty.length() - 1), target);
+                if (n > 0 && target.y1 > target.y0) {
+                    bool needFactor = scaled && !((opacity == 65535u && (!clip || !mask)) || (opacity < 65535u && !clip && !mask));
+                    bool needScaledRow = scaled || (source && baked);
+                    bool needBlended = begin->blend && !begin->linear;
 
-                for (int y = target.y0; y < target.y1; y++) {
-                    size_t i = (size_t)(y - layer.box.y0) * width + (size_t)(target.x0 - layer.box.x0);
-                    const u16* row = planeAt(layer, target.x0, y);
-                    u16* out = planeAt(parent, target.x0, y);
+                    if (needFactor) {
+                        r.fillCover.reserve((size_t)n);
+                    }
 
-                    if (counted) {
-                        for (int x = 0; x < n; x++) {
-                            const u16* p = row + (size_t)x * 4;
+                    if (needScaledRow) {
+                        r.fillSource.reserve((size_t)n * 4);
+                    }
 
-                            if (!(p[0] | p[1] | p[2] | p[3])) {
-                                continue;
-                            }
+                    if (needBlended) {
+                        r.fillColors.reserve((size_t)n * 4);
+                    }
 
-                            // A clip of shapes counts each shape that
-                            // covers the pixel in part, as shapes meeting
-                            // in it may cover it whole.
-                            u16 c = clip && !baked ? clip[i + (size_t)x] : 0;
-                            u32 parts = c && c < 65535 ? (clipParts ? clipParts[i + (size_t)x] : 1) : 0;
+                    u16* factor = needFactor ? r.fillCover.mutData() : nullptr;
+                    u16* scaledRow = needScaledRow ? r.fillSource.mutData() : nullptr;
+                    u16* blended = needBlended ? r.fillColors.mutData() : nullptr;
 
-                            parts += kept ? kept->partial[i + (size_t)x] : 0;
+                    ensure(parent, r.dirty.mut(r.dirty.length() - 1), target);
 
-                            if (parts) {
-                                exactCount(scope, target.x0 + x, y, parts);
+                    for (int y = target.y0; y < target.y1; y++) {
+                        size_t i = (size_t)(y - layer.box.y0) * width + (size_t)(target.x0 - layer.box.x0);
+                        const u16* row = planeAt(layer, target.x0, y);
+                        u16* out = planeAt(parent, target.x0, y);
+
+                        if (counted) {
+                            for (int x = 0; x < n; x++) {
+                                const u16* p = row + (size_t)x * 4;
+
+                                if (!(p[0] | p[1] | p[2] | p[3])) {
+                                    continue;
+                                }
+
+                                // A clip of shapes counts each shape that
+                                // covers the pixel in part, as shapes meeting
+                                // in it may cover it whole.
+                                u16 c = clip && !baked ? clip[i + (size_t)x] : 0;
+                                u32 parts = c && c < 65535 ? (clipParts ? clipParts[i + (size_t)x] : 1) : 0;
+
+                                parts += kept ? kept->partial[i + (size_t)x] : 0;
+
+                                if (parts) {
+                                    exactCount(scope, target.x0 + x, y, parts);
+                                }
                             }
                         }
-                    }
 
-                    if (source && baked) {
-                        factorRow(factor.mutData(), 65535, clip + i, nullptr, (size_t)n);
-                        scaleSpan(scaledRow.mutData(), row, factor.data(), (size_t)n);
-                        exactKeep(source, target.x0, y, scaledRow.data(), n);
-                    } else if (source) {
-                        exactKeep(source, target.x0, y, row, n);
-                    }
+                        if (source && baked) {
+                            scaleSpan(scaledRow, row, clip + i, (size_t)n);
+                            exactKeep(source, target.x0, y, scaledRow, n);
+                        } else if (source) {
+                            exactKeep(source, target.x0, y, row, n);
+                        }
 
-                    if (scaled) {
-                        factorRow(factor.mutData(), opacity, clip ? clip + i : nullptr, mask ? mask + i : nullptr, (size_t)n);
-                        scaleSpan(scaledRow.mutData(), row, factor.data(), (size_t)n);
-                        row = scaledRow.data();
-                    }
+                        if (scaled) {
+                            if (opacity == 65535u && clip && !mask) {
+                                scaleSpan(scaledRow, row, clip + i, (size_t)n);
+                            } else if (opacity == 65535u && !clip && mask) {
+                                scaleSpan(scaledRow, row, mask + i, (size_t)n);
+                            } else if (opacity < 65535u && !clip && !mask) {
+                                scaleConstSpan(scaledRow, row, opacity, (size_t)n);
+                            } else {
+                                factorRow(factor, opacity, clip ? clip + i : nullptr, mask ? mask + i : nullptr, (size_t)n);
+                                scaleSpan(scaledRow, row, factor, (size_t)n);
+                            }
 
-                    if (begin->linear) {
-                        blendLinear(r, begin->blend, out, row, (size_t)n);
-                    } else if (!begin->blend) {
-                        overSpan(out, row, (size_t)n);
-                    } else {
-                        blendSpan(begin->blend, blended.mutData(), row, out, (size_t)n);
-                        memcpy(out, blended.data(), sizeof(u16) * 4 * (size_t)n);
+                            row = scaledRow;
+                        }
+
+                        if (begin->linear) {
+                            blendLinear(r, begin->blend, out, row, (size_t)n);
+                        } else if (!begin->blend) {
+                            overSpan(out, row, (size_t)n);
+                        } else {
+                            blendSpan(begin->blend, blended, row, out, (size_t)n);
+                            memcpy(out, blended, sizeof(u16) * 4 * (size_t)n);
+                        }
                     }
                 }
 
