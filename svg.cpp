@@ -35091,29 +35091,106 @@ void Render<M>::addLine(u64* acc, u32* reach, u32 stride, u32 width, R x0, R y0,
 
     // A line spans a band of one row of the raster, its cuts.
     R w = real(width);
-    R dxdy = (x1 - x0) / (y1 - y0);
-    R x = x0;
     u32 ystart = (u32)y0;
     u32 yend = (u32)ceil(y1);
+
+    if (ystart >= yend) {
+        return;
+    }
+
+    i64 fullTotal = dir > real(0.) ? (i64)0x100000000ll : -(i64)0x100000000ll;
+
+    if (x0 == x1) {
+        R xa = minf(maxf(x0, real(0.)), w);
+        R x0floor = floor(xa);
+        int x0i = (int)x0floor;
+        R xmf = xa - x0floor;
+        u32 u0 = (u32)x0i;
+        u32 u1 = u0 + 2;
+
+        if (ystart + 1 == yend) {
+            R dy = y1 - y0;
+            R d = dy * dir;
+            i64 total = dy == real(1.) ? fullTotal : fixedCover(d);
+            i64 first = xmf == real(0.) ? total : fixedCover(d - d * xmf);
+            u64* line = acc + (size_t)ystart * stride;
+            u32* cells = reach + (size_t)ystart * 2;
+
+            line[x0i] += (u64)first;
+            line[x0i + 1] += (u64)(total - first);
+            cells[0] = minf(cells[0], u0);
+            cells[1] = maxf(cells[1], u1);
+
+            return;
+        }
+
+        {
+            R dy = real((ystart + 1)) - y0;
+            R d = dy * dir;
+            i64 total = dy == real(1.) ? fullTotal : fixedCover(d);
+            i64 first = xmf == real(0.) ? total : fixedCover(d - d * xmf);
+            u64* line = acc + (size_t)ystart * stride;
+            u32* cells = reach + (size_t)ystart * 2;
+
+            line[x0i] += (u64)first;
+            line[x0i + 1] += (u64)(total - first);
+            cells[0] = minf(cells[0], u0);
+            cells[1] = maxf(cells[1], u1);
+        }
+
+        if (ystart + 2 < yend) {
+            i64 first = xmf == real(0.) ? fullTotal : fixedCover(dir - dir * xmf);
+            u64 ufirst = (u64)first;
+            u64 urest = (u64)(fullTotal - first);
+
+            for (u32 y = ystart + 1; y + 1 < yend; y++) {
+                u64* line = acc + (size_t)y * stride;
+                u32* cells = reach + (size_t)y * 2;
+
+                line[x0i] += ufirst;
+                line[x0i + 1] += urest;
+                cells[0] = minf(cells[0], u0);
+                cells[1] = maxf(cells[1], u1);
+            }
+        }
+
+        {
+            u32 y = yend - 1;
+            R dy = y1 - real(y);
+            R d = dy * dir;
+            i64 total = dy == real(1.) ? fullTotal : fixedCover(d);
+            i64 first = xmf == real(0.) ? total : fixedCover(d - d * xmf);
+            u64* line = acc + (size_t)y * stride;
+            u32* cells = reach + (size_t)y * 2;
+
+            line[x0i] += (u64)first;
+            line[x0i + 1] += (u64)(total - first);
+            cells[0] = minf(cells[0], u0);
+            cells[1] = maxf(cells[1], u1);
+        }
+
+        return;
+    }
+
+    R dxdy = (x1 - x0) / (y1 - y0);
+    R x = x0;
 
     for (u32 y = ystart; y < yend; y++) {
         u64* line = acc + (size_t)y * stride;
         u32* cells = reach + (size_t)y * 2;
-        R below = minf(real((y + 1)), y1);
-        R dy = below - maxf(real(y), y0);
+        R below = y + 1 < yend ? real((y + 1)) : y1;
+        R dy = below - (y > ystart ? real(y) : y0);
         R xnext = x0 + dxdy * (below - y0);
         R d = dy * dir;
         R xa = minf(maxf(minf(x, xnext), real(0.)), w);
         R xb = minf(maxf(maxf(x, xnext), real(0.)), w);
         R x0floor = floor(xa);
         int x0i = (int)x0floor;
-        R x1ceil = ceil(xb);
-        int x1i = (int)x1ceil;
-        i64 total = fixedCover(d);
+        i64 total = dy == real(1.) ? fullTotal : fixedCover(d);
 
         cells[0] = minf(cells[0], (u32)x0i);
 
-        if (x1i <= x0i + 1) {
+        if (xb <= x0floor + real(1.)) {
             R xmf = real(0.5) * (xa + xb) - x0floor;
             i64 first = fixedCover(d - d * xmf);
 
@@ -35121,6 +35198,8 @@ void Render<M>::addLine(u64* acc, u32* reach, u32 stride, u32 width, R x0, R y0,
             line[x0i + 1] += (u64)(total - first);
             cells[1] = maxf(cells[1], (u32)x0i + 2);
         } else {
+            R x1ceil = ceil(xb);
+            int x1i = (int)x1ceil;
             R s = real(1.) / (xb - xa);
             R x0f = xa - x0floor;
             R a0 = real(0.5) * s * (real(1.) - x0f) * (real(1.) - x0f);
@@ -35155,6 +35234,25 @@ void Render<M>::addLine(u64* acc, u32* reach, u32 stride, u32 width, R x0, R y0,
 template <class M>
 void Render<M>::addEdge(u64* acc, u32* reach, u32 stride, u32 width, Edge e) {
     R w = real(width);
+
+    if (e.x0 > real(0.) && e.x0 < w && e.x1 > real(0.) && e.x1 < w) {
+        addLine(acc, reach, stride, width, e.x0, e.y0, e.x1, e.y1);
+
+        return;
+    }
+
+    if (e.x0 <= real(0.) && e.x1 <= real(0.)) {
+        addLine(acc, reach, stride, width, real(0.), e.y0, real(0.), e.y1);
+
+        return;
+    }
+
+    if (e.x0 >= w && e.x1 >= w) {
+        addLine(acc, reach, stride, width, w, e.y0, w, e.y1);
+
+        return;
+    }
+
     R bounds[2] = {real(0.), w};
     R ts[2];
     u32 cuts = 0;
