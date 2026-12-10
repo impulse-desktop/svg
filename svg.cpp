@@ -460,6 +460,7 @@ namespace {
     private:
         Header* header() const noexcept;
         void appendUnsafe(const void* data, size_t len);
+        [[gnu::noinline]] void growSlow(size_t size);
 
     public:
         ~Buffer() noexcept;
@@ -936,7 +937,7 @@ void* Newable::operator new(size_t, void* ptr) noexcept {
     return ptr;
 }
 
-Buffer::Header* Buffer::header() const noexcept {
+inline Buffer::Header* Buffer::header() const noexcept {
     return (Header*)data_ - 1;
 }
 
@@ -977,77 +978,100 @@ Context& Buffer::context() const noexcept {
     return *ctx_;
 }
 
-void* Buffer::data() const noexcept {
+inline void* Buffer::data() const noexcept {
     return data_;
 }
 
-void* Buffer::mutData() noexcept {
+inline void* Buffer::mutData() noexcept {
     return data_;
 }
 
-void* Buffer::current() const noexcept {
+inline void* Buffer::current() const noexcept {
     return advancePtr(data(), used());
 }
 
-void* Buffer::mutCurrent() noexcept {
+inline void* Buffer::mutCurrent() noexcept {
     return current();
 }
 
-size_t Buffer::capacity() const noexcept {
+inline size_t Buffer::capacity() const noexcept {
     return header()->size;
 }
 
-size_t Buffer::used() const noexcept {
+inline size_t Buffer::used() const noexcept {
     return header()->used;
 }
 
-size_t Buffer::length() const noexcept {
+inline size_t Buffer::length() const noexcept {
     return used();
 }
 
-bool Buffer::empty() const noexcept {
+inline bool Buffer::empty() const noexcept {
     return used() == 0;
 }
 
 // The memory goes with the context it came from.
-void Buffer::xchg(Buffer& buf) noexcept {
+inline void Buffer::xchg(Buffer& buf) noexcept {
     ::xchg(data_, buf.data_);
     ::xchg(ctx_, buf.ctx_);
 }
 
-void Buffer::reset() noexcept {
+inline void Buffer::reset() noexcept {
     seekAbsolute((size_t)0);
 }
 
-void Buffer::seekAbsolute(size_t pos) noexcept {
+inline void Buffer::seekAbsolute(size_t pos) noexcept {
     if (header()->used != pos) {
         header()->used = pos;
     }
 }
 
-void Buffer::seekAbsolute(const void* ptr) noexcept {
+inline void Buffer::seekAbsolute(const void* ptr) noexcept {
     seekAbsolute(offsetOf(ptr));
 }
 
-size_t Buffer::offsetOf(const void* ptr) noexcept {
+inline size_t Buffer::offsetOf(const void* ptr) noexcept {
     return (const u8*)ptr - (const u8*)data();
 }
 
-void Buffer::grow(size_t size) {
-    if (size > capacity()) {
-        Buffer buf(*ctx_, size);
+void Buffer::growSlow(size_t size) {
+    Buffer buf(*ctx_, size);
 
-        buf.appendUnsafe(data(), used());
-        buf.xchg(*this);
+    buf.appendUnsafe(data(), used());
+    buf.xchg(*this);
+}
+
+inline void Buffer::grow(size_t size) {
+    if (size > capacity()) {
+        growSlow(size);
     }
 }
 
-void Buffer::append(const void* ptr, size_t len) {
-    growDelta(len);
-    appendUnsafe(ptr, len);
+inline void Buffer::append(const void* ptr, size_t len) {
+    if (!len) {
+        return;
+    }
+
+    Header* h = header();
+    size_t u = h->used;
+
+    if (u + len > h->size) {
+        growSlow(u + len);
+        h = header();
+    }
+
+    u8* cur = (u8*)data_ + u;
+
+    if (len == 1) {
+        *cur = *(const u8*)ptr;
+    } else {
+        memCpy(cur, ptr, len);
+    }
+
+    h->used = u + len;
 }
 
-void Buffer::appendUnsafe(const void* ptr, size_t len) {
+inline void Buffer::appendUnsafe(const void* ptr, size_t len) {
     auto cur = (u8*)mutCurrent();
 
     if (len == 1) {
@@ -1059,7 +1083,7 @@ void Buffer::appendUnsafe(const void* ptr, size_t len) {
     }
 }
 
-void Buffer::growDelta(size_t len) {
+inline void Buffer::growDelta(size_t len) {
     grow(used() + len);
 }
 
