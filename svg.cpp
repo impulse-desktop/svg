@@ -7369,7 +7369,6 @@ namespace {
         void exactSplit(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y1, u32 depth, size_t edgeFirst, size_t edgeCount, size_t event, size_t eventEnd);
         void exactPixel(Raster& r, ExactPlan& plan, ExactScratch& s, int px, int py, u16* out);
         void exactRow(Raster& r, ExactPlan& plan, ExactScratch& s, const Plane& plane, Vector<u32>& row, int y, int bit, const int* cuts, size_t cutCount, size_t flatFirst, size_t flatLast);
-        void exactColumns(const u32* keys, size_t count, u32 columns, Vector<u32>& first, Vector<u32>& items);
         void exactPass(Raster& r, const Lowering& l, const Op* ops, u32 count, const Plane& plane, const IntBox& box);
         Curve curveOf(Raster& r, bool toLinear);
         u32 curveValue(const Curve& curve, u32 v);
@@ -38576,6 +38575,12 @@ namespace {
         explicit ExactPlan(Context& ctx);
     };
 
+    // A column-keyed row item in exactRow, sorted sparsely by column.
+    struct ExactColItem {
+        u32 col;
+        u32 item;
+    };
+
     // What cutting a program's pixels reuses.
     // For each region: its slot at the pixel where it varies across it, or
     // none; the stamp of the pixel it last reached, and there, where it does
@@ -38624,20 +38629,15 @@ namespace {
         Vector<u8> regionPainted;
         Vector<u32> regions;
         Vector<u32> rowEdges;
-        Vector<R> rowLow;
-        Vector<R> rowHigh;
         Vector<u8> rowFar;
-        Vector<u32> keys;
-        Vector<u32> nearItems;
-        Vector<u32> nearFirst;
-        Vector<u32> farItems;
-        Vector<u32> farFirst;
-        Vector<u32> enterItems;
-        Vector<u32> enterFirst;
+        Vector<ExactColItem> nearCols;
+        Vector<ExactColItem> farCols;
+        Vector<ExactColItem> enterCols;
+        Vector<ExactColItem> flatCols;
+        Vector<u32> colCounts;
+        Vector<ExactColItem> colScratch;
         Vector<u32> rowFlats;
         Vector<int> flatPast;
-        Vector<u32> flatItems;
-        Vector<u32> flatFirst;
         Vector<u32> liveRegions;
         Vector<u32> liveEdges;
         Vector<u32> liveFlats;
@@ -38768,20 +38768,15 @@ Render<M>::ExactScratch::ExactScratch(Context& ctx)
     , regionPainted(ctx)
     , regions(ctx)
     , rowEdges(ctx)
-    , rowLow(ctx)
-    , rowHigh(ctx)
     , rowFar(ctx)
-    , keys(ctx)
-    , nearItems(ctx)
-    , nearFirst(ctx)
-    , farItems(ctx)
-    , farFirst(ctx)
-    , enterItems(ctx)
-    , enterFirst(ctx)
+    , nearCols(ctx)
+    , farCols(ctx)
+    , enterCols(ctx)
+    , flatCols(ctx)
+    , colCounts(ctx)
+    , colScratch(ctx)
     , rowFlats(ctx)
     , flatPast(ctx)
-    , flatItems(ctx)
-    , flatFirst(ctx)
     , liveRegions(ctx)
     , liveEdges(ctx)
     , liveFlats(ctx)
@@ -41393,40 +41388,60 @@ void Render<M>::exactPixel(Raster& r, ExactPlan& plan, ExactScratch& s, int px, 
     }
 }
 
-// Items by the column each comes in at, count keys of none left out:
-// first holds where each of the columns' items begin in items, and its
-// end, as a count sort leaves them, each column's in their order.
-template <class M>
-void Render<M>::exactColumns(const u32* keys, size_t count, u32 columns, Vector<u32>& first, Vector<u32>& items) {
-    first.zero((size_t)columns + 1);
-
-    u32* starts = first.mutData();
-
-    for (size_t i = 0; i < count; i++) {
-        if (keys[i] != noExact) {
-            starts[keys[i] + 1]++;
+namespace {
+    // Sorts column-keyed row items stably by col: insertion sort when few,
+    // stableSort when sparse against the row's width, else count sort.
+    static void exactSortColumns(ExactColItem* data, size_t n, u32 columns, Vector<u32>& counts, Vector<ExactColItem>& scratch) {
+        if (n <= 1) {
+            return;
         }
-    }
 
-    for (u32 c = 0; c < columns; c++) {
-        starts[c + 1] += starts[c];
-    }
+        if (n <= 24) {
+            for (size_t i = 1; i < n; i++) {
+                ExactColItem v = data[i];
+                size_t j = i;
 
-    exactRoom(items, starts[columns], ctx);
+                for (; j > 0 && v.col < data[j - 1].col; j--) {
+                    data[j] = data[j - 1];
+                }
 
-    u32* at = items.mutData();
+                data[j] = v;
+            }
 
-    for (size_t i = 0; i < count; i++) {
-        if (keys[i] != noExact) {
-            at[starts[keys[i]]++] = (u32)i;
+            return;
         }
-    }
 
-    for (u32 c = columns; c > 0; c--) {
-        starts[c] = starts[c - 1];
-    }
+        if (n * 4 < (size_t)columns) {
+            scratch.reserve(n);
+            stableSort(data, scratch.mutData(), n, [](const ExactColItem& a, const ExactColItem& b) {
+                return a.col < b.col;
+            });
 
-    starts[0] = 0;
+            return;
+        }
+
+        counts.zero((size_t)columns + 1);
+
+        u32* starts = counts.mutData();
+
+        for (size_t i = 0; i < n; i++) {
+            starts[data[i].col + 1]++;
+        }
+
+        for (u32 c = 0; c < columns; c++) {
+            starts[c + 1] += starts[c];
+        }
+
+        scratch.reserve(n);
+
+        ExactColItem* out = scratch.mutData();
+
+        for (size_t i = 0; i < n; i++) {
+            out[starts[data[i].col]++] = data[i];
+        }
+
+        memcpy(data, out, sizeof(ExactColItem) * n);
+    }
 }
 
 // The row y of the rows cut together (D64), its pixels to cut the count
@@ -41462,21 +41477,21 @@ void Render<M>::exactRow(Raster& r, ExactPlan& plan, ExactScratch& s, const Plan
     // begins right of the last reaches none.
     exactRoom(s.regions, total, ctx);
     exactRoom(s.rowEdges, total, ctx);
-    exactRoom(s.rowLow, total, ctx);
-    exactRoom(s.rowHigh, total, ctx);
     exactRoom(s.rowFar, total, ctx);
-    exactRoom(s.keys, total, ctx);
+    exactRoom(s.nearCols, total, ctx);
+    exactRoom(s.farCols, total, ctx);
 
     u32* regions = s.regions.mutData();
     u32* rowEdges = s.rowEdges.mutData();
-    R* rowLow = s.rowLow.mutData();
-    R* rowHigh = s.rowHigh.mutData();
     u8* rowFar = s.rowFar.mutData();
-    u32* keys = s.keys.mutData();
+    ExactColItem* nearCols = s.nearCols.mutData();
+    ExactColItem* farCols = s.farCols.mutData();
     int* heldRow = s.heldRow.mutData();
     u8* held = s.held.mutData();
     i64* farTop = s.farTop.mutData();
     size_t regionCount = 0;
+    size_t nearCount = 0;
+    size_t farCount = 0;
     size_t n = 0;
     size_t kept = 0;
 
@@ -41515,16 +41530,21 @@ void Render<M>::exactRow(Raster& r, ExactPlan& plan, ExactScratch& s, const Plan
         int past = (int)minf(maxf(floor(high) + real(1.), real(lo)), real(hi));
 
         rowEdges[n] = k;
-        rowLow[n] = low;
-        rowHigh[n] = high;
         rowFar[n] = 0;
 
         if (past <= lo) {
             rowFar[n] = 1;
             exactFarEdge(plan, s, k, top);
+        } else {
+            if (reach < hi) {
+                nearCols[nearCount++] = ExactColItem{(u32)(reach - lo), (u32)n};
+            }
+
+            if (past < hi) {
+                farCols[farCount++] = ExactColItem{(u32)(past - lo), (u32)n};
+            }
         }
 
-        keys[n] = past > lo && reach < hi ? (u32)(reach - lo) : noExact;
         n++;
     }
 
@@ -41537,114 +41557,121 @@ void Render<M>::exactRow(Raster& r, ExactPlan& plan, ExactScratch& s, const Plan
     size_t flatCount = flatLast - flatFirst;
     const ExactFlat* flats = plan.flats.data();
 
-    exactRoom(s.regions, regionCount + flatCount, ctx);
-    regions = s.regions.mutData();
+    if (flatCount) {
+        exactRoom(s.regions, regionCount + flatCount, ctx);
+        regions = s.regions.mutData();
 
-    for (size_t f = flatFirst; f < flatLast; f++) {
-        u32 g = flats[f].owner;
+        for (size_t f = flatFirst; f < flatLast; f++) {
+            u32 g = flats[f].owner;
 
-        if (heldRow[g] != y) {
-            heldRow[g] = y;
-            held[g] = 1;
-            regions[regionCount++] = g;
-            farTop[g] = 0;
+            if (heldRow[g] != y) {
+                heldRow[g] = y;
+                held[g] = 1;
+                regions[regionCount++] = g;
+                farTop[g] = 0;
+            }
         }
     }
 
-    exactRoom(s.keys, regionCount > flatCount ? regionCount : flatCount, ctx);
-    keys = s.keys.mutData();
-    exactColumns(keys, n, columns, s.nearFirst, s.nearItems);
-
-    for (size_t i = 0; i < n; i++) {
-        int past = (int)minf(maxf(floor(rowHigh[i]) + real(1.), real(lo)), real(hi));
-
-        keys[i] = past > lo && past < hi ? (u32)(past - lo) : noExact;
-    }
-
-    exactColumns(keys, n, columns, s.farFirst, s.farItems);
+    exactSortColumns(nearCols, nearCount, columns, s.colCounts, s.colScratch);
+    exactSortColumns(farCols, farCount, columns, s.colCounts, s.colScratch);
 
     // The regions by the columns their bounds come into.
-    for (size_t m = 0; m < regionCount; m++) {
-        int in = (int)minf(maxf(floor(all[regions[m]].bounds.x0), real(lo)), real(hi));
+    exactRoom(s.enterCols, regionCount, ctx);
 
-        keys[m] = in < hi ? (u32)(in - lo) : noExact;
+    ExactColItem* enterCols = s.enterCols.mutData();
+    size_t enterCount = 0;
+
+    for (size_t m = 0; m < regionCount; m++) {
+        u32 g = regions[m];
+        int in = (int)minf(maxf(floor(all[g].bounds.x0), real(lo)), real(hi));
+
+        if (in < hi) {
+            enterCols[enterCount++] = ExactColItem{(u32)(in - lo), g};
+        }
     }
 
-    exactColumns(keys, regionCount, columns, s.enterFirst, s.enterItems);
+    exactSortColumns(enterCols, enterCount, columns, s.colCounts, s.colScratch);
 
     // The level edges by the columns of the first pixels whose left sides
     // they cross.
-    exactRoom(s.rowFlats, flatCount, ctx);
-    exactRoom(s.flatPast, flatCount, ctx);
-
-    u32* rowFlats = s.rowFlats.mutData();
-    int* flatPast = s.flatPast.mutData();
     size_t flatTaken = 0;
+    int* flatPast = nullptr;
+    ExactColItem* flatCols = nullptr;
 
-    for (size_t f = flatFirst; f < flatLast; f++) {
-        R low = minf(flats[f].x0, flats[f].x1);
-        R high = maxf(flats[f].x0, flats[f].x1);
-        int from = (int)minf(maxf(floor(low) + real(1.), real(lo)), real(hi));
-        int past = (int)minf(maxf(floor(high) + real(1.), real(lo)), real(hi));
+    if (flatCount) {
+        exactRoom(s.rowFlats, flatCount, ctx);
+        exactRoom(s.flatPast, flatCount, ctx);
+        exactRoom(s.flatCols, flatCount, ctx);
 
-        if (from < past) {
-            rowFlats[flatTaken] = (u32)f;
-            flatPast[flatTaken] = past;
-            keys[flatTaken] = (u32)(from - lo);
-            flatTaken++;
+        u32* rowFlats = s.rowFlats.mutData();
+
+        flatPast = s.flatPast.mutData();
+        flatCols = s.flatCols.mutData();
+
+        for (size_t f = flatFirst; f < flatLast; f++) {
+            R low = minf(flats[f].x0, flats[f].x1);
+            R high = maxf(flats[f].x0, flats[f].x1);
+            int from = (int)minf(maxf(floor(low) + real(1.), real(lo)), real(hi));
+            int past = (int)minf(maxf(floor(high) + real(1.), real(lo)), real(hi));
+
+            if (from < past) {
+                rowFlats[flatTaken] = (u32)f;
+                flatPast[flatTaken] = past;
+                flatCols[flatTaken] = ExactColItem{(u32)(from - lo), (u32)flatTaken};
+                flatTaken++;
+            }
         }
+
+        exactSortColumns(flatCols, flatTaken, columns, s.colCounts, s.colScratch);
     }
-
-    exactColumns(keys, flatTaken, columns, s.flatFirst, s.flatItems);
-
-    const u32* nearFirst = s.nearFirst.data();
-    const u32* nearItems = s.nearItems.data();
-    const u32* farFirst = s.farFirst.data();
-    const u32* farItems = s.farItems.data();
-    const u32* enterFirst = s.enterFirst.data();
-    const u32* enterItems = s.enterItems.data();
-    const u32* flatFirsts = s.flatFirst.data();
-    const u32* flatItems = s.flatItems.data();
-    u32 column = 0;
 
     exactRoom(s.liveRegions, regionCount, ctx);
     exactRoom(s.liveEdges, n, ctx);
-    exactRoom(s.liveFlats, flatTaken, ctx);
+
+    if (flatTaken) {
+        exactRoom(s.liveFlats, flatTaken, ctx);
+    }
 
     u32* liveRegions = s.liveRegions.mutData();
     u32* liveEdges = s.liveEdges.mutData();
-    u32* liveFlats = s.liveFlats.mutData();
+    u32* liveFlats = flatTaken ? s.liveFlats.mutData() : nullptr;
 
     s.liveRegionCount = 0;
     s.liveEdgeCount = 0;
     s.liveFlatCount = 0;
 
+    size_t farAt = 0;
+    size_t nearAt = 0;
+    size_t enterAt = 0;
+    size_t flatAt = 0;
+
     for (size_t c = 0; c < cutCount; c++) {
         int x = cuts[c];
+        u32 col = (u32)(x - lo);
         R left = real(x);
 
-        for (; column <= (u32)(x - lo); column++) {
-            for (u32 at = farFirst[column]; at < farFirst[column + 1]; at++) {
-                u32 k = rowEdges[farItems[at]];
+        while (farAt < farCount && farCols[farAt].col <= col) {
+            u32 idx = farCols[farAt++].item;
+            u32 k = rowEdges[idx];
 
-                rowFar[farItems[at]] = 1;
+            rowFar[idx] = 1;
 
-                if (all[owners[k]].bounds.x1 > left) {
-                    exactFarEdge(plan, s, k, top);
-                }
+            if (all[owners[k]].bounds.x1 > left) {
+                exactFarEdge(plan, s, k, top);
             }
+        }
 
-            for (u32 at = nearFirst[column]; at < nearFirst[column + 1]; at++) {
-                liveEdges[s.liveEdgeCount++] = nearItems[at];
-            }
+        while (nearAt < nearCount && nearCols[nearAt].col <= col) {
+            liveEdges[s.liveEdgeCount++] = nearCols[nearAt++].item;
+        }
 
-            for (u32 at = enterFirst[column]; at < enterFirst[column + 1]; at++) {
-                liveRegions[s.liveRegionCount++] = regions[enterItems[at]];
-            }
+        while (enterAt < enterCount && enterCols[enterAt].col <= col) {
+            liveRegions[s.liveRegionCount++] = enterCols[enterAt++].item;
+        }
 
-            for (u32 at = flatFirsts[column]; at < flatFirsts[column + 1]; at++) {
-                liveFlats[s.liveFlatCount++] = flatItems[at];
-            }
+        while (flatAt < flatTaken && flatCols[flatAt].col <= col) {
+            liveFlats[s.liveFlatCount++] = flatCols[flatAt++].item;
         }
 
         size_t live = 0;
@@ -41665,15 +41692,19 @@ void Render<M>::exactRow(Raster& r, ExactPlan& plan, ExactScratch& s, const Plan
         }
 
         s.liveRegionCount = live;
-        live = 0;
 
-        for (size_t m = 0; m < s.liveFlatCount; m++) {
-            if (flatPast[liveFlats[m]] > x) {
-                liveFlats[live++] = liveFlats[m];
+        if (s.liveFlatCount) {
+            live = 0;
+
+            for (size_t m = 0; m < s.liveFlatCount; m++) {
+                if (flatPast[liveFlats[m]] > x) {
+                    liveFlats[live++] = liveFlats[m];
+                }
             }
+
+            s.liveFlatCount = live;
         }
 
-        s.liveFlatCount = live;
         exactPixel(r, plan, s, x, y, planeAt(plane, x, y));
     }
 }
@@ -41694,14 +41725,67 @@ void Render<M>::exactPass(Raster& r, const Lowering& l, const Op* ops, u32 count
     Vector<int> cuts(ctx);
     Vector<u32> cutFirst(ctx);
 
+    int span = within.x1 - within.x0;
+    constexpr u64 cutMask = 0xfefefefefefefefeULL;
+
     for (int y = within.y0; y < within.y1; y++) {
-        const u8* partial = scope.partial + (size_t)(y - scope.box.y0) * (size_t)width;
+        const u8* partial = scope.partial + (size_t)(y - scope.box.y0) * (size_t)width + (size_t)(within.x0 - scope.box.x0);
+        int i = 0;
 
         cutFirst.pushBack((u32)cuts.length());
 
-        for (int x = within.x0; x < within.x1; x++) {
-            if (partial[x - scope.box.x0] >= 2) {
-                cuts.pushBack(x);
+        while (i + 32 <= span) {
+            u64 w0;
+            u64 w1;
+            u64 w2;
+            u64 w3;
+
+            memcpy(&w0, partial + i, 8);
+            memcpy(&w1, partial + i + 8, 8);
+            memcpy(&w2, partial + i + 16, 8);
+            memcpy(&w3, partial + i + 24, 8);
+
+            if (((w0 | w1 | w2 | w3) & cutMask) == 0) {
+                i += 32;
+                continue;
+            }
+
+            const u64 ws[4] = {w0, w1, w2, w3};
+
+            for (int q = 0; q < 4; q++) {
+                if ((ws[q] & cutMask) != 0) {
+                    int base = i + q * 8;
+
+                    for (int k = 0; k < 8; k++) {
+                        if (partial[base + k] >= 2) {
+                            cuts.pushBack(within.x0 + base + k);
+                        }
+                    }
+                }
+            }
+
+            i += 32;
+        }
+
+        while (i + 8 <= span) {
+            u64 w;
+
+            memcpy(&w, partial + i, 8);
+
+            if ((w & cutMask) != 0) {
+                for (int k = 0; k < 8; k++) {
+                    if (partial[i + k] >= 2) {
+                        cuts.pushBack(within.x0 + i + k);
+                    }
+                }
+            }
+
+            i += 8;
+        }
+
+        for (; i < span; i++) {
+            if (partial[i] >= 2) {
+                cuts.pushBack(within.x0 + i);
             }
         }
     }
