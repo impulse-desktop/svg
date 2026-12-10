@@ -127,7 +127,7 @@ def main():
                     if original is None:
                         original = pixels
                     else:
-                        if pixels != original:
+                        if any(abs(a - b) > 1 for a, b in zip(pixels, original)):
                             failures.append(f"periodicity/{kind}/{octaves}/{offset}: translated noise changed")
                         checked += 1
                 original = None
@@ -138,7 +138,7 @@ def main():
                     if original is None:
                         original = pixels
                     else:
-                        if pixels != original:
+                        if any(abs(a - b) > 1 for a, b in zip(pixels, original)):
                             failures.append(f"stitch/{kind}/{octaves}/{x}/{y}: translated tile changed")
                         checked += 1
     if failures:

@@ -52,10 +52,6 @@ namespace {
 
     static int precisionChoice = precisionAuto;
 
-    // The precision auto starts at: double, the default until the float
-    // mode checks all of its own precision, or float with --precision=auto.
-    static int precisionStart = SVG_PRECISION_DOUBLE;
-
     static bool choosePrecision(const char* name) {
         static const struct {
             const char* name;
@@ -71,7 +67,6 @@ namespace {
         for (const auto& known : names) {
             if (strcmp(name, known.name) == 0) {
                 precisionChoice = known.precision;
-                precisionStart = SVG_PRECISION_FLOAT;
 
                 return true;
             }
@@ -119,10 +114,6 @@ namespace {
         static const SvgPrecision fallible[] = {SVG_PRECISION_FLOAT, SVG_PRECISION_DOUBLE, SVG_PRECISION_LONG_DOUBLE};
 
         for (SvgPrecision precision : fallible) {
-            if (precision < precisionStart) {
-                continue;
-            }
-
             try {
                 SvgImage* image = svg_document_render(document, width, height, precision);
 

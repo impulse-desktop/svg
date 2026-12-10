@@ -936,7 +936,7 @@ outline points lie thousandths of a pixel apart, some behind the chord.
 the renderer is one template on its numbers. Each draws what the next
 precision draws or fails with `SVG_RENDER_PRECISION`, long double's next
 precise, so a client draws at float, then at double, then at long double,
-then at precise, as the driver's `--precision=auto` does. A mode fails
+then at precise, as the driver does by default (`--precision=auto`). A mode fails
 where a decision or a position it computes could come out otherwise at
 the next precision: the renderer notes it as it goes and fails at the end
 of the lowering or of the raster, so no layer or plane is left behind.
