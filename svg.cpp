@@ -7403,6 +7403,7 @@ namespace {
         void colorLayer(Raster& r, int x0, int y, const u16* color, int count);
         void solidLayer(Raster& r, int x0, int y, const u16* color, const u16* factor, int count);
         void paintMitchellSpan(const DevicePaint& paint, int x, int y, u32 count, u16* out);
+        void paintPatternSpan(const DevicePaint& paint, int x, int y, u32 count, u16* cover, u16* out);
         void paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16* cover, u16* out, PaintRows& rows);
         void prepareImage(const Lowering& l, DevicePaint& paint);
         void preparePaint(const Lowering& l, DevicePaint& paint);
@@ -38118,6 +38119,241 @@ void Render<M>::paintMitchellSpan(const DevicePaint& paint, int x, int y, u32 co
     }
 }
 
+// Pattern span: hoists row transform, avoids per-pixel modulo via
+// incremental wrapping, inlines bilinear sampling, and hoists Y setup
+// when the pattern transform is axis-aligned along rows.
+template <class M>
+void Render<M>::paintPatternSpan(const DevicePaint& paint, int x, int y, u32 count, u16* cover, u16* out) {
+    Matrix m = paint.inverse;
+    R py = real(y) + real(0.5);
+    R rowX = real(m.c) * py;
+    R rowY = real(m.d) * py;
+    const IntBox& window = paint.window;
+    int wPeriod = (int)paint.imageWidth;
+    int hPeriod = (int)paint.imageHeight;
+    size_t ww = (size_t)(window.x1 - window.x0);
+    size_t rowStride = ww * 4;
+    bool winX = window.x1 - window.x0 < wPeriod;
+    bool winY = window.y1 - window.y0 < hPeriod;
+    u32 opacity16 = paint.opacity16;
+    bool fullOpacity = opacity16 == 65535u;
+    const u16* tile = paint.tile;
+
+    auto wrapIndex = [&](R v, int period, bool& hasLast, i64& lastIv, int& lastU, int& u, int& next) {
+        if (fabs(v) < real(2147483648.0)) {
+            i64 iv = (i64)v;
+
+            if (hasLast) {
+                i64 delta = iv - lastIv;
+
+                if (delta == 0) {
+                    u = lastU;
+                } else if (delta == 1) {
+                    u = lastU + 1 == period ? 0 : lastU + 1;
+                } else if (delta > -(i64)period && delta < (i64)period) {
+                    i64 t = (i64)lastU + delta;
+
+                    if (t >= period) {
+                        t -= period;
+                    } else if (t < 0) {
+                        t += period;
+                    }
+
+                    u = (int)t;
+                } else {
+                    int i = (int)(iv % period);
+
+                    u = i < 0 ? i + period : i;
+                }
+            } else if ((u64)iv < (u64)period) {
+                u = (int)iv;
+            } else {
+                int i = (int)(iv % period);
+
+                u = i < 0 ? i + period : i;
+            }
+
+            hasLast = true;
+            lastIv = iv;
+            lastU = u;
+        } else {
+            int i = (int)fmod(v, real(period));
+
+            u = i < 0 ? i + period : i;
+            hasLast = false;
+        }
+
+        next = u + 1 == period ? 0 : u + 1;
+    };
+
+    bool hasLastX = false;
+    i64 lastIvX = 0;
+    int lastUX = 0;
+
+    if (m.b == real(0.)) {
+        R pyVal = rowY + m.f;
+
+        if (!isfinite(pyVal)) {
+            memset(out, 0, sizeof(u16) * 4 * count);
+            memset(cover, 0, sizeof(u16) * count);
+
+            return;
+        }
+
+        R fy = pyVal - real(0.5);
+        R y0 = floor(fy);
+        u32 wy = toUnit16(real((fy - y0)));
+        int uy;
+        int vy;
+
+        if (winY) {
+            uy = (int)fmin(fmax(y0 - real(window.y0), real(0.0)), real((window.y1 - window.y0 - 2)));
+            vy = uy + 1;
+        } else {
+            bool hasLastY = false;
+            i64 lastIvY = 0;
+            int lastUY = 0;
+
+            wrapIndex(y0, hPeriod, hasLastY, lastIvY, lastUY, uy, vy);
+        }
+
+        const u16* row0 = tile + (size_t)uy * rowStride;
+        const u16* row1 = tile + (size_t)vy * rowStride;
+
+        for (u32 col = 0; col < count; col++) {
+            R px = real((x + (int)col)) + real(0.5);
+            R pxVal = real(m.a) * px + rowX + m.e;
+            u16* dst = out + (size_t)col * 4;
+
+            if (!isfinite(pxVal)) {
+                memset(dst, 0, sizeof(u16) * 4);
+                cover[col] = 0;
+                continue;
+            }
+
+            R fx = pxVal - real(0.5);
+            R x0 = floor(fx);
+            u32 wx = toUnit16(real((fx - x0)));
+            int ux;
+            int vx;
+
+            if (winX) {
+                ux = (int)fmin(fmax(x0 - real(window.x0), real(0.0)), real((window.x1 - window.x0 - 2)));
+                vx = ux + 1;
+            } else {
+                wrapIndex(x0, wPeriod, hasLastX, lastIvX, lastUX, ux, vx);
+            }
+
+            const u16* c00 = row0 + (size_t)ux * 4;
+            const u16* c10 = row0 + (size_t)vx * 4;
+
+            if (wy == 0) {
+                if (wx == 0) {
+                    memcpy(dst, c00, sizeof(u16) * 4);
+                } else {
+                    u32 w00 = 65535u - wx;
+
+                    for (int k = 0; k < 4; k++) {
+                        dst[k] = (u16)div65535(c00[k] * w00 + c10[k] * wx);
+                    }
+                }
+            } else {
+                const u16* c01 = row1 + (size_t)ux * 4;
+                const u16* c11 = row1 + (size_t)vx * 4;
+                u32 w11 = div65535(wx * wy);
+                u32 w10 = wx - w11;
+                u32 w01 = wy - w11;
+                u32 w00 = 65535u - wx - wy + w11;
+
+                for (int k = 0; k < 4; k++) {
+                    dst[k] = (u16)div65535(c00[k] * w00 + c10[k] * w10 + c01[k] * w01 + c11[k] * w11);
+                }
+            }
+
+            if (!fullOpacity) {
+                for (int k = 0; k < 4; k++) {
+                    dst[k] = (u16)div65535((u32)dst[k] * opacity16);
+                }
+            }
+
+            if (dst[3] == 0) {
+                memset(dst, 0, sizeof(u16) * 4);
+                cover[col] = 0;
+            }
+        }
+
+        return;
+    }
+
+    bool hasLastY = false;
+    i64 lastIvY = 0;
+    int lastUY = 0;
+
+    for (u32 col = 0; col < count; col++) {
+        R px = real((x + (int)col)) + real(0.5);
+        R pxVal = real(m.a) * px + rowX + m.e;
+        R pyVal = real(m.b) * px + rowY + m.f;
+        u16* dst = out + (size_t)col * 4;
+
+        if (!isfinite(pxVal) || !isfinite(pyVal)) {
+            memset(dst, 0, sizeof(u16) * 4);
+            cover[col] = 0;
+            continue;
+        }
+
+        R fx = pxVal - real(0.5);
+        R fy = pyVal - real(0.5);
+        R x0 = floor(fx);
+        R y0 = floor(fy);
+        u32 wx = toUnit16(real((fx - x0)));
+        u32 wy = toUnit16(real((fy - y0)));
+        int ux;
+        int vx;
+        int uy;
+        int vy;
+
+        if (winX) {
+            ux = (int)fmin(fmax(x0 - real(window.x0), real(0.0)), real((window.x1 - window.x0 - 2)));
+            vx = ux + 1;
+        } else {
+            wrapIndex(x0, wPeriod, hasLastX, lastIvX, lastUX, ux, vx);
+        }
+
+        if (winY) {
+            uy = (int)fmin(fmax(y0 - real(window.y0), real(0.0)), real((window.y1 - window.y0 - 2)));
+            vy = uy + 1;
+        } else {
+            wrapIndex(y0, hPeriod, hasLastY, lastIvY, lastUY, uy, vy);
+        }
+
+        const u16* row0 = tile + (size_t)uy * rowStride;
+        const u16* row1 = tile + (size_t)vy * rowStride;
+        const u16* c00 = row0 + (size_t)ux * 4;
+        const u16* c10 = row0 + (size_t)vx * 4;
+        const u16* c01 = row1 + (size_t)ux * 4;
+        const u16* c11 = row1 + (size_t)vx * 4;
+        u32 w11 = div65535(wx * wy);
+        u32 w10 = wx - w11;
+        u32 w01 = wy - w11;
+        u32 w00 = 65535u - wx - wy + w11;
+
+        for (int k = 0; k < 4; k++) {
+            dst[k] = (u16)div65535(c00[k] * w00 + c10[k] * w10 + c01[k] * w01 + c11[k] * w11);
+        }
+
+        if (!fullOpacity) {
+            for (int k = 0; k < 4; k++) {
+                dst[k] = (u16)div65535((u32)dst[k] * opacity16);
+            }
+        }
+
+        if (dst[3] == 0) {
+            memset(dst, 0, sizeof(u16) * 4);
+            cover[col] = 0;
+        }
+    }
+}
+
 // The paint of count pixels from x on row y, stored premultiplied; a
 // pixel the paint leaves out gets no cover. A gradient takes the t of
 // each pixel, a linear one's in a pass the compiler vectorizes, then
@@ -38127,6 +38363,12 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
     if (paint.type != PaintType::Linear && paint.type != PaintType::Radial && paint.type != PaintType::Conic) {
         if (paint.type == PaintType::Image && !(paint.sharpX > real(0.)) && paint.smooth && !paint.tent && paint.imageInverse[1] == real(0.)) {
             paintMitchellSpan(paint, x, y, count, out);
+
+            return;
+        }
+
+        if (paint.type == PaintType::Pattern) {
+            paintPatternSpan(paint, x, y, count, cover, out);
 
             return;
         }
