@@ -232,12 +232,46 @@ namespace {
     }
 
     static u64 shash64(const void* data, size_t len) noexcept {
-        u64 h = 14695981039346656037ull;
+        u64 h = 14695981039346656037ull ^ ((u64)len * 0x9e3779b97f4a7c15ull);
         const u8* p = (const u8*)data;
+        size_t i = 0;
 
-        for (size_t i = 0; i < len; ++i) {
-            h ^= p[i];
-            h *= 1099511628211ull;
+        while (i + 8 <= len) {
+            u64 w;
+
+            memcpy(&w, p + i, 8);
+            h = (h ^ w) * 0xbf58476d1ce4e5b9ull;
+            h ^= h >> 31;
+            i += 8;
+        }
+
+        if (i < len) {
+            u64 tail = 0;
+            size_t rem = len - i;
+
+            if (rem >= 4) {
+                u32 w;
+
+                memcpy(&w, p + i, 4);
+                tail = w;
+                i += 4;
+                rem -= 4;
+            }
+
+            if (rem >= 2) {
+                u16 w;
+
+                memcpy(&w, p + i, 2);
+                tail = (tail << 16) | w;
+                i += 2;
+                rem -= 2;
+            }
+
+            if (rem) {
+                tail = (tail << 8) | p[i];
+            }
+
+            h ^= tail;
         }
 
         return splitMix64(h);
