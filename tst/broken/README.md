@@ -25,11 +25,7 @@ The `image-uri-leading-space-view.svg` and `xml-utf16-document.svg` cases
 currently unwind via D65 to a 1x1 fallback PNG. The checker reports these process failures instead of
 cell reports and continues with the remaining cases.
 
-## Classification (101 remaining)
-
-### 2. Filters — SVG filter primitives & CSS filter functions (20)
-- **Attribute parsing, defaults & math range (8):** `convolve-invalid-target-range.svg`, `convolve-target-rounding.svg`, `drop-shadow-invalid-deviation.svg`, `filter-attribute-css-escapes.svg`, `filter-invalid-subregion-size.svg`, `lighting-invalid-constant.svg`, `specular-exponent-unrestricted.svg`, `turbulence-invalid-frequency.svg`
-- **Coordinate frames, subregions, reach & color spaces (12):** `arithmetic-reader-classification.svg`, `convolve-kernel-reach.svg`, `filter-disabled-shapes.svg`, `filter-function-inherited-color-space.svg`, `filter-infinite-paint-input.svg`, `filter-non-scaling-host-frame.svg`, `filter-offscreen-tile-input.svg`, `lighting-bbox-surface-height.svg`, `lighting-output-subregion.svg`, `luminance-to-alpha-coefficients.svg`, `root-filter-operating-frame.svg`, `turbulence-bbox-coordinate-space.svg`
+## Classification (81 remaining)
 
 ### 3. XML 1.0 well-formedness, encodings, DTD & XInclude (16)
 - **XML 1.0 / Namespaces well-formedness (11; note D65 unwind interaction when embedded SVG fails XML parse):** `xml-chardata-cdata-close.svg`, `xml-comment-double-hyphen.svg`, `xml-empty-processing-target.svg`, `xml-entity-value-percent.svg`, `xml-expanded-attribute-duplicate.svg`, `xml-forbidden-character-reference.svg`, `xml-ignored-attribute-entity.svg`, `xml-multiple-doctypes.svg`, `xml-qualified-name-grammar.svg`, `xml-reserved-prefix-binding.svg`, `xml-unparsed-entity-reference.svg`
@@ -55,14 +51,13 @@ cell reports and continues with the remaining cases.
 
 ## Cases
 
-Remaining 101 confirmed failures:
+Remaining 81 confirmed failures:
 
 | Input | Expected behavior | Observed failure | Code hypothesis |
 | --- | --- | --- | --- |
 | `use-font-size-bbox.svg` | `x="1em"` with the use's 32px font puts its box at x=32; clipping keeps x=32..40. | All 128 expected pixels disappear. | `childExtent` resolves the use's position with its parent's font size. |
 | `root-zero-rem.svg` | A root font size of zero makes `1rem` zero in both geometry and transforms. | 896 pixels differ. | `resolveLength` replaces a zero root font size with 16. |
 | `css-foreign-siblings.svg` | Nonpainting foreign elements still count as element siblings. | Both 16px squares turn red, 512 wrong pixels. | `parseElement` removes foreign nodes before `nth-child` and adjacent-sibling matching. |
-| `convolve-target-rounding.svg` | An identity convolution with `targetX="calc(.75)"` rounds its integer target to 1. | The square moves left by one pixel, 32 wrong pixels. | `filterConvolve` casts `numberOf` to int instead of using integer rounding. |
 | `nested-use-language.svg` | The English outer host's language reaches the rectangle through both use instances. | The 256-pixel square is red instead of green. | `nodeLanguage` follows the original inner use's ancestors instead of the current instance's host chain. |
 | `marker-root-rem-recomputation.svg` | Root `font-size:2rem` computes once to 32px; the marker inherits that computed size. | 2,112 extra opaque pixels from a 64px marker. | `documentStyle` recomputes the root against its already computed root font size. |
 | `embedded-svg-root-effects.svg` | An image's SVG root applies opacity, clipping and filtering; its canvas paints its background. | 896 pixels differ across four cells. | `drawImage` lowers the nested root's children directly, skipping root effects and canvas painting. |
@@ -72,9 +67,6 @@ Remaining 101 confirmed failures:
 | `css-radial-negative-stop.svg` | A negative radial stop participates in interpolation at positive radii. | All 2,048 pixels are black instead of mid-gray. | `cssGradientPaint` clamps negative stop offsets to zero without interpolating a replacement color there. |
 | `fe-image-variable-instance.svg` | An element instanced by `feImage` inherits custom properties from that host. | The 256-pixel square is red instead of green. | `lowerImageContent` enters the referenced element without the `instanceStyles` setup used by `lowerUse`. |
 | `image-view-percent-escape.svg` | A `%3B` separator selects the same SVG view as a literal semicolon. | The whole red/green image is fitted instead, 192 wrong pixels. | `loadImageFrom` passes an undecoded fragment to `viewPart` and `fragmentView`. |
-| `arithmetic-reader-classification.svg` | Unused branches and input-free primitives do not change arithmetic data flowing to the final result. | Both cells lose their red channel, 512 wrong pixels. | `keepsInvalidColor` counts unreachable consumers and the unused `in1` field of `feFlood`. |
-| `turbulence-bbox-coordinate-space.svg` | All sampled points fall on noise lattice knots, producing constant 50% gray at 50% alpha. | All 256 pixels contain colored noise, differing by up to 88 levels. | `filterTurbulence` uses local user coordinates without applying `boxPrimitives`. |
-| `lighting-bbox-surface-height.svg` | The point light and flat surface have the same z coordinate, so their diffuse dot product is zero. | All 256 pixels receive green light instead of black. | `filterLighting` converts the light's z from box units but leaves `surfaceScale` in unscaled user units. |
 | `fragment-atom-without-target.svg` | An unrelated attribute must not block a local href's percent-decoded ID lookup. | All 256 expected green pixels disappear. | `fragmentAtom` treats an interned string as an existing target and returns before checking the decoded ID. |
 | `use-shadow-root-siblings.svg` | An instance root is its shadow tree's only child and has no following element sibling. | Both 256-pixel squares turn red. | Child indexing in `matchCondition` and sibling traversal in `matchHas` read original siblings past the instance boundary. |
 | `use-transform-font-context.svg` | The rect's own `1em` transform uses its inherited 32px instance font. | The square moves to x=24 instead of 40, 512 wrong pixels. | `transformAnchor` takes its font from `documentStyle`, which follows original parents and caches the source's 16px font. |
@@ -82,13 +74,10 @@ Remaining 101 confirmed failures:
 | `css-gradient-hint-stop-fixup.svg` | The unplaced middle color stop is at 50%; the following sampled strip is fully opaque. | 112 pixels have too little opacity, by up to 37 levels. | `cssStops` counts transition hints as positioned color stops when distributing unplaced stops, putting white at 62.5%. |
 | `relative-math-number.svg` | Dividing `1em` by `1em` produces the number 1 in opacity and color calculations. | Both cells ignore the calculation, 512 wrong pixels. | `readMathQuantity` rejects any calculation that encountered relative units, even when they cancel to a number. |
 | `image-relative-calc-natural-size.svg` | The embedded root's `calc(2em)` width is 32px; the image's half-width clip retains all 8px of green content. | Half the green rectangle disappears, 64 missing pixels. | `givenSize` and `explicitSide` test the unresolved `Length.value`, zero for relative calculations, before resolving the positive size. |
-| `filter-function-inherited-color-space.svg` | CSS brightness operates in sRGB after an identity SVG filter. | All 2,304 pixels have red 188 instead of 128. | `lowerFilters` passes the previous SVG primitive's linear flag into `functionFilter`, which should always use sRGB. |
 | `pattern-bbox-transform-basis.svg` | A .25 translation in object-box tile coordinates shifts the stripes by 8px. | All 512 target pixels differ from the expected stripe phase. | `patternPaint` converts tile coordinates to user units before applying the unconverted transform, shifting by .25px. |
 | `css-gradient-hint-at-end.svg` | The gradient is opaque from its final white stop onward, retaining the right half of the square. | All 256 expected green pixels disappear. | `cssStops` gives every sampled stop weight zero when the hint coincides with the second stop, overwriting that stop's own color. |
 | `css-invalid-pseudo-element.svg` | An unknown pseudo-element or a repeated `::before` invalidates its complete selector list. | Both 256-pixel squares turn red. | `parseCompound` accepts any pseudo-element name and permits invalid combinations, keeping the other selector of the invalid rule. |
 | `embedded-svg-root-viewport.svg` | The embedded root's `50vw` font is 16px, so its `1em` rectangle is 16px wide. | The rectangle is 32px wide, adding 256 pixels. | `drawImage` computes the nested root's style with the outer viewport before entering the nested document's length context. |
-| `convolve-kernel-reach.svg` | The 2-by-1 kernel samples the flood 64px to its right, producing a green square. | All 256 expected pixels disappear. | `primitiveReach` hardcodes 32px for convolution, so `applyFilter` prunes the required intermediate flood before the 64px-spaced tap reads it. |
-| `lighting-output-subregion.svg` | The surface normal at x=16 reads the transparent input at x=15, giving green 180 in the first column. | All 16 pixels of that column are green 255 instead. | `filterLighting` copies only its output box into the alpha buffer and duplicates its edges, discarding valid neighboring input pixels. |
 | `css-selector-geometry-mutation.svg` | The sibling selector matches the anchor's original `x="0"`, regardless of its CSS geometry. | The 256-pixel square stays red instead of green. | `cascadeNode` overwrites geometry attributes before later elements' selectors read them through `matchCondition`. |
 | `css-xlink-href-selector.svg` | `[href]` does not match the use's namespaced `xlink:href`, so its lime fill remains. | The 256-pixel square turns red. | `parseElement` aliases XLink href to the unqualified `AtomHref`, losing the namespace that attribute matching needs. |
 | `inherited-currentcolor-capture.svg` | An explicitly inherited `currentColor` resolves against the stop's or flood's own lime color. | Both 256-pixel squares are red instead of green. | `computeStyle` resolves these color keywords immediately, then copies the parent's resolved color when processing `inherit`. |
@@ -99,8 +88,6 @@ Remaining 101 confirmed failures:
 | `data-base64-header-whitespace.svg` | Spaces before the base64 keyword or at the end of the MIME header still select base64 decoding. | Both 256-pixel images disappear. | `decodeDataUri` checks the untrimmed header for the literal seven-character suffix `;base64`. |
 | `css-svg-view-aspect-ratio.svg` | Both fragment forms override preserveAspectRatio to none while retaining the root's viewBox, stretching each white half to 16px. | Each square loses its left 8px, 256 missing pixels in total. | `fragmentView` validates but discards preserveAspectRatio, and `loadImageFrom` retains a named view only when it supplies its own viewBox. |
 | `pattern-viewbox-content-units.svg` | A pattern with a viewBox ignores patternContentUnits and paints the horizontal stroke green. | All 256 stroke pixels use the red fallback instead. | `patternPaint` rejects a zero-height object box for box content units before considering the viewBox that supersedes them. |
-| `drop-shadow-invalid-deviation.svg` | An invalid nonpresentation deviation takes its initial value; a fully transparent shadow leaves the green source intact. | All 256 source pixels disappear. | `filterDropShadow` returns an empty output on a number-pair parse failure instead of retaining its initial deviation. |
-| `filter-attribute-css-escapes.svg` | Escaped luminanceToAlpha and SourceAlpha keywords both produce opaque black from white. | Both 256-pixel squares keep the wrong colors: white and red. | `filterColorMatrix` and `filterInput` compare raw attribute strings instead of decoded CSS identifier tokens. |
 | `root-display-none.svg` | Display none on the root excludes its complete subtree from rendering. | The 256-pixel square remains visible. | `lowerElementIn` explicitly exempts the document root from its `style.displayNone` early return. |
 | `css-gradient-missing-components.svg` | Missing alpha or all missing color components borrow white's corresponding values, leaving both masks fully opaque. | All 512 square pixels lose opacity, by up to 247 levels. | `parseFunctionColor` replaces none by zero and returns a Color without missing-component metadata before `cssStops` interpolates. |
 | `css-preferred-invalid-sheet.svg` | The text/plain style creates no CSS sheet; the first actual CSS sheet selects the good set and paints green. | The 256-pixel square stays red. | `cascade` chooses a preferred title from any nonempty style element before checking its type. |
@@ -111,10 +98,7 @@ Remaining 101 confirmed failures:
 | `css-gradient-stop-sentinel.svg` | The white stop's negative position clamps to the preceding 0px stop, making the entire mask opaque. | The left 256 pixels lose opacity, by up to 247 levels. | `cssStops` treats every offset below its finite unplaced-stop threshold as absent, even when the stop has an explicit position. |
 | `css-carriage-return-preprocessing.svg` | CSS converts CR to LF, then removes the escaped newline so the selector matches lime. | The 256-pixel square stays red. | `tokenizeInto` does not normalize the CSS input stream; `consumeString` and `unescaped` recognize LF continuations only. |
 | `xml-internal-default-attribute.svg` | The internal attribute-list declaration supplies the rectangle's lime fill. | The 256-pixel square is black. | `parseDoctype` handles entity declarations but skips ATTLIST declarations, so `parseElement` never receives the default attribute. |
-| `specular-exponent-unrestricted.svg` | The unrestricted exponents give alpha 1 and cos(5deg)^256 on the two flat surfaces. | All 512 square pixels have wrong opacity, by up to 75 levels. | `filterLighting` retains the old 1..128 clamp for feSpecularLighting's exponent, although Filter Effects defines it as an unrestricted number. |
-| `lighting-invalid-constant.svg` | Invalid negative lighting constants take their initial value 1, giving two fully lit green squares. | The diffuse square turns black and the specular square disappears, 512 wrong pixels. | `filterLighting` clamps a negative constant to zero instead of rejecting the literal value and using its initial value. |
 | `css-gradient-premultiplied-alpha.svg` | Transparent red contributes no red; each blue strip has alpha (x+.5)/16 over white. | The first column's 16 pixels gain red and lose blue, by four levels. | `cssStops` samples premultiplied interpolation into straight colors, then `gradientColor` interpolates the first interval in straight RGBA again. |
-| `luminance-to-alpha-coefficients.svg` | Green's luminance alpha is .7152; the following transfer makes the square opaque lime. | All 256 expected pixels disappear. | `filterColorMatrix` uses the obsolete .2125/.7154/.0721 luminanceToAlpha weights instead of Filter Effects' .2126/.7152/.0722. |
 | `image-uri-leading-space-view.svg` | URL parsing removes the surrounding spaces before selecting the embedded SVG view, retaining the green square. | All 256 expected pixels disappear. | `loadImageFrom` checks the untrimmed reference before splitting data-URI fragments; `decodeDataUri` trims later and leaves #square inside the XML body. |
 | `display-inherit-pattern.svg` | Explicitly inherited display none excludes the pattern's rectangle. | All 256 painted pixels are extra. | `computeStyle` sets `displayNone` false for every CSS-wide keyword instead of copying the inherited value. |
 | `presentation-escaped-variable-function.svg` | The escaped var function substitutes lime into the fill presentation attribute. | The 256-pixel square is black. | `valueSubstitutes`' raw-string precheck misses an escaped function name, so the variable substitution path is skipped. |
@@ -132,14 +116,11 @@ Remaining 101 confirmed failures:
 | `xinclude-text-encoding.svg` | The UTF-16 stylesheet, or the identical fallback if that encoding is unavailable, makes the rectangle lime. | All 256 pixels remain red. | `include` ignores encoding, appends the fetched bytes as text and reports success, suppressing fallback. |
 | `import-layer-after-invalid-at-rule.svg` | An unknown rule is ignored; the following import declares layer a before b, so b's lime fill wins. | All 256 pixels remain red. | `parseRules` ends the import prefix on an unknown at-rule, skipping the following import's layer registration. |
 | `use-paint-server-style-cache.svg` | Each use instance's local gradient inherits its own --paint value, lime then blue. | The lower 256 pixels reuse the first instance's lime color. | `documentStyle` caches by source node index alone, reusing a resource style across different instance maps. |
-| `root-filter-operating-frame.svg` | The uniform displacement shifts the source by (-8,-8) before the root's quarter turn, placing it at (48,0). | The square appears at (32,0), 512 wrong pixels. | `lowerElementIn` exempts the root from the complex filter transform path, so displacement runs along device axes. |
 | `use-instance-geometry-cascade.svg` | The cloned rectangle's width and fill both resolve variables inherited from its use host, making a 16px lime square. | Width retains the source's 8px fallback, 128 missing pixels. | `cascadeNode` skips geometry declarations at an instance boundary; the instance map contains only non-geometric properties. |
 | `conic-math-percent-basis.svg` | In a conic stop, calc(25% + 90deg) is 180deg, retaining exactly the rectangle's right half. | The stop becomes 115deg, 197 missing pixels. | `cssAngle` uses context-free `readMathQuantity`: type addition infers an angle but the percentage's numeric value is never converted against a full turn. |
 | `xml-reserved-prefix-binding.svg` | Rebinding the reserved xml prefix invalidates the embedded SVG, leaving the image empty. | The invalid resource draws all 256 green pixels. | `parseElement` records namespace declarations without validating reserved bindings; `resolvePrefix` silently supplies xml's built-in URI. |
 | `xinclude-language-fixup.svg` | The included document's untagged language survives inclusion, so :lang("") paints its square green. | The square inherits French from the include parent and stays red, 256 wrong pixels. | `include` attaches the parsed root to the outer parent without the xml:lang fixup that preserves its source language. |
-| `filter-non-scaling-host-frame.svg` | The zero offset preserves a 16px non-scaling stroke, including the sample at its top. | All 16 sampled stroke pixels disappear. | `lowerFilteredLayer` changes the content's coordinate frame without mapping l.host into the layer, so its non-scaling stroke is scaled and sheared when the layer returns to the output. |
 | `xml-ignored-attribute-entity.svg` | The undeclared entity in a namespaced attribute invalidates the embedded image, even though SVG ignores that attribute. | The invalid resource draws all 256 green pixels. | `parseElement` skips unsupported namespaced attributes before internAttribute can decode and validate their entity references. |
-| `filter-infinite-paint-input.svg` | A blur preserves the constant opaque green FillPaint supplied by two identical gradient stops. | All 256 pixels lose alpha, by up to 64 levels. | `filterInputBuffer` samples an infinite paint only over run.canvas; blurBuffer reads transparent pixels beyond that plane, while only PaintType::Solid gets the constant-input shortcut. |
 | `xml-multiple-doctypes.svg` | A second document type declaration invalidates the embedded image. | The invalid resource draws all 256 green pixels. | `parseDocument` loops over parseDoctype without remembering that a declaration has already occurred. |
 | `xml-comment-double-hyphen.svg` | A double hyphen within a comment invalidates the embedded image. | The invalid resource draws all 256 green pixels. | `parseContent` skips to the comment terminator without checking the comment body for forbidden double hyphens. |
 | `context-paint-recursive-frame.svg` | Recursive context-fill retains the outer use's gradient frame, making the translated square entirely lime. | Its left half turns red, 128 wrong pixels. | `contextPaint` clears the inherited context flag, and `lowerUse` replaces the original context matrix with the inner use's translated matrix. |
@@ -147,18 +128,13 @@ Remaining 101 confirmed failures:
 | `fe-image-context-paint.svg` | An element rendered as a use by feImage resolves context-fill to the primitive's lime fill. | All 256 expected pixels disappear. | `lowerImageContent` passes the primitive's style to the target but omits the paint-context setup in lowerUse, leaving hasContext false. |
 | `xml-empty-processing-target.svg` | An instruction without its required XML target makes the embedded image invalid. | The invalid resource draws all 256 green pixels. | `parseContent` advances past the processing-instruction terminator without reading or validating a PITarget. |
 | `embedded-svg-context-paint-leak.svg` | The image's separate document has no context element, so its context-fill rectangle paints nothing. | All 256 green pixels appear. | `drawImage` switches documents without clearing hasContext and the outer context paints; computeStyle resolves the inner rectangle against the surrounding use. |
-| `filter-invalid-subregion-size.svg` | An invalid primitive width or height takes its initial 100%; both clipped flood regions remain lime. | Both squares disappear, 512 missing pixels. | `lowerFilter` detects attribute presence, then replaces its parse failure by zero rather than the initial subregion size. |
 | `xml-chardata-cdata-close.svg` | The raw CDATA close delimiter in ordinary character data makes the image invalid. | The invalid resource draws all 256 green pixels. | The ordinary-data loop in `parseContent` stops at less-than or ampersand, without rejecting a raw CDATA close delimiter. |
-| `filter-offscreen-tile-input.svg` | The finite flood tile at x=128 repeats into the visible 16px square. | All 256 expected pixels disappear. | `filterOverflow` caps the intermediate frame at three canvas widths even when filterReach reports unbounded dependence for feTile; the source tile is discarded before repetition. |
-| `filter-disabled-shapes.svg` | Zero width, zero radius and empty path data disable each shape, including its own filter output. | Three flood squares appear, 768 extra green pixels. | `lowerElementIn` installs the user-space filter before lowerShape rejects disabled geometry, so the empty SourceGraphic is still replaced by feFlood. |
 | `xml-utf16-document.svg` | Both UTF-16 documents are decoded using their byte-order marks and paint green squares. | Both images disappear, 512 missing pixels. | `loadDocument` passes the encoded bytes straight to parseDocument, which only recognizes a UTF-8 BOM and rejects either UTF-16 signature before reading the root. |
 | `xml-qualified-name-grammar.svg` | A qualified name with two colons or a digit starting its local part makes each image invalid. | Both invalid resources draw green squares, 512 extra pixels. | `readName` accepts XML Name characters across the colon, then splitName separates only the first colon without validating the prefix and local part as NCNames. |
-| `convolve-invalid-target-range.svg` | Invalid convolution targets take their central initial value, so both identity kernels retain their green squares. | Both squares disappear, 512 missing pixels. | `filterConvolve` returns without drawing for an out-of-range target instead of using floor(order/2). |
 | `xinclude-discarded-fallback-style.svg` | A successful inclusion discards its fallback, so the square keeps its lime fill. | All 256 pixels turn red. | `parseElement` promotes XHTML style elements even while parsing a successfully replaced include subtree with foreign=true. |
 | `xml-entity-value-percent.svg` | A raw percent sign that is not a parameter-entity reference makes the embedded document malformed, so the image is empty. | The invalid image draws all 256 green pixels. | `parseEntity` sends its quoted value to expandCharacterReferences without validating EntityValue syntax. |
 | `css-import-url-arguments.svg` | The invalid two-string URL makes the import invalid, so the later lime layer wins. | The 256-pixel square turns red. | `importLayer` accepts any url() function token without validating its arguments before registering the layer. |
 | `css-import-layer-conditions.svg` | Imports whose media conditions are false do not register their layers; both later lime layers win. | Both squares turn red, 512 wrong pixels. | `importLayer` registers layers without examining the import conditions after the layer argument. |
-| `turbulence-invalid-frequency.svg` | Invalid frequency syntax takes the initial zero frequency; fractal noise has alpha 1/2 and the following matrix produces opaque lime. | Both squares disappear, 512 missing pixels. | `filterTurbulence` returns on a failed numberPair parse instead of continuing with its initialized zero frequencies. |
 | `xml-unparsed-entity-reference.svg` | A content reference to an unparsed NDATA entity makes the embedded document malformed, leaving the image empty. | The invalid image draws all 256 green pixels. | `parseEntity` records only external=true and discards the NDATA distinction; parseContent silently skips the reference as an ordinary external entity. |
 
 Font-relative geometry follows [CSS font-relative units](../../dev/spec/css-values-4.md#font-relative-lengths),
@@ -168,14 +144,11 @@ follow [child indexing](../../dev/spec/selectors-4.md#child-index)
 and [next-sibling matching](../../dev/spec/selectors-4.md#adjacent-sibling-combinators).
 
 Each hypothesis also has an equivalent rendering control: replace `1em` by 32;
-replace `1rem` by zero; or retain each foreign sibling as a nonpainting SVG
-`metadata` element. For the remaining two cases, replace the target
-calculation by 1, or directly instance the rectangle instead of the
+replace `1rem` by zero; retain each foreign sibling as a nonpainting SVG
+`metadata` element; or directly instance the rectangle instead of the
 intermediate use. These controls match their expectations exactly.
 
-Integer targets follow [integer math-function rounding](../../dev/spec/css-values-4.md#css-round-to-the-nearest-integer)
-in [targetX](../../dev/spec/filter-effects-1.md#element-attrdef-feconvolvematrix-targetx),
-and nested languages follow the existing D40 choice of host language for instances.
+Nested languages follow the existing D40 choice of host language for instances.
 
 Root font calculations follow [font-affecting properties](../../dev/spec/css-values-4.md#font-affecting-property).
 An equivalent control is a literal 32px root font, which matches its
@@ -215,30 +188,6 @@ variable expression with literal lime also matches exactly.
 The view follows [escaped SVG fragment identifiers](../../dev/spec/svg2/linking.md#SVGFragmentIdentifiersDefinitions),
 which explicitly allow a semicolon written as `%3B`. Replacing only that
 escape with a semicolon selects the intended view and matches exactly.
-
-The arithmetic case follows the [primary filter tree](../../dev/spec/filter-effects-1.md#FilterPrimitiveTree)
-and the [component-wise arithmetic equation](../../dev/spec/filter-effects-1.md#elementdef-fecomposite),
-with the renderer's existing choice to retain color above alpha between
-arithmetic consumers. Red minus green gives `(1,0,0,0)` after component
-clamping. Halving that and adding opaque green or black gives the two
-expected colors. Removing the unused matrix and moving the independent
-black flood before the first composite produce exactly those expectations.
-
-The noise and surface height follow [primitive units](../../dev/spec/filter-effects-1.md#element-attrdef-filter-primitiveunits).
-For the [turbulence algorithm](../../dev/spec/filter-effects-1.md#elementdef-feturbulence),
-the 16.5px box makes frequency 33 equal to frequency 2 in user space.
-Every pixel center then has integral lattice coordinates, whose noise is
-zero independently of the random gradients; fractalNoise maps that to
-50% in all channels. The clip samples only whole interior pixels.
-User-space frequency 2 renders the constant expectation exactly.
-
-For the [surface height](../../dev/spec/filter-effects-1.md#element-attrdef-fediffuselighting-surfacescale),
-both z values are 1 box unit, or 16px. Light parallel to this constant-height
-surface has zero dot product with its normal. Explicit user-space
-`surfaceScale="16"` and light position `(8,8,16)` render the expected black
-exactly. Resvg matches both original expectations exactly. Neither case
-depends on the turbulence-gradient choice in D25 or distant-light orientation
-in D56.
 
 The local link follows [escaped fragment identifiers](../../dev/spec/svg2/linking.md#SVGFragmentIdentifiersDefinitions)
 and [target lookup](../../dev/spec/svg2/linking.md#processingURL-target).
@@ -292,13 +241,6 @@ Its positioning rectangle's left half is 16px wide, retaining the complete
 8px-wide drawing. Replacing the width expression with `2em` matches the
 expectation exactly, keeping both the font-relative unit and content.
 
-The filter list follows [filter-function color spaces](../../dev/spec/filter-effects-1.md#FilterProperty).
-The default linearRGB identity matrix leaves the input color unchanged;
-brightness(.5) must then multiply its sRGB red by .5. Removing the identity
-reference or making that identity matrix use sRGB produces the expected
-128 red exactly. Resvg renders the original within one level of the
-expectation.
-
 The pattern follows [pattern-transform composition](../../dev/spec/svg2/pservers.md#PatternElementPatternTransformAttribute),
 including the object-box map before the extra transform. The 32px-wide
 box makes .25 units an 8px shift. Converting the complete pattern to user
@@ -330,27 +272,6 @@ width is 32px, and the image is displayed at that same size, so 50vw is
 rendering the original embedded document on its own also gives the correct
 16px width. This tests the root's computed length context, separately from
 skipping root rendering effects and from natural-size calculation.
-
-The convolution follows [kernel tap spacing](../../dev/spec/filter-effects-1.md#element-attrdef-feconvolvematrix-kernelunitlength):
-with the reversed kernel and target zero, the nonzero tap reads x+64.
-The complete input and output are inside the canvas, and the kernel has
-only two entries. Replacing the convolution by an offset of -64 matches
-exactly; using SourceGraphic for the same square instead of an intermediate
-flood also matches exactly with the original convolution. Reducing the
-spacing to 16 and moving the input to x=32 is another exact control.
-Resvg does not reproduce the requested spacing, so it is not the reference.
-This exercises dependency pruning, separately from target rounding and
-coefficient arithmetic.
-
-The lighting follows [surface-normal calculation](../../dev/spec/filter-effects-1.md#SurfaceNormalCalculations)
-and [output subregions](../../dev/spec/filter-effects-1.md#FilterPrimitiveSubRegion).
-At x=16 the interior Sobel x slope is 1, so the normal is
-`(-1,0,1)/sqrt(2)` and the overhead light gives `round(255/sqrt(2)) = 180`.
-The rest of the sampled interval is flat. Removing the lighting primitive's
-explicit output subregion, while retaining the same final clip, matches the
-literal expectation exactly; resvg also matches the original exactly.
-This tests which input pixels form the normal, independently of light-vector
-normalization and object-box surface-height conversion.
 
 The geometry selector follows [attribute matching](../../dev/spec/selectors-4.md#attribute-selectors):
 the style changes the anchor's geometry, not its XML attribute. Removing
@@ -436,27 +357,6 @@ matches the literal green rectangle exactly. Resvg also rejects the
 original pattern, leaving a transparent stroke. This exercises a stale
 object-box precondition, independently of template selection and pattern
 transform coordinates.
-
-The drop shadow follows [attribute parse failures](../../dev/spec/svg2/types.md#syntax)
-and its [initial deviation](../../dev/spec/filter-effects-1.md#element-attrdef-fedropshadow-stddeviation),
-including the project's D16 rule for nonpresentation attributes. Three
-numbers do not match number-optional-number, so the deviation defaults
-to 2. With zero flood opacity the shadow contributes nothing regardless
-of blur, and the original green square remains. Removing stdDeviation,
-or replacing it with 2, makes both controls match exactly; resvg also
-renders the original exactly. This exercises primitive parse-failure
-handling, separately from CSS declaration cascade validation.
-
-The escaped filter attributes follow [CSS attribute parsing](../../dev/spec/svg2/types.md#attribute-css-value)
-and [identifier escapes](../../dev/spec/css-syntax-3.md#escaping), including
-the project's D32 rule for attributes written in CSS value syntax.
-The escape decodes to uppercase A, retaining the exact keyword spelling.
-LuminanceToAlpha maps opaque white to opaque black; SourceAlpha reads
-that same opaque black silhouette instead of the preceding red flood.
-Replacing only the escapes with literal A makes both cells match exactly.
-Resvg also compares the original type as raw text. These two manifestations
-share bypassing token decoding, independently of URL-fragment decoding
-and numeric attribute error handling.
 
 The hidden root follows [rendering-tree exclusion](../../dev/spec/svg2/render.md#VisibilityControl):
 display none removes a normally rendered container and all its descendants.
@@ -562,31 +462,6 @@ parent. Python's independent XML parser also reports the missing fill as
 lime. Resvg shares the original failure. This exercises internal attribute
 declarations, independently of entity expansion and CSS declaration defaults.
 
-The exponent follows [feSpecularLighting's numeric attribute](../../dev/spec/filter-effects-1.md#element-attrdef-fespecularlighting-specularexponent)
-and [its Phong model](../../dev/spec/filter-effects-1.md#elementdef-fespecularlighting).
-Filter Effects gives this exponent the number grammar without the old
-1..128 range. With surfaceScale=0 the normal is (0,0,1) everywhere.
-At light elevation 0, N.H=cos(45deg) and exponent 0 gives intensity 1.
-At elevation 80, N.H=cos(5deg) and exponent 256 gives intensity
-.37680951468734586. Lime light makes alpha equal to that intensity.
-The renderer instead uses exponents 1 and 128, giving alpha 180 and 157
-out of 255. Replacing the first exponent by 1 with constant sqrt(2),
-and the second by 128 with constant cos(5deg)^128, matches exactly.
-Using exponent 1 with constant cos(5deg)^255 for the second is another
-exact control. This tests the retained exponent restriction, independently
-of spot-light focus, vector normalization and lighting subregion sampling.
-
-The constants follow [diffuseConstant's nonnegative range](../../dev/spec/filter-effects-1.md#element-attrdef-fediffuselighting-diffuseconstant),
-[specularConstant's nonnegative range](../../dev/spec/filter-effects-1.md#element-attrdef-fespecularlighting-specularconstant)
-and [invalid nonpresentation attribute handling](../../dev/spec/svg2/types.md#syntax),
-as recorded in D16. These literal negative values are invalid and take
-their initial value 1. With zero surface scale and a vertical distant
-light, both N.L and N.H are 1, making both outputs opaque lime.
-Replacing each negative constant by 1 matches exactly; removing both
-attributes also matches exactly. This exercises range-error recovery for
-lighting constants, independently of valid specular exponents and of a
-drop shadow's malformed deviation syntax.
-
 The alpha ramp follows [premultiplied gradient interpolation](../../dev/spec/css-images-3.md#premultiplied).
 For transparent red and opaque blue, the premultiplied interpolation is
 (0,0,t,t). At each pixel center t=(x+.5)/16, its color over white is
@@ -597,16 +472,6 @@ An SVG linear gradient with blue at both stops and alpha 0 to 1, drawn
 over a literal white rectangle, is another exact control. This exercises
 the extra straight-color interpolation between sampled alpha stops,
 independently of missing components, gamut mapping and minification.
-
-The luminance follows [the luminanceToAlpha matrix](../../dev/spec/filter-effects-1.md#attr-valuedef-type-luminancetoalpha).
-Its current coefficients give alpha .7152 for opaque lime. The next
-function computes clamp(7153-10000*alpha,0,1), giving 1; the last matrix
-sets RGB to lime while retaining that alpha. The renderer's .7154 gives
-0 instead. Replacing the first primitive by its explicit normative matrix
-matches exactly. Replacing it by a black flood with opacity .7152 also
-matches exactly. Both controls retain the transfer and final matrix, so
-the differing luminance coefficients are isolated from arithmetic
-cancellation and from the transfer's quantization.
 
 The image URL follows [CSS URL values](../../dev/spec/css-values-4.md#urls)
 and [the basic URL parser](https://url.spec.whatwg.org/#concept-basic-url-parser),
@@ -796,20 +661,6 @@ their different host values. This tests cache separation of computed
 resource styles, independently of omitted instance styles, instance
 measurement and paint-server href templating under D44.
 
-The displacement follows [the displacement equation](../../dev/spec/filter-effects-1.md#elementdef-fedisplacementmap),
-[its scale in primitive units](../../dev/spec/filter-effects-1.md#element-attrdef-fedisplacementmap-scale)
-and [the operating coordinate space](../../dev/spec/filter-effects-1.md#operating-coordinate-space).
-Both selected map channels are exactly one, so sampling at (x+8,y+8)
-moves the source rectangle from (8,8) to (0,0) in local coordinates.
-The explicitly anchored quarter-turn matrix maps that square to
-(48,0)-(64,16). Moving the root's transform and filter onto a group
-around the source matches exactly. Replacing the flood and displacement
-with feOffset dx=-8 dy=-8 is another exact control on the root itself.
-The filter region is the same square under the turn and all samples
-and rectangles have integer pixel coordinates. This tests the omitted
-root operating-frame conversion independently of filter-scale range,
-reach pruning, root viewBox sizing and embedded-root effects.
-
 The geometry follows [cloned inline styles and instance inheritance](../../dev/spec/svg2/struct.md#UseStyleInheritance)
 and [custom-property inheritance and substitution](../../dev/spec/css-variables-1.md#defining-variables).
 The cloned style attribute is evaluated with the host's size and paint
@@ -860,20 +711,6 @@ UTF-8; no text is rendered. This tests language preservation while merging
 XML documents independently of text-resource decoding and language lookup
 through nested use instances.
 
-The stroke follows [non-scaling stroke construction](../../dev/spec/svg2/painting.md#non-scaling-stroke),
-[zero offset](../../dev/spec/filter-effects-1.md#feOffsetElement)
-and D3's output-pixel host. The shear maps the horizontal centerline to
-(24,16)..(40,16), so its 16px butt-capped stroke is the rectangle
-[24,40]x[8,24]. The sample [28,36]x[8,10] is fully inside. The filter
-region does not cut it and the offset changes nothing. Removing the
-filter matches exactly. Replacing the shear by translate(16 0) also
-matches exactly, retaining the filter and identical device centerline.
-The debug driver shows l.host still identity when the filter layer's
-map is (x-y+64,sqrt(2)*y); its inverse later compresses the stroke to
-16/sqrt(2) pixels high. This tests transfer of the vector-effect host
-through an intermediate filter layer independently of use positioning,
-determinant range, marker orientation and filter operating coordinates.
-
 The attribute follows [XML's Entity Declared constraint](https://www.w3.org/TR/xml/#wf-entdecl)
 and [well-formed image resources](../../dev/spec/svg2/conform.md#ConformingSVGViewers).
 The resource has no DTD, so missing must be declared before its reference
@@ -886,21 +723,6 @@ the green square exactly. Replacing the reference with literal ok is
 another exact green control. The outer SVG remains well formed. This
 tests deferred validation of discarded attribute values independently of
 character-reference legality, namespace constraints and DTD defaults.
-
-The input follows [FillPaint's infinite extent](../../dev/spec/filter-effects-1.md#attr-valuedef-in-fillpaint)
-and [constant infinite input to a blur](../../dev/spec/filter-effects-1.md#feGaussianBlurElement).
-The two-stop pad gradient is opaque lime at every point of the plane,
-so any normalized convolution preserves it exactly, including D1's boxes.
-The filter clips only its 16x16 result. Its raster is 32x32; the debugger
-confirms that this is the complete stored paint input, and the sigma=8
-kernel can read beyond its edges. Replacing the fill with literal lime
-matches exactly via the constant-paint path. Removing the second identical
-stop is another exact control, retaining the URL paint. Reducing sigma to
-2 also matches exactly, retaining both stops and keeping all necessary
-taps within the stored plane. No coefficients or accumulation approach
-their range limits. This tests finite storage of an infinite paint
-independently of SourceGraphic region clipping, deviation clamping,
-blur-sum overflow and interpolation color spaces.
 
 The declarations follow [XML's prolog grammar](https://www.w3.org/TR/xml/#NT-prolog).
 The optional document type declaration occurs at most once. Both declarations
@@ -1006,21 +828,6 @@ are specified on the embedded root. This tests paint-context isolation
 across image documents independently of skipped root effects, creation
 of feImage's context and frame retention within recursive contexts.
 
-The sizes follow [primitive width's initial 100%](../../dev/spec/filter-effects-1.md#element-attrdef-filter-primitive-width),
-[height's initial 100%](../../dev/spec/filter-effects-1.md#element-attrdef-filter-primitive-height),
-[primitive subregions](../../dev/spec/filter-effects-1.md#FilterPrimitiveSubRegion)
-and [invalid nonpresentation attributes](../../dev/spec/svg2/types.md#syntax),
-as recorded in D16. A failed length is not a valid zero size: zero
-disables the primitive, while its initial size covers the entire filter
-region here. Removing both malformed attributes matches exactly.
-Replacing them with 100% also matches exactly, as does using 16px.
-Replacing them with valid zero instead matches an independent empty
-drawing exactly. Resvg agrees with the original expectation and all four
-controls. The two ordinary flood primitives use no input images, font
-units, math, CSS geometry declarations or inherited size. This tests
-parse-failure recovery in primitive subregion sizes independently of
-image auto sizing and unresolved relative calculations.
-
 The delimiter follows [XML character data and markup](https://www.w3.org/TR/xml/#syntax),
 in particular production 14, which excludes a raw CDATA close delimiter
 from ordinary character data. All three constituent characters are
@@ -1036,42 +843,6 @@ controls; resvg matches the empty expectation and every control exactly.
 This tests ordinary character data's reserved sequence independently of
 individual forbidden code points, comment-body grammar and instruction
 targets. No declaration, entity definition or namespace error is present.
-
-The tile follows [feTile's input-origin and repetition rules](../../dev/spec/filter-effects-1.md#elementdef-fetile),
-[primitive input and output subregions](../../dev/spec/filter-effects-1.md#FilterPrimitiveSubRegion)
-and D28's exact reference period. The 1x16 opaque lime input lies at
-(128,8), fully inside the filter region (0,0)-(160,32). Integer copies
-of this constant tile cover the complete output subregion (8,8)-(24,24).
-Moving the tile to x=80 matches exactly while keeping it outside the
-32px viewport. Increasing only the root width to 64 gives another exact
-control at the original tile position. Replacing the final feTile by
-an opaque lime flood of the same output subregion is a third exact
-control with the original canvas and filter region. Resvg shares the
-original failure but passes all three controls. The debugger records
-reach=-1 and the finite region's crop to (0,0)-(96,32), with over 67 MB
-of edge allowance and over 524,000 node visits still available. The full
-160x32 region occupies only 5120 pixels, below the fixed layer's own
-25*32*32=25600-pixel area limit. Only 16 input pixels and 256 output
-pixels need painting. This tests loss of a finite input needed by feTile
-at the outer frame crop independently of per-primitive convolution reach,
-infinite paint storage and fractional-period interpolation.
-
-The disabled shapes follow [zero rectangle dimensions](../../dev/spec/svg2/shapes.md#RectElement),
-[zero circle radius](../../dev/spec/svg2/shapes.md#CircleElement)
-and [empty path data](../../dev/spec/svg2/paths.md#TheDProperty).
-Their explicit user-space filter regions do not re-enable rendering.
-The independent [WPT for filters on empty SVG shapes](https://github.com/web-platform-tests/wpt/blob/master/css/filter-effects/svg-empty-element-with-filter-001.html)
-also expects a blank image for these cases. Adding display:none to
-the three shapes matches the empty expectation exactly. Removing their
-filter attributes also matches exactly. Giving the rectangle width 16,
-the circle radius 8 and the path a square gives an exact green control:
-all three flood squares are now allowed. Moving each filter to a group
-around its original disabled shape gives another exact green control.
-An empty container may have filter output; disabling the shape itself
-is different from providing a transparent SourceGraphic. Resvg shares
-the original failure but passes all four controls. This tests the order
-of geometry suppression and effect application independently of zero-size
-geometry's contribution to an ancestor box and object-box filter units.
 
 The encoding follows [XML 1.0's required UTF-16 support and byte-order marks](https://www.w3.org/TR/xml/#charencoding)
 and [SVG viewer conformance](../../dev/spec/svg2/conform.md#ConformingSVGViewers).
@@ -1106,22 +877,6 @@ uniqueness and character-code legality.
 
 Group additional manifestations of an existing cause into its existing
 case instead of adding another top-level failure for the same cause.
-
-The convolution-target range case follows
-[Filter Effects targetX](../../dev/spec/filter-effects-1.md#element-attrdef-feconvolvematrix-targetx),
-[targetY](../../dev/spec/filter-effects-1.md#element-attrdef-feconvolvematrix-targety)
-and [SVG attribute error handling](../../dev/spec/svg2/types.md#syntax).
-The targets must lie in [0, order); an invalid attribute takes its initial
-value, floor(order/2). Both 3x3 matrices have only their central coefficient
-set, so the correct initial targets (1,1) produce identity filters.
-Replacing the invalid targets by 1, removing those attributes, or replacing
-them by invalid nonnumeric tokens all reproduces the literal green reference
-exactly in both renderers. The original loses all 512 pixels in both ours
-and resvg; that shared result is not used as an oracle. All targets are
-small integers, so this does not exercise integer rounding or integer
-conversion range. A debug render reaches the rejection with order (3,3)
-and targets (-1,1) and (1,3). It is separate from invalid lighting constants, primitive
-subregion sizes and CSS escape handling.
 
 The discarded-fallback style case follows
 [XInclude's fallback rules](https://www.w3.org/TR/xinclude/#fallback)
@@ -1196,23 +951,6 @@ unknown features or invalid query values. D15's deliberate lack of
 stylesheet fetching is preserved: no imported declarations are needed.
 The URL-arguments and conditional-layer tests exercise independent checks;
 correcting one does not remove the other's failure.
-
-The turbulence frequency case follows
-[baseFrequency's grammar and initial value](../../dev/spec/filter-effects-1.md#element-attrdef-feturbulence-basefrequency)
-and [SVG attribute parsing](../../dev/spec/svg2/types.md#syntax).
-The attribute takes one or two numbers; neither bad nor three zeros is
-valid. As a non-presentation attribute it takes its initial value 0, not
-a discarded primitive. At frequency zero the noise is evaluated at a
-lattice origin, whose gradient-dot-distance terms are all zero. The
-fractal mapping gives alpha (0+1)/2=1/2, independently of the seed.
-The following matrix sets green to 1 and doubles alpha, producing the
-literal opaque lime reference. Replacing the invalid values by 0 and
-0 0, omitting both attributes, or replacing each noise primitive by a
-half-opaque white flood all matches exactly in ours and resvg. Resvg also
-matches the original's expected result exactly. A debug render confirms both syntax failures return with the already
-initialized fx=fy=0. They take the same early return and share one fixture. This does not exercise
-integer rounding, seed range, bounding-box coordinates or existing
-lighting/convolution defaulting branches.
 
 The unparsed-entity reference follows XML's
 [Parsed Entity well-formedness constraint](https://www.w3.org/TR/xml/#textent)
