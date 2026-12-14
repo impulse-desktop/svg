@@ -1143,19 +1143,20 @@ def cases():
         + RECT
     ), 'imprecise', ['--precision=float']
     # 2. rootContent viewBox overflow & invalid/zero sides via nested <svg> with objectBoundingBox clipPath (l.docRead == false).
+    # Append #svgView(viewBox(0,0,8,8)) so loadImageFrom accepts the nested SVG while drawImage -> resolveClip -> rootContent parses the root viewBox directly.
     vb_clip = '<defs><clipPath id="c" clipPathUnits="objectBoundingBox"><rect width="1" height="1"/></clipPath></defs>'
     vb_x_uri = 'data:image/svg+xml;base64,' + base64.b64encode(
         (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="1e8 0 1 1" clip-path="url(#c)">{vb_clip}<rect x="1e8" y="0" width="1" height="1" fill="lime"/></svg>').encode()
-    ).decode()
+    ).decode() + '#svgView(viewBox(0,0,8,8))'
     vb_y_uri = 'data:image/svg+xml;base64,' + base64.b64encode(
         (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 1e8 1 1" clip-path="url(#c)">{vb_clip}<rect x="0" y="1e8" width="1" height="1" fill="lime"/></svg>').encode()
-    ).decode()
+    ).decode() + '#svgView(viewBox(0,0,8,8))'
     vb_zero_x_uri = 'data:image/svg+xml;base64,' + base64.b64encode(
         (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 0 1" clip-path="url(#c)">{vb_clip}<rect width="1" height="1" fill="lime"/></svg>').encode()
-    ).decode()
+    ).decode() + '#svgView(viewBox(0,0,8,8))'
     vb_zero_y_uri = 'data:image/svg+xml;base64,' + base64.b64encode(
         (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 0" clip-path="url(#c)">{vb_clip}<rect width="1" height="1" fill="lime"/></svg>').encode()
-    ).decode()
+    ).decode() + '#svgView(viewBox(0,0,8,8))'
     vb_bad_uri = 'data:image/svg+xml;base64,' + base64.b64encode(
         (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="bad" clip-path="url(#c)">{vb_clip}<rect width="8" height="8" fill="lime"/></svg>').encode()
     ).decode()
@@ -1207,32 +1208,24 @@ def cases():
         '<rect x="0" y="4" width="8" height="4" fill="url(#g_rs2)"/>'
         + RECT
     ), 'imprecise', ['--precision=float']
-    # 6. exactCut words==1 fast-path (inside==true + key match) and exactLay linear/blend opacity==0 in F32.
-    # 20 crossing diagonals in [0.05, 0.25] x [0.05, 0.95] exceed exactSweep swap budget, splitting [0,1]^2 into quadrants;
-    # right quadrants [0.5, 1] have withinCount==0 && changeCount==0 with words==1 and covering rect inside==true.
+    # 6. exactCut words==1 fast-path (inside==true + key match) and exactRest depth==14 left windings in F32.
+    # Put opaque RECT FIRST (underneath!) so opaque occlusion culling does NOT skip exactPass; semi-transparent lime on top blends to exact GREEN.
     cut_cross = ''.join(
         f'M {0.05 + i * 0.008:.4f} 0.05 L {0.25 - i * 0.008:.4f} 0.95 L {0.25 - i * 0.008 + 0.002:.4f} 0.95 L {0.05 + i * 0.008 + 0.002:.4f} 0.05 Z '
         for i in range(20)
     )
     yield 'exact-cut-words1-and-linear', (
-        '<rect x="0" y="0" width="8" height="8" fill="lime" fill-opacity="0.5"/>'
-        f'<path d="{cut_cross}" fill="red" fill-opacity="0.5"/>'
-        '<g color-interpolation="linearRGB">'
-        '<rect x="0" y="0" width="8" height="8" fill="lime"/>'
-        '<path d="M 0.25 0 L 0.75 0 L 0.75 1 L 0.25 1 Z" fill="lime"/>'
-        '</g>'
-        '<g color-interpolation="linearRGB" opacity="0"><path d="M 0.25 0 L 0.75 0 L 0.75 1 L 0.25 1 Z" fill="red"/></g>'
-        '<g style="mix-blend-mode: multiply" opacity="0"><path d="M 0.25 0 L 0.75 0 L 0.75 1 L 0.25 1 Z" fill="red"/></g>'
-        + RECT
+        RECT
+        + '<rect x="0" y="0" width="8" height="8" fill="lime" fill-opacity="0.5"/>'
+        + '<rect x="0" y="0" width="0.9" height="0.9" fill="lime" fill-opacity="0.5"/>'
+        + f'<path d="{cut_cross}" fill="lime" fill-opacity="0.5"/>'
     ), GREEN, ['--precision=float']
     # 7. exactRest depth==14 left-of-box input events (y <= sy & y > sy) and in-box edges crossing y == sy left/right of sx.
-    # Depth 14 cell size = 1/16384 = 0.00006103515625; cluster crossings inside [0.49995, 0.50005]^2 + sawtooth at x=0.1.
     star_d = ''.join(
         f'M {0.49994 + i * 0.000005:.6f} 0.49994 L {0.50006 - i * 0.000005:.6f} 0.50006 '
         f'L {0.50006 - i * 0.000005 + 0.000001:.6f} 0.50006 L {0.49994 + i * 0.000005 + 0.000001:.6f} 0.49994 Z '
         for i in range(22)
     )
-    # Short edges inside the depth-14 cell ending before sy and starting after sy
     star_d += 'M 0.49995 0.49994 L 0.49996 0.49995 L 0.49997 0.49994 Z '
     star_d += 'M 0.49995 0.50005 L 0.49996 0.50006 L 0.49997 0.50005 Z '
     saw_d = ''.join(
@@ -1241,13 +1234,41 @@ def cases():
         for i in range(25)
     )
     yield 'exact-rest-left-windings', (
-        '<rect x="0" y="0" width="8" height="8" fill="lime" fill-opacity="0.5"/>'
-        f'<path d="{star_d}" fill="red" fill-opacity="0.5"/>'
-        f'<path d="{saw_d}" fill="blue" fill-opacity="0.5"/>'
+        RECT
+        + '<rect x="0" y="0" width="8" height="8" fill="lime" fill-opacity="0.5"/>'
+        + f'<path d="{star_d}" fill="lime" fill-opacity="0.5"/>'
+        + f'<path d="{saw_d}" fill="lime" fill-opacity="0.5"/>'
+    ), GREEN, ['--precision=float']
+    # 7b. exactProgram (op.filter in mask), exactSteps (layer.piece==false & nested Begin skip), exactState (!op.linear),
+    # exactLay (factor==0 with blend/linear), exactPixel (linearRGB opaque fill, radial-beyond paint==null, Raster step inside group).
+    yield 'exact-pixel-states-f32', (
+        '<defs>'
+        '<filter id="f_ex_id" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8"><feOffset/></filter>'
+        '<mask id="mk_filt" maskUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
+        '<g filter="url(#f_ex_id)"><rect x="0" y="0" width="8" height="8" fill="white"/></g>'
+        '</mask>'
+        '<radialGradient id="rg_bey" gradientUnits="userSpaceOnUse" cx="1" cy="1" r="0.5" fx="6" fy="1" fr="0">'
+        '<stop offset="0" stop-color="lime"/><stop offset="1" stop-color="lime"/>'
+        '</radialGradient>'
+        '</defs>'
         + RECT
+        + '<rect x="0" y="0" width="8" height="8" fill="lime" color-interpolation="linearRGB"/>'
+        + '<rect x="0" y="0" width="8" height="8" fill="url(#rg_bey)"/>'
+        + '<g opacity="0.5">'
+        + '<g filter="url(#f_ex_id)"><g opacity="0.5"><rect x="0" y="0" width="8" height="8" fill="lime"/></g></g>'
+        + '<rect x="0" y="0" width="8" height="8" fill="lime" color-interpolation="linearRGB"/>'
+        + '<rect x="0" y="0" width="8" height="8" fill="url(#rg_bey)"/>'
+        + '<rect x="0.25" y="0.25" width="4" height="4" fill="lime" fill-opacity="0.5"/>'
+        + '<rect x="0.5" y="0.5" width="4" height="4" fill="lime" fill-opacity="0.5"/>'
+        + '</g>'
+        + '<g mask="url(#mk_filt)"><rect x="0.25" y="0.25" width="4" height="4" fill="lime" fill-opacity="0.5"/></g>'
+        + '<g color-interpolation="linearRGB" opacity="0"><rect x="0.25" y="0.25" width="4" height="4" fill="red"/></g>'
+        + '<g style="mix-blend-mode: multiply" opacity="0"><rect x="0.25" y="0.25" width="4" height="4" fill="red"/></g>'
+        + '<rect x="0.25" y="0.25" width="4" height="4" fill="lime" fill-opacity="0.5"/>'
+        + '<rect x="0.5" y="0.5" width="4" height="4" fill="lime" fill-opacity="0.5"/>'
     ), GREEN, ['--precision=float']
 
-    # Helper: 4x4 PNG with top-left 2x2 transparent (alpha=0) and bottom-right 2x2 lime (for paintMitchellSpan alphaOr==0).
+    # Helper: 16x16 PNG with top-left 12x12 transparent (alpha=0) and bottom-right 4x4 lime (ensures 4x4 Mitchell tap has alphaOr==0).
     def make_rgba_png(w, h, fn):
         raw = bytearray()
         for y in range(h):
@@ -1260,108 +1281,133 @@ def cases():
         png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', ihdr) + chunk(b'IDAT', zlib.compress(bytes(raw))) + chunk(b'IEND', b'')
         return 'data:image/png;base64,' + base64.b64encode(png).decode()
 
-    px4_alpha0_uri = make_rgba_png(4, 4, lambda x, y: (0, 255, 0, 255) if (x >= 2 and y >= 2) else (0, 0, 0, 0))
+    px16_alpha0_uri = make_rgba_png(16, 16, lambda x, y: (0, 255, 0, 255) if (x >= 12 and y >= 12) else (0, 0, 0, 0))
+    px2x2_png_uri = make_rgba_png(2, 2, lambda x, y: (0, 255, 0, 255))
     px2_png_uri = green_png()
+    sub_mask_svg_uri = 'data:image/svg+xml;base64,' + base64.b64encode(
+        b'<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="white"/></svg>'
+    ).decode()
 
-    # 8. STRICT rc=0 Float32 split-coverage closures (filterConvolve, spacedAxis, paintPatternSpan, wrapIndex,
-    # filterLighting, imageMaskLayer, boxOf, paintMitchellSpan, cutStroke/copy, primitiveReach, lowerFilter, etc.).
-    yield 'f32-clean-closures', (
-        '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8" style="mask-origin: view-box">'
-        '<defs>'
-        '<filter id="fc_pa" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
-        '<feConvolveMatrix order="3" kernelMatrix="0 0 0 0 1 0 0 0 0" preserveAlpha="true"/>'
-        '</filter>'
-        '<filter id="fc_sp" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
-        '<feConvolveMatrix order="3" kernelMatrix="0 0 0 0 1 0 0 0 0" kernelUnitLength="2 2" preserveAlpha="true" edgeMode="duplicate" targetX="0"/>'
-        '</filter>'
-        '<filter id="fc_em" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
-        '<feFlood x="20" y="20" width="0" height="0" result="e"/>'
-        '<feConvolveMatrix in="e" order="3" kernelMatrix="0 0 0 0 1 0 0 0 0" kernelUnitLength="2 2"/>'
-        '</filter>'
-        '<filter id="fc_bad" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
-        '<feConvolveMatrix order="3"/>'
-        '<feConvolveMatrix order="3" kernelMatrix="0 0 0 0 1 0 0 0 0" divisor="0" targetX="5" targetY="-1"/>'
-        '<feFlood x="bad" y="bad" flood-color="lime"/>'
-        '</filter>'
-        '<filter id="fl_misc" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
-        '<feDiffuseLighting diffuseConstant="calc(1) 2"><desc/><feDistantLight azimuth="0" elevation="45"/></feDiffuseLighting>'
-        '<feDiffuseLighting diffuseConstant="bad"><fePointLight x="4" y="4" z="4"/></feDiffuseLighting>'
-        '<feDiffuseLighting/>'
-        '<feDiffuseLighting><feSpotLight x="4" y="4" z="4" pointsAtX="4" pointsAtY="4" pointsAtZ="0"/></feDiffuseLighting>'
-        '<feDiffuseLighting><feSpotLight x="0" y="0" z="1" pointsAtX="-10" pointsAtY="0" pointsAtZ="1" limitingConeAngle="10"/></feDiffuseLighting>'
-        '<feSpecularLighting specularConstant="0" specularExponent="0"><feDistantLight azimuth="0" elevation="45"/></feSpecularLighting>'
-        '</filter>'
-        '<filter id="fl_sing" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
-        '<feDiffuseLighting><feDistantLight azimuth="0" elevation="45"/></feDiffuseLighting>'
-        '</filter>'
-        '<pattern id="pat_win" width="2000" height="2000" patternUnits="userSpaceOnUse" patternTransform="scale(0.501)">'
-        '<rect width="2000" height="2000" fill="lime"/>'
-        '</pattern>'
-        '<pattern id="pat_neg" width="4" height="4" patternUnits="userSpaceOnUse" patternTransform="translate(100, 100) scale(1.3)">'
-        '<metadata/><rect width="4" height="4" fill="lime"/>'
-        '</pattern>'
-        '<filter id="f_obb" filterUnits="objectBoundingBox"><feOffset/></filter>'
-        '<filter id="f_bsmall" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8"><feGaussianBlur stdDeviation="0.2"/></filter>'
-        '<filter id="f_bbig" filterUnits="userSpaceOnUse" x="0" y="0" width="4" height="4"><feGaussianBlur stdDeviation="50"/></filter>'
-        '<filter id="f_ds" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8"><feDropShadow stdDeviation="1 -1"/></filter>'
-        '<filter id="f_bl" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8"><feBlend mode="123"/><feBlend mode=""/></filter>'
-        '<filter id="f_disp" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8"><feDisplacementMap scale="1"/></filter>'
-        '<g id="u_ctx" filter="url(#f_obb)"><rect width="4" height="4" fill="context-stroke" stroke="context-fill"/></g>'
-        '</defs>'
-        '<rect x="0" y="0" width="8" height="8" fill="lime" fill-opacity="0.5" filter="url(#fc_pa)"/>'
-        '<rect x="0" y="0" width="8" height="8" fill="lime" fill-opacity="0.5" filter="url(#fc_sp)"/>'
-        '<rect x="0" y="0" width="8" height="8" fill="lime" filter="url(#fc_em)"/>'
-        '<rect x="0" y="0" width="8" height="8" fill="lime" filter="url(#fc_bad)"/>'
-        '<rect x="0" y="0" width="8" height="8" fill="lime" filter="url(#fl_misc)"/>'
-        '<rect x="0" y="0" width="8" height="8" fill="lime" transform="scale(0)" filter="url(#fl_sing)"/>'
-        '<rect x="0" y="0" width="8" height="8" fill="url(#pat_win)" fill-opacity="0.5"/>'
-        '<rect x="0" y="0" width="8" height="8" fill="url(#pat_neg)"/>'
-        f'<rect x="0" y="0" width="8" height="8" fill="lime" transform="scale(0)" style="mask-image: url({px2_png_uri})"/>'
-        f'<image x="0" y="0" width="2" height="2" href="{px4_alpha0_uri}"/>'
-        '<path d="M -1000000 4 L 2 4 A 4 4 0 0 1 6 4 L 1000000 4" fill="none" stroke="lime" stroke-width="2" filter="url(#f_obb)"/>'
-        '<path d="M 0 0 L 4 4 L 8 0" fill="none" stroke="lime" stroke-width="2" stroke-linejoin="arcs" filter="url(#f_obb)"/>'
-        '<path d="M 0 0 L 1000000 0 L 1000000 8 L 0 8 Z Z" fill="none" stroke="lime" stroke-width="2"/>'
-        '<path d="M 0 2 L 8 2" fill="none" stroke="lime" stroke-width="2" stroke-dasharray="0 0" stroke-linecap="round"/>'
-        '<rect x="1mm" y="1pt" width="4" height="4" fill="lime" style="display: ; outline: ;"/>'
-        '<rect x="0" y="0" width="4" height="4" fill="lime" style="clip-path: shape(from 0px 0px, close, line to 4px 4px)"/>'
-        '<rect x="0" y="0" width="4" height="4" fill="lime" filter="url(#f_bsmall)"/>'
-        '<rect x="0" y="0" width="4" height="4" fill="lime" filter="url(#f_bbig)"/>'
-        '<rect x="0" y="0" width="4" height="4" fill="lime" filter="url(#f_ds)"/>'
-        '<rect x="0" y="0" width="4" height="4" fill="lime" filter="url(#f_bl)"/>'
-        '<rect x="0" y="0" width="4" height="4" fill="lime" transform="scale(0, 1)" filter="url(#f_disp)"/>'
-        '<use href="#u_ctx" fill="lime" stroke="lime"/>'
-        '<switch>ignored-text<rect width="4" height="4" fill="lime"/></switch>'
-        '<g style="transform-style: preserve-3d">'
-        '<rect x="0" y="0" width="8" height="8" fill="lime" style="transform: rotateX(30deg)"/>'
-        '<rect x="0" y="0" width="8" height="8" fill="lime" style="transform: rotateX(-30deg)"/>'
-        '</g>'
-        '<g opacity="0.5" transform="translate(20000000, 0)"><rect x="-20000000" y="0" width="4" height="4" fill="lime"/></g>'
-        '<g opacity="0.5" transform="translate(0, 20000000)"><rect x="0" y="-20000000" width="4" height="4" fill="lime"/></g>'
+    # 8. STRICT rc=0 Float32 split-coverage closures (filterConvolve wideWeights/preserveAlpha/bad, spacedAxis empty,
+    # paintPatternSpan rotated winX/winY/!fullOpacity, wrapIndex, filterLighting spot/spec, imageMaskLayer no-clip,
+    # boxOf root view-box, paintMitchellSpan alphaOr==0, consumesInput FillPaint, compositeLayer 3D shifted/cutCount).
+    yield 'root-mask-svg-f32', (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8" style="mask-image: url({sub_mask_svg_uri}); mask-origin: view-box">'
         + RECT + '</svg>'
     ), GREEN, ['--precision=float']
+    yield 'f32-clean-closures', (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">'
+        '<defs>'
+        '<filter id="fc_pa_w" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
+        '<feConvolveMatrix order="3" kernelMatrix="0 0 0 0 10000 0 0 0 0" divisor="1" preserveAlpha="true"/>'
+        '</filter>'
+        '<filter id="fc_sp_w" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
+        '<feConvolveMatrix order="3" kernelMatrix="0 0 0 0 10000 0 0 0 0" divisor="1" kernelUnitLength="2 2" preserveAlpha="true" edgeMode="duplicate" targetX="0"/>'
+        '</filter>'
+        '<filter id="fc_em" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
+        '<feConvolveMatrix in="FillPaint" order="3" kernelMatrix="0 0 0 0 1 0 0 0 0" kernelUnitLength="2 2"/>'
+        '</filter>'
+        '<filter id="fc_bad1" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8"><feConvolveMatrix order="3"/></filter>'
+        '<filter id="fc_bad2" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8"><feConvolveMatrix order="3" kernelMatrix="0 0 0 0 1 0 0 0 0" divisor="0"/></filter>'
+        '<filter id="fc_bad3" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8"><feConvolveMatrix order="3" kernelMatrix="0 0 0 0 1 0 0 0 0" targetX="5"/></filter>'
+        '<filter id="fc_bad4" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8"><feConvolveMatrix order="3" kernelMatrix="0 0 0 0 1 0 0 0 0" targetY="-1"/></filter>'
+        '<filter id="fl_spot" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
+        '<feDiffuseLighting><feSpotLight x="4" y="4" z="4" pointsAtX="4" pointsAtY="4" pointsAtZ="0"/></feDiffuseLighting>'
+        '</filter>'
+        '<filter id="fl_spec" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
+        '<feSpecularLighting specularExponent="200" specularConstant="1"><fePointLight x="4" y="4" z="-10"/></feSpecularLighting>'
+        '</filter>'
+        '<pattern id="pat_win" width="2000" height="2000" patternUnits="userSpaceOnUse" patternTransform="rotate(15) scale(0.501)">'
+        '<rect width="2000" height="2000" fill="lime"/>'
+        '</pattern>'
+        '<pattern id="pat_neg1" width="4" height="4" patternUnits="userSpaceOnUse" patternTransform="scale(0.2) translate(100, 100)">'
+        '<rect width="4" height="4" fill="lime"/>'
+        '</pattern>'
+        '<pattern id="pat_neg2" width="4" height="4" patternUnits="userSpaceOnUse" patternTransform="scale(-1e-10, 1)">'
+        '<rect width="4" height="4" fill="lime"/>'
+        '</pattern>'
+        '<filter id="f_obb" filterUnits="objectBoundingBox"><feOffset/></filter>'
+        '<filter id="f_bsmall" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8"><feGaussianBlur stdDeviation="0.1"/></filter>'
+        '<filter id="f_bbig" filterUnits="userSpaceOnUse" x="0" y="0" width="4" height="4"><feGaussianBlur stdDeviation="5"/></filter>'
+        '<filter id="f_bfill" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8"><feGaussianBlur in="FillPaint" stdDeviation="1"/></filter>'
+        '<filter id="f_bfill0" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8"><feGaussianBlur in="FillPaint" width="0" height="0" stdDeviation="1"/></filter>'
+        '<filter id="f_bpad" filterUnits="userSpaceOnUse" x="0" y="-2" width="8" height="12"><feGaussianBlur stdDeviation="1"/></filter>'
+        '<filter id="f_cm_bad" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
+        '<feColorMatrix type="123" result="a"/><feColorMatrix type="" result="b"/><feMerge><feMergeNode in="a"/><feMergeNode in="b"/></feMerge>'
+        '</filter>'
+        '<filter id="f_keep_lin" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
+        '<feColorMatrix type="matrix" values="2 0 0 0 0 0 2 0 0 0 0 0 2 0 0 0 0 0 1 0" color-interpolation-filters="linearRGB" result="c"/>'
+        '<feComposite in="c" in2="SourceGraphic" operator="arithmetic" k1="0" k2="1" k3="0" k4="0" color-interpolation-filters="sRGB"/>'
+        '</filter>'
+        '<filter id="f_disp" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8"><feDisplacementMap scale="1"/></filter>'
+        '<radialGradient id="rg_b32" gradientUnits="userSpaceOnUse" cx="1" cy="1" r="0.5" fx="6" fy="1" fr="0">'
+        '<stop offset="0" stop-color="lime"/><stop offset="1" stop-color="lime"/>'
+        '</radialGradient>'
+        '<filter id="f_str_ctx" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8"><feOffset in="StrokePaint"/></filter>'
+        '<rect id="u_str_ctx" width="4" height="4" stroke="context-fill" filter="url(#f_str_ctx)"/>'
+        '</defs>'
+        '<rect x="0" y="0" width="8" height="8" fill="lime" fill-opacity="0.5" filter="url(#fc_pa_w)"/>'
+        '<rect x="0" y="0" width="8" height="8" fill="lime" fill-opacity="0.5" filter="url(#fc_sp_w)"/>'
+        '<rect x="0" y="0" width="8" height="8" fill="none" filter="url(#fc_em)"/>'
+        '<rect x="0" y="0" width="8" height="8" fill="lime" filter="url(#fc_bad1)"/>'
+        '<rect x="0" y="0" width="8" height="8" fill="lime" filter="url(#fc_bad2)"/>'
+        '<rect x="0" y="0" width="8" height="8" fill="lime" filter="url(#fc_bad3)"/>'
+        '<rect x="0" y="0" width="8" height="8" fill="lime" filter="url(#fc_bad4)"/>'
+        '<rect x="0" y="0" width="8" height="8" fill="lime" filter="url(#fl_spot)"/>'
+        '<rect x="0" y="0" width="8" height="8" fill="lime" filter="url(#fl_spec)"/>'
+        '<rect x="0" y="0" width="8" height="8" fill="url(#pat_win)" fill-opacity="0.5"/>'
+        '<rect x="0" y="0" width="8" height="8" fill="url(#pat_neg1)"/>'
+        '<rect x="0" y="0" width="8" height="8" fill="url(#pat_neg2)"/>'
+        f'<rect x="0" y="0" width="8" height="8" fill="lime" transform="scale(0)" style="mask-image: url({px2_png_uri}); mask-clip: no-clip"/>'
+        f'<image x="0" y="0" width="4" height="4" href="{px16_alpha0_uri}"/>'
+        '<path d="M 0 0 L 4 4 L 8 0" fill="none" stroke="lime" stroke-width="2" stroke-linejoin="arcs" style="transform: perspective(100px) rotateY(10deg)"/>'
+        '<path d="M 4 4 Z" fill="lime"/>'
+        '<rect x="0" y="0" width="4" height="4" fill="lime" style="overflow: hidden visible"/>'
+        '<rect x="0" y="0" width="4" height="4" fill="lime" style="clip-path: shape(from 0px 0px, close, close, line to 4px 4px)"/>'
+        '<rect x="0" y="0" width="4" height="4" fill="lime" style="clip-path: polygon(0 0,, 4px 0, 4px 4px)"/>'
+        '<rect x="0" y="0" width="4" height="4" fill="lime" filter="url(#f_bsmall)"/>'
+        '<rect x="0" y="0" width="4" height="4" fill="lime" filter="url(#f_bbig)"/>'
+        '<rect x="0" y="0" width="4" height="4" fill="url(#rg_b32)" filter="url(#f_bfill)"/>'
+        '<rect x="0" y="0" width="4" height="4" fill="lime" filter="url(#f_bfill0)"/>'
+        '<rect x="0" y="0" width="4" height="4" fill="lime" filter="url(#f_bpad)"/>'
+        '<rect x="0" y="0" width="4" height="4" fill="lime" filter="url(#f_cm_bad)"/>'
+        '<rect x="0" y="0" width="4" height="4" fill="lime" filter="url(#f_keep_lin)"/>'
+        '<rect x="0" y="0" width="4" height="4" fill="lime" transform="scale(0, 1)" filter="url(#f_disp)"/>'
+        '<use href="#u_str_ctx" fill="lime"/>'
+        '<switch><x:y xmlns:x="http://example.invalid"/><rect width="4" height="4" fill="lime"/></switch>'
+        '<g style="transform-style: preserve-3d">'
+        '<rect x="0" y="0" width="8" height="8" fill="lime" style="transform-origin: 4px 4px; transform: rotateX(30deg)"/>'
+        '<rect x="0" y="0" width="8" height="8" fill="lime" style="transform-origin: 4px 4px; transform: rotateX(-30deg)"/>'
+        '</g>'
+        '<g style="transform: translate3d(20000000px, 0, 1px)"><rect x="0" y="0" width="4" height="4" fill="lime"/></g>'
+        + RECT + '</svg>'
+    ), GREEN, ['--precision=float']
+    yield 'filter-lighting-singular-f32', (
+        '<defs><filter id="fl_sing" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
+        '<feDiffuseLighting><feDistantLight azimuth="0" elevation="45"/></feDiffuseLighting>'
+        '</filter></defs>'
+        '<g transform="matrix(1, 1, 1, 1, 0, 0)" filter="url(#fl_sing)"/>'
+        + RECT
+    ), 'imprecise', ['--precision=float']
+    yield 'cutstroke-bent-arcs-imprecise', (
+        '<path d="M -1000000 4 L 2 4 A 4 4 0 0 1 6 4 L 1000000 4" fill="none" stroke="lime" stroke-width="2" stroke-linejoin="arcs"/>'
+        + RECT
+    ), 'imprecise', ['--precision=float']
 
-    # 9. STRICT rc=0 Float64 split-coverage closures (filterTurbulence, elementExtent, filterInputBuffer, straightRead,
-    # arcTo, paintAt non-finite & p.y<0, coneShare, singularTransform 3D).
+    # 9. STRICT rc=0 Float64 split-coverage closures (filterTurbulence, filterInputBuffer, straightRead,
+    # paintAt radial-beyond & mesh p.y<0, coneShare exact slope==0 & radius>=length, @import at top of <style>).
     yield 'f64-clean-closures', (
         '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8" xml:lang="en">'
         '<style>'
-        'g:first-child { --c: lime; } g:lang(en) { fill: lime; }'
-        '@media (aspect-ratio: -1/1) { rect { fill: red; } }'
         '@import url(123); @import url("x") all;'
+        ':root { --empty: ; } .empty { display: var(--empty); outline: var(--empty); }'
+        'g:first-child { --c: lime; } g:lang(en) { fill: lime; }'
         '</style>'
         '<defs>'
-        '<filter id="ft_bad" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
-        '<feTurbulence baseFrequency="bad"/>'
-        '<feTurbulence baseFrequency="-1 0"/>'
-        '<feTurbulence baseFrequency="0 -1"/>'
-        '<feTurbulence numOctaves="-1"/>'
-        '<feTurbulence numOctaves="200" baseFrequency="0.1"/>'
-        '</filter>'
-        '<filter id="ft_sing" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8"><feTurbulence baseFrequency="0.1"/></filter>'
-        '<filter id="f_obb64" filterUnits="objectBoundingBox"><feOffset/></filter>'
-        '<marker id="mk64" markerWidth="2" markerHeight="2"><rect width="2" height="2" fill="lime"/></marker>'
-        '<symbol id="sym64" viewBox="0 0 4 4" style="display: none"><rect width="4" height="4" fill="lime"/></symbol>'
-        '<svg id="sub64" width="4" height="4"><rect width="4" height="4" fill="lime"/></svg>'
+        '<filter id="ft_b1" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8"><feTurbulence baseFrequency="bad"/></filter>'
+        '<filter id="ft_b2" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8"><feTurbulence baseFrequency="-1 0"/></filter>'
+        '<filter id="ft_b3" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8"><feTurbulence baseFrequency="0 -1"/></filter>'
+        '<filter id="ft_b4" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8"><feTurbulence numOctaves="-1"/></filter>'
         '<filter id="f_inbuf" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
         '<feOffset in="StrokePaint" color-interpolation-filters="sRGB" result="s1"/>'
         '<feOffset in="FillPaint" color-interpolation-filters="linearRGB" result="f1"/>'
@@ -1374,57 +1420,74 @@ def cases():
         '<feColorMatrix in="t" type="saturate" values="1" result="c1"/>'
         '<feColorMatrix in="t" type="saturate" values="1" result="c2"/>'
         '<feOffset in="c1" result="o1"/>'
-        '<feBlend in="c1" in2="o1" mode="normal"/>'
+        '<feMerge>'
+        '<feMergeNode in="s1"/><feMergeNode in="f1"/><feMergeNode in="f2"/>'
+        '<feMergeNode in="ba1"/><feMergeNode in="ba2"/><feMergeNode in="bg1"/>'
+        '<feMergeNode in="bg2"/><feMergeNode in="c1"/><feMergeNode in="c2"/><feMergeNode in="o1"/>'
+        '</feMerge>'
         '</filter>'
+        '<filter id="f_fill_none" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8"><feOffset in="FillPaint"/></filter>'
         '<filter id="f_sread" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
         '<feTurbulence baseFrequency="0.1" numOctaves="1" result="t1"/>'
         '<feDisplacementMap in="SourceGraphic" in2="t1" scale="1" result="d1"/>'
-        '<feTurbulence baseFrequency="0.1" numOctaves="1" result="t2"/>'
-        '<feColorMatrix in="SourceGraphic" type="saturate" values="1" result="cm"/>'
-        '<feConvolveMatrix in="SourceGraphic" order="1" kernelMatrix="1" result="cv0"/>'
-        '<feConvolveMatrix in="t2" order="1" kernelMatrix="1" result="cv1"/>'
-        '<feConvolveMatrix in="t2" order="1" kernelMatrix="1" preserveAlpha="false"/>'
+        '<feMerge><feMergeNode in="d1"/></feMerge>'
         '</filter>'
-        '<filter id="f_cone64" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
+        '<filter id="f_cone_near" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
         '<feDiffuseLighting surfaceScale="0" lighting-color="lime">'
-        '<feSpotLight x="4" y="4" z="0" pointsAtX="4" pointsAtY="4" pointsAtZ="-1" limitingConeAngle="90"/>'
+        '<feSpotLight x="4.5" y="4.5" z="0.1" pointsAtX="4.5" pointsAtY="4.5" pointsAtZ="0" limitingConeAngle="30"/>'
         '</feDiffuseLighting>'
         '</filter>'
-        '<filter id="f_cone64b" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
+        '<filter id="f_cone_sl0a" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
         '<feDiffuseLighting surfaceScale="0" lighting-color="lime">'
-        '<feSpotLight x="4" y="4" z="0" pointsAtX="4" pointsAtY="4" pointsAtZ="-1" limitingConeAngle="89.9"/>'
+        '<feSpotLight x="0" y="4.5" z="0" pointsAtX="1" pointsAtY="4.5" pointsAtZ="1" limitingConeAngle="45.0001"/>'
         '</feDiffuseLighting>'
         '</filter>'
-        '<pattern id="pat_inf64" width="1" height="1" patternUnits="userSpaceOnUse" patternTransform="scale(1e-308)"><rect width="1" height="1" fill="lime"/></pattern>'
-        '<filter id="f_pa64" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8"><feOffset in="FillPaint"/></filter>'
-        '<linearGradient id="g_3d64" gradientTransform="perspective(100px) rotateX(10deg)" style="rotate: 10deg; scale: 2">'
+        '<filter id="f_cone_sl0b" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
+        '<feDiffuseLighting surfaceScale="0" lighting-color="lime">'
+        '<feSpotLight x="0" y="4.5" z="0" pointsAtX="1" pointsAtY="4.5" pointsAtZ="1" limitingConeAngle="44.9999"/>'
+        '</feDiffuseLighting>'
+        '</filter>'
+        '<radialGradient id="rg_bey64" gradientUnits="userSpaceOnUse" cx="1" cy="1" r="1" fx="5" fy="1" fr="0">'
+        '<stop offset="0" stop-color="lime"/><stop offset="1" stop-color="lime"/>'
+        '</radialGradient>'
+        '<meshgradient id="mg_py64" gradientUnits="userSpaceOnUse" x="0" y="0">'
+        '<meshrow><meshpatch>'
+        '<stop path="l 4,0" stop-color="lime"/><stop path="l 0,4" stop-color="lime"/>'
+        '<stop path="l -4,0" stop-color="lime"/><stop path="l 0,-4" stop-color="lime"/>'
+        '</meshpatch></meshrow>'
+        '</meshgradient>'
+        '<filter id="f_pa64" filterUnits="userSpaceOnUse" x="0" y="-2" width="8" height="10"><feOffset in="FillPaint"/></filter>'
+        '<linearGradient id="g_scale_only" style="scale: 2">'
         '<stop offset="0" stop-color="lime"/><stop offset="1" stop-color="lime"/>'
         '</linearGradient>'
         '</defs>'
-        '<rect width="8" height="8" fill="lime" filter="url(#ft_bad)"/>'
-        '<rect width="8" height="8" fill="lime" transform="scale(0)" filter="url(#ft_sing)"/>'
-        '<g filter="url(#f_obb64)">'
-        '<circle cx="4" cy="4" r="0" fill="lime"/>'
-        '<ellipse cx="4" cy="4" rx="2" ry="2" fill="lime"/>'
-        '<ellipse cx="4" cy="4" rx="0" ry="0" fill="lime"/>'
-        '<line x1="1" y1="1" x2="7" y2="7" stroke="lime" marker-start="url(#mk64)"/>'
-        '<use href="#sym64" width="4" height="4"/>'
-        '<use href="#sub64" width="4" height="4"/>'
-        f'<image x="0" y="0" width="4" height="4" href="{px2_png_uri}"/>'
-        f'<image x="0" y="0" width="0" height="4" href="{px2_png_uri}"/>'
-        '<switch>txt<rect requiredExtensions="http://example.invalid" width="2" height="2"/><rect width="2" height="2" fill="lime"/></switch>'
-        '</g>'
+        '<rect class="empty" width="4" height="4" fill="lime"/>'
+        '<rect width="8" height="8" fill="lime" filter="url(#ft_b1)"/>'
+        '<rect width="8" height="8" fill="lime" filter="url(#ft_b2)"/>'
+        '<rect width="8" height="8" fill="lime" filter="url(#ft_b3)"/>'
+        '<rect width="8" height="8" fill="lime" filter="url(#ft_b4)"/>'
         '<g enable-background="new"><rect width="8" height="8" fill="lime"/>'
         '<rect width="8" height="8" fill="lime" stroke="lime" filter="url(#f_inbuf)"/></g>'
+        '<rect width="8" height="8" fill="none" filter="url(#f_fill_none)"/>'
         '<rect width="8" height="8" fill="lime" filter="url(#f_sread)"/>'
-        '<rect width="8" height="8" fill="lime" filter="url(#f_cone64)"/>'
-        '<rect width="8" height="8" fill="lime" filter="url(#f_cone64b)"/>'
-        '<rect width="8" height="8" fill="url(#pat_inf64)" filter="url(#f_pa64)"/>'
-        f'<image x="0" y="2" width="4" height="4" href="{px2_png_uri}" style="transform: perspective(100px) rotateX(20deg)"/>'
-        '<rect width="8" height="8" fill="url(#g_3d64)"/>'
-        '<rect width="8" height="8" fill="lime" style="clip-path: shape(from 2px 2px, arc to 2px 2px of 4px)"/>'
+        '<rect width="8" height="8" fill="lime" filter="url(#f_cone_near)"/>'
+        '<rect width="8" height="8" fill="lime" filter="url(#f_cone_sl0a)"/>'
+        '<rect width="8" height="8" fill="lime" filter="url(#f_cone_sl0b)"/>'
+        '<rect width="8" height="8" fill="url(#rg_bey64)" filter="url(#f_pa64)"/>'
+        '<rect width="8" height="8" fill="url(#mg_py64)" filter="url(#f_pa64)"/>'
+        '<rect width="8" height="8" fill="url(#g_scale_only)"/>'
         + RECT + '</svg>'
     ), GREEN, ['--precision=double']
+    yield 'filter-turb-inf-f64', (
+        '<defs><filter id="ft_b5" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8"><feTurbulence baseFrequency="1e308"/></filter></defs>'
+        '<rect width="8" height="8" fill="lime" filter="url(#ft_b5)"/>'
+        + RECT
+    ), 'imprecise', ['--precision=double']
+    yield 'filter-turb-singular-f64', (
+        '<defs><filter id="ft_sing" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8"><feTurbulence baseFrequency="0.1"/></filter></defs>'
+        '<g transform="matrix(1, 1, 1, 1, 0, 0)" filter="url(#ft_sing)"/>'
+        + RECT
+    ), 'imprecise', ['--precision=double']
 
     # 10. Dedicated imprecise probes (spacedAxis wrap, turnPoints reversal, invert a/b/c/d rounding, paintAt double u/v imprecise).
     yield 'spaced-axis-wrap-imprecise', (
@@ -1443,69 +1506,378 @@ def cases():
     yield 'invert-float-imprecise-b', '<g transform="matrix(1, 1.00000001, 1, 1, 0, 0)"><path d="M 0 0 L 4 4" fill="none" stroke="lime" stroke-width="2"/></g>' + RECT, 'imprecise', ['--precision=float']
     yield 'invert-float-imprecise-c', '<g transform="matrix(1, 1, 1.00000001, 1, 0, 0)"><path d="M 0 0 L 4 4" fill="none" stroke="lime" stroke-width="2"/></g>' + RECT, 'imprecise', ['--precision=float']
     yield 'invert-float-imprecise-d', '<g transform="matrix(1, 1, 1, 1.00000001, 0, 0)"><path d="M 0 0 L 4 4" fill="none" stroke="lime" stroke-width="2"/></g>' + RECT, 'imprecise', ['--precision=float']
+    # samplingTolerance = 2^-20 = 0.00000095367431640625; 2x2 PNG at width=2, x=0.5+2^-20 lands u=-2^-20 == uChange in paintAt.
     yield 'paintat-double-imprecise-x', (
-        f'<image x="-0.5" y="0" width="8" height="8" style="image-rendering: crisp-edges" href="{px2_png_uri}" transform="translate(1e16, 0) translate(-1e16, 0)"/>'
+        f'<image x="0.50000095367431640625" y="0" width="2" height="2" style="image-rendering: pixelated" href="{px2x2_png_uri}"/>'
         + RECT
     ), 'imprecise', ['--precision=double']
     yield 'paintat-double-imprecise-y', (
-        f'<image x="0" y="-0.5" width="8" height="8" style="image-rendering: crisp-edges" href="{px2_png_uri}" transform="translate(0, 1e16) translate(0, -1e16)"/>'
+        f'<image x="0" y="0.50000095367431640625" width="2" height="2" style="image-rendering: pixelated" href="{px2x2_png_uri}"/>'
         + RECT
     ), 'imprecise', ['--precision=double']
 
-    # 11. Exact/Precise branch closures (exactNearest -inf & sticky, truncated overflow & negative big, exactCompareKinds isnan(b),
-    # exactOfWritten scale overflow, bigToDouble >2000, rationalToDouble >4000, exactDivideKinds, constantFixed log2Series,
-    # powOf big x!=0, exactStateOf a.ctx==null, resolveLength CalcPercent, ownPlace, computedFontSize negative).
-    yield 'exact-branches-batch12', (
-        '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8" font-size="-5px">'
-        '<rect x="calc(-1 * pow(2, 1024) * 1px)" y="0" width="1" height="1" fill="red"/>'
-        '<rect x="calc(288230376151711801e28 / 2328306436538696491 * pow(2, -90) * 1px)" y="0" width="4" height="4" fill="lime"/>'
-        '<rect x="calc(1e50 * 1px)" y="0" width="1" height="1" fill="red"/>'
-        '<rect x="0" y="0" width="calc(min(8, calc(0 / 0)) * 1px)" height="1" fill="red"/>'
-        '<rect x="1e3000000000" y="0" width="1" height="1" fill="red"/>'
-        '<rect x="calc(pow(3, 1500) * 1px)" y="0" width="1" height="1" fill="red"/>'
-        '<rect x="calc(pow(3, 2600) / 7 * 1px)" y="0" width="1" height="1" fill="red"/>'
-        '<rect x="calc(pi / 0 * 1px)" y="0" width="1" height="1" fill="red"/>'
-        '<rect x="calc(pow(3, 100) / 0 * 1px)" y="0" width="1" height="1" fill="red"/>'
-        '<rect x="calc(-1 * pow(3, 45) / pow(3, 44) * 1px)" y="0" width="8" height="8" fill="lime"/>'
-        '<rect x="calc(log(calc(1 + 1e-100)) * 1px)" y="0" width="1" height="1" fill="red"/>'
-        '<rect x="calc(pow(-1, calc(pow(3, 50) / 2)) * 1px)" y="0" width="1" height="1" fill="red"/>'
-        '<g transform="rotate(calc(1rad))"><rect width="4" height="4" fill="lime"/></g>'
-        '<svg x="10%" y="10%" width="calc(50% + 1px)" height="4"><rect width="4" height="4" fill="lime"/></svg>'
+    # 11. Exact/Precise branch closures: use * 1em so CSS parser defers evaluation to Render<Precise> (ExactState)!
+    yield 'exact-branches-batch13', (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">'
+        '<defs>'
+        '<filter id="f_ex_cm" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
+        '<feColorMatrix type="hueRotate" values="1e400"/>'
+        '</filter>'
+        '<filter id="f_ex_in" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
+        '<feComposite in="SourceGraphic" in2="SourceGraphic" operator="in"/>'
+        '</filter>'
+        '<linearGradient id="g_sv1" gradientUnits="userSpaceOnUse" x1="calc(1 * 1em)" y1="0" x2="8" y2="0">'
+        '<stop offset="0" stop-color="lime"/><stop offset="1" stop-color="lime"/></linearGradient>'
+        '<linearGradient id="g_sv2" gradientUnits="userSpaceOnUse" x1="calc((1 + 1e-30) * 1em)" y1="0" x2="8" y2="0">'
+        '<stop offset="0" stop-color="lime"/><stop offset="1" stop-color="lime"/></linearGradient>'
+        '<linearGradient id="g_sv3" gradientUnits="userSpaceOnUse" x1="calc(0 / 0 * 1em)" y1="0" x2="8" y2="0">'
+        '<stop offset="0" stop-color="lime"/><stop offset="1" stop-color="lime"/></linearGradient>'
+        '<meshgradient id="mg_pr_inf" gradientUnits="userSpaceOnUse" x="0" y="0">'
+        '<meshrow><meshpatch>'
+        '<stop path="l 1,0" stop-color="lime"/><stop path="l 0,1" stop-color="lime"/>'
+        '<stop path="l -1,0" stop-color="lime"/><stop path="l 0,-1" stop-color="lime"/>'
+        '</meshpatch></meshrow>'
+        '</meshgradient>'
+        '</defs>'
+        '<rect x="calc(-1e200 * 1e200 * 1em)" y="0" width="1" height="1" fill="red"/>'
+        '<rect x="calc(31 / 9223372036854775279 * 1em)" y="0" width="4" height="4" fill="lime"/>'
+        '<rect x="calc(1e40 * 1em)" y="0" width="1" height="1" fill="red"/>'
+        '<rect x="0" y="0" width="calc(min(1em, calc(0 / 0 * 1em)))" height="1" fill="red"/>'
+        '<rect x="calc(1e3000000000 * 1em)" y="0" width="1" height="1" fill="red"/>'
+        '<rect x="calc((1e700 + 1) * 1em)" y="0" width="1" height="1" fill="red"/>'
+        '<rect x="calc((1e1300 + 1) / 3 * 1em)" y="0" width="1" height="1" fill="red"/>'
+        '<rect x="calc((1e40 + 1) / 0 * 1em)" y="0" width="1" height="1" fill="red"/>'
+        '<rect x="calc(-(1e40 + 1) / 1e40 * 1em)" y="0" width="8" height="8" fill="lime"/>'
+        '<rect x="calc(pow(1, 100000000000000000000.2) * 1em)" y="0" width="1" height="1" fill="red"/>'
+        '<rect x="0" y="0" width="4" height="4" fill="lime" style="transform: translate(calc((1e40 + 1) * 1em), 0)"/>'
+        '<rect x="0" y="0" width="4" height="4" fill="url(#g_sv1)"/>'
+        '<rect x="0" y="0" width="4" height="4" fill="url(#g_sv2)"/>'
+        '<rect x="0" y="0" width="4" height="4" fill="url(#g_sv3)"/>'
+        '<rect x="0" y="0" width="4" height="4" fill="url(#g_sv3)"/>'
+        '<svg x="10%" y="10%" width="4" height="4" style="font-size: calc(-4px)"><rect width="4" height="4" fill="lime"/></svg>'
+        '<path d="M -1e50 0 L 8 0 L 8 8 L -1e50 8 Z" fill="lime"/>'
+        '<rect x="0" y="0" width="4" height="4" fill="lime" filter="url(#f_ex_cm)"/>'
+        '<rect x="2" y="2" width="4" height="4" fill="lime" filter="url(#f_ex_in)"/>'
+        '<g style="transform: translate(calc(1 / 0 * 1em), 0)"><rect width="4" height="4" fill="url(#mg_pr_inf)"/></g>'
         + RECT + '</svg>'
     ), GREEN, ['--precision=precise']
+    yield 'exact-ldexp-overflow', (
+        '<g transform="matrix(1e-1000000000, 0, 1e600000000, 1, 0, 0)"><rect width="1" height="1" fill="lime"/></g>'
+        + RECT
+    ), 'unstable', ['--precision=precise']
 
-    # 12. 255 partial-pixel saturation (accumulateShape, exactCount, exactEnd, maskBuffer) + exactProgram op.filter.
+    # 12. 255 partial-pixel saturation & restricted scope.box across F32, F64, PR.
     sat_rects = '<rect x="0.25" y="0.25" width="2" height="2" fill="lime" fill-opacity="0.01"/>' * 257
     sat_clips = '<rect x="0.25" y="0.25" width="2" height="2"/>' * 257
     yield 'partial-255-saturation', (
         '<defs>'
         f'<clipPath id="cp257">{sat_clips}</clipPath>'
-        f'<mask id="mk257">{sat_rects}</mask>'
+        f'<mask id="mk257" maskUnits="userSpaceOnUse" x="2" y="2" width="4" height="4">'
+        '<rect x="0" y="0" width="1" height="1" fill="white"/>'
+        '<rect x="0.25" y="0.25" width="7.5" height="7.5" fill="white" fill-opacity="0.5"/>'
+        + sat_rects + '</mask>'
         '<filter id="f_ex"><feOffset/></filter>'
         '</defs>'
-        f'<g clip-path="url(#cp257)">{sat_rects}</g>'
-        f'<g mask="url(#mk257)">{sat_rects}</g>'
-        '<g filter="url(#f_ex)"><rect x="0.25" y="0.25" width="2" height="2" fill="lime" fill-opacity="0.5"/></g>'
         + RECT
+        + f'<g clip-path="url(#cp257)">{sat_rects}</g>'
+        + f'<g mask="url(#mk257)">{sat_rects}</g>'
+        + '<g filter="url(#f_ex)"><rect x="0.25" y="0.25" width="2" height="2" fill="lime" fill-opacity="0.5"/></g>'
     ), GREEN, ['--precision=float']
+    yield 'partial-255-f64', (
+        '<defs>'
+        f'<mask id="mk257_64" maskUnits="userSpaceOnUse" x="2" y="2" width="4" height="4">'
+        '<rect x="0" y="0" width="1" height="1" fill="white"/>'
+        '<rect x="0.25" y="0.25" width="7.5" height="7.5" fill="white" fill-opacity="0.5"/>'
+        + '<rect x="2.25" y="2.25" width="2" height="2" fill="white" fill-opacity="0.01"/>' * 257
+        + '</mask>'
+        '</defs>'
+        + RECT
+        + '<g mask="url(#mk257_64)"><rect x="2.25" y="2.25" width="2" height="2" fill="lime" fill-opacity="0.5"/></g>'
+    ), GREEN, ['--precision=double']
+    yield 'partial-255-pr', (
+        '<defs>'
+        '<mask id="mk_pr" maskUnits="userSpaceOnUse" x="2" y="2" width="4" height="4">'
+        '<rect x="0" y="0" width="1" height="1" fill="white"/>'
+        '<rect x="0" y="2" width="1" height="2" fill="white"/>'
+        '<rect x="2.25" y="2.25" width="2" height="2" fill="white" fill-opacity="0.5"/>'
+        '</mask>'
+        '</defs>'
+        + RECT
+        + '<g mask="url(#mk_pr)">'
+        + '<rect x="2.25" y="2.25" width="2" height="2" fill="lime" fill-opacity="0.5"/>'
+        + '<rect x="2.5" y="2.5" width="2" height="2" fill="lime" fill-opacity="0.5"/>'
+        + '</g>'
+    ), GREEN, ['--precision=precise']
 
-    # 13. Root invalid/negative sides, context-fill/stroke in use & image, double-evenodd rect (rasterizeUnion sideA==0).
-    sub_ctx_uri = 'data:image/svg+xml;base64,' + base64.b64encode(
-        b'<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="4" height="4" fill="lime"/></svg>'
-    ).decode()
-    yield 'brda-misc-batch12', (
-        '<svg xmlns="http://www.w3.org/2000/svg" width="bad" height="-5" font-size="-4px" xml:lang="en">'
-        '<style>g:first-child { fill: lime; } g:lang(en) { stroke: lime; }</style>'
-        '<defs><rect id="u_b12" width="4" height="4" fill="context-fill" stroke="context-stroke"/></defs>'
-        '<g fill="lime" stroke="lime">'
-        '<use href="#u_b12" fill="context-stroke" stroke="context-fill"/>'
-        '<use href="#u_b12" fill="context-fill" stroke="context-stroke"/>'
-        f'<image width="4" height="4" href="{sub_ctx_uri}" fill="context-stroke" stroke="context-fill"/>'
-        f'<image width="4" height="4" href="{sub_ctx_uri}" fill="context-fill" stroke="context-stroke"/>'
+    # 13. elementExtent (22B in F64), lowerUse & lowerImageContent (isolated :lang / :first-child / --var, nested <use>, <image href="#id"/>),
+    # childExtent & transformAnchor & shapeOwn with instance.
+    yield 'element-extent-f64', (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">'
+        '<defs>'
+        '<filter id="fe_obb" filterUnits="objectBoundingBox"><feOffset/></filter>'
+        '<marker id="mk_ee" markerWidth="2" markerHeight="2" filter="url(#fe_obb)"><rect width="2" height="2" fill="lime"/></marker>'
+        '<symbol id="sym_ee" viewBox="0 0 4 4" style="display: none"><rect width="4" height="4" fill="lime"/></symbol>'
+        '<svg id="sub_ee" width="4" height="4"><rect width="4" height="4" fill="lime"/></svg>'
+        '<rect id="r_ee" width="2" height="2" fill="lime"/>'
+        '</defs>'
+        '<g filter="url(#fe_obb)">'
+        '<ellipse cx="4" cy="4" rx="2" ry="2" fill="lime"/>'
+        '<path d="M 1 1 L 7 7" stroke="lime" marker-start="url(#mk_ee)"/>'
+        '<use href="#sym_ee" width="4" height="4"/>'
+        '<use href="#sub_ee" width="4" height="4"/>'
+        f'<image x="0" y="0" width="4" height="4" href="{px2_png_uri}"/>'
+        '<switch><x:y xmlns:x="http://example.invalid"/><rect width="2" height="2" fill="lime"/></switch>'
         '</g>'
-        '<path d="M 1 1 H 7 V 7 H 1 Z M 1 1 H 7 V 7 H 1 Z" fill="red" fill-rule="evenodd"/>'
+        '<use href="#sym_ee" width="4" height="4" filter="url(#fe_obb)"/>'
+        '<use href="#sub_ee" width="4" height="4" filter="url(#fe_obb)"/>'
+        '<image x="0" y="0" width="4" height="4" href="#r_ee" filter="url(#fe_obb)"/>'
+        + RECT + '</svg>'
+    ), GREEN, ['--precision=double']
+    yield 'element-extent-f64-var', (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">'
+        '<style>:root { --v: lime; }</style>'
+        '<defs><filter id="f_v" filterUnits="objectBoundingBox"><feOffset/></filter><g id="gv"><rect width="4" height="4" fill="var(--v)"/></g></defs>'
+        '<use href="#gv" filter="url(#f_v)"/>'
+        + RECT + '</svg>'
+    ), GREEN, ['--precision=double']
+    yield 'element-extent-f64-lang', (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8" xml:lang="en">'
+        '<style>g:lang(en) { fill: lime; }</style>'
+        '<defs><filter id="f_l" filterUnits="objectBoundingBox"><feOffset/></filter><g id="gl"><rect width="4" height="4"/></g></defs>'
+        '<use href="#gl" filter="url(#f_l)"/>'
+        + RECT + '</svg>'
+    ), GREEN, ['--precision=double']
+    yield 'use-image-ctx-lang-f32', (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8" xml:lang="en">'
+        '<style>g:lang(en) { fill: lime; }</style>'
+        '<defs>'
+        '<g id="u_inner"><rect width="4" height="4" fill="context-fill" stroke="context-stroke"/></g>'
+        '<g id="u_mid">'
+        '<use href="#u_inner" fill="context-stroke" stroke="context-fill"/>'
+        '<use href="#u_inner" fill="context-fill" stroke="context-stroke"/>'
+        '<image width="4" height="4" href="#u_inner" fill="context-stroke" stroke="context-fill"/>'
+        '<image width="4" height="4" href="#u_inner" fill="context-fill" stroke="context-stroke"/>'
+        '</g>'
+        '</defs>'
+        '<use href="#u_mid" fill="lime" stroke="lime"/>'
         + RECT + '</svg>'
     ), GREEN, ['--precision=float']
+    yield 'use-image-structural-f32', (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">'
+        '<style>g:first-child { fill: lime; }</style>'
+        '<defs>'
+        '<filter id="f_inst" filterUnits="objectBoundingBox"><feOffset/></filter>'
+        '<g id="u_st"><rect x="1" y="1" width="4" height="4" style="transform-origin: 50% 50%; transform: rotate(10deg)" filter="url(#f_inst)"/></g>'
+        '</defs>'
+        '<use href="#u_st"/>'
+        '<image width="4" height="4" href="#u_st"/>'
+        + RECT + '</svg>'
+    ), GREEN, ['--precision=float']
+
+    # 14. addArcsJoin (F32 clean + F32 imprecise + F64 reach) closures.
+    yield 'add-arcs-join-f32-clean', (
+        '<g fill="none" stroke="lime" stroke-linejoin="arcs">'
+        '<path d="M 0 4 L 4 4 A 1 1 0 0 1 6 4" stroke-width="4"/>'
+        '<path d="M 0 0 A 0.0005 0.0005 0 0 1 0.001 0 A 0.0005 0.0005 0 0 0 0.002 0" stroke-width="0.0002"/>'
+        '</g>'
+        + RECT
+    ), GREEN, ['--precision=float']
+    yield 'add-arcs-join-f32-imprecise', (
+        '<g fill="none" stroke="lime" stroke-linejoin="arcs">'
+        '<path d="M 0 4 A 4 4 0 0 1 4 0 A 8 8 0 0 1 8 4" stroke-width="1"/>'
+        '<path d="M 0 4 A 4 4 0 0 1 4 0 A 4 4 0 0 0 0 4" stroke-width="1"/>'
+        '<path d="M 1 4 A 3 3 0 0 1 4 1 A 6 6 0 0 0 1 4" stroke-width="1"/>'
+        '<path d="M 1 4 A 6 6 0 0 1 4 1 A 3 3 0 0 0 1 4" stroke-width="1"/>'
+        '<path d="M 1 6 A 4 4 0 0 1 4 2 A 4 4 0 0 1 7 6" stroke-width="2" stroke-miterlimit="0.1"/>'
+        '<path d="M 1 6 A 4 4 0 0 1 4 2 A 4 4 0 0 0 1 6" stroke-width="2" stroke-miterlimit="0.5"/>'
+        '<path d="M 1 4 A 4 4 0 0 1 4 2 A 4 4 0 0 1 7 4" stroke-width="2" stroke-miterlimit="10"/>'
+        '</g>'
+        + RECT
+    ), 'imprecise', ['--precision=float']
+    yield 'add-arcs-join-f64', (
+        '<g fill="none" stroke="lime" stroke-linejoin="arcs">'
+        '<path d="M 1 2 A 4 4 0 0 0 4 6 A 4 4 0 0 0 7 2" stroke-width="2" stroke-miterlimit="10"/>'
+        '<path d="M 1 6 A 4 4 0 0 1 4 2 A 4 4 0 0 1 7 6" stroke-width="2" stroke-miterlimit="0.1"/>'
+        '</g>'
+        + RECT
+    ), GREEN, ['--precision=double']
+
+    # 15. gradientPaint + stopsOff + boxLost + vectorEffectMatrix closures.
+    yield 'gradient-stops-off-and-own', (
+        '<defs>'
+        '<linearGradient id="go1" gradientUnits="userSpaceOnUse" x1="100" y1="0" x2="110" y2="0"><stop offset="0" stop-color="lime"/><stop offset="1" stop-color="lime"/></linearGradient>'
+        '<linearGradient id="go2" gradientUnits="userSpaceOnUse" x1="-110" y1="0" x2="-100" y2="0"><stop offset="0" stop-color="lime"/><stop offset="1" stop-color="lime"/></linearGradient>'
+        '<linearGradient id="go3" gradientUnits="userSpaceOnUse" x1="0" y1="10%" x2="8" y2="0"><stop offset="0" stop-color="lime"/><stop offset="1" stop-color="lime"/></linearGradient>'
+        '<linearGradient id="go4" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="8" y2="10%"><stop offset="0" stop-color="lime"/><stop offset="1" stop-color="lime"/></linearGradient>'
+        '<linearGradient id="go_rep" spreadMethod="repeat" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="2" y2="0">'
+        '<stop offset="0" stop-color="lime"/><stop offset="0.5" stop-color="lime"/><stop offset="0.5" stop-color="lime"/><stop offset="1" stop-color="lime"/></linearGradient>'
+        '<radialGradient id="ro1" gradientUnits="userSpaceOnUse" cx="50%" cy="4" r="4"><stop offset="0" stop-color="lime"/><stop offset="1" stop-color="lime"/></radialGradient>'
+        '<radialGradient id="ro2" gradientUnits="userSpaceOnUse" cx="4" cy="50%" r="4"><stop offset="0" stop-color="lime"/><stop offset="1" stop-color="lime"/></radialGradient>'
+        '<radialGradient id="ro3" gradientUnits="userSpaceOnUse" cx="4" cy="4" r="4" fx="50%" fy="4"><stop offset="0" stop-color="lime"/><stop offset="1" stop-color="lime"/></radialGradient>'
+        '<radialGradient id="ro4" gradientUnits="userSpaceOnUse" cx="4" cy="4" r="4" fx="4" fy="50%"><stop offset="0" stop-color="lime"/><stop offset="1" stop-color="lime"/></radialGradient>'
+        '<meshgradient id="mg_zero" gradientUnits="userSpaceOnUse" x="0" y="0">'
+        '<meshrow><meshpatch>'
+        '<stop path="l 0,0" stop-color="lime"/><stop path="l 0,4" stop-color="lime"/>'
+        '<stop path="l 0,0" stop-color="lime"/><stop path="l 0,-4" stop-color="lime"/>'
+        '</meshpatch></meshrow>'
+        '</meshgradient>'
+        '</defs>'
+        '<rect width="8" height="8" fill="url(#go1)"/>'
+        '<rect width="8" height="8" fill="url(#go2)"/>'
+        '<rect width="8" height="8" fill="url(#go3)"/>'
+        '<rect width="8" height="8" fill="url(#go4)"/>'
+        '<rect width="8" height="8" fill="url(#go_rep)"/>'
+        '<rect width="8" height="8" fill="url(#ro1)"/>'
+        '<rect width="8" height="8" fill="url(#ro2)"/>'
+        '<rect width="8" height="8" fill="url(#ro3)"/>'
+        '<rect width="8" height="8" fill="url(#ro4)"/>'
+        '<rect width="8" height="8" fill="url(#mg_zero)"/>'
+        + RECT
+    ), GREEN, ['--precision=float']
+    yield 'box-lost-imprecise', (
+        '<defs>'
+        '<linearGradient id="bl_g" gradientUnits="objectBoundingBox"><stop offset="0" stop-color="lime"/><stop offset="1" stop-color="lime"/></linearGradient>'
+        '<pattern id="bl_p" patternUnits="objectBoundingBox" width="1" height="1"><rect width="1" height="1" fill="lime"/></pattern>'
+        '<meshgradient id="bl_m" gradientUnits="objectBoundingBox" x="0" y="0"><meshrow><meshpatch>'
+        '<stop path="l 1,0" stop-color="lime"/><stop path="l 0,1" stop-color="lime"/><stop path="l -1,0" stop-color="lime"/><stop path="l 0,-1" stop-color="lime"/>'
+        '</meshpatch></meshrow></meshgradient>'
+        '<clipPath id="bl_c" clipPathUnits="objectBoundingBox"><rect width="1" height="1"/></clipPath>'
+        '<mask id="bl_k" maskUnits="objectBoundingBox"><rect width="1" height="1" fill="white"/></mask>'
+        '<filter id="bl_f" filterUnits="objectBoundingBox"><feOffset/></filter>'
+        '</defs>'
+        '<g transform="translate(-1e8, 0)">'
+        '<rect x="1e8" y="0" width="1" height="8" fill="url(#bl_g)"/>'
+        '<rect x="1e8" y="0" width="1" height="8" fill="url(#bl_p)"/>'
+        '<rect x="1e8" y="0" width="1" height="8" fill="url(#bl_m)"/>'
+        '<rect x="1e8" y="0" width="1" height="8" fill="lime" clip-path="url(#bl_c)"/>'
+        '<rect x="1e8" y="0" width="1" height="8" fill="lime" mask="url(#bl_k)"/>'
+        '<rect x="1e8" y="0" width="1" height="8" fill="lime" filter="url(#bl_f)"/>'
+        '</g>'
+        + RECT
+    ), 'imprecise', ['--precision=float']
+    yield 'vector-effect-branches', (
+        '<g transform="matrix(1, 0, 1, 0, 0, 0)"><rect width="4" height="4" fill="lime" vector-effect="non-scaling-size"/></g>'
+        '<path d="M 0 0" vector-effect="non-scaling-stroke" stroke="lime" stroke-width="2"/>'
+        + RECT
+    ), GREEN, ['--precision=float']
+    yield 'vector-effect-imprecise-0', (
+        '<g transform="matrix(1, 1, 1, 1, 0, 0)"><rect width="4" height="4" fill="lime" vector-effect="non-rotation"/></g>'
+        + RECT
+    ), 'imprecise', ['--precision=float']
+    yield 'vector-effect-imprecise-1', (
+        '<g transform="rotate(45) scale(1, 0)"><rect width="4" height="4" fill="lime" vector-effect="non-rotation"/></g>'
+        + RECT
+    ), 'imprecise', ['--precision=float']
+    yield 'vector-effect-imprecise-2', (
+        '<g transform="matrix(1e-44, 1e-44, 1e-44, 1.1e-44, 0, 0)"><rect width="4" height="4" fill="lime" vector-effect="non-rotation"/></g>'
+        + RECT
+    ), 'imprecise', ['--precision=float']
+    yield 'eval-row-imprecise', (
+        '<defs><filter id="f_er" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
+        '<feColorMatrix type="matrix" values="0 0 0 0 0  0 10000 0 0 -9999.5  0 0 0 0 0  0 0 0 1 0"/>'
+        '</filter></defs>'
+        '<rect width="8" height="8" fill="lime" filter="url(#f_er)"/>'
+        + RECT
+    ), 'imprecise', ['--precision=float']
+
+    # 16. rasterizeUnion (F64), sortCrossings (F32 & LD), and miscellaneous 1-line BRDA closures.
+    many_edges = ''.join(f'M {0.1 + i * 0.2:.2f} 1 L {0.1 + i * 0.2:.2f} 7 L {0.2 + i * 0.2:.2f} 7 L {0.2 + i * 0.2:.2f} 1 Z ' for i in range(8))
+    yield 'rasterize-union-f64', (
+        '<path d="M 2 1 L 2 4 L 6 4 L 6 1 Z M 2 1 L 2 6 L 6 6 L 6 1 Z" fill="lime"/>'
+        f'<path d="M 2 1 L 2 4 L 6 4 L 6 1 Z M 2 1 L 2 6 L 6 6 L 6 1 Z {many_edges}" fill="lime"/>'
+        '<path d="M 1 1 L 7 2 L 7 7 L 1 7 Z" fill="lime"/>'
+        '<path d="M 1 1 L 7 1 L 7 6 L 1 7 Z" fill="lime"/>'
+        '<path d="M 1 1 L 7 7 L 1 7 L 7 1 Z" fill="lime"/>'
+        '<path d="M 1 1 L 7 1 L 7 7 L 1 7 Z M 1 1 L 7 1 L 7 7 L 1 7 Z" fill="red" fill-rule="evenodd"/>'
+        + RECT
+    ), GREEN, ['--precision=double']
+    sorted_teeth = ''.join(f'M {0.1 + i * 0.15:.2f} 0 L {0.15 + i * 0.15:.2f} 8 L {0.2 + i * 0.15:.2f} 0 Z ' for i in range(40))
+    yield 'sort-crossings-f32', f'<path d="{sorted_teeth}" fill="lime"/>' + RECT, GREEN, ['--precision=float']
+    # Long-double crossing sort with >64 moves & tied x with opposite directions.
+    ld_teeth = ''.join(f'M {7.9 - i * 0.15:.2f} 0 L {7.85 - i * 0.15:.2f} 8 L {7.8 - i * 0.15:.2f} 0 Z ' for i in range(40))
+    ld_teeth += 'M 4 0 L 4 8 L 5 8 L 5 0 Z M 4 8 L 4 0 L 3 0 L 3 8 Z '
+    yield 'sort-crossings-ld', f'<path d="{ld_teeth}" fill="lime" shape-rendering="crispEdges"/>' + RECT, GREEN, ['--precision=long-double']
+
+    # 17. Misc 1-line BRDA closures: XML/CSS/color/path/marker/image/3D/aliased/transformFont.
+    sub_disp_none = 'data:image/svg+xml;base64,' + base64.b64encode(
+        b'<svg xmlns="http://www.w3.org/2000/svg" display="none" width="8" height="8"><rect width="8" height="8" fill="red"/></svg>'
+    ).decode()
+    sub_iso_bg = 'data:image/svg+xml;base64,' + base64.b64encode(
+        b'<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8" style="isolation: isolate; background-image: url(#bad)"><rect width="8" height="8" fill="lime"/></svg>'
+    ).decode()
+    sub_h0 = 'data:image/svg+xml;base64,' + base64.b64encode(
+        b'<svg xmlns="http://www.w3.org/2000/svg" width="8" height="0"><rect width="8" height="8" fill="lime"/></svg>'
+    ).decode()
+    css_ff_uri = 'data:text/css;base64,' + base64.b64encode(b'\frect { fill: lime; }').decode()
+    yield 'xml-stylesheet-ff', (
+        f'<?xml-stylesheet type="text/css" href="{css_ff_uri}"?>'
+        '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="red"/></svg>'
+    ), GREEN, ['--precision=float']
+    yield 'brda-misc-batch13', (
+        '<!DOCTYPE svg [<!ENTITY empty_e "">]>'
+        '<svg xmlns="http://www.w3.org/2000/svg" width="bad" height="-5" viewBox="0 0 8 8" style="font-size: calc(-4px); transform: inherit">'
+        '<style>'
+        '.c1 { color: hsl(calc(bad) 50% 50%); fill: hsl(calc(10px) 50% 50%); stroke: color(srgb calc(1 + 0%) 0 0); }'
+        '.t1 { translate: 1px 2px bad; scale: 1 2 bad; }'
+        '.t2 { translate: 1px 2px calc(1deg); scale: 1 2 calc(50%); }'
+        '.a1 { background: conic-gradient(from 45deg extra, lime, lime); }'
+        '.g1 { background: linear-gradient(in srgb, color(srgb none none none), color(srgb none none none)), '
+        'linear-gradient(in srgb, color(srgb 0 none 0), color(srgb 0 1 0)), '
+        'linear-gradient(in srgb, color(srgb 0 0 none), color(srgb 0 0 1)), '
+        'linear-gradient(in srgb, color(srgb none 1 0) 0%, color(srgb 1 1 0) 100%), '
+        'repeating-linear-gradient(in srgb, color(srgb 1 1 0) 0%, color(srgb none 1 0) 50%), '
+        'linear-gradient(in srgb, color(srgb 1 1 0) 0%, color(srgb none 1 0) 100%), '
+        'radial-gradient(0px, color(srgb 1 1 0) -10px, color(srgb none 1 0) -5px), '
+        'linear-gradient(color(xyz-d50 none 0.5 0.5), lime); }'
+        '</style>'
+        '<defs>'
+        '<marker id="m13" markerWidth="2" markerHeight="2"><rect width="2" height="2" fill="lime"/></marker>'
+        '<symbol id="sym_refy" refY="1" viewBox="0 0 8 8"><rect width="8" height="8" fill="lime"/></symbol>'
+        '<rect id="h_cond" requiredExtensions="http://example.invalid" width="4" height="4"/>'
+        '<clipPath id="cp_cond"><use href="#h_cond"/></clipPath>'
+        '<pattern id="pat_3d" width="4" height="4" style="transform-style: preserve-3d; overflow: hidden"><rect width="4" height="4" fill="lime"/></pattern>'
+        '</defs>'
+        '<rect fill="&empty_e;" width="4" height="4"/>'
+        '<use href="#no%20match"/>'
+        '<use href="#sym_refy" width="4" height="4"/>'
+        '<rect width="4" height="4" fill="lime" clip-path="url(#cp_cond)"/>'
+        '<rect width="4" height="4" fill="url(#pat_3d)"/>'
+        '<rect class="c1 t1 t2 a1 g1" width="4" height="4"/>'
+        '<polyline points="0,0 1,1 2,11" fill="none" stroke="lime" marker-mid="url(#m13)"/>'
+        '<polyline points="0,0 1,1 11,11" fill="none" stroke="lime" marker-mid="url(#m13)"/>'
+        '<polyline points="4,0 4,4 4,0" fill="none" stroke="lime" marker-mid="url(#m13)"/>'
+        '<path d="M 0 0 L 4 0 L 0 0 Z" fill="none" stroke="lime" marker-end="url(#m13)"/>'
+        '<polygon points="4,4" fill="lime" marker-start="url(#m13)"/>'
+        f'<image width="8" height="8" href="{sub_disp_none}"/>'
+        f'<image width="8" height="8" href="{sub_iso_bg}"/>'
+        f'<image width="8" height="8" style="object-fit: cover" href="{sub_h0}"/>'
+        '<path shape-rendering="crispEdges" d="M 0 -5 L 8 -5 L 8 8 L 0 8 Z" fill="lime"/>'
+        + '<g style="transform: inherit">' * 258 + '<rect width="1" height="1" fill="lime"/>' + '</g>' * 258
+        + RECT + '</svg>'
+    ), GREEN, ['--precision=float']
+    yield 'brda-misc-paths', (
+        '<defs><marker id="m13b" markerWidth="2" markerHeight="2"><rect width="2" height="2" fill="lime"/></marker></defs>'
+        '<polyline points="0,0 1,1e200 2,2" fill="none" stroke="lime" marker-mid="url(#m13b)"/>'
+        '<polyline points="0,0 1,1 1e200,2" fill="none" stroke="lime" marker-mid="url(#m13b)"/>'
+        '<polyline points="0,0 1,1 2,1e200" fill="none" stroke="lime" marker-mid="url(#m13b)"/>'
+        '<polyline points="0,0 11111111111111111111111111,0" fill="none" stroke="lime"/>'
+        '<path d="M 0 0 L 1000000000000000000000001 0 L 1e" fill="none" stroke="lime"/>'
+        + RECT
+    ), GREEN, ['--precision=float']
+    yield 'aliased-flat-off-x', (
+        '<path shape-rendering="crispEdges" d="M 10 4.5 L 12 4.5 L 12 6 L 10 6 Z" fill="lime"/>'
+        + RECT
+    ), GREEN, ['--precision=float']
+    yield 'root-3d-complex', (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8" style="transform: perspective(100px) translateZ(1px)">'
+        + RECT + '</svg>'
+    ), GREEN, ['--precision=float']
+    # XML parse-error branch closures (readQName EOF after ':', isXmlChar > 0x10ffff, parseEntity NDATA, parseAttlist NOTATION, non-svg root).
+    yield 'xml-err-non-svg-root', b'<foo/>', CLEAR
+    yield 'xml-err-qname-eof', b'<svg xmlns="http://www.w3.org/2000/svg"><a:', CLEAR
+    yield 'xml-err-char-range', b'<svg xmlns="http://www.w3.org/2000/svg">&#x110000;</svg>', CLEAR
+    yield 'xml-err-entity-ndata', b'<!DOCTYPE svg [<!ENTITY x SYSTEM "a" NDATAy>]><svg xmlns="http://www.w3.org/2000/svg"/>', CLEAR
+    yield 'xml-err-attlist-notation', b'<!DOCTYPE svg [<!ATTLIST svg a NOTATION>]><svg xmlns="http://www.w3.org/2000/svg"/>', CLEAR
 
     yield 'blur-cap-wide', (
         '<svg xmlns="http://www.w3.org/2000/svg" width="4100" height="1">'
@@ -1534,7 +1906,8 @@ def main():
             if isinstance(content, bytes):
                 source.write_bytes(content)
             else:
-                source.write_text(content if content.startswith('<svg ') else document(content))
+                raw_svg = content.startswith('<svg ') or content.startswith('<!DOCTYPE') or content.startswith('<?xml')
+                source.write_text(content if raw_svg else document(content))
             w, h = expected if isinstance(expected, tuple) else (SIDE, SIDE)
             cmd = [binary, *extra, 'render', str(source), str(output), str(w), str(h)]
             done = subprocess.run(cmd, capture_output=True, text=True, timeout=30)

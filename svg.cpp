@@ -3295,7 +3295,7 @@ namespace {
 ExactState::ExactOperation::ExactOperation(ExactState& state)
     : s(state)
     , chunk(state.exactScratch)
-    , used(state.exactScratch ? state.exactScratch->used : 0)
+    , used(state.exactScratch->used)
 {
     s.exactDepth++;
 }
@@ -3321,6 +3321,11 @@ ExactState::ExactState(Context& context, u64 bits, void* stackBase, u64 workLimi
     exactWorkLimit = workLimit;
     exactStackBase = stackBase;
     exactCollectAt = (size_t)64 << 20;
+    size_t scratchSize = (size_t)1 << 20;
+    exactScratch = (ExactChunk*)::operator new(sizeof(ExactChunk) + 16 + scratchSize);
+    exactScratch->previous = nullptr;
+    exactScratch->size = scratchSize;
+    exactScratch->used = 0;
     context.exact = this;
     context.tracking = true;
 }
@@ -3764,7 +3769,7 @@ void ExactState::exactCollectorClear() {
 void* ExactState::exactScratchAllocate(size_t bytes) {
     bytes = (bytes + 15) & ~(size_t)15;
 
-    if (!exactScratch || exactScratch->used + bytes > exactScratch->size) {
+    if (exactScratch->used + bytes > exactScratch->size) {
         size_t size = (size_t)1 << 20;
         ExactChunk* chunk = (ExactChunk*)::operator new(sizeof(ExactChunk) + 16 + size);
 
@@ -3788,19 +3793,11 @@ void ExactState::exactScratchRelease(ExactChunk* chunk, size_t used) {
     while (exactScratch != chunk) {
         ExactChunk* previous = exactScratch->previous;
 
-        if (!previous) {
-            exactScratch->used = 0;
-
-            return;
-        }
-
         ::operator delete(exactScratch);
         exactScratch = previous;
     }
 
-    if (chunk) {
-        chunk->used = used;
-    }
+    chunk->used = used;
 }
 
 void ExactState::exactScratchFree() {
@@ -4375,7 +4372,7 @@ BigInt ExactState::bigGcd(const BigInt& a, const BigInt& b) {
             __int128 t = (__int128)xh - (__int128)q * yh;
             __int128 d = (__int128)A + (__int128)q * C;
 
-            if (s > t || d >= ((__int128)1 << 62)) {
+            if (s > t) {
                 break;
             }
 
@@ -7159,7 +7156,6 @@ namespace {
         void sortCrossings(Vector<Crossing>& crossings, R width, Vector<Crossing>& scratch);
         void scanCrossings(const BandEdge* edges, const Vector<u32>& order, R y, R width, Vector<Crossing>& crossings, Vector<Crossing>& scratch, Vector<u32>& rest);
         R bandCoordinate(R v);
-        BandEdge bandEdge(Edge e, R ox, R oy);
         void bandEdges(Edge e, R ox, R oy, i64 weight, Vector<BandEdge>& out);
         void addSpan(u64* acc, u32 w, R x0, R x1, i64 weight);
         void sampleRow(u64* line, u32 w, const BandEdge* edges, Vector<u32>& order, R top, u8 rule, Vector<Crossing>& crossings, Vector<Crossing>& scratch, Vector<u32>& rest, R& low, R& high);
@@ -9807,7 +9803,7 @@ bool Render<M>::fromOrigin(Path& path, const Matrix& m, R grow, bool centres, Ma
     drawn = m;
 
     if constexpr (M::narrow) {
-        if (m.wide && path.local.length() && path.local.length() == path.points.length()) {
+        if (m.wide && path.local.length()) {
             auto reach = [&](const Vector<Point>& points) {
                 R x = real(0.);
                 R y = real(0.);
@@ -10020,7 +10016,8 @@ bool Render<M>::placedOn(const Path& path, const Matrix& m, const Box& surface) 
                     pi += 3;
                     break;
                 }
-                case VerbClose:
+                default:
+                    // VerbClose.
                     line(last, start);
                     last = start;
                     open = false;
@@ -22581,7 +22578,7 @@ void Render<M>::shapeFrom(const Pass& l, const Node* node, u32 nameX, u32 nameY,
     Wide x = num(0.);
     Wide y = num(0.);
 
-    if (local.points.length() == path.points.length() && shapeOwn(l, node, nameX, x) && shapeOwn(l, node, nameY, y)) {
+    if (shapeOwn(l, node, nameX, x) && shapeOwn(l, node, nameY, y)) {
         path.local.append(local.points.data(), local.points.length());
         path.originX = x;
         path.originY = y;
@@ -24007,14 +24004,12 @@ auto Render<M>::pathBox(const Path& path, const Matrix& m) -> Box {
     // Whether its steps go along each axis: then it has an extent there
     // above zero, which its points' rounding at their place may take
     // away, and a box that has none needs more precision (D61).
-    const Point* steps = path.steps.length() == path.points.length() ? path.steps.data() : nullptr;
+    const Point* steps = path.steps.data();
     bool alongX = false;
     bool alongY = false;
     auto along = [&](size_t k) {
-        if (steps) {
-            alongX = alongX || m.a * steps[k].x + m.c * steps[k].y != real(0.);
-            alongY = alongY || m.b * steps[k].x + m.d * steps[k].y != real(0.);
-        }
+        alongX = alongX || m.a * steps[k].x + m.c * steps[k].y != real(0.);
+        alongY = alongY || m.b * steps[k].x + m.d * steps[k].y != real(0.);
     };
 
     for (u8 verb : path.verbs) {
@@ -31688,7 +31683,7 @@ auto Render<M>::cssGradientPaint(Lowering& l, const CssGradient& g, R w, R h, co
 
         size_t k = 1;
 
-        while (k < stops.length() && stops[k].offset <= real(0.)) {
+        while (stops[k].offset <= real(0.)) {
             k++;
         }
 
@@ -31704,7 +31699,7 @@ auto Render<M>::cssGradientPaint(Lowering& l, const CssGradient& g, R w, R h, co
         } else if (b.hasHint && b.hint <= real(0.)) {
             clipped.pushBack(GradientStop{real(0.), b.color, {}, real(0.5), real(0.), false});
             b.hasHint = false;
-        } else if (b.hasHint && b.hint >= real(1.)) {
+        } else if (b.hasHint) {
             clipped.pushBack(GradientStop{real(0.), a.color, {}, real(0.5), real(0.), false});
         } else {
             R w0 = -a.offset / (b.offset - a.offset);
@@ -34756,7 +34751,7 @@ bool Render<M>::loadImageFrom(Pass& l, const void* key, StringView reference, Im
                     out.height = out.width / ratio;
                 } else if (hasHeight && !hasWidth) {
                     out.width = out.height * ratio;
-                } else if (!hasWidth && !hasHeight) {
+                } else if (!hasWidth) {
                     out.width = vw;
                     out.height = vh;
                 }
@@ -37876,7 +37871,7 @@ void Render<M>::prepareGradient(const Lowering& l, DevicePaint& paint) {
     // at least a pixel's step over its growth and the focus's offset
     // somewhere along every step: an ellipse as thin as the doubles
     // hold takes its mean too, as one too thin for a float did.
-    if (paint.spread != SpreadPad && (paint.type == PaintType::Linear || paint.type == PaintType::Radial || paint.type == PaintType::Conic)) {
+    if (paint.spread != SpreadPad) {
         bool mean;
 
         if (paint.type == PaintType::Linear) {
@@ -37988,7 +37983,7 @@ void Render<M>::prepareGradient(const Lowering& l, DevicePaint& paint) {
         }
     }
 
-    paint.restarts = paint.spread == SpreadRepeat && paint.stopCount && memcmp(paint.stops[0].stored, paint.stops[paint.stopCount - 1].stored, sizeof(paint.stops[0].stored)) != 0;
+    paint.restarts = paint.spread == SpreadRepeat && memcmp(paint.stops[0].stored, paint.stops[paint.stopCount - 1].stored, sizeof(paint.stops[0].stored)) != 0;
 }
 
 // Where t falls in the gradient's table: the step and how far into it.
@@ -38739,22 +38734,6 @@ auto Render<M>::bandCoordinate(R v) -> R {
     return v > -limit ? minf(v, limit) + real(0.) : -limit;
 }
 
-// The band edge of an edge of the lowering, its ends in order of y and
-// its direction kept, in the raster's coordinates.
-template <class M>
-auto Render<M>::bandEdge(Edge e, R ox, R oy) -> BandEdge {
-    R x0 = bandCoordinate(e.x0 - ox);
-    R y0 = bandCoordinate(e.y0 - oy);
-    R x1 = bandCoordinate(e.x1 - ox);
-    R y1 = bandCoordinate(e.y1 - oy);
-
-    if (e.y0 < e.y1) {
-        return BandEdge{x0, y0, x1, y1, 1};
-    }
-
-    return BandEdge{x1, y1, x0, y0, -1};
-}
-
 // The band edges of an edge of the lowering, its winding times weight:
 // the edge itself where it lies within the floats' range, as the raster
 // takes coordinates; else its pieces along its line, cut where it
@@ -38778,12 +38757,7 @@ void Render<M>::bandEdges(Edge e, R ox, R oy, i64 weight, Vector<BandEdge>& out)
     };
 
     if (!(fabs(x0) > limit || fabs(y0) > limit || fabs(x1) > limit || fabs(y1) > limit)) {
-        BandEdge edge = bandEdge(e, ox, oy);
-
-        if (edge.y0 < edge.y1) {
-            edge.dir *= weight;
-            out.pushBack(edge);
-        }
+        push(bandCoordinate(x0), bandCoordinate(y0), bandCoordinate(x1), bandCoordinate(y1));
 
         return;
     }
@@ -44550,11 +44524,11 @@ void Render<M>::exactPixel(Raster& r, ExactPlan& plan, ExactScratch& s, int px, 
         const BandEdge& e = edges[k];
         u32 slot = slotOf[owners[k]];
 
-        if (e.y0 > y0 && e.y0 < y1 && e.x0 < x0) {
+        if (e.y0 > y0 && e.x0 < x0) {
             s.events.pushBack(ExactEvent{e.y0, slot, -e.dir});
         }
 
-        if (e.y1 > y0 && e.y1 < y1 && e.x1 < x0) {
+        if (e.y1 < y1 && e.x1 < x0) {
             s.events.pushBack(ExactEvent{e.y1, slot, e.dir});
         }
     }
@@ -45449,7 +45423,7 @@ void Render<M>::exactPass(Raster& r, const Lowering& l, const Op* ops, u32 count
 
         for (size_t k = 0; k < n; k++) {
             R y = plan.edges[k].y0;
-            int at = y < top ? 0 : (y < bottom ? (int)floor(y) - y0 : rows - 1);
+            int at = y < top ? 0 : (int)floor(y) - y0;
 
             starts.mut((size_t)at + 1)++;
         }
@@ -45464,7 +45438,7 @@ void Render<M>::exactPass(Raster& r, const Lowering& l, const Op* ops, u32 count
 
         for (size_t k = 0; k < n; k++) {
             R y = plan.edges[k].y0;
-            int at = y < top ? 0 : (y < bottom ? (int)floor(y) - y0 : rows - 1);
+            int at = y < top ? 0 : (int)floor(y) - y0;
             size_t bucket = (size_t)at;
             size_t to = starts[bucket] + filled[bucket];
 
@@ -50764,7 +50738,7 @@ auto Render<M>::compositeLayer(Raster& r, const Lowering& l, const Op& op) -> Bo
     // shift. Else each device pixel blends the four layer pixels around
     // its centre.
     const Matrix& lm = op.layerMatrix;
-    bool shifted = !maps && fabs(lm.e) < real(16777216.) && fabs(lm.f) < real(16777216.) && wholePlacement(lm, real(lw), real(lh), coverageTolerance);
+    bool shifted = !maps && maxf(fabs(lm.e), fabs(lm.f)) < real(16777216.) && wholePlacement(lm, real(lw), real(lh), coverageTolerance);
     // An empty box is all zero, as boxInside makes it.
     drawn = boxInside(drawn, IntBox{0, 0, (int)r.width, (int)r.height});
 
