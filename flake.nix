@@ -202,7 +202,7 @@
             LDFLAGS = "-fsanitize=address,undefined";
             LIBFUZZER = "${libFuzzerLibcxx}/lib/libFuzzer.a";
             ASAN_SYMBOLIZER_PATH = "${llvm.llvm}/bin/llvm-symbolizer";
-            ASAN_OPTIONS = "detect_leaks=1:halt_on_error=1:abort_on_error=1:symbolize=1";
+            ASAN_OPTIONS = "detect_leaks=1:detect_stack_use_after_return=0:halt_on_error=1:abort_on_error=1:symbolize=1";
             UBSAN_OPTIONS = "halt_on_error=1:abort_on_error=1:print_stacktrace=1";
           };
         });

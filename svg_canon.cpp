@@ -3235,7 +3235,7 @@ namespace {
         ExactPage* exactPageOf(const void* p);
         ExactPage* exactNewPage(u32 sizeClass, size_t blockSize, u32 blockCount);
         void exactMark(const void* p);
-        void exactMarkRange(const void* from, const void* to);
+        [[gnu::noinline]] __attribute__((no_sanitize("address"))) void exactMarkRange(const void* from, const void* to);
         void exactBucketsBuild();
         [[gnu::noinline]] void exactCollect();
         void* exactKeep(size_t bytes);
@@ -3661,7 +3661,7 @@ void ExactState::exactMark(const void* p) {
 
 // Every word of a range that could be an address into a page marks its
 // block.
-void ExactState::exactMarkRange(const void* from, const void* to) {
+[[gnu::noinline]] __attribute__((no_sanitize("address"))) void ExactState::exactMarkRange(const void* from, const void* to) {
     if (!exactPageCount) {
         return;
     }
@@ -3716,6 +3716,12 @@ void ExactState::exactCollect() {
     exactBucketsBuild();
 
     volatile uintptr_t anchor = 0;
+
+#if defined(__SANITIZE_ADDRESS__) || (defined(__has_feature) && __has_feature(address_sanitizer))
+    if ((uintptr_t)&anchor >= (uintptr_t)exactStackBase || (uintptr_t)exactStackBase - (uintptr_t)&anchor > (64u << 20)) {
+        return;
+    }
+#endif
 
     exactMarkRange((const void*)&anchor, exactStackBase);
 
@@ -11213,10 +11219,16 @@ namespace {
         return StringView(b, e);
     }
 
+    static const u8* findByte(StringView text, u8 c) noexcept {
+        return text.empty() ? nullptr : (const u8*)memchr(text.data(), c, text.length());
+    }
+
     static StringView keep(ObjPool& pool, const void* data, size_t length) {
         u8* copy = (u8*)pool.allocate(length ? length : 1);
 
-        memcpy(copy, data, length);
+        if (length) {
+            memcpy(copy, data, length);
+        }
 
         return StringView(copy, length);
     }
@@ -11396,7 +11408,7 @@ namespace {
     static u32 fragmentAtom(const Document& doc, StringView fragment) {
         u32 atom = lookup(doc.atoms, fragment);
 
-        if ((atom && elementById(doc, atom)) || !memchr(fragment.data(), '%', fragment.length())) {
+        if ((atom && elementById(doc, atom)) || !findByte(fragment, '%')) {
             return atom;
         }
 
@@ -12522,7 +12534,7 @@ namespace {
             if (!atom) {
                 StringView rawVal = xml.raw[i].value;
 
-                if (memchr(rawVal.data(), '&', rawVal.length()) || memchr(rawVal.data(), '<', rawVal.length())) {
+                if (findByte(rawVal, '&') || findByte(rawVal, '<')) {
                     Buffer ignored(*xml.doc->ctx);
 
                     decodeAttribute(xml, rawVal, ignored);
@@ -13135,7 +13147,7 @@ namespace {
         const u8* end = text.end();
         Buffer out(pool.context());
 
-        if (!memchr(text.data(), '\\', text.length())) {
+        if (!findByte(text, '\\')) {
             return text;
         }
 
@@ -13919,7 +13931,7 @@ namespace {
                     return false;
                 }
 
-                StringView range = memchr(p->text.data(), ',', p->text.length()) ? SV("!") : p->text;
+                StringView range = findByte(p->text, ',') ? SV("!") : p->text;
 
                 ranges.append(range.data(), range.length());
                 ranges.append(",", 1);
@@ -15497,7 +15509,7 @@ namespace {
 
         u32 atom = value & ~atomValue;
         StringView text = textOf(doc, atom);
-        bool named = !doc.atoms.texts[atom].data() || memchr(text.data(), '\\', text.length()) != nullptr;
+        bool named = !doc.atoms.texts[atom].data() || findByte(text, '\\') != nullptr;
 
         for (const u8* p = text.length() > 3 ? text.begin() + 3 : text.end(); p < text.end() && !named; p++) {
             named = *p == '(' && (equalsIgnoreCase(StringView(p - 3, p), SV("var")) || equalsIgnoreCase(StringView(p - 3, p), SV("env")));
@@ -20716,7 +20728,7 @@ void Render<M>::sinCosDegrees(Wide degrees, R& sn, R& cs) {
     Wide nearest = round(quarters);
 
     if (fabs(quarters - nearest) <= widen(32 * M::wideRoundoff)) {
-        static const R turns[4][2] = {{real(0.), real(1.)}, {real(1.), real(0.)}, {real(0.), -real(1.)}, {-real(1.), real(0.)}};
+        const R turns[4][2] = {{real(0.), real(1.)}, {real(1.), real(0.)}, {real(0.), -real(1.)}, {-real(1.), real(0.)}};
         int k = ((int)nearest % 4 + 4) % 4;
 
         sn = turns[k][0];
@@ -25581,8 +25593,8 @@ bool Render<M>::strokeOutside(const StrokeParams& s, const Point* points, size_t
 // points: a stroke's chord spans a short piece of it, nearly straight.
 template <class M>
 auto Render<M>::arcLength(const Powers& q, R t0, R t1) -> R {
-    static const R nodes[4] = {real(0.1834346424956498), real(0.5255324099163290), real(0.7966664774136267), real(0.9602898564975363)};
-    static const R weights[4] = {real(0.3626837833783620), real(0.3137066458778873), real(0.2223810344533745), real(0.1012285362903763)};
+    const R nodes[4] = {real(0.1834346424956498), real(0.5255324099163290), real(0.7966664774136267), real(0.9602898564975363)};
+    const R weights[4] = {real(0.3626837833783620), real(0.3137066458778873), real(0.2223810344533745), real(0.1012285362903763)};
     R half = (t1 - t0) / real(2.0);
     R sum = real(0.0);
 
@@ -34996,7 +35008,7 @@ bool Render<M>::loadImageFrom(Pass& l, const void* key, StringView reference, Im
     }
 
     if (startsWithIgnoreCase(reference, SV("data:"))) {
-        const u8* hash = (const u8*)memchr(reference.data(), '#', reference.length());
+        const u8* hash = findByte(reference, '#');
 
         if (hash) {
             fragment = StringView(hash + 1, reference.end());
@@ -35046,7 +35058,7 @@ bool Render<M>::loadImageFrom(Pass& l, const void* key, StringView reference, Im
                 view = nullptr;
             }
 
-            if (!view && memchr(named.data(), '%', named.length())) {
+            if (!view && findByte(named, '%')) {
                 Buffer decoded(ctx);
                 const u8* p = named.begin();
 
@@ -42364,6 +42376,10 @@ namespace {
     // along x. For the parts of a pixel cut: the edges spanning a level,
     // and the parts' edges, windings left of them at their tops, the
     // changes down them and their levels, a stack of each with its top.
+    // Bound exact pixel cutting per pass so adversarial stacked geometry
+    // falls back to the already rasterized pixels instead of timing out.
+    static constexpr size_t exactWorkLimit = (size_t)1 << 24;
+
     template <class M>
     struct Render<M>::ExactScratch {
         Vector<u32> slot;
@@ -42394,6 +42410,7 @@ namespace {
         size_t liveRegionCount = 0;
         size_t liveEdgeCount = 0;
         size_t liveFlatCount = 0;
+        size_t work = 0;
         u32 pixel = 0;
         Vector<u32> active;
         Vector<i64> winding;
@@ -43932,7 +43949,7 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
 
         // Past its share, the rest of the part is cut as four, or taken by
         // its centre.
-        if (work > budget) {
+        if (work > budget || s.work > exactWorkLimit) {
             s.levelTop = levelFirst;
             s.withinTop = withinFirst;
             s.changeTop = changeFirst;
@@ -43964,6 +43981,7 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
 
         spanCount = kept;
         work += kept + 1;
+        s.work += (kept + 1) * words;
 
         if (kept == 2) {
             if (spans[1].key < spans[0].key) {
@@ -44502,6 +44520,8 @@ auto Render<M>::exactSweep(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R
     // whose slots change closes with its old ones.
     auto settle = [&]() {
         for (size_t g = firstDirty; g <= count; g++) {
+            s.work += slots;
+
             i64* w = windings + g * slots;
 
             if (g == 0) {
@@ -44587,7 +44607,7 @@ auto Render<M>::exactSweep(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R
 
         height(at);
 
-        if (swaps > budget) {
+        if (swaps > budget || s.work > exactWorkLimit) {
             stopped = true;
             break;
         }
@@ -44739,6 +44759,10 @@ auto Render<M>::exactSweep(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R
 // the edges not cut, at y0, and their changes below.
 template <class M>
 void Render<M>::exactRest(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y1, u32 depth, size_t edgeFirst, size_t edgeCount, size_t baseFirst, size_t eventFirst, size_t eventCount) {
+    if (s.work > exactWorkLimit) {
+        return;
+    }
+
     size_t slots = s.active.length();
     size_t words = (slots + 63) / 64;
     const BandEdge* edges = plan.edges.data();
@@ -45373,6 +45397,14 @@ void Render<M>::exactPixel(Raster& r, ExactPlan& plan, ExactScratch& s, int px, 
     s.changeTop = 0;
     exactCut(plan, s, x0, x1, y0, y1, 0, 0, s.near.length(), 0, 0, s.events.length());
 
+    if (s.work > exactWorkLimit) {
+        for (u32 g : s.active) {
+            slotOf[g] = noExact;
+        }
+
+        return;
+    }
+
     Wide sum[4] = {widen(0.), widen(0.), widen(0.), widen(0.)};
     u8* in = s.in.mutData();
 
@@ -45692,7 +45724,7 @@ void Render<M>::exactRow(Raster& r, ExactPlan& plan, ExactScratch& s, const Plan
     size_t enterAt = 0;
     size_t flatAt = 0;
 
-    for (size_t c = 0; c < cutCount; c++) {
+    for (size_t c = 0; c < cutCount && s.work <= exactWorkLimit; c++) {
         int x = cuts[c];
         u32 col = (u32)(x - lo);
         R left = real(x);
@@ -45984,9 +46016,9 @@ void Render<M>::exactPass(Raster& r, const Lowering& l, const Op* ops, u32 count
 
         for (size_t k = 0; k < n; k++) {
             R y = plan.edges[k].y0;
-            int at = y < top ? 0 : (int)floor(y) - y0;
+            int at = y < top ? 0 : (y < bottom ? (int)floor(y) - y0 : rows - 1);
 
-            starts.mut((size_t)(at < rows ? at : rows - 1) + 1)++;
+            starts.mut((size_t)at + 1)++;
         }
 
         for (int y = 0; y < rows; y++) {
@@ -45999,8 +46031,8 @@ void Render<M>::exactPass(Raster& r, const Lowering& l, const Op* ops, u32 count
 
         for (size_t k = 0; k < n; k++) {
             R y = plan.edges[k].y0;
-            int at = y < top ? 0 : (int)floor(y) - y0;
-            size_t bucket = (size_t)(at < rows ? at : rows - 1);
+            int at = y < top ? 0 : (y < bottom ? (int)floor(y) - y0 : rows - 1);
+            size_t bucket = (size_t)at;
             size_t to = starts[bucket] + filled[bucket];
 
             filled.mut(bucket)++;
@@ -46081,6 +46113,10 @@ void Render<M>::exactPass(Raster& r, const Lowering& l, const Op* ops, u32 count
             }
 
             exactRow(r, plan, s, plane, row, y, y - y0, cuts.data() + first, last - first, flatStarts[(size_t)(y - y0)], flatStarts[(size_t)(y - y0) + 1]);
+
+            if (s.work > exactWorkLimit) {
+                return;
+            }
         }
     }
 }
