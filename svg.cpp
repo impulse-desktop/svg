@@ -1655,6 +1655,7 @@ namespace {
         using Bits = u32;
         static constexpr int bits = FLT_MANT_DIG;
         static constexpr bool keys = true;
+        static constexpr size_t keyWords = sizeof(float);
         static constexpr bool contextual = false;
         static float pi(Context& ctx);
     };
@@ -1664,6 +1665,7 @@ namespace {
         using Bits = u64;
         static constexpr int bits = DBL_MANT_DIG;
         static constexpr bool keys = true;
+        static constexpr size_t keyWords = sizeof(double);
         static constexpr bool contextual = false;
         static double pi(Context& ctx);
         static double e(Context& ctx);
@@ -1675,11 +1677,13 @@ namespace {
     struct LongDoubleBits {
         using Bits = u64;
         static constexpr bool keys = true;
+        static constexpr size_t keyWords = sizeof(long double);
     };
 
     template <>
     struct LongDoubleBits<true> {
         static constexpr bool keys = false;
+        static constexpr size_t keyWords = 8;
     };
 
     template <>
@@ -2028,10 +2032,12 @@ namespace {
     // exponential of a large negative number does, is not one the mode can
     // draw, and fails as unstable (D62).
     static constexpr u64 exactLimbLimit = (u64)1 << 15;
-    // Cumulative limb-work budget for a single precise-mode render pass,
-    // bounding superlinear gcd/multiply chains on adversarial inputs while
-    // leaving ample headroom for legitimate drawings.
-    static constexpr u64 exactLimbWorkLimit = 1500000000ull;
+    // Cumulative limb-work base budget for a single precise-mode render pass,
+    // plus a per-pixel allowance scaled by exactBits / 64: bounds superlinear
+    // gcd/multiply chains on adversarial inputs while leaving ample headroom
+    // for legitimate large drawings.
+    static constexpr u64 exactLimbWorkLimit = 1000000000ull;
+    static constexpr u64 exactPixelWorkLimit = 100000ull;
 
     // An integer: its magnitude's limbs, least significant first, none high
     // of zero, and its sign; zero has no limbs and is not negative.
@@ -3122,6 +3128,7 @@ namespace {
         // value's leading one, and some more (D62).
         u64 exactBits = 64;
         u64 exactWork = 0;
+        u64 exactWorkLimit = exactLimbWorkLimit;
         // pi and ln 2 at the drawing's bits and 256 more, computed once a
         // drawing: at 64 bits fewer or less, their leading bits; past that by
         // their series.
@@ -3131,7 +3138,7 @@ namespace {
         Exact exactConstants[2];
         bool exactConstantsMade[2] = {false, false};
 
-        ExactState(Context& context, u64 bits, void* stackBase);
+        ExactState(Context& context, u64 bits, void* stackBase, u64 workLimit);
         ExactState(const ExactState&) = delete;
         ExactState& operator=(const ExactState&) = delete;
         ~ExactState();
@@ -3307,10 +3314,11 @@ Exact ExactState::ExactOperation::keep(Exact x) const {
     return x;
 }
 
-ExactState::ExactState(Context& context, u64 bits, void* stackBase)
+ExactState::ExactState(Context& context, u64 bits, void* stackBase, u64 workLimit)
     : ctx(&context)
 {
     exactBits = bits;
+    exactWorkLimit = workLimit;
     exactStackBase = stackBase;
     exactCollectAt = (size_t)64 << 20;
     context.exact = this;
@@ -3381,7 +3389,7 @@ Exact ExactState::exactOfWritten(StringView text) {
     const u8* digitsEnd = p;
     i64 exponent = 0;
 
-    if (p < end && (*p == 'e' || *p == 'E')) {
+    if (p < end) {
         p++;
 
         bool below = *p == '-';
@@ -3629,11 +3637,9 @@ void ExactState::exactCollect() {
         }
     }
 
-    if (exactPending) {
-        exactMark(exactPending);
-        exactMark(exactPending->k.limbs);
-        exactMark(exactPending->n.limbs);
-    }
+    exactMark(exactPending);
+    exactMark(exactPending->k.limbs);
+    exactMark(exactPending->n.limbs);
 
     for (u32 c = 0; c < exactClasses; c++) {
         exactFree[c] = nullptr;
@@ -3813,7 +3819,7 @@ void* ExactState::exactAllocate(size_t bytes) {
 void ExactState::exactStep(u64 work) {
     exactWork += work;
 
-    if (exactWork > exactLimbWorkLimit) {
+    if (exactWork > exactWorkLimit) {
         fail(ctx->fail, SVG_RENDER_UNSTABLE);
     }
 }
@@ -6063,6 +6069,7 @@ namespace {
     template <>
     struct RealOf<Exact> {
         static constexpr bool keys = false;
+        static constexpr size_t keyWords = 8;
         static constexpr bool contextual = true;
         static Exact pi(Context& ctx);
         static Exact e(Context& ctx);
@@ -11038,7 +11045,7 @@ namespace {
     }
 
     static u32 styleGeometry(const u32* style, u32 attr) {
-        if (style && (style[propertyCount + 1] & geomFlag)) {
+        if (style[propertyCount + 1] & geomFlag) {
             int slot = geometrySlot(attr);
 
             if (slot >= 0) {
@@ -11062,7 +11069,7 @@ namespace {
     static u32 inheritedGeometryBits(const Node* node, const u32* const* instance = nullptr) {
         const u32* style = instance && instance[node->index] ? instance[node->index] : node->style;
 
-        return style ? (style[propertyCount + 1] & ~geomFlag) : 0;
+        return style[propertyCount + 1] & ~geomFlag;
     }
 
     static Node* elementById(const Document& doc, u32 atom) {
@@ -15660,7 +15667,7 @@ bool Render<M>::mediaValue(Viewport view, StringView name, Tokens value, R& out)
         if (p->type == TokenType::Function) {
             const Token* q = p;
 
-            if (!readMathResolution(q, value.end, view, out) || q != value.end) {
+            if (!readMathResolution(q, value.end, view, out)) {
                 return false;
             }
 
@@ -15703,7 +15710,7 @@ bool Render<M>::mediaValue(Viewport view, StringView name, Tokens value, R& out)
     } else if (p->type == TokenType::Function) {
         const Token* q = p;
 
-        if (!readMathNumber(q, value.end, out) || q != value.end) {
+        if (!readMathNumber(q, value.end, out)) {
             return false;
         }
 
@@ -22396,8 +22403,16 @@ template <class M>
 void Render<M>::ellipseQuarter(Path& path, DPoint center, DPoint u, DPoint v, Point end) {
     // The quarter's middle, at the half of its turn, and the arms of the
     // cubics of its halves, 4/3 tan(pi/16), as this mode has them.
-    const R diagonal = M::finer ? sqrt(real(0.5)) : real(0.7071067811865475244);
-    const R k = M::finer ? real(real(4.)) / real(3.) * tan(real(pi) / real(16.)) : real(0.2652164898395440093);
+    R diagonal;
+    R k;
+
+    if constexpr (M::finer) {
+        diagonal = sqrt(real(0.5));
+        k = real(real(4.)) / real(3.) * tan(real(pi) / real(16.));
+    } else {
+        diagonal = real(0.7071067811865475244);
+        k = real(0.2652164898395440093);
+    }
     DPoint middle{center.x + (u.x + v.x) * diagonal, center.y + (u.y + v.y) * diagonal};
     DPoint tangent{(v.x - u.x) * diagonal, (v.y - u.y) * diagonal};
     // Its steps, of its radii alone: the differences of its points above
@@ -22966,8 +22981,8 @@ bool Render<M>::straightCubic(Point p0, Point p1, Point p2, Point p3, R* leans, 
         R end0 = hypot(dx - x2, dy - y2);
         R end1 = hypot(dx - x1, dy - y1);
 
-        leans[0] = (start0 > real(0.) ? fabs(off1) / start0 : (start1 > real(0.) ? fabs(off2) / start1 : real(0.))) / chord;
-        leans[1] = (end0 > real(0.) ? fabs(off2) / end0 : (end1 > real(0.) ? fabs(off1) / end1 : real(0.))) / chord;
+        leans[0] = (start0 > real(0.) ? fabs(off1) / start0 : fabs(off2) / start1) / chord;
+        leans[1] = (end0 > real(0.) ? fabs(off2) / end0 : fabs(off1) / end1) / chord;
     }
 
     return off1 == real(0.) && off2 == real(0.) && along1 >= real(0.0) && along2 >= along1 && along2 <= length;
@@ -23920,7 +23935,7 @@ void Render<M>::cubicExtremes(R p0, R p1, R p2, R p3, R& lo, R& hi) {
     R b = real(2.0) * (real(p0) - real(2.0) * p1 + p2);
     R c = real(p1) - p0;
 
-    if (!isfinite(a) || !isfinite(b) || !isfinite(c)) {
+    if (!isfinite(a * real(0.) + b * real(0.) + c * real(0.))) {
         imprecise = true;
 
         return;
@@ -25352,7 +25367,7 @@ void Render<M>::dashPolyline(Flat& out, const StrokeParams& s, const Point* poin
         total += dashes[i];
     }
 
-    if (!isfinite(total) || !isfinite(offset)) {
+    if (!isfinite(total * real(0.) + offset * real(0.))) {
         imprecise = true;
 
         return;
@@ -25728,9 +25743,7 @@ void Render<M>::strokePath(const Path& path, const ComputedStyle& style, R scale
     StrokeParams s{style.strokeWidth / real(2.), style.cap, style.join, style.miterLimit, tolerance / maxf(scale, real(1e-6))};
 
     if (!(s.half > real(0.))) {
-        if (style.strokeWidth > real(0.)) {
-            imprecise = true;
-        }
+        imprecise = true;
 
         return;
     }
@@ -29541,13 +29554,11 @@ void Render<M>::meshTriangle(u16* buffer, int width, int height, const MeshVerte
     [[maybe_unused]] bool unsure = false;
 
     if constexpr (M::fallible) {
-        if (error > real(0.)) {
-            const Point* ends[3][2] = {{&b.p, &c.p}, {&c.p, &a.p}, {&a.p, &b.p}};
+        const Point* ends[3][2] = {{&b.p, &c.p}, {&c.p, &a.p}, {&a.p, &b.p}};
 
-            for (int k = 0; k < 3; k++) {
-                if (outer & (1 << k)) {
-                    reach[k] = error * hypot(ends[k][1]->x - ends[k][0]->x, ends[k][1]->y - ends[k][0]->y);
-                }
+        for (int k = 0; k < 3; k++) {
+            if (outer & (1 << k)) {
+                reach[k] = error * hypot(ends[k][1]->x - ends[k][0]->x, ends[k][1]->y - ends[k][0]->y);
             }
         }
     }
@@ -32971,7 +32982,7 @@ u32** Render<M>::instanceStyles(Pass& l, Node* target, Node* host) {
     doc.instanceLanguage = hostLang;
 
     for (Node* node = target; node; node = nextNode(node, target)) {
-        map[node->index] = cascadeNode(doc, node, target, node == target ? set : map[node->parent->index][propertyCount]);
+        map[node->index] = reader().cascadeNode(doc, node, target, node == target ? set : map[node->parent->index][propertyCount]);
     }
 
     doc.instanceLanguage = StringView();
@@ -34662,7 +34673,7 @@ bool Render<M>::loadImageFrom(Pass& l, const void* key, StringView reference, Im
 
         if (nested->root && nested->root->name == AtomSvg) {
             if (!self) {
-                cascade(*nested);
+                reader().cascade(*nested);
             }
 
             out.nested = nested;
@@ -35237,7 +35248,7 @@ void Render<M>::drawImage(Lowering& l, Node* node, const ImageSource& source, co
         Matrix rootM = multiply(m, root);
         Matrix boxSpace = multiply(rootM, translation(a.x, a.y));
 
-        if (boxW > real(0.) && boxH > real(0.) && innerW > real(0.) && innerH > real(0.)) {
+        if (minf(boxW, boxH) > real(0.)) {
             boxSpace = multiply(boxSpace, scaling(boxW / innerW, boxH / innerH));
         }
 
@@ -35406,7 +35417,7 @@ void Render<M>::lowerImage(Lowering& l, Node* node, const ComputedStyle& style, 
         R ratio = source.width / source.height;
         R boxRatio = w / h;
 
-        if (!isfinite(ratio) || !(ratio > real(0.)) || !isfinite(boxRatio) || !(boxRatio > real(0.))) {
+        if (!(minf(ratio, boxRatio) > real(0.)) || !isfinite(ratio * real(0.) + boxRatio * real(0.))) {
             imprecise = true;
 
             return;
@@ -35416,7 +35427,7 @@ void Render<M>::lowerImage(Lowering& l, Node* node, const ComputedStyle& style, 
         R cw = (style.objectFit == 2) == wide ? w : h * ratio;
         R ch = (style.objectFit == 2) == wide ? w / ratio : h;
 
-        if (!isfinite(cw) || !isfinite(ch)) {
+        if (!isfinite(cw * real(0.) + ch * real(0.))) {
             imprecise = true;
 
             return;
@@ -36862,7 +36873,7 @@ auto Render<M>::vectorEffectMatrix(const Matrix& host, const Matrix& m, const Ma
     R top = maxf(fabs(ctm.a), fabs(ctm.c));
     R bottom = maxf(fabs(ctm.b), fabs(ctm.d));
 
-    if (!isfinite(top) || !isfinite(bottom)) {
+    if (!isfinite(top * real(0.) + bottom * real(0.))) {
         imprecise = true;
 
         return m;
@@ -38262,7 +38273,7 @@ bool Render<M>::paintAt(const DevicePaint& paint, R x, R y, u16* out) {
         // A point past the doubles, where a denormal pattern space
         // maps, samples nothing. One within them finds its place in
         // the tile in doubles, which fmod keeps exact however far.
-        if (!isfinite(p.x) || !isfinite(p.y)) {
+        if (!isfinite(p.x * real(0.) + p.y * real(0.))) {
             return false;
         }
 
@@ -38508,13 +38519,16 @@ void Render<M>::addAliasedEdge(u64* acc, u32 stride, u32 width, u32 height, Edge
     // it meets there may cross that row instead, within error of the
     // edge's line, which reaches as far along the row as the edge slopes;
     // a centre there, within the edge's reach, could fall either side.
-    bool unsure = false;
-    R slope = fabs((e.x1 - e.x0) / (e.y1 - e.y0));
-    R across = error * (real(1.) + slope);
+    [[maybe_unused]] bool unsure = false;
+    [[maybe_unused]] R across = real(0.);
     R top = e.y0 + real(0.5);
     R bottom = e.y1 + real(0.5);
 
-    if (error > real(0.)) {
+    if constexpr (M::fallible) {
+        R slope = fabs((e.x1 - e.x0) / (e.y1 - e.y0));
+
+        across = error * (real(1.) + slope);
+
         R reach = error * (real(1.) + real(2.) * slope);
         R left = minf(e.x0, e.x1) - error;
         R right = maxf(e.x0, e.x1) + error;
@@ -38533,7 +38547,9 @@ void Render<M>::addAliasedEdge(u64* acc, u32 stride, u32 width, u32 height, Edge
     for (int y = y0; y < y1; y++) {
         R x = edgeX(e.x0, e.y0, e.x1, e.y1, real(y) + real(.5));
 
-        unsure = unsure || centreBetween(x - across, x + across, width);
+        if constexpr (M::fallible) {
+            unsure = unsure || centreBetween(x - across, x + across, width);
+        }
 
         int column = (int)minf(maxf(floor(x + real(0.5)), real(0.)), real(width));
 
@@ -38552,7 +38568,7 @@ void Render<M>::addAliasedEdge(u64* acc, u32 stride, u32 width, u32 height, Edge
 // centre along it could then fall either side (D61).
 template <class M>
 void Render<M>::checkAliasedFlat(u32 width, u32 height, Edge e, R error) {
-    if (error > real(0.) && centreBetween(e.y0 - error, e.y0 + error, height) && centreBetween(minf(e.x0, e.x1) - error, maxf(e.x0, e.x1) + error, width)) {
+    if (centreBetween(e.y0 - error, e.y0 + error, height) && centreBetween(minf(e.x0, e.x1) - error, maxf(e.x0, e.x1) + error, width)) {
         imprecise = true;
     }
 }
@@ -38614,11 +38630,9 @@ void Render<M>::countCrossings(Vector<Crossing>& crossings, R width, Vector<Cros
     // A type whose bits are no key sorts by x and then by direction,
     // comparing, as the passes of the others' bytes come out.
     if constexpr (!RealOf<R>::keys) {
-        if (count > 1) {
-            stableSort(data, other, count, [](const Crossing& a, const Crossing& b) {
-                return a.x < b.x || (a.x == b.x && (a.dir > 0) < (b.dir > 0));
-            });
-        }
+        stableSort(data, other, count, [](const Crossing& a, const Crossing& b) {
+            return a.x < b.x || (a.x == b.x && (a.dir > 0) < (b.dir > 0));
+        });
     } else {
         size_t counts[256];
 
@@ -39942,7 +39956,8 @@ void Render<M>::prepare(Vector<R>& v, size_t count) {
 
 template <class M>
 u32 Render<M>::edgeHash(const BandEdge& e) {
-    u32 bits[RealOf<R>::keys ? sizeof(R) : 8];
+    constexpr size_t words = RealOf<R>::keyWords;
+    u32 bits[words];
 
     if constexpr (RealOf<R>::keys) {
         memcpy(bits, &e, sizeof(R) * 4);
@@ -39952,11 +39967,12 @@ u32 Render<M>::edgeHash(const BandEdge& e) {
         memcpy(bits, near, sizeof(near));
     }
 
-    size_t words = RealOf<R>::keys ? sizeof(R) : 8;
     u32 hash = bits[0] * 0x9e3779b1u ^ bits[1] * 0x85ebca77u ^ bits[2] * 0xc2b2ae3du ^ bits[3] * 0x27d4eb2fu;
 
-    for (size_t w = 4; w < words; w++) {
-        hash = (hash << 13 | hash >> 19) ^ bits[w] * 0x165667b1u;
+    if constexpr (words > 4) {
+        for (size_t w = 4; w < words; w++) {
+            hash = (hash << 13 | hash >> 19) ^ bits[w] * 0x165667b1u;
+        }
     }
 
     return hash;
@@ -40069,21 +40085,14 @@ void Render<M>::rasterizeUnion(u64* acc, u32* reach, u32 stride, u32 w, u32 h, c
                 R yb = minf(a.y1, real(h));
 
                 if (yb > ya) {
-                    int sideA = (int)insideWinding(a.dir, rule);
-                    int sideB = (int)insideWinding(a.dir + b.dir, rule) - sideA;
+                    if (insideWinding(a.dir, rule)) {
+                        R ax0 = bandX(a, ya);
+                        R ax1 = bandX(a, yb);
+                        R bx0 = bandX(b, ya);
+                        R bx1 = bandX(b, yb);
 
-                    if (sideA) {
-                        R x0 = bandX(a, ya);
-                        R x1 = bandX(a, yb);
-
-                        addEdge(acc, reach, stride, w, Edge{x0, ya, x1, yb});
-                    }
-
-                    if (sideB) {
-                        R x0 = bandX(b, ya);
-                        R x1 = bandX(b, yb);
-
-                        addEdge(acc, reach, stride, w, Edge{x1, yb, x0, ya});
+                        addEdge(acc, reach, stride, w, Edge{ax0, ya, ax1, yb});
+                        addEdge(acc, reach, stride, w, Edge{bx1, yb, bx0, ya});
                     }
                 }
 
@@ -40343,10 +40352,12 @@ bool Render<M>::rasterize(Raster& r, const Lowering& l, u32 first, u32 count, Bo
         addAliasedEdge(acc, stride, w, h, Edge{e.x0 - real(ix0), e.y0 - real(iy0), e.x1 - real(ix0), e.y1 - real(iy0)}, error(e));
     }
 
-    for (u32 i = flatFirst; i < flatFirst + flatCount; i++) {
-        Edge e = l.flats[i];
+    if constexpr (M::fallible) {
+        for (u32 i = flatFirst; i < flatFirst + flatCount; i++) {
+            Edge e = l.flats[i];
 
-        checkAliasedFlat(w, h, Edge{e.x0 - real(ix0), e.y0 - real(iy0), e.x1 - real(ix0), e.y1 - real(iy0)}, error(e));
+            checkAliasedFlat(w, h, Edge{e.x0 - real(ix0), e.y0 - real(iy0), e.x1 - real(ix0), e.y1 - real(iy0)}, error(e));
+        }
     }
 
     for (u32 y = 0; y < h; y++) {
@@ -40994,7 +41005,11 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
         // the opening of the cone: that is the worst a direction can take,
         // near the focus's side, and no bound where a focus on the circle
         // has its circles run off along the tangent through it.
-        bool bounded = slack > real(0.) && (paint.restarts || paint.jumpCount > 0 || paint.steep > real(0.));
+        bool bounded = false;
+
+        if constexpr (M::fallible) {
+            bounded = paint.restarts || paint.jumpCount > 0 || paint.steep > real(0.);
+        }
 
         if (bounded) {
             prepare(rows.error, count);
@@ -41077,7 +41092,7 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
     // move past the limit along the stops it reaches, needs more (D61).
     R spanError = real(0.);
 
-    if (slack > real(0.)) {
+    if constexpr (M::fallible) {
         // A colour moved by as much as a pixel at an edge moves when the
         // edge moves by the position tolerance: that share of the whole,
         // a stop between two colours being an edge between them where it
@@ -49418,7 +49433,7 @@ void Render<M>::filterTurbulence(FilterRun& run, const FilterPrimitive& p, const
     // its coordinate, twice the frequency's magnitude, into colour: over
     // all the octaves 4u octaves reach, past a level of which the noise
     // needs more (D61).
-    if (M::margin > real(0.)) {
+    if constexpr (M::fallible) {
         R reach = real(0.);
         Point ends[4] = {apply(inverse, Point{real(box.x0), real(box.y0)}), apply(inverse, Point{real(box.x1), real(box.y0)}), apply(inverse, Point{real(box.x0), real(box.y1)}), apply(inverse, Point{real(box.x1), real(box.y1)})};
 
@@ -51586,7 +51601,8 @@ namespace {
         for (u64 bits = 64; bits <= 4096; bits *= 2) {
             {
                 // The stack below this frame holds the drawing's numbers.
-                ExactState state(context, bits, __builtin_frame_address(0));
+                u64 workLimit = exactLimbWorkLimit + (u64)width * height * exactPixelWorkLimit * (bits / 64);
+                ExactState state(context, bits, __builtin_frame_address(0), workLimit);
                 ObjPool pool(context);
 
                 memset(base, 0, sizeof(u16) * count);
