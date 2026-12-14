@@ -2545,7 +2545,7 @@ namespace {
         }
 
         i64 scale = low + drop;
-        double v = __builtin_ldexp((double)kept, (int)(scale > 4000 ? 4000 : (scale < -4000 ? -4000 : scale)));
+        double v = __builtin_ldexp((double)kept, (int)scale);
 
         return negative ? -v : v;
     }
@@ -4659,20 +4659,23 @@ double ExactState::rationalToDouble(const Rational& a) {
     i64 exponent = (i64)bits - 64 - shift;
     // Below the normal numbers the double has fewer bits to round to.
     i64 lowest = -1074 - exponent;
-    u32 keep = lowest > 11 ? (lowest >= 64 ? 0u : (u32)(64 - lowest)) : 53u;
-    u32 drop = 64 - keep;
-    u64 kept = keep ? head >> drop : 0;
-    u64 half = drop >= 64 ? 0 : (u64)1 << (drop - 1);
-    u64 dropped = drop >= 64 ? head : head & ((half << 1) - 1);
 
-    if (drop >= 64) {
-        sticky = sticky || head != 0;
-        kept = 0;
-    } else if (dropped > half || (dropped == half && (sticky || (kept & 1)))) {
+    if (lowest >= 64) {
+        return a.num.negative ? -0.0 : 0.0;
+    }
+
+    u32 keep = lowest > 11 ? (u32)(64 - lowest) : 53u;
+    u32 drop = 64 - keep;
+    u64 kept = head >> drop;
+    u64 half = (u64)1 << (drop - 1);
+    u64 dropped = head & ((half << 1) - 1);
+
+    if (dropped > half || (dropped == half && (sticky || (kept & 1)))) {
         kept++;
     }
 
-    double v = __builtin_ldexp((double)kept, (int)(exponent + drop > 4000 ? 4000 : (exponent + drop < -4000 ? -4000 : exponent + drop)));
+    i64 scale = exponent + drop;
+    double v = __builtin_ldexp((double)kept, (int)(scale > 4000 ? 4000 : scale));
 
     return a.num.negative ? -v : v;
 }
@@ -10457,7 +10460,7 @@ bool Render<M>::invert(const Matrix& m, Matrix& out) {
             }
         }
 
-        if (m.ra > real(0.) || m.rb > real(0.) || m.rc > real(0.) || m.rd > real(0.)) {
+        if (m.ra + m.rb + m.rc + m.rd > real(0.)) {
             imprecise = true;
         }
 
@@ -22577,6 +22580,8 @@ bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle&
                     path.lined.append(fresh.lined.data(), fresh.lined.length());
                     path.back.append(fresh.back.data(), fresh.back.length());
                     path.local.append(fresh.local.data(), fresh.local.length());
+                    path.bends.append(fresh.bends.data(), fresh.bends.length());
+                    path.bent.append(fresh.bent.data(), fresh.bent.length());
                     path.originX = fresh.originX;
                     path.originY = fresh.originY;
                     path.hasBack = fresh.hasBack;
@@ -22618,6 +22623,8 @@ bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle&
                     path.lined.append(cached.lined.data(), cached.lined.length());
                     path.back.append(cached.back.data(), cached.back.length());
                     path.local.append(cached.local.data(), cached.local.length());
+                    path.bends.append(cached.bends.data(), cached.bends.length());
+                    path.bent.append(cached.bent.data(), cached.bent.length());
                     path.originX = cached.originX;
                     path.originY = cached.originY;
                     path.hasBack = cached.hasBack;
@@ -23325,7 +23332,7 @@ int Render<M>::turnPoints(const Powers& q, R* out, u8& kind, bool& line, u8 line
             }
 
             bool near = fabs(qa) <= ea && fabs(qb) <= eb && fabs(qc) <= ec;
-            bool axis = (q.a.y == real(0.) && q.b.y == real(0.) && q.c.y == real(0.)) || (q.a.x == real(0.) && q.b.x == real(0.) && q.c.x == real(0.));
+            bool axis = fabs(q.a.y) + fabs(q.b.y) + fabs(q.c.y) == real(0.) || fabs(q.a.x) + fabs(q.b.x) + fabs(q.c.x) == real(0.);
 
             // Taken along the line or round it, a cubic that keeps going one
             // way draws the same band; one that turns back on the line does
@@ -24234,6 +24241,13 @@ void Render<M>::addArcsJoin(Vector<Point>& out, const StrokeParams& s, Point p, 
         Point along;
     };
 
+    if (fabs(bendIn) * s.half >= real(1.) || fabs(bendOut) * s.half >= real(1.)) {
+        other.join = JoinRound;
+        addJoin(out, other, p, d0, d1, wobble);
+
+        return;
+    }
+
     auto edgeOf = [&](R bend, Point d, Point end) {
         Edge e{bend != real(0.), end, real(0.), Point{real(0.), real(0.)}, end, d};
 
@@ -24244,7 +24258,7 @@ void Render<M>::addArcsJoin(Vector<Point>& out, const StrokeParams& s, Point p, 
 
             e.centre = centre;
             e.radius = lengthOf(dx, dy);
-            e.out = e.radius > real(0.) ? Point{dx / e.radius, dy / e.radius} : Point{real(0.), real(0.)};
+            e.out = Point{dx / e.radius, dy / e.radius};
         }
 
         return e;
@@ -24252,13 +24266,6 @@ void Render<M>::addArcsJoin(Vector<Point>& out, const StrokeParams& s, Point p, 
 
     Edge e0 = edgeOf(bendIn, d0, a);
     Edge e1 = edgeOf(bendOut, d1, b);
-
-    if (fabs(bendIn) * s.half >= real(1.) || fabs(bendOut) * s.half >= real(1.) || (e0.round && !(e0.radius > real(0.))) || (e1.round && !(e1.radius > real(0.)))) {
-        other.join = JoinRound;
-        addJoin(out, other, p, d0, d1, wobble);
-
-        return;
-    }
 
     // Circles meet at an angle whose sine their positions' rounding is
     // divided by, as small as it may be: past the floats' digits for
@@ -24329,11 +24336,6 @@ void Render<M>::addArcsJoin(Vector<Point>& out, const StrokeParams& s, Point p, 
         }
 
         R disc = qb * qb - real(4.) * qa * qc;
-
-        if (disc < real(0.)) {
-            return best;
-        }
-
         R root = sqrt(disc);
         // The roots apart, one of them from the other's product.
         R q = -(qb + copysign(root, qb)) / real(2.);
@@ -28845,9 +28847,11 @@ template <class M>
 bool Render<M>::surfaceMiddle(const Lowering& l, const Matrix& plain, Point& middle, Matrix& moved, Matrix& inverse) {
     Matrix back;
 
-    if (!plain.wide || !invert(plain, back)) {
+    if (!plain.wide) {
         return false;
     }
+
+    invert(plain, back);
 
     middle = apply(back, Point{real(l.width) * real(0.5), real(l.height) * real(0.5)});
     moved = multiply(plain, exactly(translation(middle.x, middle.y), num(1.), num(0.), num(0.), num(1.), widen(middle.x), widen(middle.y)));
@@ -36858,7 +36862,7 @@ auto Render<M>::vectorEffectMatrix(const Matrix& host, const Matrix& m, const Ma
 
         det = fabs(fma(a, d, -bc) + fma(-b, c, bc));
 
-        if (det <= slack * (fabs(a * d) + fabs(bc)) && (det > real(0.) || ctm.ra > real(0.) || ctm.rb > real(0.) || ctm.rc > real(0.) || ctm.rd > real(0.))) {
+        if (det <= slack * (fabs(a * d) + fabs(bc)) && (det > real(0.) || ctm.ra + ctm.rb + ctm.rc + ctm.rd > real(0.))) {
             imprecise = true;
         }
 
@@ -44858,7 +44862,7 @@ void Render<M>::exactPixel(Raster& r, ExactPlan& plan, ExactScratch& s, int px, 
     }
 
     for (int c = 0; c < 4; c++) {
-        out[c] = (u16)floor(sum[c] + widen(0.5));
+        out[c] = (u16)clampStored((i64)(double)floor(sum[c] + widen(0.5)));
     }
 
     if (linear) {
