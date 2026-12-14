@@ -10201,7 +10201,9 @@ bool Render<M>::placedOn(const Path& path, const Matrix& m, const Box& surface) 
         // no error carries it in, else along the normal; its parts above
         // and below where no error carries them in to the surface.
         auto line = [&](const Placed& a, const Placed& b) {
-            for (const Placed* p : {&a, &b}) {
+            const Placed* ends[2] = {&a, &b};
+
+            for (const Placed* p : ends) {
                 bool above = p->at.y < grown.y0 && !(p->at.y + p->ey < surface.y0);
                 bool below = p->at.y > grown.y1 && !(p->at.y - p->ey > surface.y1);
 
@@ -10264,7 +10266,9 @@ bool Render<M>::placedOn(const Path& path, const Matrix& m, const Box& surface) 
                 atY(bottom, bottom != maxf(a.at.y, b.at.y));
             }
 
-            for (R side : {grown.x0, grown.x1}) {
+            R sides[2] = {grown.x0, grown.x1};
+
+            for (R side : sides) {
                 if ((a.at.x < side) != (b.at.x < side)) {
                     bool nearA = fabs(side - a.at.x) <= fabs(side - b.at.x);
                     R share = nearA ? (side - a.at.x) / dx : (side - b.at.x) / -dx;
@@ -10391,7 +10395,9 @@ void Render<M>::cutEdge(Lowering& l, Box& bounds, const Box& surface, Point p, P
             return;
         }
 
-        for (Wide side : {x0, x1}) {
+        Wide sides[2] = {x0, x1};
+
+        for (Wide side : sides) {
             if ((ax < side) != (bx < side)) {
                 Wide y = yAt(side);
 
@@ -24716,7 +24722,9 @@ void Render<M>::addArcsJoin(Vector<Point>& out, const StrokeParams& s, Point p, 
         R m0 = q / qa;
         R m1 = q != real(0.) ? qc / q : m0;
 
-        for (R m : {m0, m1}) {
+        R roots[2] = {m0, m1};
+
+        for (R m : roots) {
             if (m >= real(0.) && (best < real(0.) || m < best)) {
                 best = m;
             }
@@ -24802,7 +24810,9 @@ void Render<M>::addArcsJoin(Vector<Point>& out, const StrokeParams& s, Point p, 
             R best = real(0.);
             bool found = false;
 
-            for (R delta : {(off - c.radius) / (real(1.) + k), (off + c.radius) / (k - real(1.))}) {
+            R deltas[2] = {(off - c.radius) / (real(1.) + k), (off + c.radius) / (k - real(1.))};
+
+            for (R delta : deltas) {
                 if (isfinite(delta) && c.radius + delta > real(0.) && (!found || fabs(delta) < fabs(best))) {
                     best = delta;
                     found = true;
