@@ -23,14 +23,14 @@ alone an id, CDO and CDC nothing only at the top of a sheet, elsewhere a
 rule's prelude that fails, a code point
 past ASCII an identifier's only in the spec's ranges, \u00e9 and not \u00d7, a
 no-break space or U+2000, which are delims and fail the selector (D45), a
-- or -- at the end a delim and
+- or two hyphens at the end a delim and
 an identifier, a hyphen before an escape an identifier's start, a < ! or @
 without what follows them delims; a control code point or a backslash
 before a newline makes a url bad, and an escaped ) does not end its
 remnants. A declaration needs its colon; !important needs its !; a
--WEBKIT-clip-path is clip-path, as browsers have it; -- names no custom
+-WEBKIT-clip-path is clip-path, as browsers have it; two hyphens alone name no custom
 property; a rule needs a prelude, and an identifier and a block, -x or
---x, is a rule, one that matches nothing. A media query that does not
+a double-hyphen name, is a rule, one that matches nothing. A media query that does not
 parse is false, an empty one in a list too, which leaves the list true
 when another is.""")
 unit.common('<linearGradient id="gl"><stop stop-color="lime"/></linearGradient>')
@@ -82,7 +82,10 @@ squares(unit, [
     ("token-ends", [("", attribute('fill="lime" style="stroke: -"')), ("", attribute('fill="lime" style="stroke: --"')), ("!{c} > .t { fill: lime } /* x *", T), ("", inherited("url(#gl ")),
                     ("{c} > .-\\61 { fill: lime }", T.replace('class="t"', 'class="t -a"'))]),
     ("bad-url-tokens", [('{c} > .t { fill: lime } {c} > .t { stroke: url(a"\\); fill: red) }', T), ("{c} > .t { fill: lime } {c} > .t { fill: url(#gl\\\n) }", T),
-                        ("", inherited("url(#gl&#x7f;)")), ("", inherited("url(#gl&#x1;)")), ("", inherited("url(#gl&#x10;)")), ("", inherited("url(#gl&#xb;)"))]),
+                        ("", inherited("url(#gl&#x7f;)")),
+                        ('!<xi:include xmlns:xi="http://www.w3.org/2001/XInclude" parse="text" href="data:text/css,{c}%3E.t%7Bfill:lime%7D{c}%3E.t%7Bfill:url(%23gl%01)%20red%7D"/>', T),
+                        ('!<xi:include xmlns:xi="http://www.w3.org/2001/XInclude" parse="text" href="data:text/css,{c}%3E.t%7Bfill:lime%7D{c}%3E.t%7Bfill:url(%23gl%10)%20red%7D"/>', T),
+                        ('!<xi:include xmlns:xi="http://www.w3.org/2001/XInclude" parse="text" href="data:text/css,{c}%3E.t%7Bfill:lime%7D{c}%3E.t%7Bfill:url(%23gl%0b)%20red%7D"/>', T)]),
     ("delim-tokens", [("{c} > .t { fill: lime } @1 {c} > .t { fill: red }", T), ("{c} > .t { fill: lime } <!x {c} > .t { fill: red }", T), ("{c} > .t { fill: lime } <!-x {c} > .t { fill: red }", T),
                       ("", attribute('fill="red" style="] ; fill: lime"')), ("", attribute('fill="lime" style="stroke: ] }"'))]),
     ("declaration-forms", [("", attribute('fill="lime" style="fill"')), ("", attribute('fill="lime" style="fill: important"')), ("", attribute('fill="lime" style="fill: red important"')),

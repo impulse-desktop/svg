@@ -23,7 +23,7 @@ value, inherit, unset and revert its parent's. var() puts a custom
 property's tokens in a value, in a sheet, a style attribute or a
 presentation attribute, at computed-value time: its value, else its
 fallback, substituted in turn, the name itself perhaps from a var(), and a
-name that is no custom property's, -- too, the fallback's again; tokens
+name that is no custom property's, two hyphens alone too, the fallback's again; tokens
 stay tokens, so a number before an ident is no dimension. A value it leaves
 invalid, a var() of nothing without a fallback, or a cycle among custom
 properties, makes the declaration invalid at computed-value time: unset, no
