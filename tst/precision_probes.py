@@ -121,7 +121,7 @@ def main():
         midfilter.write_text(
             '<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4" enable-background="new">'
             '<defs><filter id="f" x="0" y="0" width="1" height="1">'
-            '<feOffset in="BackgroundImage" color-interpolation-filters="sRGB" result="a"/>'
+            '<feColorMatrix in="BackgroundImage" color-interpolation-filters="sRGB" type="saturate" values="0.5" result="a"/>'
             '<feColorMatrix in="BackgroundImage" color-interpolation-filters="linearRGB" type="saturate" values="0.5" result="b"/>'
             '<feGaussianBlur in="a" stdDeviation="0.0001" result="c"/>'
             '<feColorMatrix in="BackgroundImage" color-interpolation-filters="linearRGB" type="saturate" values="0.5" result="d"/>'
@@ -148,6 +148,16 @@ def main():
         done = subprocess.run([binary, '--precision=precise', 'render', str(huge_five), str(root / 'huge-five.png'), '2', '2'], capture_output=True, text=True, timeout=60)
         if done.returncode != 4 or 'no stable drawing' not in done.stderr:
             failures.append('huge-five (expected rc=4)')
+
+        huge_exp = root / 'huge-exp.svg'
+        huge_exp.write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2">'
+            '<rect width="calc(exp(5000000000000000000) * 1px)" height="2" fill="#000"/>'
+            '</svg>\n'
+        )
+        done = subprocess.run([binary, '--precision=precise', 'render', str(huge_exp), str(root / 'huge-exp.png'), '2', '2'], capture_output=True, text=True, timeout=60)
+        if done.returncode != 4 or 'no stable drawing' not in done.stderr:
+            failures.append('huge-exp (expected rc=4)')
 
         plain_tiny = root / 'tiny.svg'
         plain_tiny.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2" fill="red"/></svg>\n')

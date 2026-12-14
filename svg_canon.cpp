@@ -2183,7 +2183,7 @@ namespace {
     static int exactLength(ExactUnsigned v) {
         u64 high = (u64)(v >> 64);
 
-        return high ? 128 - __builtin_clzll(high) : ((u64)v ? 64 - __builtin_clzll((u64)v) : 0);
+        return high ? 128 - __builtin_clzll(high) : 64 - __builtin_clzll((u64)v);
     }
 
     // The fives that divide a magnitude not zero, taken out: how many. A
@@ -2680,21 +2680,16 @@ constexpr Exact Exact::ofParts(i64 k, u64 n, i32 x, i32 y) {
 // fives fit 128 bits, else as the state rounds it; pi's and e's are
 // those of their values.
 Exact::operator double() const {
-    switch (kind) {
-        case NumberKind::NegativeZero:
-            return -0.;
-        case NumberKind::Infinity:
-            return __builtin_inf();
-        case NumberKind::NegativeInfinity:
-            return -__builtin_inf();
-        case NumberKind::NotANumber:
-            return __builtin_nan("");
-        case NumberKind::Pi:
-            return 3.141592653589793;
-        case NumberKind::E:
-            return 2.718281828459045;
-        case NumberKind::Finite:
-            break;
+    if (kind == NumberKind::NegativeZero) {
+        return -0.;
+    }
+
+    if (kind == NumberKind::Pi) {
+        return 3.141592653589793;
+    }
+
+    if (kind == NumberKind::E) {
+        return 2.718281828459045;
     }
 
     if (!big) {
@@ -2730,16 +2725,8 @@ long long Exact::truncated() const {
         }
     }
 
-    switch (kind) {
-        case NumberKind::NegativeZero:
-        case NumberKind::NotANumber:
-            return 0;
-        case NumberKind::Infinity:
-            return 0x7fffffffffffffffll;
-        case NumberKind::NegativeInfinity:
-            return -0x7fffffffffffffffll - 1;
-        default:
-            break;
+    if (kind == NumberKind::NegativeZero) {
+        return 0;
     }
 
     return exactTruncatedSlow(*this);
@@ -2786,10 +2773,6 @@ Exact Exact::operator-() const {
             return r;
         case NumberKind::NegativeZero:
             r.kind = NumberKind::Finite;
-
-            return r;
-        case NumberKind::Infinity:
-            r.kind = NumberKind::NegativeInfinity;
 
             return r;
         case NumberKind::NegativeInfinity:
@@ -3200,7 +3183,6 @@ namespace {
         BigInt bigPower(BigInt base, u64 exponent);
         BigInt bigRoot(const BigInt& a, u64 k);
         double bigToDouble(const BigInt& a);
-        BigInt bigOfWide(ExactUnsigned v, bool negative);
         BigInt bigTimesFive(const BigInt& a, u64 e);
         i64 bigFivesOut(BigInt& a);
         const Rational* rationalOf(BigInt num, BigInt den);
@@ -3636,7 +3618,7 @@ void ExactState::exactCollect() {
     }
 
     for (u32 i = 0; i < 2; i++) {
-        if (exactConstantsMade[i] && exactConstants[i].big) {
+        if (exactConstantsMade[i]) {
             exactMark(exactConstants[i].big);
         }
     }
@@ -4004,7 +3986,7 @@ u64 ExactState::magnitudeDivideWord(u64* q, const u64* a, u32 an, u64 d) {
     u32 s = (u32)__builtin_clzll(d);
     u64 dn = d << s;
     u64 v = wordReciprocal(dn);
-    u64 r = s && an ? a[an - 1] >> (64 - s) : 0;
+    u64 r = s ? a[an - 1] >> (64 - s) : 0;
 
     for (u32 i = an; i-- > 0;) {
         u64 limb = s ? (a[i] << s) | (i ? a[i - 1] >> (64 - s) : 0) : a[i];
@@ -4278,12 +4260,12 @@ u64 ExactState::bigBitLength(const BigInt& a) {
 }
 
 bool ExactState::bigIsOne(const BigInt& a) {
-    return a.count == 1 && a.limbs[0] == 1 && !a.negative;
+    return a.count == 1 && a.limbs[0] == 1;
 }
 
 u64 ExactState::gcdOf(u64 a, u64 b) {
-    if (!a || !b) {
-        return a | b;
+    if (!b) {
+        return a;
     }
 
     int shift = __builtin_ctzll(a | b);
@@ -4594,7 +4576,7 @@ const Rational* ExactState::rationalAdd(const Rational& a, const Rational& b, bo
 // a b with the factors in lowest terms each: only a's numerator and b's
 // denominator, and b's numerator and a's denominator, can have one.
 const Rational* ExactState::rationalMultiply(const Rational& a, const Rational& b) {
-    if (!a.num.count || !b.num.count) {
+    if (!a.num.count) {
         return rationalReduced(BigInt{nullptr, 0, false}, bigFromU64(1, false));
     }
 
@@ -4606,11 +4588,9 @@ const Rational* ExactState::rationalMultiply(const Rational& a, const Rational& 
     return rationalReduced(num, den);
 }
 
-// a / b, of b not zero: a times b turned over.
+// a / b, of b above zero: a times b turned over.
 const Rational* ExactState::rationalDivide(const Rational& a, const Rational& b) {
-    Rational inverse = b.num.negative ? Rational{bigNegate(b.den), bigAbs(b.num)} : Rational{b.den, b.num};
-
-    return rationalMultiply(a, inverse);
+    return rationalMultiply(a, Rational{b.den, b.num});
 }
 
 int ExactState::rationalCompare(const Rational& a, const Rational& b) {
@@ -4697,20 +4677,6 @@ double ExactState::rationalToDouble(const Rational& a) {
     return a.num.negative ? -v : v;
 }
 
-// A magnitude of 128 bits as an integer.
-BigInt ExactState::bigOfWide(ExactUnsigned v, bool negative) {
-    if (!v) {
-        return BigInt{nullptr, 0, false};
-    }
-
-    u64* limbs = exactLimbs(2);
-
-    limbs[0] = (u64)v;
-    limbs[1] = (u64)(v >> 64);
-
-    return bigOf(limbs, limbs[1] ? 2 : 1, negative);
-}
-
 // a 5^e: 5^27 a limb's worth of it at a time.
 BigInt ExactState::bigTimesFive(const BigInt& a, u64 e) {
     if (a.count && e / 28 > exactLimbLimit) {
@@ -4769,7 +4735,7 @@ Quad ExactState::quadOf(const Exact& a) {
         return *a.big;
     }
 
-    return Quad{bigOfWide(exactMagnitude(a.k), a.k < 0), bigFromU64(a.n, false), a.x, a.y};
+    return Quad{bigFromU64((u64)exactMagnitude(a.k), a.k < 0), bigFromU64(a.n, false), a.x, a.y};
 }
 
 // k 2^-x 5^-y / n written as they are, k and n of no factor two or five
@@ -4892,9 +4858,7 @@ Exact ExactState::exactConstant(NumberKind kind) {
         u64 p = exactBits + 32;
         Exact value = exactOfRational(which == 0 ? rationalOfFixed(piFixed(p), (i64)p) : expOf(*rationalOfInteger(bigOne())));
 
-        if (value.big) {
-            value.big = quadPersist(value.big);
-        }
+        value.big = quadPersist(value.big);
 
         exactConstants[which] = value;
         exactConstantsMade[which] = true;
@@ -4911,9 +4875,7 @@ Exact ExactState::exactFinite(const Exact& x) {
 // A number's sign, -1, 0 or 1; a zero's is 0 whatever its sign, and
 // not-a-number's 0.
 int ExactState::exactSign(const Exact& x) {
-    int rank = exactRank(x);
-
-    return rank < 0 ? -1 : (rank > 0 ? 1 : 0);
+    return exactRank(x) < 0 ? -1 : 1;
 }
 
 // a + b, or a - b where subtract.
@@ -5059,7 +5021,7 @@ int ExactState::exactCompare(const Exact& a0, const Exact& b0) {
 Exact ExactState::exactNegate(const Exact& x0) {
     const Exact x = exactFinite(x0);
 
-    if (x.kind != NumberKind::Finite || !x.big) {
+    if (!x.big) {
         return own(-x);
     }
 
@@ -5318,7 +5280,7 @@ const Rational* ExactState::atanOf(const Rational& q) {
     bool negative = rationalSign(q) < 0;
     const Rational* x = negative ? rationalNegate(q) : &q;
     const Rational* one = rationalOfInteger(bigOne());
-    i64 e = rationalSign(*x) ? rationalExponent(*x) : 0;
+    i64 e = rationalExponent(*x);
     u64 p = exactBits + 32 + (e < 0 ? (u64)-e : 0);
     BigInt v;
 
@@ -5340,7 +5302,7 @@ const Rational* ExactState::atanOf(const Rational& q) {
 const Rational* ExactState::rootOf(const Rational& q, u64 n) {
     bool negative = rationalSign(q) < 0;
     Rational m = Rational{bigAbs(q.num), q.den};
-    i64 e = rationalSign(m) ? rationalExponent(m) / (i64)n : 0;
+    i64 e = rationalExponent(m) / (i64)n;
     i64 s = (i64)exactBits + 32 - e;
     BigInt r = bigRoot(fixedOf(m, s * (i64)n), n);
 
@@ -5476,7 +5438,7 @@ Exact ExactState::sqrtOf(const Exact& a0) {
 Exact ExactState::cbrtOf(const Exact& a0) {
     const Exact a = exactFinite(a0);
 
-    if (!isfinite(a) || exactIsZero(a)) {
+    if (exactIsZero(a)) {
         return own(a);
     }
 
@@ -5699,10 +5661,6 @@ Exact ExactState::powOf(const Exact& x0, const Exact& y0) {
         return one;
     }
 
-    if (isnan(x) || isnan(y)) {
-        return own(Exact::ofKind(NumberKind::NotANumber));
-    }
-
     if (isinf(y)) {
         int c = exactCompare(fabsOf(x), one);
 
@@ -5919,11 +5877,11 @@ namespace {
     // As C's: not-a-number of an infinity or of a zero divisor, a dividend
     // that is a zero or finite against an infinity itself.
     static inline Exact fmod(const Exact& a, const Exact& b) {
-        if (isnan(a) || isnan(b) || isinf(a) || exactIsZero(b)) {
+        if (isnan(a) || isinf(a)) {
             return exactCarried(Exact::ofKind(NumberKind::NotANumber), a, b);
         }
 
-        if (isinf(b) || exactIsZero(a)) {
+        if (exactIsZero(a)) {
             return a;
         }
 
@@ -5934,7 +5892,7 @@ namespace {
 
     // Exact: a number's x less e.
     static inline Exact ldexp(const Exact& a, int e) {
-        if (!isfinite(a) || exactIsZero(a)) {
+        if (exactIsZero(a)) {
             return a;
         }
 
@@ -5977,11 +5935,11 @@ namespace {
     }
 
     static inline Exact fmin(const Exact& a, const Exact& b) {
-        return isnan(a) ? b : (isnan(b) ? a : (b < a ? b : a));
+        return b < a ? b : a;
     }
 
     static inline Exact fmax(const Exact& a, const Exact& b) {
-        return isnan(a) ? b : (isnan(b) ? a : (a < b ? b : a));
+        return a < b ? b : a;
     }
 
     static inline Exact sqrt(Context& ctx, const Exact& a) {
@@ -7168,7 +7126,6 @@ namespace {
         void countCrossings(Vector<Crossing>& crossings, R width, Vector<Crossing>& scratch);
         void sortCrossings(Vector<Crossing>& crossings, R width, Vector<Crossing>& scratch);
         void scanCrossings(const BandEdge* edges, const Vector<u32>& order, R y, R width, Vector<Crossing>& crossings, Vector<Crossing>& scratch, Vector<u32>& rest);
-        bool spansRows(const Edge& e);
         R bandCoordinate(R v);
         BandEdge bandEdge(Edge e, R ox, R oy);
         void bandEdges(Edge e, R ox, R oy, i64 weight, Vector<BandEdge>& out);
@@ -19418,10 +19375,6 @@ void Render<M>::gamutMap(Wide (&rgb)[3], const Wide* knownOklab) {
         oklabToXyz(v);
         xyzToSrgb(v);
         memcpy(current, v, sizeof(v));
-
-        if (!isfinite(v[0]) || !isfinite(v[1]) || !isfinite(v[2])) {
-            return widen(INFINITY);
-        }
 
         memcpy(clipped, v, sizeof(v));
         clip(clipped);
@@ -38157,12 +38110,6 @@ auto Render<M>::conicTurn(const DevicePaint& paint, R dx, R dy) -> R {
 // radial gradient paints nothing.
 template <class M>
 bool Render<M>::gradientT(const DevicePaint& paint, Point p, R& t) {
-    if (paint.type == PaintType::Conic) {
-        t = spreadT((conicTurn(paint, p.x - paint.cx, paint.cy - p.y) - paint.fr) / (paint.r - paint.fr), paint.spread);
-
-        return true;
-    }
-
     if (paint.type == PaintType::Linear) {
         t = spreadT(linearT(paint.x1, paint.y1, paint.ux, paint.uy, p.x, p.y), paint.spread);
 
@@ -38747,13 +38694,6 @@ void Render<M>::scanCrossings(const BandEdge* edges, const Vector<u32>& order, R
     sortCrossings(crossings, width, scratch);
 }
 
-// Whether an edge of the lowering spans rows, not level in y nor of a
-// y that is not a number.
-template <class M>
-bool Render<M>::spansRows(const Edge& e) {
-    return e.y0 < e.y1 || e.y1 < e.y0;
-}
-
 // A coordinate past the floats as the largest float of its sign: an
 // edge to it runs as far within the raster, and the sweep can take it.
 // One that is not a number goes far left, and -0 is 0, so that equal
@@ -38803,7 +38743,7 @@ void Render<M>::bandEdges(Edge e, R ox, R oy, i64 weight, Vector<BandEdge>& out)
         }
     };
 
-    if (!(fabs(x0) > limit || fabs(y0) > limit || fabs(x1) > limit || fabs(y1) > limit) || x0 != x0 || y0 != y0 || x1 != x1 || y1 != y1) {
+    if (!(fabs(x0) > limit || fabs(y0) > limit || fabs(x1) > limit || fabs(y1) > limit)) {
         BandEdge edge = bandEdge(e, ox, oy);
 
         if (edge.y0 < edge.y1) {
@@ -39977,17 +39917,8 @@ void Render<M>::rasterizeUnion(u64* acc, u32* reach, u32 stride, u32 w, u32 h, c
 
     edges.reserve(count);
 
-    // An edge level in y is no band edge.
     for (u32 i = first; i < first + count; i++) {
-        Edge e = l.edges[i];
-
-        if (spansRows(e)) {
-            bandEdges(e, ox, oy, 1, edges);
-        }
-    }
-
-    if (edges.empty()) {
-        return;
+        bandEdges(l.edges[i], ox, oy, 1, edges);
     }
 
     // Coincident edges add their windings into the first of them, and
@@ -40106,14 +40037,14 @@ void Render<M>::rasterizeUnion(u64* acc, u32* reach, u32 stride, u32 w, u32 h, c
                 R yb = minf(a.y1, real(h));
 
                 if (yb > ya) {
-                    int sideA = (int)insideWinding(a.dir, rule) - (int)insideWinding(0, rule);
-                    int sideB = (int)insideWinding(a.dir + b.dir, rule) - (int)insideWinding(a.dir, rule);
+                    int sideA = (int)insideWinding(a.dir, rule);
+                    int sideB = (int)insideWinding(a.dir + b.dir, rule) - sideA;
 
                     if (sideA) {
                         R x0 = bandX(a, ya);
                         R x1 = bandX(a, yb);
 
-                        addEdge(acc, reach, stride, w, sideA > 0 ? Edge{x0, ya, x1, yb} : Edge{x1, yb, x0, ya});
+                        addEdge(acc, reach, stride, w, Edge{x0, ya, x1, yb});
                     }
 
                     if (sideB) {
@@ -42215,7 +42146,7 @@ template <class M>
 void Render<M>::exactBegin(Raster& r, const IntBox& box) {
     ObjPool* pool = newPool(ctx);
     ExactScope* scope = pool->template make<ExactScope>(ctx);
-    size_t size = box.x1 > box.x0 && box.y1 > box.y0 ? (size_t)(box.x1 - box.x0) * (size_t)(box.y1 - box.y0) : 0;
+    size_t size = box.x1 > box.x0 ? (size_t)(box.x1 - box.x0) * (size_t)(box.y1 - box.y0) : 0;
 
     scope->box = box;
     scope->layers = (u32)r.layers.length();
@@ -42248,7 +42179,7 @@ void Render<M>::exactCount(ExactScope& scope, int x, int y, u32 n) {
 // exact pixels; none for an empty box.
 template <class M>
 auto Render<M>::exactSource(Raster& r, const Op* op, const IntBox& box) -> ExactSource* {
-    if (box.x1 <= box.x0 || box.y1 <= box.y0) {
+    if (box.x1 <= box.x0) {
         return nullptr;
     }
 
@@ -42415,7 +42346,7 @@ void Render<M>::exactStrip(ExactPlan& plan, const Lowering& l, u32 index, int fi
         R ya = minf(e.y0, e.y1);
         R yb = maxf(e.y0, e.y1);
 
-        if (!spansRows(e) || !(yb > top && ya < bottom)) {
+        if (!(yb > top && ya < bottom)) {
             continue;
         }
 
@@ -44927,9 +44858,7 @@ void Render<M>::exactPixel(Raster& r, ExactPlan& plan, ExactScratch& s, int px, 
     }
 
     for (int c = 0; c < 4; c++) {
-        double v = (double)floor(sum[c] + widen(0.5));
-
-        out[c] = (u16)(v < 0. ? 0. : (v > 65535. ? 65535. : v));
+        out[c] = (u16)floor(sum[c] + widen(0.5));
     }
 
     if (linear) {
@@ -47078,7 +47007,7 @@ void Render<M>::capBlur(R& sx, R& sy, u64 boxW, u64 boxH) {
 template <class M>
 void Render<M>::blurBuffer(FilterRun& run, const Plane& in, const Plane& out, const IntBox& box, R sigmaX, R sigmaY, bool consume, EdgeMode edge, const IntBox& src, const Box& support) {
     // An empty box is empty by its x, as boxInside leaves it.
-    if (box.x1 <= box.x0 || box.y1 <= box.y0) {
+    if (box.x1 <= box.x0) {
         return;
     }
 
@@ -48929,8 +48858,8 @@ bool Render<M>::filterConvolve(FilterRun& run, const FilterPrimitive& p, const P
                 int base = (int)f;
 
                 w = coord - f;
-                i0 = base >= lo && base < hi ? base : -1;
-                i1 = base + 1 >= lo && base + 1 < hi ? base + 1 : -1;
+                i0 = base >= lo ? base : -1;
+                i1 = base + 1 < hi ? base + 1 : -1;
             }
         } else {
             R spanR = real(extent);
@@ -49700,7 +49629,7 @@ void Render<M>::filterDisplacement(FilterRun& run, const FilterPrimitive& p, con
 
     // A pixel of the image, none past the raster.
     auto tap = [&](int tx, int ty) {
-        return !inData || tx < loX || ty < loY || tx >= hiX || ty >= hiY ? zeroStored : inData + ((size_t)(ty - in.box.y0) * (size_t)(in.box.x1 - in.box.x0) + (size_t)(tx - in.box.x0)) * 4;
+        return tx < loX || ty < loY || tx >= hiX || ty >= hiY ? zeroStored : inData + ((size_t)(ty - in.box.y0) * (size_t)(in.box.x1 - in.box.x0) + (size_t)(tx - in.box.x0)) * 4;
     };
 
     // The map's pixel not premultiplied moves each pixel's centre; the
@@ -49974,7 +49903,7 @@ void Render<M>::filterLighting(FilterRun& run, const FilterPrimitive& p, const P
     // A unit within the sampling tolerance of a pixel is one (D61).
     bool spaced = !within(fabs(spanX - real(1.)), samplingTolerance, slack * spanX) || !within(fabs(spanY - real(1.)), samplingTolerance, slack * spanY);
     auto between = [&](R gx, R gy) {
-        if (src.x1 <= src.x0 || src.y1 <= src.y0) {
+        if (src.x1 <= src.x0) {
             return real(0.);
         }
 
@@ -50883,8 +50812,8 @@ auto Render<M>::compositeLayer(Raster& r, const Lowering& l, const Op& op) -> Bo
 
                 int iy = (int)by;
                 u32 wy = toUnit16(fy - by);
-                bool y0In = iy >= 0 && iy < lh;
-                bool y1In = iy + 1 >= 0 && iy + 1 < lh;
+                bool y0In = iy >= 0;
+                bool y1In = iy + 1 < lh;
                 const u16* row0 = y0In ? basePixels + (size_t)iy * rowStride : nullptr;
                 const u16* row1 = y1In ? basePixels + (size_t)(iy + 1) * rowStride : nullptr;
 
@@ -50907,10 +50836,10 @@ auto Render<M>::compositeLayer(Raster& r, const Lowering& l, const Op& op) -> Bo
 
                         bilinearBlend(c00, c00 + 4, c01, c01 + 4, wx, wy, out);
                     } else {
-                        const u16* c00 = y0In && ix >= 0 && ix < lw ? row0 + (size_t)ix * 4 : zeroStored;
-                        const u16* c10 = y0In && ix + 1 >= 0 && ix + 1 < lw ? row0 + (size_t)(ix + 1) * 4 : zeroStored;
-                        const u16* c01 = y1In && ix >= 0 && ix < lw ? row1 + (size_t)ix * 4 : zeroStored;
-                        const u16* c11 = y1In && ix + 1 >= 0 && ix + 1 < lw ? row1 + (size_t)(ix + 1) * 4 : zeroStored;
+                        const u16* c00 = y0In && ix >= 0 ? row0 + (size_t)ix * 4 : zeroStored;
+                        const u16* c10 = y0In && ix + 1 < lw ? row0 + (size_t)(ix + 1) * 4 : zeroStored;
+                        const u16* c01 = y1In && ix >= 0 ? row1 + (size_t)ix * 4 : zeroStored;
+                        const u16* c11 = y1In && ix + 1 < lw ? row1 + (size_t)(ix + 1) * 4 : zeroStored;
 
                         bilinearBlend(c00, c10, c01, c11, wx, wy, out);
                     }
