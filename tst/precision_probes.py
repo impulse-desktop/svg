@@ -124,7 +124,7 @@ def main():
             '<feOffset in="BackgroundImage" color-interpolation-filters="sRGB" result="a"/>'
             '<feOffset in="BackgroundImage" color-interpolation-filters="linearRGB" result="b"/>'
             '<feGaussianBlur in="a" stdDeviation="0.0001" result="c"/>'
-            '<feOffset in="BackgroundImage" color-interpolation-filters="sRGB" result="d"/>'
+            '<feOffset in="BackgroundImage" color-interpolation-filters="linearRGB" result="d"/>'
             '<feComposite in="c" in2="b" result="e"/>'
             '<feComposite in="e" in2="d"/>'
             '</filter></defs>'

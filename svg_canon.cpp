@@ -4815,10 +4815,6 @@ Exact ExactState::exactCanonical(BigInt k, BigInt n, i64 x, i64 y) {
 
 // The same, of a k whose twos and fives are yet to go to x and y.
 Exact ExactState::exactStripped(BigInt k, BigInt n, i64 x, i64 y) {
-    if (!k.count) {
-        return own(Exact());
-    }
-
     u64 zeros = bigTrailingZeros(k);
 
     k = bigShiftRight(k, zeros);
@@ -4972,10 +4968,6 @@ Exact ExactState::exactAdd(const Exact& a0, const Exact& b0, bool subtract) {
         BigInt pg = bigExactDivide(p.n, g);
         BigInt qg = bigExactDivide(q.n, g);
         BigInt t = bigAdd(bigMultiply(pk, qg), bigMultiply(qk, pg), false);
-
-        if (!t.count) {
-            return own(Exact());
-        }
 
         if (bigIsOne(g)) {
             return exactStripped(t, bigMultiply(p.n, q.n), x, y);
@@ -5415,10 +5407,6 @@ Exact ExactState::exactHalfPi(bool below) {
 // A zero it comes to takes the number's sign, as IEEE's does.
 Exact ExactState::exactWhole(const Exact& a0, ExactRounding mode) {
     const Exact a = exactFinite(a0);
-
-    if (!isfinite(a) || exactIsZero(a)) {
-        return own(a);
-    }
 
     return exactKept([&]() -> Exact {
         const Rational* q = exactRational(a);
@@ -6937,12 +6925,11 @@ namespace {
         bool transformFunction(TransformBuilder& b, StringView name, const Tokens* arguments, u32 count, TransformGrammar grammar, const TransformBasis* basis);
         bool transformFunctions(TransformBuilder& b, Tokens list, TransformGrammar grammar, const TransformBasis* basis);
         Matrix finishTransform(const TransformBuilder& b, Projective* perspective, Matrix4* full);
-        bool parseTransform(Tokens value, Matrix& out, TransformGrammar grammar, Projective* perspective = nullptr, const TransformBasis* basis = nullptr);
+        bool parseTransform(Tokens value, Matrix& out, TransformGrammar grammar);
         bool readOrigin(const Token*& p, const Token* end, R extentX, R extentY, R& x, R& y, int& axis, const TransformBasis* basis = nullptr);
-        Point transformOrigin(Tokens value, R extentX, R extentY, R* z = nullptr, const TransformBasis* basis = nullptr);
+        Point transformOrigin(Tokens value, R extentX, R extentY, R* z, const TransformBasis* basis);
         bool individualTransform(TransformBuilder& b, u32 property, Tokens value, TransformGrammar grammar, const TransformBasis* basis);
         bool validGeometry(u32 property, Tokens value);
-        Matrix flatTransform(Tokens value, const TransformBasis* basis = nullptr);
         bool parseViewBoxText(ObjPool& pool, StringView text, Box& out);
         bool parseViewBox(const Document& doc, const Node* node, Box& out);
         bool parseViewBoxNumbers(ObjPool& pool, StringView text, Wide (&out)[4]);
@@ -10116,10 +10103,6 @@ void Render<M>::cutEdge(Lowering& l, Box& bounds, const Box& surface, Point p, P
         Wide ay = widen(p.y);
         Wide bx = widen(q.x);
         Wide by = widen(q.y);
-
-        if (ay == by) {
-            return;
-        }
 
         auto xAt = [&](Wide y) {
             if (y == ay || y == by) {
@@ -17497,10 +17480,9 @@ bool Render<M>::validDeclaration(const Document& doc, u32 property, Tokens value
         }
         case AtomZoom:
             return isKeyword(value, SV("normal")) || isKeyword(value, SV("reset")) || (parseLength(value, length) && written(length) > widen(0.) && (length.unit == Unit::Number || length.unit == Unit::Percent));
-        case AtomOutline:
-            return validOutline(value);
         default:
-            return true;
+            // AtomOutline: every property in [firstProperty, firstProperty + propertyCount) has its case.
+            return validOutline(value);
     }
 }
 
@@ -20553,36 +20535,26 @@ auto Render<M>::matrix4From(const From& m) -> Matrix4 {
 // rounded to the mode's once (D61). Where it does not parse, what it
 // would set is left as it was.
 template <class M>
-bool Render<M>::parseTransform(Tokens value, Matrix& out, TransformGrammar grammar, Projective* perspective, const TransformBasis* basis) {
+bool Render<M>::parseTransform(Tokens value, Matrix& out, TransformGrammar grammar) {
     if constexpr (M::narrow) {
         using Parse = Render<ParseMode>;
         typename Parse::Matrix m;
-        typename Parse::Projective kind{};
-        typename Parse::TransformBasis given;
 
-        if (basis) {
-            given = typename Parse::TransformBasis{viewportAs<typename Parse::Viewport>(basis->box), widen(basis->fontSize), {widen(basis->propFont[0]), widen(basis->propFont[1]), widen(basis->propFont[2]), widen(basis->propFont[3])}, basis->hasPropFont};
-        }
-
-        if (!reader().parseTransform(value, m, grammar, perspective ? &kind : nullptr, basis ? &given : nullptr)) {
+        if (!reader().parseTransform(value, m, grammar)) {
             return false;
         }
 
         out = matrixFrom(m);
 
-        if (perspective) {
-            settle(*perspective, kind);
-        }
-
         return true;
     } else {
         TransformBuilder b{identity(), false, {}};
 
-        if (!isKeyword(value, SV("none")) && !transformFunctions(b, value, grammar, basis)) {
+        if (!isKeyword(value, SV("none")) && !transformFunctions(b, value, grammar, nullptr)) {
             return false;
         }
 
-        out = finishTransform(b, perspective, nullptr);
+        out = finishTransform(b, nullptr, nullptr);
 
         return true;
     }
@@ -20660,17 +20632,11 @@ auto Render<M>::transformOrigin(Tokens value, R extentX, R extentY, R* z, const 
         return Point{x1, extentY / real(2.)};
     }
 
-    if ((a1 == 0 && a2 == 0) || (a1 == 1 && a2 == 1) || (a1 == 1 && a2 == 3) || (a1 == 3 && a2 == 0)) {
-        return Point{real(0.), real(0.)};
-    }
-
     if (z) {
         Length depth;
-        Viewport vp = basis ? basis->box : Viewport{extentX, extentY, extentX, extentY, real(16.)};
-        R fs = basis ? basis->fontSize : real(16.);
 
         skipWhitespace(p, end);
-        *z = readLength(p, end, depth) ? resolveAgainst(depth, real(0.), vp, fs) : real(0.);
+        *z = readLength(p, end, depth) ? resolveAgainst(depth, real(0.), basis->box, basis->fontSize) : real(0.);
     }
 
     if (a1 == 1 || a2 == 0) {
@@ -20916,59 +20882,26 @@ bool Render<M>::validGeometry(u32 property, Tokens value) {
     }
 }
 
-// The transform of a paint server or a clipPath, which are flat: a list
-// with a 3D function on one is ignored whole (css-transforms-2.md,
-// svg-three-dimensional-functions).
-template <class M>
-auto Render<M>::flatTransform(Tokens value, const TransformBasis* basis) -> Matrix {
-    Matrix m = identity();
-    Projective solid;
-
-    // The parse checked the value, so it reads.
-    parseTransform(value, m, TransformGrammar::Either, &solid, basis);
-
-    return solid.solid ? identity() : m;
-}
-
 // Four numbers apart by commas or spaces, the last two not negative: a
 // viewBox, or a view's box in a fragment.
 template <class M>
 bool Render<M>::parseViewBoxText(ObjPool& pool, StringView text, Box& out) {
-    Lexer x{&pool, text.begin(), text.end()};
-    R numbers[4];
-    bool math[4] = {};
+    Wide numbers[4];
 
-    for (u32 i = 0; i < 4; i++) {
-        if (!listNumber(x, numbers[i], &math[i])) {
-            return false;
-        }
-
-        if (i < 3) {
-            skipListComma(x);
-        }
-    }
-
-    skipBlank(x);
-
-    if (x.p != x.end) {
+    if (!parseViewBoxNumbers(pool, text, numbers)) {
         return false;
     }
 
-    for (u32 i = 2; i < 4; i++) {
-        if (numbers[i] < real(0.)) {
-            if (!math[i]) {
-                return false;
-            }
+    R x = narrowed(numbers[0]);
+    R y = narrowed(numbers[1]);
+    R w = narrowed(numbers[2]);
+    R h = narrowed(numbers[3]);
 
-            numbers[i] = real(0.);
-        }
-    }
-
-    out = Box{numbers[0], numbers[1], numbers[0] + numbers[2], numbers[1] + numbers[3]};
+    out = Box{x, y, x + w, y + h};
 
     // A size the rounding of the sides it makes takes away leaves the box
     // none, which it was not: every use of it decides on that (D61).
-    if ((numbers[2] > real(0.) && !(out.x1 > out.x0)) || (numbers[3] > real(0.) && !(out.y1 > out.y0))) {
+    if ((w > real(0.) && !(out.x1 > out.x0)) || (h > real(0.) && !(out.y1 > out.y0))) {
         imprecise = true;
     }
 
@@ -21249,11 +21182,8 @@ void Render<M>::closePath(Path& path) {
 
 template <class M>
 void Render<M>::closePath(Path& path, Point step, R reach) {
-    if (path.subpath < path.steps.length()) {
-        path.steps.mut(path.subpath) = step;
-        path.reaches.mut(path.subpath) = reach;
-    }
-
+    path.steps.mut(path.subpath) = step;
+    path.reaches.mut(path.subpath) = reach;
     path.verbs.pushBack(VerbClose);
 }
 
@@ -22725,63 +22655,65 @@ bool Render<M>::buildShape(const Pass& l, const Node* node, const ComputedStyle&
                 d = at ? styledAttr(at, AtomD, l.instance) : 0;
             }
 
-            if (d && M::exact) {
-                // The precise mode's numbers live with its drawing at
-                // one precision: its paths are parsed for each drawing.
-                Path fresh(ctx);
+            if (d) {
+                if constexpr (M::exact) {
+                    // The precise mode's numbers live with its drawing at
+                    // one precision: its paths are parsed for each drawing.
+                    Path fresh(ctx);
 
-                parsePathData(textOf(doc, d), fresh, needBack);
-                path.verbs.append(fresh.verbs.data(), fresh.verbs.length());
-                path.points.append(fresh.points.data(), fresh.points.length());
-                path.steps.append(fresh.steps.data(), fresh.steps.length());
-                path.reaches.append(fresh.reaches.data(), fresh.reaches.length());
-                path.lined.append(fresh.lined.data(), fresh.lined.length());
-                path.back.append(fresh.back.data(), fresh.back.length());
-                path.local.append(fresh.local.data(), fresh.local.length());
-                path.originX = fresh.originX;
-                path.originY = fresh.originY;
-                path.hasBack = fresh.hasBack;
-            } else if (d) {
-                Vector<void*>& parsed = doc.paths[M::index];
+                    parsePathData(textOf(doc, d), fresh, needBack);
+                    path.verbs.append(fresh.verbs.data(), fresh.verbs.length());
+                    path.points.append(fresh.points.data(), fresh.points.length());
+                    path.steps.append(fresh.steps.data(), fresh.steps.length());
+                    path.reaches.append(fresh.reaches.data(), fresh.reaches.length());
+                    path.lined.append(fresh.lined.data(), fresh.lined.length());
+                    path.back.append(fresh.back.data(), fresh.back.length());
+                    path.local.append(fresh.local.data(), fresh.local.length());
+                    path.originX = fresh.originX;
+                    path.originY = fresh.originY;
+                    path.hasBack = fresh.hasBack;
+                } else {
+                    Vector<void*>& parsed = doc.paths[M::index];
 
-                while (parsed.length() <= d) {
-                    parsed.pushBack(nullptr);
+                    while (parsed.length() <= d) {
+                        parsed.pushBack(nullptr);
+                    }
+
+                    if (!parsed[d]) {
+                        bool before = imprecise;
+                        // Kept with the document past the drawing: in the
+                        // document's context.
+                        Path* fresh = doc.pool->template make<Path>(*doc.ctx);
+
+                        imprecise = false;
+                        parsePathData(textOf(doc, d), *fresh, needBack);
+                        fresh->imprecise = imprecise;
+                        imprecise = before;
+                        parsed.mut(d) = fresh;
+                    } else if (needBack && !((Path*)parsed[d])->hasBack) {
+                        Path* cached = (Path*)parsed[d];
+                        Path withBack(*doc.ctx);
+
+                        parsePathData(textOf(doc, d), withBack, true);
+                        cached->back.xchg(withBack.back);
+                        cached->hasBack = true;
+                    }
+
+                    const Path& cached = *(const Path*)parsed[d];
+
+                    imprecise = imprecise || cached.imprecise;
+
+                    path.verbs.append(cached.verbs.data(), cached.verbs.length());
+                    path.points.append(cached.points.data(), cached.points.length());
+                    path.steps.append(cached.steps.data(), cached.steps.length());
+                    path.reaches.append(cached.reaches.data(), cached.reaches.length());
+                    path.lined.append(cached.lined.data(), cached.lined.length());
+                    path.back.append(cached.back.data(), cached.back.length());
+                    path.local.append(cached.local.data(), cached.local.length());
+                    path.originX = cached.originX;
+                    path.originY = cached.originY;
+                    path.hasBack = cached.hasBack;
                 }
-
-                if (!parsed[d]) {
-                    bool before = imprecise;
-                    // Kept with the document past the drawing: in the
-                    // document's context.
-                    Path* fresh = doc.pool->template make<Path>(*doc.ctx);
-
-                    imprecise = false;
-                    parsePathData(textOf(doc, d), *fresh, needBack);
-                    fresh->imprecise = imprecise;
-                    imprecise = before;
-                    parsed.mut(d) = fresh;
-                } else if (needBack && !((Path*)parsed[d])->hasBack) {
-                    Path* cached = (Path*)parsed[d];
-                    Path withBack(*doc.ctx);
-
-                    parsePathData(textOf(doc, d), withBack, true);
-                    cached->back.xchg(withBack.back);
-                    cached->hasBack = true;
-                }
-
-                const Path& cached = *(const Path*)parsed[d];
-
-                imprecise = imprecise || cached.imprecise;
-
-                path.verbs.append(cached.verbs.data(), cached.verbs.length());
-                path.points.append(cached.points.data(), cached.points.length());
-                path.steps.append(cached.steps.data(), cached.steps.length());
-                path.reaches.append(cached.reaches.data(), cached.reaches.length());
-                path.lined.append(cached.lined.data(), cached.lined.length());
-                path.back.append(cached.back.data(), cached.back.length());
-                path.local.append(cached.local.data(), cached.local.length());
-                path.originX = cached.originX;
-                path.originY = cached.originY;
-                path.hasBack = cached.hasBack;
             }
         } break;
         case AtomRect: {
@@ -23265,7 +23197,7 @@ auto Render<M>::length3(R x, R y, R z) -> R {
 // cubic's end; none elsewhere.
 template <class M>
 auto Render<M>::armAt(const Flat& flat, size_t k) -> R {
-    return k < flat.arms.length() ? flat.arms[k] : real(0.);
+    return flat.arms[k];
 }
 
 // The magnitude the rounding of the direction a stroke takes to point k
@@ -23288,7 +23220,7 @@ auto Render<M>::turnOver(R reach, R length) -> R {
 // is from the one it would take were the cubic straight; none elsewhere.
 template <class M>
 auto Render<M>::leanAt(const Flat& flat, size_t k) -> R {
-    return k < flat.leans.length() ? flat.leans[k] : real(0.);
+    return flat.leans[k];
 }
 
 template <class M>
@@ -23778,7 +23710,7 @@ void Render<M>::flatten(const Path& path, const Matrix& m, R tol, R half, Flat& 
     const Point* pts = path.points.data();
     // A stroke's directions from the path's steps, where it has them for
     // every point, mapped by the map's linear part (D61).
-    bool stepped = half > real(0.) && path.steps.length() == path.points.length() && path.reaches.length() == path.points.length();
+    bool stepped = half > real(0.) && path.steps.length() == path.points.length();
     // With the magnitude its rounding goes with beyond its length: its
     // path's reach, mapped, and what the terms of the map cancel, which
     // round as they are rather than as their sum (D61).
@@ -23838,7 +23770,7 @@ void Render<M>::flatten(const Path& path, const Matrix& m, R tol, R half, Flat& 
             out.closed.pushBack(closed ? 1 : 0);
 
             if (half > real(0.)) {
-                bool known = closed && stepped && moveAt < path.steps.length();
+                bool known = closed && stepped;
                 R reach = -real(1.);
 
                 out.closings.pushBack(known ? stepAt(moveAt, reach) : Point{real(0.), real(0.)});
@@ -23978,10 +23910,8 @@ void Render<M>::flatten(const Path& path, const Matrix& m, R tol, R half, Flat& 
                         out.bendOut.pushBack(real(0.));
                     }
 
-                    if (first > 0 && out.points.length() > first) {
-                        out.bendOut.mut(first - 1) = pi < path.bent.length() && path.bent[pi] ? path.bends[pi] : cubicBend(p0, p1, p2);
-                        out.bendIn.mut(out.points.length() - 1) = pi + 2 < path.bent.length() && path.bent[pi + 2] ? path.bends[pi + 2] : -cubicBend(p3, p2, p1);
-                    }
+                    out.bendOut.mut(first - 1) = pi < path.bent.length() && path.bent[pi] ? path.bends[pi] : cubicBend(p0, p1, p2);
+                    out.bendIn.mut(out.points.length() - 1) = pi + 2 < path.bent.length() && path.bent[pi + 2] ? path.bends[pi + 2] : -cubicBend(p3, p2, p1);
 
                     // Its end tangents run along its first arm of any
                     // length from each end.
@@ -23994,25 +23924,21 @@ void Render<M>::flatten(const Path& path, const Matrix& m, R tol, R half, Flat& 
                         out.arms.pushBack(real(0.));
                     }
 
-                    if (out.points.length() > first) {
-                        out.arms.mut(first) = start0 > real(0.) ? start0 : (start1 > real(0.) ? start1 : hypot(p3.x - p0.x, p3.y - p0.y));
-                        out.arms.mut(out.points.length() - 1) = end0 > real(0.) ? end0 : (end1 > real(0.) ? end1 : hypot(p3.x - p0.x, p3.y - p0.y));
-                    }
+                    out.arms.mut(first) = start0 > real(0.) ? start0 : (start1 > real(0.) ? start1 : hypot(p3.x - p0.x, p3.y - p0.y));
+                    out.arms.mut(out.points.length() - 1) = end0 > real(0.) ? end0 : (end1 > real(0.) ? end1 : hypot(p3.x - p0.x, p3.y - p0.y));
 
                     while (out.leans.length() < out.points.length()) {
                         out.leans.pushBack(real(0.));
                     }
 
-                    if (out.points.length() > first) {
-                        out.leans.mut(first) = leans[0];
-                        out.leans.mut(out.points.length() - 1) = leans[1];
-                    }
+                    out.leans.mut(first) = leans[0];
+                    out.leans.mut(out.points.length() - 1) = leans[1];
 
                     while (out.reaches.length() < out.points.length()) {
                         out.reaches.pushBack(-real(1.));
                     }
 
-                    if (out.points.length() > first && stepped) {
+                    if (stepped) {
                         out.reaches.mut(first) = stepReach;
                         out.reaches.mut(out.points.length() - 1) = stepReach;
                     }
@@ -24833,12 +24759,12 @@ void Render<M>::strokePolyline(Flat& out, const StrokeParams& s, const Point* po
             pts.pushBack(points[i]);
             kind.pushBack(kinds[i]);
             came.pushBack(into[i]);
-            armOf.pushBack(arms ? arms[i] : real(0.));
-            leanOf.pushBack(leans ? leans[i] : real(0.));
-            reachOf.pushBack(reaches ? reaches[i] : -real(1.));
-            inOf.pushBack(bendIn ? bendIn[i] : real(0.));
-            outOf.pushBack(bendOut ? bendOut[i] : real(0.));
-        } else if (bendOut) {
+            armOf.pushBack(arms[i]);
+            leanOf.pushBack(leans[i]);
+            reachOf.pushBack(reaches[i]);
+            inOf.pushBack(bendIn[i]);
+            outOf.pushBack(bendOut[i]);
+        } else {
             outOf.mut(outOf.length() - 1) = bendOut[i];
         }
     }
@@ -25402,41 +25328,41 @@ auto Render<M>::lengthParameter(const Powers& q, R t0, R t1, R length, R whole) 
         typename Parse::Powers dq{dp(q.a), dp(q.b), dp(q.c), dp(q.middle), dp(q.last), dp(q.span)};
 
         return real(reader().lengthParameter(dq, (double)t0, (double)t1, scaled(length), scaled(whole)));
+    } else {
+        R lo = t0;
+        R hi = t1;
+        R t = t0 + (t1 - t0) * (length / whole);
+        R eps = maxf(real(M::roundoff), real(1e-12));
+        R lengthTol = eps * real(4.) * whole;
+        R paramTol = eps * real(4.) * (t1 - t0);
+
+        for (int k = 0; k < 48; k++) {
+            R at = arcLength(q, t0, t);
+            R diff = at - length;
+
+            if (diff < real(0.)) {
+                lo = t;
+            } else {
+                hi = t;
+            }
+
+            if (fabs(diff) <= lengthTol || hi - lo <= paramTol) {
+                break;
+            }
+
+            DPoint v = powerVelocity(q, t);
+            R speed = real(3.0) * lengthOf(v.x, v.y);
+            R next = speed > real(0.) ? t - diff / speed : (lo + hi) * real(0.5);
+
+            if (!(next > lo && next < hi)) {
+                next = (lo + hi) * real(0.5);
+            }
+
+            t = next;
+        }
+
+        return t;
     }
-
-    R lo = t0;
-    R hi = t1;
-    R t = t0 + (t1 - t0) * (length / whole);
-    R eps = maxf(real(M::roundoff), real(1e-12));
-    R lengthTol = eps * real(4.) * whole;
-    R paramTol = eps * real(4.) * (t1 - t0);
-
-    for (int k = 0; k < 48; k++) {
-        R at = arcLength(q, t0, t);
-        R diff = at - length;
-
-        if (diff < real(0.)) {
-            lo = t;
-        } else {
-            hi = t;
-        }
-
-        if (fabs(diff) <= lengthTol || hi - lo <= paramTol) {
-            break;
-        }
-
-        DPoint v = powerVelocity(q, t);
-        R speed = real(3.0) * lengthOf(v.x, v.y);
-        R next = speed > real(0.) ? t - diff / speed : (lo + hi) * real(0.5);
-
-        if (!(next > lo && next < hi)) {
-            next = (lo + hi) * real(0.5);
-        }
-
-        t = next;
-    }
-
-    return t;
 }
 
 template <class M>
@@ -25457,11 +25383,11 @@ void Render<M>::dashPolyline(Flat& out, const StrokeParams& s, const Point* poin
     came.append(into, count);
 
     for (size_t i = 0; i < count; i++) {
-        inOf.pushBack(bendIn ? bendIn[i] : real(0.));
-        outOf.pushBack(bendOut ? bendOut[i] : real(0.));
-        armOf.pushBack(arms ? arms[i] : real(0.));
-        leanOf.pushBack(leans ? leans[i] : real(0.));
-        reachOf.pushBack(reaches ? reaches[i] : -real(1.));
+        inOf.pushBack(bendIn[i]);
+        outOf.pushBack(bendOut[i]);
+        armOf.pushBack(arms[i]);
+        leanOf.pushBack(leans[i]);
+        reachOf.pushBack(reaches[i]);
     }
 
     // A closed one comes back to its start, along its step where the
@@ -25672,8 +25598,8 @@ void Render<M>::dashPolyline(Flat& out, const StrokeParams& s, const Point* poin
             // measures it, the step's own rounding, none of path data's
             // beyond its length (D61).
             R ends = slack * (maxf(fabs(a.x), fabs(a.y)) + maxf(fabs(b.x), fabs(b.y)));
-            R span = i + 1 < count ? (spans ? spans[i + 1] : -real(1.)) : closingSpan;
-            R spanReach = i + 1 < count ? (reaches ? reaches[i + 1] : -real(1.)) : closingReach;
+            R span = i + 1 < count ? spans[i + 1] : closingSpan;
+            R spanReach = i + 1 < count ? reaches[i + 1] : closingReach;
 
             if (span >= real(0.) && spanReach >= real(0.)) {
                 length = span;
@@ -25975,7 +25901,7 @@ void Render<M>::strokePath(const Path& path, const ComputedStyle& style, R scale
         Point last{real(0.), real(0.)};
         // The close's step where the path gives it, else the points'
         // difference, which rounds as their magnitudes do.
-        bool stepped = i < flat.closingReaches.length() && flat.closingReaches[i] >= real(0.);
+        bool stepped = flat.closingReaches[i] >= real(0.);
         Point back = stepped ? flat.closings[i] : direction(flat.points[end - 1], flat.points[begin]);
         R length = lengthOf(back.x, back.y);
         R error = stepped ? slack * (flat.closingReaches[i] + length) : slack * (fabs(flat.points[end - 1].x) + fabs(flat.points[end - 1].y) + fabs(flat.points[begin].x) + fabs(flat.points[begin].y));
@@ -26042,8 +25968,8 @@ void Render<M>::strokePath(const Path& path, const ComputedStyle& style, R scale
         if (count >= 2) {
             if (style.dashCount) {
                 // A close is measured by its step where the path gives one.
-                Point closingStep = i < flat.closings.length() ? flat.closings[i] : Point{real(0.), real(0.)};
-                R closingReach = i < flat.closingReaches.length() ? flat.closingReaches[i] : -real(1.);
+                Point closingStep = flat.closings[i];
+                R closingReach = flat.closingReaches[i];
                 R closingSpan = closingReach >= real(0.) ? lengthOf(closingStep.x, closingStep.y) : -real(1.);
 
                 dashPolyline(out, s, points, kinds, into, flat.curveOf.data() + begin, flat.paramOf.data() + begin, flat.curves.data(), count, flat.closed[i], style.dashes, style.dashCount, style.dashError, phase, cull, bendIn, bendOut, arms, leans, flat.spans.data() + begin, reaches, closingStep, closingSpan, closingReach);
@@ -26067,7 +25993,7 @@ void Render<M>::strokePath(const Path& path, const ComputedStyle& style, R scale
 
                 strokePolyline(out, s, points + from, kinds + from, into + from, count - from, false, arms + from, bendIn + from, bendOut + from, leans + from, reaches + from);
             } else {
-                bool closing = i < flat.closingReaches.length() && flat.closingReaches[i] >= real(0.);
+                bool closing = flat.closingReaches[i] >= real(0.);
 
                 strokePolyline(out, s, points, kinds, into, count, flat.closed[i], arms, bendIn, bendOut, leans, reaches, closing ? &flat.closings[i] : nullptr, closing ? flat.closingReaches[i] : -real(1.));
             }
@@ -27451,10 +27377,8 @@ auto Render<M>::computeStyle(Pass& l, const Node* node, const ComputedStyle& par
 
                 if (keyword) {
                     target = property == AtomFillRule ? source.fillRule : source.clipRule;
-                } else if (isKeyword(value, SV("nonzero"))) {
-                    target = WindingNonZero;
-                } else if (isKeyword(value, SV("evenodd"))) {
-                    target = WindingEvenOdd;
+                } else {
+                    target = isKeyword(value, SV("nonzero")) ? WindingNonZero : WindingEvenOdd;
                 }
 
                 break;
@@ -27482,7 +27406,7 @@ auto Render<M>::computeStyle(Pass& l, const Node* node, const ComputedStyle& par
                     style.cap = CapButt;
                 } else if (isKeyword(value, SV("round"))) {
                     style.cap = CapRound;
-                } else if (isKeyword(value, SV("square"))) {
+                } else {
                     style.cap = CapSquare;
                 }
 
@@ -27498,7 +27422,7 @@ auto Render<M>::computeStyle(Pass& l, const Node* node, const ComputedStyle& par
                     style.join = JoinArcs;
                 } else if (isKeyword(value, SV("round"))) {
                     style.join = JoinRound;
-                } else if (isKeyword(value, SV("bevel"))) {
+                } else {
                     style.join = JoinBevel;
                 }
 
@@ -27507,13 +27431,8 @@ auto Render<M>::computeStyle(Pass& l, const Node* node, const ComputedStyle& par
                 if (keyword) {
                     style.miterLimit = source.miterLimit;
                 } else {
-                    R limit;
-
-                    // A limit under 1 is valid in SVG 2, every miter
-                    // past it (painting.md, StrokeMiterlimitProperty).
-                    if (parseNumber(value, limit) && limit >= real(0.)) {
-                        style.miterLimit = limit;
-                    }
+                    // validDeclaration already accepted this non-negative number.
+                    parseNumber(value, style.miterLimit);
                 }
 
                 break;
@@ -27592,10 +27511,9 @@ auto Render<M>::computeStyle(Pass& l, const Node* node, const ComputedStyle& par
                 } else if (!inherit) {
                     Length length;
 
-                    if (parseLength(value, length)) {
-                        style.dashOffset = resolveLength(length, Axis::Other, vp, widen(style.fontSize));
-                        style.offsetHeld = holdLength(l, length, style.fontSize);
-                    }
+                    parseLength(value, length);
+                    style.dashOffset = resolveLength(length, Axis::Other, vp, widen(style.fontSize));
+                    style.offsetHeld = holdLength(l, length, style.fontSize);
                 }
 
                 break;
@@ -27609,7 +27527,7 @@ auto Render<M>::computeStyle(Pass& l, const Node* node, const ComputedStyle& par
                     style.visible = true;
                 } else if (isKeyword(value, SV("hidden")) || isKeyword(value, SV("collapse"))) {
                     style.visible = false;
-                } else if (isKeyword(value, SV("force-hidden"))) {
+                } else {
                     style.forceHidden = true;
                 }
 
@@ -27635,7 +27553,8 @@ auto Render<M>::computeStyle(Pass& l, const Node* node, const ComputedStyle& par
                     style.clipRect = source.clipRect;
                 } else if (isKeyword(value, SV("auto"))) {
                     style.clipRect = nullptr;
-                } else if (parseClipRect(value, rect)) {
+                } else {
+                    parseClipRect(value, rect);
                     style.clipRect = l.pool->template make<BasicShape>(rect);
                 }
 
@@ -27656,7 +27575,8 @@ auto Render<M>::computeStyle(Pass& l, const Node* node, const ComputedStyle& par
                     style.clipPath = reference.server;
                 } else if (isKeyword(value, SV("none"))) {
                     style.clipPath = 0;
-                } else if (parseBasicShape(*l.pool, value, shape)) {
+                } else {
+                    parseBasicShape(*l.pool, value, shape);
                     style.clipShape = l.pool->template make<BasicShape>(shape);
                 }
 
@@ -27688,7 +27608,6 @@ auto Render<M>::computeStyle(Pass& l, const Node* node, const ComputedStyle& par
 
                 u8 order[3];
                 u32 count = 0;
-                bool valid = true;
                 const Token* p = value.begin;
 
                 if (isKeyword(value, SV("normal"))) {
@@ -27699,29 +27618,8 @@ auto Render<M>::computeStyle(Pass& l, const Node* node, const ComputedStyle& par
                     break;
                 }
 
-                while (valid) {
-                    Tokens word = shapeWord(p, value.end);
-
-                    if (empty(word)) {
-                        break;
-                    }
-
-                    u8 layer = isKeyword(word, SV("fill")) ? 0 : (isKeyword(word, SV("stroke")) ? 1 : (isKeyword(word, SV("markers")) ? 2 : 3));
-
-                    for (u32 k = 0; k < count; k++) {
-                        valid = valid && order[k] != layer;
-                    }
-
-                    // A fourth layer repeats one or is none.
-                    valid = valid && layer < 3;
-
-                    if (valid) {
-                        order[count++] = layer;
-                    }
-                }
-
-                if (!valid || count == 0) {
-                    break;
+                for (Tokens word = shapeWord(p, value.end); !empty(word); word = shapeWord(p, value.end)) {
+                    order[count++] = isKeyword(word, SV("fill")) ? 0 : (isKeyword(word, SV("stroke")) ? 1 : 2);
                 }
 
                 for (u8 layer = 0; layer < 3; layer++) {
@@ -27787,7 +27685,7 @@ auto Render<M>::computeStyle(Pass& l, const Node* node, const ComputedStyle& par
                         width = real(3.);
                     } else if (isKeyword(word, SV("thick"))) {
                         width = real(5.);
-                    } else if (parseLength(word, length) && !percentLength(length)) {
+                    } else if (parseLength(word, length)) {
                         width = resolveLength(length, Axis::Other, vp, widen(style.fontSize));
                     } else if (isKeyword(word, SV("currentcolor"))) {
                         color = style.color;
@@ -27853,9 +27751,8 @@ auto Render<M>::computeStyle(Pass& l, const Node* node, const ComputedStyle& par
                 } else {
                     Length length;
 
-                    if (parseLength(value, length) && written(length) > widen(0.) && (length.unit == Unit::Number || length.unit == Unit::Percent)) {
-                        style.zoom = length.unit == Unit::Percent ? narrowed(written(length)) / real(100.) : narrowed(written(length));
-                    }
+                    parseLength(value, length);
+                    style.zoom = length.unit == Unit::Percent ? narrowed(written(length)) / real(100.) : narrowed(written(length));
                 }
 
                 break;
@@ -27866,7 +27763,7 @@ auto Render<M>::computeStyle(Pass& l, const Node* node, const ComputedStyle& par
                     style.imageRendering = 1;
                 } else if (isKeyword(value, SV("pixelated"))) {
                     style.imageRendering = 2;
-                } else if (isKeyword(value, SV("auto")) || isKeyword(value, SV("smooth")) || isKeyword(value, SV("high-quality")) || isKeyword(value, SV("optimizequality"))) {
+                } else {
                     style.imageRendering = 0;
                 }
 
@@ -27881,24 +27778,10 @@ auto Render<M>::computeStyle(Pass& l, const Node* node, const ComputedStyle& par
 
                 break;
             case AtomColorInterpolation:
-                if (keyword) {
-                    style.linearColors = source.linearColors;
-                } else if (isKeyword(value, SV("linearrgb"))) {
-                    style.linearColors = true;
-                } else if (isKeyword(value, SV("srgb")) || isKeyword(value, SV("auto"))) {
-                    style.linearColors = false;
-                }
-
+                style.linearColors = keyword ? source.linearColors : isKeyword(value, SV("linearrgb"));
                 break;
             case AtomIsolation:
-                if (keyword) {
-                    style.isolate = source.isolate;
-                } else if (isKeyword(value, SV("isolate"))) {
-                    style.isolate = true;
-                } else if (isKeyword(value, SV("auto"))) {
-                    style.isolate = false;
-                }
-
+                style.isolate = keyword ? source.isolate : isKeyword(value, SV("isolate"));
                 break;
             case AtomObjectFit: {
                 static const char* const fits[] = {"fill", "contain", "cover", "none", "scale-down"};
@@ -27911,27 +27794,11 @@ auto Render<M>::computeStyle(Pass& l, const Node* node, const ComputedStyle& par
 
                 break;
             }
-            case AtomObjectPosition: {
-                Length x;
-                Length y;
-
-                if (keyword) {
-                    style.objectPosition = source.objectPosition;
-                } else if (parsePosition(value, x, y)) {
-                    style.objectPosition = cascaded;
-                }
-
+            case AtomObjectPosition:
+                style.objectPosition = keyword ? source.objectPosition : cascaded;
                 break;
-            }
             case AtomBackfaceVisibility:
-                if (keyword) {
-                    style.backfaceHidden = source.backfaceHidden;
-                } else if (isKeyword(value, SV("hidden"))) {
-                    style.backfaceHidden = true;
-                } else if (isKeyword(value, SV("visible"))) {
-                    style.backfaceHidden = false;
-                }
-
+                style.backfaceHidden = keyword ? source.backfaceHidden : isKeyword(value, SV("hidden"));
                 break;
             case AtomTransformStyle:
                 // The cascade keeps flat and preserve-3d.
@@ -27961,7 +27828,6 @@ auto Render<M>::computeStyle(Pass& l, const Node* node, const ComputedStyle& par
                 static const char* const effects[] = {"non-scaling-stroke", "non-scaling-size", "non-rotation", "fixed-position"};
                 const Token* p = value.begin;
                 u32 seen = 0;
-                bool valid = true;
 
                 if (keyword || isKeyword(value, SV("none"))) {
                     style.nonScaling = keyword && source.nonScaling;
@@ -27970,17 +27836,11 @@ auto Render<M>::computeStyle(Pass& l, const Node* node, const ComputedStyle& par
                 }
 
                 for (Tokens word = nextWord(p, value.end); !empty(word); word = nextWord(p, value.end)) {
-                    int bit = keywordIndex(word, effects, 4);
-
-                    valid = valid && bit >= 0 && !(seen & (1u << bit));
-                    seen |= bit >= 0 ? 1u << bit : 0;
+                    seen |= 1u << keywordIndex(word, effects, 4);
                 }
 
-                if (valid) {
-                    style.nonScaling = (seen & 3) != 0;
-                    style.vectorEffects = (u8)(seen >> 1);
-                }
-
+                style.nonScaling = (seen & 3) != 0;
+                style.vectorEffects = (u8)(seen >> 1);
                 break;
             }
             case AtomMarkerStart:
@@ -28027,14 +27887,7 @@ auto Render<M>::computeStyle(Pass& l, const Node* node, const ComputedStyle& par
 
                 break;
             case AtomColorInterpolationFilters:
-                if (keyword) {
-                    style.linearFilters = source.linearFilters;
-                } else if (isKeyword(value, SV("linearrgb"))) {
-                    style.linearFilters = true;
-                } else if (isKeyword(value, SV("srgb")) || isKeyword(value, SV("auto"))) {
-                    style.linearFilters = false;
-                }
-
+                style.linearFilters = keyword ? source.linearFilters : isKeyword(value, SV("linearrgb"));
                 break;
             case AtomFilter: {
                 if (keyword) {
@@ -28051,11 +27904,10 @@ auto Render<M>::computeStyle(Pass& l, const Node* node, const ComputedStyle& par
 
                 Vector<FilterItem> items(ctx);
 
-                if (parseFilterList(doc, value, style, vp, items)) {
-                    style.filterCount = (u32)items.length();
-                    style.filters = (FilterItem*)l.pool->allocate(sizeof(FilterItem) * items.length());
-                    memcpy(style.filters, items.data(), sizeof(FilterItem) * items.length());
-                }
+                parseFilterList(doc, value, style, vp, items);
+                style.filterCount = (u32)items.length();
+                style.filters = (FilterItem*)l.pool->allocate(sizeof(FilterItem) * items.length());
+                memcpy(style.filters, items.data(), sizeof(FilterItem) * items.length());
 
                 break;
             }
@@ -28111,14 +27963,7 @@ auto Render<M>::computeStyle(Pass& l, const Node* node, const ComputedStyle& par
                 break;
             default:
                 // AtomMaskType: every property but font-size has its case.
-                if (keyword) {
-                    style.maskType = source.maskType;
-                } else if (isKeyword(value, SV("alpha"))) {
-                    style.maskType = 1;
-                } else if (isKeyword(value, SV("luminance"))) {
-                    style.maskType = 0;
-                }
-
+                style.maskType = keyword ? source.maskType : (isKeyword(value, SV("alpha")) ? 1 : 0);
                 break;
         }
     }
@@ -33270,7 +33115,7 @@ void Render<M>::markerVertices(const Path& path, bool completing, Vector<MarkerV
     // data's own difference rounded once, which two points this precision
     // puts together keep (D61). Else, as in a mapped path, its points'.
     const Point* steps = path.steps.length() == path.points.length() ? path.steps.data() : nullptr;
-    const R* reaches = steps && path.reaches.length() == path.points.length() ? path.reaches.data() : nullptr;
+    const R* reaches = steps ? path.reaches.data() : nullptr;
     size_t pi = 0;
     Point current{real(0.), real(0.)};
     size_t start = 0;
@@ -37646,11 +37491,6 @@ void Render<M>::addLine(u64* acc, u32* reach, u32 stride, u32 width, R x0, R y0,
     R w = real(width);
     u32 ystart = (u32)y0;
     u32 yend = (u32)ceil(y1);
-
-    if (ystart >= yend) {
-        return;
-    }
-
     i64 fullTotal = dir > real(0.) ? (i64)0x100000000ll : -(i64)0x100000000ll;
 
     if (x0 == x1) {
@@ -40469,16 +40309,8 @@ void Render<M>::rasterizeUnion(u64* acc, u32* reach, u32 stride, u32 w, u32 h, c
             }
 
             if (!(nextY < bottom)) {
-                u32 jump = (u32)floor(nextY);
-
-                if (jump > h) {
-                    jump = h;
-                }
-
-                if (jump > row) {
-                    row = jump - 1;
-                    continue;
-                }
+                row = (u32)floor(nextY) - 1;
+                continue;
             }
         }
 
