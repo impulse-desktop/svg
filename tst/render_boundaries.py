@@ -575,6 +575,8 @@ def cases():
         + exact_px_rects + exact_pat_uses +
         '<rect x="0" y="0" width="4" height="4" fill="lime" filter="url(#f_turb_tr)"/>'
         '<rect x="0" y="0" width="2" height="2" style="fill: color-mix(in oklab, black 50%, lime)"/>'
+        '<rect x="0" y="0" width="2" height="2" fill="color(srgb -15482545565946354763693e-25 0 2170147727792583717044e-25)"/>'
+        '<path d="M 0 0 L 8 0 L 8 0.000000000116415321826934814453125 L 0 0.000000000116415321826934814453125 Z M 0 1 L 8 1 L 8 1.000000000349245965480804443359375 L 0 1.000000000349245965480804443359375 Z" fill="lime"/>'
         '<rect x="0" y="0" width="2" height="2" fill="color(xyz-d65 -1 0 0)"/>'
         '<rect x="0" y="0" width="2" height="2" fill="oklab(0.01 -10 -10)"/>'
         '<rect x="0" y="2" width="2" height="2" fill="oklab(0.5 -0.4 -0.4)"/>'
@@ -605,6 +607,13 @@ def cases():
         f'<rect x="0" y="3" width="calc(({big15} + {adds4500}) * 0 + 8)" height="3" fill="lime"/>'
         f'<rect x="0" y="6" width="calc(({big90} + {adds900}) * 0 + 8)" height="2" fill="lime"/>'
     ), GREEN, ['--precision=precise']
+    # Trigger ExactState cumulative work budget (SVG_RENDER_UNSTABLE, rc=4) without exceeding exactLimbLimit.
+    wp = 'pow(2147483647, 2000)'
+    for _ in range(5):
+        wp = f'({wp} * {wp})'
+    yield 'exact-work-limit', (
+        ''.join(f'<rect x="calc(({wp}) * 0 * 1em)" y="0" width="8" height="8" fill="lime"/>' for _ in range(2))
+    ), 'unstable', ['--precision=precise']
 
     # Cover exactPass (lightOf, blendLinear on shape, flats heldRow, conic & windowed pattern & image paintAt).
     to_green_def = '<filter id="to_green" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8"><feColorMatrix type="matrix" values="0 0 0 0 0  0 0 0 0 1  0 0 0 0 0  0 0 0 0 1"/></filter>'
@@ -1058,7 +1067,7 @@ def cases():
         'filter="url(#to_green)" style="background: '
         'linear-gradient(rgb(0 255 0) 0%, rgb(none 255 0) 50%, rgb(255 255 0) 100%), '
         'linear-gradient(rgb(255 0 0) 0%, rgb(none 0 0) 50%), '
-        'linear-gradient(in oklab, oklab(none none none / none), oklab(none none none / none)), '
+        'linear-gradient(oklab(none none none / none), oklab(none none none / none)), '
         'linear-gradient(rgb(10 20 30), rgb(10 40 30), rgb(10 40 50)), '
         'linear-gradient(color(srgb none 1 0 / none), color(xyz-d65 none 1 0))"',
     ), GREEN
@@ -1066,7 +1075,9 @@ def cases():
         '<defs>' + to_green_def + '</defs>',
         'filter="url(#to_green)" style="background: '
         'repeating-radial-gradient(0px 0px, red 0px, red 0px, 0px, blue 2px, 3px, red 4px, 6px, blue 6px), '
-        'repeating-linear-gradient(red 0px, 0px, blue 0.001px, 0.0005px, green 0.002px, 0.002px, yellow 0.002px)"',
+        'repeating-linear-gradient(red 0px, 0px, blue 0.001px, 0.0005px, green 0.002px, 0.002px, yellow 0.002px), '
+        'repeating-linear-gradient(red 0px, 0.00025px, blue 0.001px), '
+        'repeating-linear-gradient(red 0px, 0.001px, blue 0.001px)"',
     ), GREEN
     # Deep nesting at depth 256 for inherited geometry/context hops, root display:none, and merged evenodd sideB > 0.
     yield 'deep-nesting-256', (
@@ -1120,6 +1131,159 @@ def cases():
         '<rect x="calc(round(nearest, 5px, calc(infinity * 1px)))" y="20" width="1" height="1" fill="red"/>'
         + RECT + '</svg>'
     ), GREEN
+    # Batch 11: close remaining DA=0 blocks (surfaceMiddle !plain.wide, rootContent viewBox overflow, lowerOnLayer empty,
+    # polygonPlane overflow/zero-normal, paintSpan SpreadRepeat steep, exactCut words==1 inside, exactRest left windings),
+    # F32/F64 split-coverage lines, coneShare zero-slope/axis, capBlur >4096, cutStroke/invert/placedOn/rasterizeUnion branches.
+    yield 'surface-middle-nonwide', (
+        '<defs>'
+        '<linearGradient id="g_nw" gradientUnits="userSpaceOnUse" x1="-1e7" y1="0" x2="1e7" y2="0">'
+        '<stop offset="0" stop-color="lime"/><stop offset="1" stop-color="lime"/>'
+        '</linearGradient>'
+        '</defs>'
+        '<g transform="rotate(30) translate(1e7, 0)"><rect x="-1e7" y="-1e7" width="2e7" height="2e7" fill="url(#g_nw)"/></g>'
+        + RECT
+    ), GREEN, ['--precision=float']
+    vb_x_uri = 'data:image/svg+xml;base64,' + base64.b64encode(
+        b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="1e8 0 1 1"><rect x="1e8" y="0" width="1" height="1" fill="lime"/></svg>'
+    ).decode()
+    vb_y_uri = 'data:image/svg+xml;base64,' + base64.b64encode(
+        b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 1e8 1 1"><rect x="0" y="1e8" width="1" height="1" fill="lime"/></svg>'
+    ).decode()
+    yield 'root-content-vb-overflow-x', f'<image width="8" height="8" href="{vb_x_uri}"/>' + RECT, GREEN, ['--precision=float']
+    yield 'root-content-vb-overflow-y', f'<image width="8" height="8" href="{vb_y_uri}"/>' + RECT, GREEN, ['--precision=float']
+    yield 'lower-on-layer-empty', (
+        '<g style="transform: perspective(100px) rotateY(30deg)">'
+        '<path d="M 2 2 L 6 2" fill="lime" stroke="none"/>'
+        '<rect x="2" y="2" width="0" height="4" fill="lime"/>'
+        '</g>'
+        + RECT
+    ), GREEN
+    yield 'polygon-plane-overflow', (
+        '<g style="transform-style: preserve-3d">'
+        '<rect width="8" height="8" fill="lime" style="transform: translate3d(1e38px, 1e38px, 1e38px) scale3d(10, 10, 10)"/>'
+        '<rect width="8" height="8" fill="lime" style="transform: translate3d(1px, 1px, 1px)"/>'
+        '</g>'
+        + RECT
+    ), GREEN, ['--precision=float']
+    yield 'paint-span-repeat-steep', (
+        '<defs>'
+        '<linearGradient id="g_rs" spreadMethod="repeat" gradientUnits="userSpaceOnUse" x1="-100000" y1="0" x2="-99999" y2="0" gradientTransform="translate(100000, 0)">'
+        '<stop offset="0" stop-color="red"/><stop offset="0.001" stop-color="lime"/><stop offset="1" stop-color="red"/>'
+        '</linearGradient>'
+        '</defs>'
+        '<rect x="0" y="0" width="8" height="8" fill="url(#g_rs)"/>'
+        + RECT
+    ), GREEN, ['--precision=float']
+    yield 'exact-cut-words1-and-linear', (
+        '<rect x="0" y="0" width="8" height="8" fill="lime" fill-opacity="0.5"/>'
+        '<path d="M 0.5 0 L 1 0 L 1 1 Z" fill="red" fill-opacity="0.5"/>'
+        '<g color-interpolation="linearRGB">'
+        '<rect x="0" y="0" width="8" height="8" fill="lime"/>'
+        '<path d="M 0.25 0 L 0.75 0 L 0.75 1 L 0.25 1 Z" fill="lime"/>'
+        '</g>'
+        '<g color-interpolation="linearRGB" opacity="0"><path d="M 0.25 0 L 0.75 0 L 0.75 1 L 0.25 1 Z" fill="red"/></g>'
+        '<g style="mix-blend-mode: multiply" opacity="0"><path d="M 0.25 0 L 0.75 0 L 0.75 1 L 0.25 1 Z" fill="red"/></g>'
+        + RECT
+    ), GREEN
+    rest_edges = ''.join(
+        f'<path d="M {x:.6f} 0 L {x:.6f} 1 L {x + 0.000005:.6f} 1 L {x + 0.000005:.6f} 0 Z" fill="red" fill-opacity="0.5"/>'
+        for x in [0.000001, 0.000010, 0.000062, 0.000068, 0.000074, 0.000080]
+    )
+    yield 'exact-rest-left-windings', (
+        '<rect x="0" y="0" width="8" height="0.5" fill="lime" fill-opacity="0.5"/>'
+        + rest_edges
+        + RECT
+    ), GREEN
+    empty_svg_uri = 'data:image/svg+xml;base64,' + base64.b64encode(
+        b'<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0"></svg>'
+    ).decode()
+    px2_png_uri = green_png()
+    yield 'f32-split-closures', (
+        '<defs>'
+        '<filter id="fc_pa" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
+        '<feConvolveMatrix order="3" kernelMatrix="0 0 0 0 1 0 0 0 0" preserveAlpha="true"/>'
+        '</filter>'
+        '<filter id="fc_em" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
+        '<feConvolveMatrix in="FillPaint" order="3" kernelMatrix="0 0 0 0 1 0 0 0 0" kernelUnitLength="2"/>'
+        '</filter>'
+        '<filter id="fl_cone" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
+        '<feDiffuseLighting surfaceScale="0" lighting-color="lime"><feSpotLight x="4" y="4" z="0" pointsAtX="4" pointsAtY="4" pointsAtZ="-1" limitingConeAngle="90"/></feDiffuseLighting>'
+        '</filter>'
+        '<filter id="fl_cone2" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
+        '<feDiffuseLighting surfaceScale="0" lighting-color="lime"><feSpotLight x="4" y="4" z="0" pointsAtX="4" pointsAtY="4" pointsAtZ="-1" limitingConeAngle="89.9"/></feDiffuseLighting>'
+        '</filter>'
+        '<filter id="fl_cone3" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
+        '<feSpecularLighting surfaceScale="0" specularConstant="1" specularExponent="0" lighting-color="lime"><feSpotLight x="4" y="4" z="0" pointsAtX="5" pointsAtY="4" pointsAtZ="0" limitingConeAngle="45"/></feSpecularLighting>'
+        '</filter>'
+        '<pattern id="pat_sc" width="4" height="4" patternUnits="userSpaceOnUse" patternTransform="scale(2.5)"><rect width="4" height="4" fill="lime"/></pattern>'
+        '<pattern id="pat_em" width="4" height="4" patternUnits="userSpaceOnUse"></pattern>'
+        '<radialGradient id="rg_bey" gradientUnits="userSpaceOnUse" cx="1" cy="1" r="1" fx="5" fy="1" fr="0">'
+        '<stop offset="0" stop-color="lime"/><stop offset="1" stop-color="lime"/>'
+        '</radialGradient>'
+        '<filter id="f_pa_rg" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8"><feOffset in="FillPaint"/></filter>'
+        '</defs>'
+        '<rect x="0" y="0" width="8" height="8" fill="lime" fill-opacity="0.5" filter="url(#fc_pa)"/>'
+        '<rect x="0" y="0" width="8" height="8" fill="none" filter="url(#fc_em)"/>'
+        '<rect x="0" y="0" width="8" height="8" fill="lime" filter="url(#fl_cone)"/>'
+        '<rect x="0" y="0" width="8" height="8" fill="lime" filter="url(#fl_cone2)"/>'
+        '<rect x="0" y="0" width="8" height="8" fill="lime" filter="url(#fl_cone3)"/>'
+        '<rect x="0" y="0" width="8" height="8" fill="url(#pat_sc)" fill-opacity="0.5"/>'
+        '<rect x="0" y="0" width="8" height="8" fill="url(#pat_em)" filter="url(#f_pa_rg)"/>'
+        '<rect x="0" y="0" width="8" height="8" fill="url(#rg_bey)" filter="url(#f_pa_rg)"/>'
+        f'<rect x="0" y="0" width="8" height="8" fill="lime" style="mask-image: url({empty_svg_uri})"/>'
+        f'<image x="2" y="2" width="4" height="4" href="{px2_png_uri}" transform="rotate(15)"/>'
+        '<path d="M -1e7 2 L 2 2 A 4 4 0 0 1 6 6 Z L 7 7 Z" fill="none" stroke="lime" stroke-width="2" stroke-linejoin="arcs"/>'
+        '<path d="M 2 2 C -1e7 2 -1e7 6 2 6 Z" fill="none" stroke="lime" stroke-width="2"/>'
+        '<path d="M -1e7 4 C 2 4 4 4 -1e7 5 L 4 5 M -1e7 -1e7 C -1e7 -1e7 0 -1e7 4 -1e7 M -1e7 1e7 C -1e7 1e7 0 1e7 4 1e7 M -1e7 4 L -1e7 4 Z" fill="none" stroke="lime" stroke-width="2"/>'
+        '<path d="M -1e7 0 C -1e7 2 -1e7 6 -1e7 8 L 4 8 L 4 0 Z" fill="lime"/>'
+        '<path d="M 10000000000000000001 1e" fill="none" stroke="none"/>'
+        '<path d="M 2 -5 L 6 -5 L 6 -1 L 2 -1 Z M 4 4 L 5 4" fill="lime"/>'
+        '<g transform="matrix(0, 1.0000001, 0, 1, 0, 0)"><rect width="4" height="4" fill="red"/></g>'
+        '<g transform="matrix(0, 0, 1.0000001, 1, 0, 0)"><rect width="4" height="4" fill="red"/></g>'
+        '<g transform="matrix(0, 0, 0, 1.0000001, 0, 0)"><rect width="4" height="4" fill="red"/></g>'
+        '<g transform="matrix(1, 3, 1.0000001, 3.0000003, 0, 0)"><rect width="4" height="4" fill="red"/></g>'
+        + RECT
+    ), GREEN, ['--precision=float']
+    yield 'f64-split-closures', (
+        '<defs>'
+        '<filter id="ft_0" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8"><feTurbulence numOctaves="0"/></filter>'
+        '<filter id="ft_b0" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8"><feTurbulence baseFrequency="0"/></filter>'
+        '<filter id="ft_eb" filterUnits="userSpaceOnUse" x="0" y="0" width="0" height="0"><feTurbulence baseFrequency="0.1"/></filter>'
+        '<filter id="f_bgl" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8" color-interpolation-filters="linearRGB">'
+        '<feBlend in="SourceGraphic" in2="BackgroundImage" mode="normal"/>'
+        '</filter>'
+        '<filter id="f_dm" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
+        '<feFlood flood-color="lime" result="a"/><feDisplacementMap in="SourceGraphic" in2="a" scale="1"/>'
+        '</filter>'
+        '<radialGradient id="rg_bey2" gradientUnits="userSpaceOnUse" cx="1" cy="1" r="1" fx="5" fy="1" fr="0">'
+        '<stop offset="0" stop-color="lime"/><stop offset="1" stop-color="lime"/>'
+        '</radialGradient>'
+        '<pattern id="pat_em2" width="4" height="4" patternUnits="userSpaceOnUse"></pattern>'
+        '<filter id="f_pa2" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8"><feOffset in="FillPaint"/></filter>'
+        '<rect id="u_var" width="2" height="2" style="fill: var(--c, lime)"/>'
+        '</defs>'
+        '<g style="--c: lime"><use href="#u_var" filter="url(#ft_0)"/></g>'
+        '<circle cx="4" cy="4" r="0" fill="lime" filter="url(#ft_b0)"/>'
+        '<rect width="8" height="8" fill="lime" filter="url(#ft_eb)"/>'
+        '<g enable-background="new"><rect width="8" height="8" fill="lime"/><rect width="8" height="8" fill="lime" filter="url(#f_bgl)"/></g>'
+        '<rect width="8" height="8" fill="lime" filter="url(#f_dm)"/>'
+        '<rect width="8" height="8" fill="url(#rg_bey2)" filter="url(#f_pa2)"/>'
+        '<rect width="8" height="8" fill="url(#pat_em2)" filter="url(#f_pa2)"/>'
+        '<path d="M 2 2 A 4 4 0 0 1 2 2" fill="none" stroke="lime"/>'
+        + RECT
+    ), GREEN, ['--precision=double']
+    yield 'blur-cap-wide', (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="4100" height="1">'
+        '<defs><filter id="b_dup" filterUnits="userSpaceOnUse" x="0" y="0" width="4100" height="1">'
+        '<feGaussianBlur stdDeviation="1 1" edgeMode="duplicate"/></filter></defs>'
+        '<rect width="4100" height="1" fill="lime" filter="url(#b_dup)"/></svg>'
+    ), (4100, 1)
+    yield 'blur-cap-tall', (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="4100">'
+        '<defs><filter id="b_dup2" filterUnits="userSpaceOnUse" x="0" y="0" width="1" height="4100">'
+        '<feGaussianBlur stdDeviation="1 1" edgeMode="duplicate"/></filter></defs>'
+        '<rect width="1" height="4100" fill="lime" filter="url(#b_dup2)"/></svg>'
+    ), (1, 4100)
 
 
 def main():
@@ -1136,8 +1300,14 @@ def main():
                 source.write_bytes(content)
             else:
                 source.write_text(content if content.startswith('<svg ') else document(content))
-            cmd = [binary, *extra, 'render', str(source), str(output), str(SIDE), str(SIDE)]
+            w, h = expected if isinstance(expected, tuple) else (SIDE, SIDE)
+            cmd = [binary, *extra, 'render', str(source), str(output), str(w), str(h)]
             done = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            if expected == 'unstable':
+                if done.returncode != 4:
+                    failures.append(f'{name} (rc={done.returncode}, expected 4)')
+                count += 1
+                continue
             if extra in (['--precision=float'], ['--precision=double']) and done.returncode == 3:
                 count += 1
                 continue
@@ -1146,7 +1316,10 @@ def main():
                 count += 1
                 continue
             width, height, pixels = canon.decode(output)
-            if (width, height) != (SIDE, SIDE) or bytes(pixels) != expected:
+            if isinstance(expected, tuple):
+                if (width, height) != expected:
+                    failures.append(name)
+            elif (width, height) != (SIDE, SIDE) or bytes(pixels) != expected:
                 failures.append(name)
             count += 1
     if failures:

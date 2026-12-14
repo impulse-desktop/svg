@@ -2028,6 +2028,10 @@ namespace {
     // exponential of a large negative number does, is not one the mode can
     // draw, and fails as unstable (D62).
     static constexpr u64 exactLimbLimit = (u64)1 << 15;
+    // Cumulative limb-work budget for a single precise-mode render pass,
+    // bounding superlinear gcd/multiply chains on adversarial inputs while
+    // leaving ample headroom for legitimate drawings.
+    static constexpr u64 exactLimbWorkLimit = 1500000000ull;
 
     // An integer: its magnitude's limbs, least significant first, none high
     // of zero, and its sign; zero has no limbs and is not negative.
@@ -2787,15 +2791,15 @@ Exact Exact::operator-() const {
 }
 
 namespace {
-    static inline bool isfinite(const Exact& a) {
+    static inline bool isfinite(Exact a) {
         return a.kind < NumberKind::Infinity;
     }
 
-    static inline bool isnan(const Exact& a) {
+    static inline bool isnan(Exact a) {
         return a.kind == NumberKind::NotANumber;
     }
 
-    static inline bool isinf(const Exact& a) {
+    static inline bool isinf(Exact a) {
         return a.kind == NumberKind::Infinity || a.kind == NumberKind::NegativeInfinity;
     }
 
@@ -2973,7 +2977,7 @@ namespace {
         return ra == 1 || ra == -1 ? 3 : 0;
     }
 
-    static Exact operator+(const Exact& a, const Exact& b) {
+    static Exact operator+(Exact a, Exact b) {
         Exact r;
 
         if (exactAddWords(a, b, false, r) || exactAddKinds(a, b, false, r)) {
@@ -2983,7 +2987,7 @@ namespace {
         return exactAddSlow(a, b, false);
     }
 
-    static Exact operator-(const Exact& a, const Exact& b) {
+    static Exact operator-(Exact a, Exact b) {
         Exact r;
 
         if (exactAddWords(a, b, true, r) || exactAddKinds(a, b, true, r)) {
@@ -2993,7 +2997,7 @@ namespace {
         return exactAddSlow(a, b, true);
     }
 
-    static Exact operator*(const Exact& a, const Exact& b) {
+    static Exact operator*(Exact a, Exact b) {
         Exact r;
 
         if (exactMultiplyWords(a, b, r) || exactMultiplyKinds(a, b, r)) {
@@ -3003,7 +3007,7 @@ namespace {
         return exactMultiplySlow(a, b);
     }
 
-    static Exact operator/(const Exact& a, const Exact& b) {
+    static Exact operator/(Exact a, Exact b) {
         Exact r;
 
         if (exactDivideWords(a, b, r) || exactDivideKinds(a, b, r)) {
@@ -3044,29 +3048,29 @@ namespace {
         return c == 3 ? exactCompareSlow(a, b) : c;
     }
 
-    static bool operator==(const Exact& a, const Exact& b) {
+    static bool operator==(Exact a, Exact b) {
         return exactCompare(a, b) == 0;
     }
 
-    static bool operator!=(const Exact& a, const Exact& b) {
+    static bool operator!=(Exact a, Exact b) {
         return exactCompare(a, b) != 0;
     }
 
-    static bool operator<(const Exact& a, const Exact& b) {
+    static bool operator<(Exact a, Exact b) {
         return exactCompare(a, b) == -1;
     }
 
-    static bool operator>(const Exact& a, const Exact& b) {
+    static bool operator>(Exact a, Exact b) {
         return exactCompare(a, b) == 1;
     }
 
-    static bool operator<=(const Exact& a, const Exact& b) {
+    static bool operator<=(Exact a, Exact b) {
         int c = exactCompare(a, b);
 
         return c == -1 || c == 0;
     }
 
-    static bool operator>=(const Exact& a, const Exact& b) {
+    static bool operator>=(Exact a, Exact b) {
         int c = exactCompare(a, b);
 
         return c == 1 || c == 0;
@@ -3074,21 +3078,21 @@ namespace {
 
     // The functions of the C library on the precise mode's numbers, made
     // after the state they reach.
-    static Exact fabs(const Exact& a);
-    static bool isnormal(const Exact& a);
-    static bool signbit(const Exact& a);
-    static Exact copysign(const Exact& a, const Exact& b);
-    static Exact floor(const Exact& a);
-    static Exact ceil(const Exact& a);
-    static Exact trunc(const Exact& a);
-    static Exact round(const Exact& a);
-    static Exact rint(const Exact& a);
-    static Exact fmod(const Exact& a, const Exact& b);
-    static Exact fma(const Exact& a, const Exact& b, const Exact& c);
-    static Exact fmin(const Exact& a, const Exact& b);
-    static Exact fmax(const Exact& a, const Exact& b);
-    static Exact ldexp(const Exact& a, int e);
-    static int ilogb(const Exact& a);
+    static Exact fabs(Exact a);
+    static bool isnormal(Exact a);
+    static bool signbit(Exact a);
+    static Exact copysign(Exact a, Exact b);
+    static Exact floor(Exact a);
+    static Exact ceil(Exact a);
+    static Exact trunc(Exact a);
+    static Exact round(Exact a);
+    static Exact rint(Exact a);
+    static Exact fmod(Exact a, Exact b);
+    static Exact fma(Exact a, Exact b, Exact c);
+    static Exact fmin(Exact a, Exact b);
+    static Exact fmax(Exact a, Exact b);
+    static Exact ldexp(Exact a, int e);
+    static int ilogb(Exact a);
 
     // The state of the precise mode's numbers for a drawing at one precision
     // (D62): the memory they are kept in and its collector, the operations'
@@ -3117,6 +3121,7 @@ namespace {
         // The precision of the precise mode's functions: so many bits past their
         // value's leading one, and some more (D62).
         u64 exactBits = 64;
+        u64 exactWork = 0;
         // pi and ln 2 at the drawing's bits and 256 more, computed once a
         // drawing: at 64 bits fewer or less, their leading bits; past that by
         // their series.
@@ -3147,6 +3152,7 @@ namespace {
         void exactScratchRelease(ExactChunk* chunk, size_t used);
         void exactScratchFree();
         void* exactAllocate(size_t bytes);
+        void exactStep(u64 work);
         u64* exactLimbs(u64 count);
         u32 trimmed(const u64* a, u32 n);
         int magnitudeCompare(const u64* a, u32 an, const u64* b, u32 bn);
@@ -3804,7 +3810,17 @@ void* ExactState::exactAllocate(size_t bytes) {
     return exactScratchAllocate(bytes);
 }
 
+void ExactState::exactStep(u64 work) {
+    exactWork += work;
+
+    if (exactWork > exactLimbWorkLimit) {
+        fail(ctx->fail, SVG_RENDER_UNSTABLE);
+    }
+}
+
 u64* ExactState::exactLimbs(u64 count) {
+    exactStep(count);
+
     if (count > exactLimbLimit) {
         fail(ctx->fail, SVG_RENDER_UNSTABLE);
     }
@@ -3876,6 +3892,8 @@ u32 ExactState::magnitudeSubtract(u64* r, const u64* a, u32 an, const u64* b, u3
 
 // r = a b, r of an + bn limbs, not a or b.
 u32 ExactState::magnitudeMultiply(u64* r, const u64* a, u32 an, const u64* b, u32 bn) {
+    exactStep((u64)an * bn);
+
     for (u32 i = 0; i < an + bn; i++) {
         r[i] = 0;
     }
@@ -4040,6 +4058,8 @@ void ExactState::magnitudeDivide(u64* q, u32& qn, u64* r, u32& rn, const u64* a,
 
     // Both shifted for the divisor's top bit to be set, which keeps each
     // estimated digit within two of the true one.
+    exactStep((u64)(an - bn + 1) * bn);
+
     u32 s = (u32)__builtin_clzll(b[bn - 1]);
     u64* v = exactLimbs(bn);
     u64* u = exactLimbs((u64)an + 1);
@@ -4328,6 +4348,8 @@ BigInt ExactState::bigGcd(const BigInt& a, const BigInt& b) {
     }
 
     while (yn > 1) {
+        exactStep(xn);
+
         u64 shift = 64 * (u64)xn - (u64)__builtin_clzll(x[xn - 1]) - 62;
         i64 xh = (i64)bitsFrom(x, xn, shift);
         i64 yh = (i64)bitsFrom(y, yn, shift);
@@ -5362,10 +5384,12 @@ Exact ExactState::exactWhole(const Exact& a0, ExactRounding mode) {
                 away = !below;
             } else if (mode != ExactRounding::Trunc) {
                 // Against a half: twice the rest against the denominator.
+                // Exact half-integers for rint() always fit in words (|v| <= 2^32),
+                // so any exact half reaching big-integer rounding is Round (away from zero).
                 BigInt twice = bigShiftLeft(bigAbs(r), 1);
                 int c = magnitudeCompare(twice.limbs, twice.count, q->den.limbs, q->den.count);
 
-                away = c > 0 || (c == 0 && (mode == ExactRounding::Round || (t.count && (t.limbs[0] & 1))));
+                away = c >= 0;
             }
 
             if (away) {
@@ -5835,7 +5859,7 @@ namespace {
     // The functions of the C library on the precise mode's numbers: on
     // their words and kinds what they need no state for, else what the
     // state gives (D62).
-    static inline Exact fabs(const Exact& a) {
+    static inline Exact fabs(Exact a) {
         if (exactSignBit(a)) {
             return -a;
         }
@@ -5843,41 +5867,41 @@ namespace {
         return a;
     }
 
-    static inline bool isnormal(const Exact& a) {
+    static inline bool isnormal(Exact a) {
         int rank = exactRank(a);
 
         return rank == 1 || rank == -1;
     }
 
-    [[maybe_unused]] static inline bool signbit(const Exact& a) {
+    [[maybe_unused]] static inline bool signbit(Exact a) {
         return exactSignBit(a);
     }
 
-    static inline Exact floor(const Exact& a) {
+    static inline Exact floor(Exact a) {
         return exactWholeOf(a, ExactRounding::Floor);
     }
 
-    static inline Exact ceil(const Exact& a) {
+    static inline Exact ceil(Exact a) {
         return exactWholeOf(a, ExactRounding::Ceil);
     }
 
-    static inline Exact trunc(const Exact& a) {
+    static inline Exact trunc(Exact a) {
         return exactWholeOf(a, ExactRounding::Trunc);
     }
 
     // Halves away from zero, as round does.
-    static inline Exact round(const Exact& a) {
+    static inline Exact round(Exact a) {
         return exactWholeOf(a, ExactRounding::Round);
     }
 
     // Halves to even.
-    static inline Exact rint(const Exact& a) {
+    static inline Exact rint(Exact a) {
         return exactWholeOf(a, ExactRounding::Rint);
     }
 
     // As C's: not-a-number of an infinity or of a zero divisor, a dividend
     // that is a zero or finite against an infinity itself.
-    static inline Exact fmod(const Exact& a, const Exact& b) {
+    static inline Exact fmod(Exact a, Exact b) {
         if (isnan(a) || isinf(a)) {
             return exactCarried(Exact::ofKind(NumberKind::NotANumber), a, b);
         }
@@ -5892,7 +5916,7 @@ namespace {
     }
 
     // Exact: a number's x less e.
-    static inline Exact ldexp(const Exact& a, int e) {
+    static inline Exact ldexp(Exact a, int e) {
         if (exactIsZero(a)) {
             return a;
         }
@@ -5915,7 +5939,7 @@ namespace {
     }
 
     // floor(log2 |a|) of a finite non-zero number.
-    static inline int ilogb(const Exact& a) {
+    static inline int ilogb(Exact a) {
         if (exactInWords(a) && a.n == 1 && a.y <= 0) {
             ExactUnsigned p = exactMagnitude(a.k);
 
@@ -5927,19 +5951,19 @@ namespace {
         return exactStateOf(a).ilogbOf(a);
     }
 
-    static inline Exact copysign(const Exact& a, const Exact& b) {
+    static inline Exact copysign(Exact a, Exact b) {
         return signbit(a) == signbit(b) ? a : -a;
     }
 
-    static inline Exact fma(const Exact& a, const Exact& b, const Exact& c) {
+    static inline Exact fma(Exact a, Exact b, Exact c) {
         return a * b + c;
     }
 
-    static inline Exact fmin(const Exact& a, const Exact& b) {
+    static inline Exact fmin(Exact a, Exact b) {
         return b < a ? b : a;
     }
 
-    static inline Exact fmax(const Exact& a, const Exact& b) {
+    static inline Exact fmax(Exact a, Exact b) {
         return a < b ? b : a;
     }
 
@@ -6270,7 +6294,7 @@ namespace {
     // one (D62). Sums are not so: zero and a constant would give a number
     // of no context, and the constant must be made in one.
     template <typename T>
-    Exact exactFactor(const Exact& a, const T& v) {
+    Exact exactFactor(Exact a, T v) {
         Exact r = Exact::ofDouble((double)v);
 
         r.ctx = a.ctx;
@@ -6279,29 +6303,29 @@ namespace {
     }
 
     template <typename T>
-    Exact operator*(const Exact& a, const T& b) {
+    Exact operator*(Exact a, T b) {
         return a * exactFactor(a, b);
     }
 
     template <typename T>
-    Exact operator*(const T& a, const Exact& b) {
+    Exact operator*(T a, Exact b) {
         return exactFactor(b, a) * b;
     }
 
     template <typename T>
-    Exact operator/(const Exact& a, const T& b) {
+    Exact operator/(Exact a, T b) {
         return a / exactFactor(a, b);
     }
 
     template <typename T>
-    Exact operator/(const T& a, const Exact& b) {
+    Exact operator/(T a, Exact b) {
         return exactFactor(b, a) / b;
     }
 
     // Another type's number compared with an exact one: as the double it
     // is, with the exact one's context.
     template <typename T>
-    Exact exactCompared(const Exact& a, const T& v) {
+    Exact exactCompared(Exact a, T v) {
         Exact r = Exact::ofDouble((double)v);
 
         r.ctx = a.ctx;
@@ -6310,52 +6334,52 @@ namespace {
     }
 
     template <typename T>
-    bool operator<(const Exact& a, const T& b) {
+    bool operator<(Exact a, T b) {
         return a < exactCompared(a, b);
     }
 
     template <typename T>
-    bool operator>(const Exact& a, const T& b) {
+    bool operator>(Exact a, T b) {
         return a > exactCompared(a, b);
     }
 
     template <typename T>
-    bool operator>(const T& a, const Exact& b) {
+    bool operator>(T a, Exact b) {
         return exactCompared(b, a) > b;
     }
 
     template <typename T>
-    bool operator<=(const T& a, const Exact& b) {
+    bool operator<=(T a, Exact b) {
         return exactCompared(b, a) <= b;
     }
 
     template <typename T>
-    bool operator>=(const Exact& a, const T& b) {
+    bool operator>=(Exact a, T b) {
         return a >= exactCompared(a, b);
     }
 
     template <typename T>
-    bool operator>=(const T& a, const Exact& b) {
+    bool operator>=(T a, Exact b) {
         return exactCompared(b, a) >= b;
     }
 
     template <typename T>
-    bool operator==(const Exact& a, const T& b) {
+    bool operator==(Exact a, T b) {
         return a == exactCompared(a, b);
     }
 
     template <typename T>
-    bool operator==(const T& a, const Exact& b) {
+    bool operator==(T a, Exact b) {
         return exactCompared(b, a) == b;
     }
 
     template <typename T>
-    bool operator!=(const Exact& a, const T& b) {
+    bool operator!=(Exact a, T b) {
         return a != exactCompared(a, b);
     }
 
     template <typename T>
-    bool operator!=(const T& a, const Exact& b) {
+    bool operator!=(T a, Exact b) {
         return exactCompared(b, a) != b;
     }
 
@@ -6851,8 +6875,8 @@ namespace {
         Point transformOrigin(Tokens value, R extentX, R extentY, R* z, const TransformBasis* basis);
         bool individualTransform(TransformBuilder& b, u32 property, Tokens value, TransformGrammar grammar, const TransformBasis* basis);
         bool validGeometry(u32 property, Tokens value);
-        bool parseViewBoxText(ObjPool& pool, StringView text, Box& out);
-        bool parseViewBox(const Document& doc, const Node* node, Box& out);
+        bool parseViewBoxText(ObjPool& pool, StringView text, Box& out, Wide* raw = nullptr);
+        bool parseViewBox(const Document& doc, const Node* node, Box& out, Wide* raw = nullptr);
         bool parseViewBoxNumbers(ObjPool& pool, StringView text, Wide (&out)[4]);
         void aspectText(StringView text, int& alignX, int& alignY, bool& slice, bool& none);
         void aspectOf(const Document& doc, const Node* node, int& alignX, int& alignY, bool& slice, bool& none);
@@ -7148,6 +7172,8 @@ namespace {
         void sweepStop(u64* acc, u32* reach, u32 stride, u32 w, const BandEdge* edges, RowSweep& s, R y);
         bool sweepRow(u64* acc, u32* reach, u32 stride, u32 w, const BandEdge* edges, R top, R bottom, u8 rule, RowSweep& s);
         void rowReach(u32* reach, R low, R high, u32 w);
+        void prepare(Vector<R>& v, size_t count);
+        u32 edgeHash(const BandEdge& e);
         void rasterizeUnion(u64* acc, u32* reach, u32 stride, u32 w, u32 h, const Lowering& l, u32 first, u32 count, R ox, R oy, u8 rule);
         bool rasterize(Raster& r, const Lowering& l, u32 first, u32 count, Box bounds, bool aliased, const IntBox& clip, u32& ix0, u32& iy0, u32& w, u32& h, u8 rule, u32 flatFirst = 0, u32 flatCount = 0, R positionError = R{});
         void prepareTile(const Lowering& l, DevicePaint& paint);
@@ -10103,273 +10129,271 @@ void Render<M>::cutEdge(Lowering& l, Box& bounds, const Box& surface, Point p, P
 // segment covers nothing of it, and a cut end's cap no more (D61).
 template <class M>
 void Render<M>::cutStroke(const Path& path, const Box& keep, Path& out) {
-    if constexpr (M::fallible) {
-        const Point* pts = path.points.data();
-        // A point of the path as the cut path takes it, with what the
-        // path knows of it.
-        auto copy = [&](size_t k, Point step, R reach) {
-            out.points.pushBack(pts[k]);
-            out.steps.pushBack(step);
-            out.reaches.pushBack(reach);
+    const Point* pts = path.points.data();
+    // A point of the path as the cut path takes it, with what the
+    // path knows of it.
+    auto copy = [&](size_t k, Point step, R reach) {
+        out.points.pushBack(pts[k]);
+        out.steps.pushBack(step);
+        out.reaches.pushBack(reach);
 
-            size_t at = out.points.length() - 1;
+        size_t at = out.points.length() - 1;
 
-            if (k < path.lined.length() && path.lined[k]) {
-                while (out.lined.length() <= at) {
-                    out.lined.pushBack(0);
-                }
-
-                out.lined.mut(at) = path.lined[k];
+        if (k < path.lined.length() && path.lined[k]) {
+            while (out.lined.length() <= at) {
+                out.lined.pushBack(0);
             }
 
-            if (k < path.back.length() && path.back[k]) {
-                while (out.back.length() <= at) {
-                    out.back.pushBack(0);
-                }
+            out.lined.mut(at) = path.lined[k];
+        }
 
-                out.back.mut(at) = path.back[k];
+        if (k < path.back.length() && path.back[k]) {
+            while (out.back.length() <= at) {
+                out.back.pushBack(0);
             }
 
-            if (k < path.bent.length() && path.bent[k]) {
-                setBend(out, at, path.bends[k]);
-            }
-        };
-        auto inside = [&](Point p) {
-            return p.x >= keep.x0 && p.x <= keep.x1 && p.y >= keep.y0 && p.y <= keep.y1;
-        };
-        // A line from a to b cut to the box, from the end nearer each
-        // side: the part's ends, none where it misses the box.
-        auto clip = [&](Point a, Point b, Point& from, Point& to) {
-            Wide px = widen(a.x);
-            Wide py = widen(a.y);
-            Wide qx = widen(b.x);
-            Wide qy = widen(b.y);
-            // Against one side: x along it where axis is 0, keeping the
-            // values at most bound where below, at least where not.
-            auto side = [&](bool vertical, Wide bound, bool below) {
-                Wide pv = vertical ? px : py;
-                Wide qv = vertical ? qx : qy;
-                bool pIn = below ? pv <= bound : pv >= bound;
-                bool qIn = below ? qv <= bound : qv >= bound;
+            out.back.mut(at) = path.back[k];
+        }
 
-                if (pIn && qIn) {
-                    return true;
-                }
+        if (k < path.bent.length() && path.bent[k]) {
+            setBend(out, at, path.bends[k]);
+        }
+    };
+    auto inside = [&](Point p) {
+        return p.x >= keep.x0 && p.x <= keep.x1 && p.y >= keep.y0 && p.y <= keep.y1;
+    };
+    // A line from a to b cut to the box, from the end nearer each
+    // side: the part's ends, none where it misses the box.
+    auto clip = [&](Point a, Point b, Point& from, Point& to) {
+        Wide px = widen(a.x);
+        Wide py = widen(a.y);
+        Wide qx = widen(b.x);
+        Wide qy = widen(b.y);
+        // Against one side: x along it where axis is 0, keeping the
+        // values at most bound where below, at least where not.
+        auto side = [&](bool vertical, Wide bound, bool below) {
+            Wide pv = vertical ? px : py;
+            Wide qv = vertical ? qx : qy;
+            bool pIn = below ? pv <= bound : pv >= bound;
+            bool qIn = below ? qv <= bound : qv >= bound;
 
-                if (!pIn && !qIn) {
-                    return false;
-                }
-
-                // Where the line crosses the side, from its end nearer it.
-                bool nearP = fabs(bound - pv) <= fabs(bound - qv);
-                Wide share = nearP ? (bound - pv) / (qv - pv) : (bound - qv) / (pv - qv);
-                Wide cx = vertical ? bound : (nearP ? px + (qx - px) * share : qx + (px - qx) * share);
-                Wide cy = vertical ? (nearP ? py + (qy - py) * share : qy + (py - qy) * share) : bound;
-
-                if (pIn) {
-                    qx = cx;
-                    qy = cy;
-                } else {
-                    px = cx;
-                    py = cy;
-                }
-
+            if (pIn && qIn) {
                 return true;
-            };
+            }
 
-            if (!(side(true, widen(keep.x0), false) && side(true, widen(keep.x1), true) && side(false, widen(keep.y0), false) && side(false, widen(keep.y1), true))) {
+            if (!pIn && !qIn) {
                 return false;
             }
 
-            from = Point{narrowed(px), narrowed(py)};
-            to = Point{narrowed(qx), narrowed(qy)};
+            // Where the line crosses the side, from its end nearer it.
+            bool nearP = fabs(bound - pv) <= fabs(bound - qv);
+            Wide share = nearP ? (bound - pv) / (qv - pv) : (bound - qv) / (pv - qv);
+            Wide cx = vertical ? bound : (nearP ? px + (qx - px) * share : qx + (px - qx) * share);
+            Wide cy = vertical ? (nearP ? py + (qy - py) * share : qy + (py - qy) * share) : bound;
+
+            if (pIn) {
+                qx = cx;
+                qy = cy;
+            } else {
+                px = cx;
+                py = cy;
+            }
 
             return true;
         };
-        // The share of the line from a to b a part of it spans, along
-        // the axis it moves most along.
-        auto shareOf = [&](Point a, Point b, Point from, Point to) {
-            Wide dx = widen(b.x) - widen(a.x);
-            Wide dy = widen(b.y) - widen(a.y);
 
-            return fabs(dx) >= fabs(dy) ? (widen(to.x) - widen(from.x)) / dx : (widen(to.y) - widen(from.y)) / dy;
+        if (!(side(true, widen(keep.x0), false) && side(true, widen(keep.x1), true) && side(false, widen(keep.y0), false) && side(false, widen(keep.y1), true))) {
+            return false;
+        }
+
+        from = Point{narrowed(px), narrowed(py)};
+        to = Point{narrowed(qx), narrowed(qy)};
+
+        return true;
+    };
+    // The share of the line from a to b a part of it spans, along
+    // the axis it moves most along.
+    auto shareOf = [&](Point a, Point b, Point from, Point to) {
+        Wide dx = widen(b.x) - widen(a.x);
+        Wide dy = widen(b.y) - widen(a.y);
+
+        return fabs(dx) >= fabs(dy) ? (widen(to.x) - widen(from.x)) / dx : (widen(to.y) - widen(from.y)) / dy;
+    };
+    size_t verbCount = path.verbs.length();
+    size_t pi = 0;
+
+    for (size_t v = 0; v < verbCount;) {
+        // A subpath: its move, its segments, and whether it closes.
+        size_t start = pi++;
+        size_t first = v + 1;
+        size_t last = first;
+        bool closed = false;
+
+        while (last < verbCount && path.verbs[last] != VerbMove) {
+            closed = closed || path.verbs[last] == VerbClose;
+            last++;
+        }
+
+        // Its segments: the verb, the index of its last point, and the
+        // point it starts from.
+        struct Piece {
+            u8 verb;
+            size_t end;
+            size_t from;
         };
-        size_t verbCount = path.verbs.length();
-        size_t pi = 0;
 
-        for (size_t v = 0; v < verbCount;) {
-            // A subpath: its move, its segments, and whether it closes.
-            size_t start = pi++;
-            size_t first = v + 1;
-            size_t last = first;
-            bool closed = false;
+        Vector<Piece> pieces(ctx);
+        size_t at = start;
 
-            while (last < verbCount && path.verbs[last] != VerbMove) {
-                closed = closed || path.verbs[last] == VerbClose;
-                last++;
+        for (size_t k = first; k < last; k++) {
+            u8 verb = path.verbs[k];
+
+            if (verb == VerbLine) {
+                pieces.pushBack(Piece{VerbLine, pi, at});
+                at = pi++;
+            } else if (verb == VerbClose) {
+                pieces.pushBack(Piece{VerbClose, start, at});
+                at = start;
+            } else {
+                pieces.pushBack(Piece{verb, pi + 2, at});
+                at = pi + 2;
+                pi += 3;
+            }
+        }
+
+        v = last;
+
+        // A segment wholly within the box, and one that reaches into
+        // it, a cubic by its controls' box.
+        auto whole = [&](const Piece& p) {
+            if (p.verb == VerbLine || p.verb == VerbClose) {
+                return inside(pts[p.from]) && inside(pts[p.end]);
             }
 
-            // Its segments: the verb, the index of its last point, and the
-            // point it starts from.
-            struct Piece {
-                u8 verb;
-                size_t end;
-                size_t from;
-            };
+            return inside(pts[p.from]) && inside(pts[p.end - 2]) && inside(pts[p.end - 1]) && inside(pts[p.end]);
+        };
+        size_t count = pieces.length();
+        bool cut = false;
+        // Where a closed one is taken from: the first segment that
+        // starts outside the box. With none its lines are all within
+        // it, and its cubics reach into it: it is kept whole.
+        size_t breakAt = count;
 
-            Vector<Piece> pieces(ctx);
-            size_t at = start;
+        for (size_t k = 0; k < count; k++) {
+            cut = cut || !whole(pieces[k]);
 
-            for (size_t k = first; k < last; k++) {
-                u8 verb = path.verbs[k];
-
-                if (verb == VerbLine) {
-                    pieces.pushBack(Piece{VerbLine, pi, at});
-                    at = pi++;
-                } else if (verb == VerbClose) {
-                    pieces.pushBack(Piece{VerbClose, start, at});
-                    at = start;
-                } else {
-                    pieces.pushBack(Piece{verb, pi + 2, at});
-                    at = pi + 2;
-                    pi += 3;
-                }
+            if (breakAt == count && !inside(pts[pieces[k].from])) {
+                breakAt = k;
             }
+        }
 
-            v = last;
+        // Whole within the box: as it is.
+        if (!cut || (closed && breakAt == count)) {
+            copy(start, Point{real(0.), real(0.)}, real(0.));
+            out.subpath = out.points.length() - 1;
+            out.verbs.pushBack(VerbMove);
 
-            // A segment wholly within the box, and one that reaches into
-            // it, a cubic by its controls' box.
-            auto whole = [&](const Piece& p) {
-                if (p.verb == VerbLine || p.verb == VerbClose) {
-                    return inside(pts[p.from]) && inside(pts[p.end]);
-                }
-
-                return inside(pts[p.from]) && inside(pts[p.end - 2]) && inside(pts[p.end - 1]) && inside(pts[p.end]);
-            };
-            size_t count = pieces.length();
-            bool cut = false;
-            // Where a closed one is taken from: the first segment that
-            // starts outside the box. With none its lines are all within
-            // it, and its cubics reach into it: it is kept whole.
-            size_t breakAt = count;
-
-            for (size_t k = 0; k < count; k++) {
-                cut = cut || !whole(pieces[k]);
-
-                if (breakAt == count && !inside(pts[pieces[k].from])) {
-                    breakAt = k;
-                }
-            }
-
-            // Whole within the box: as it is.
-            if (!cut || (closed && breakAt == count)) {
-                copy(start, Point{real(0.), real(0.)}, real(0.));
-                out.subpath = out.points.length() - 1;
-                out.verbs.pushBack(VerbMove);
-
-                for (const Piece& p : pieces) {
-                    if (p.verb == VerbClose) {
-                        out.steps.mut(out.subpath) = path.steps[start];
-                        out.reaches.mut(out.subpath) = path.reaches[start];
-                        out.verbs.pushBack(VerbClose);
-                    } else if (p.verb == VerbLine) {
-                        copy(p.end, path.steps[p.end], path.reaches[p.end]);
-                        out.verbs.pushBack(VerbLine);
-                    } else {
-                        for (size_t j = p.end - 2; j <= p.end; j++) {
-                            copy(j, path.steps[j], path.reaches[j]);
-                        }
-
-                        out.verbs.pushBack(p.verb);
-                    }
-                }
-
-                continue;
-            }
-
-            // Cut: a closed one from a segment that starts outside the
-            // box, round through its start; its pen down where a part of
-            // it is kept.
-            bool down = false;
-            size_t order = closed ? breakAt : 0;
-
-            for (size_t n = 0; n < count; n++) {
-                const Piece& p = pieces[(order + n) % count];
-                Point a = pts[p.from];
-
-                if (p.verb == VerbClose || p.verb == VerbLine) {
-                    Point b = pts[p.end];
-                    Point step = p.verb == VerbClose ? path.steps[start] : path.steps[p.end];
-                    R reach = p.verb == VerbClose ? path.reaches[start] : path.reaches[p.end];
-
-                    // A close of no length comes back along the segment
-                    // before it, its join there that segment's.
-                    if (p.verb == VerbClose && step.x == real(0.) && step.y == real(0.) && a.x == b.x && a.y == b.y) {
-                        continue;
-                    }
-
-                    Point from;
-                    Point to;
-
-                    if (!clip(a, b, from, to)) {
-                        down = false;
-                        continue;
-                    }
-
-                    bool cutFrom = from.x != a.x || from.y != a.y;
-                    bool cutTo = to.x != b.x || to.y != b.y;
-
-                    if (!down || cutFrom) {
-                        out.subpath = out.points.length();
-                        out.verbs.pushBack(VerbMove);
-
-                        if (cutFrom) {
-                            out.points.pushBack(from);
-                            out.steps.pushBack(Point{real(0.), real(0.)});
-                            out.reaches.pushBack(real(0.));
-                        } else {
-                            copy(p.from, Point{real(0.), real(0.)}, real(0.));
-                        }
-                    }
-
-                    Wide share = cutFrom || cutTo ? shareOf(a, b, from, to) : num(1.);
-                    Point part = cutFrom || cutTo ? Point{narrowed(widen(step.x) * share), narrowed(widen(step.y) * share)} : step;
-
-                    if (cutTo) {
-                        out.points.pushBack(to);
-                        out.steps.pushBack(part);
-                        out.reaches.pushBack(reach);
-                    } else {
-                        copy(p.end, part, reach);
-                    }
-
+            for (const Piece& p : pieces) {
+                if (p.verb == VerbClose) {
+                    out.steps.mut(out.subpath) = path.steps[start];
+                    out.reaches.mut(out.subpath) = path.reaches[start];
+                    out.verbs.pushBack(VerbClose);
+                } else if (p.verb == VerbLine) {
+                    copy(p.end, path.steps[p.end], path.reaches[p.end]);
                     out.verbs.pushBack(VerbLine);
-                    down = !cutTo;
                 } else {
-                    Point c1 = pts[p.end - 2];
-                    Point c2 = pts[p.end - 1];
-                    Point d = pts[p.end];
-                    Box hull{minf(minf(a.x, c1.x), minf(c2.x, d.x)), minf(minf(a.y, c1.y), minf(c2.y, d.y)), maxf(maxf(a.x, c1.x), maxf(c2.x, d.x)), maxf(maxf(a.y, c1.y), maxf(c2.y, d.y))};
-
-                    if (hull.x1 < keep.x0 || hull.x0 > keep.x1 || hull.y1 < keep.y0 || hull.y0 > keep.y1) {
-                        down = false;
-                        continue;
-                    }
-
-                    if (!down) {
-                        out.subpath = out.points.length();
-                        out.verbs.pushBack(VerbMove);
-                        copy(p.from, Point{real(0.), real(0.)}, real(0.));
-                    }
-
                     for (size_t j = p.end - 2; j <= p.end; j++) {
                         copy(j, path.steps[j], path.reaches[j]);
                     }
 
                     out.verbs.pushBack(p.verb);
-                    down = true;
                 }
+            }
+
+            continue;
+        }
+
+        // Cut: a closed one from a segment that starts outside the
+        // box, round through its start; its pen down where a part of
+        // it is kept.
+        bool down = false;
+        size_t order = closed ? breakAt : 0;
+
+        for (size_t n = 0; n < count; n++) {
+            const Piece& p = pieces[(order + n) % count];
+            Point a = pts[p.from];
+
+            if (p.verb == VerbClose || p.verb == VerbLine) {
+                Point b = pts[p.end];
+                Point step = p.verb == VerbClose ? path.steps[start] : path.steps[p.end];
+                R reach = p.verb == VerbClose ? path.reaches[start] : path.reaches[p.end];
+
+                // A close of no length comes back along the segment
+                // before it, its join there that segment's.
+                if (p.verb == VerbClose && step.x == real(0.) && step.y == real(0.) && a.x == b.x && a.y == b.y) {
+                    continue;
+                }
+
+                Point from;
+                Point to;
+
+                if (!clip(a, b, from, to)) {
+                    down = false;
+                    continue;
+                }
+
+                bool cutFrom = from.x != a.x || from.y != a.y;
+                bool cutTo = to.x != b.x || to.y != b.y;
+
+                if (!down || cutFrom) {
+                    out.subpath = out.points.length();
+                    out.verbs.pushBack(VerbMove);
+
+                    if (cutFrom) {
+                        out.points.pushBack(from);
+                        out.steps.pushBack(Point{real(0.), real(0.)});
+                        out.reaches.pushBack(real(0.));
+                    } else {
+                        copy(p.from, Point{real(0.), real(0.)}, real(0.));
+                    }
+                }
+
+                Wide share = cutFrom || cutTo ? shareOf(a, b, from, to) : num(1.);
+                Point part = cutFrom || cutTo ? Point{narrowed(widen(step.x) * share), narrowed(widen(step.y) * share)} : step;
+
+                if (cutTo) {
+                    out.points.pushBack(to);
+                    out.steps.pushBack(part);
+                    out.reaches.pushBack(reach);
+                } else {
+                    copy(p.end, part, reach);
+                }
+
+                out.verbs.pushBack(VerbLine);
+                down = !cutTo;
+            } else {
+                Point c1 = pts[p.end - 2];
+                Point c2 = pts[p.end - 1];
+                Point d = pts[p.end];
+                Box hull{minf(minf(a.x, c1.x), minf(c2.x, d.x)), minf(minf(a.y, c1.y), minf(c2.y, d.y)), maxf(maxf(a.x, c1.x), maxf(c2.x, d.x)), maxf(maxf(a.y, c1.y), maxf(c2.y, d.y))};
+
+                if (hull.x1 < keep.x0 || hull.x0 > keep.x1 || hull.y1 < keep.y0 || hull.y0 > keep.y1) {
+                    down = false;
+                    continue;
+                }
+
+                if (!down) {
+                    out.subpath = out.points.length();
+                    out.verbs.pushBack(VerbMove);
+                    copy(p.from, Point{real(0.), real(0.)}, real(0.));
+                }
+
+                for (size_t j = p.end - 2; j <= p.end; j++) {
+                    copy(j, path.steps[j], path.reaches[j]);
+                }
+
+                out.verbs.pushBack(p.verb);
+                down = true;
             }
         }
     }
@@ -17878,49 +17902,38 @@ void Render<M>::cascade(Document& doc) {
 }
 
 namespace {
-    // A number's syntax, before the caller applies its numeric range.
-    // Ten to the power e: from a table where its double is the literal's,
-    // as pow would give it, else from pow.
-    static double tenTo(i64 e) {
-        static const double powers[] = {1e-22, 1e-21, 1e-20, 1e-19, 1e-18, 1e-17, 1e-16, 1e-15, 1e-14, 1e-13, 1e-12, 1e-11, 1e-10, 1e-9, 1e-8, 1e-7, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
-
-        return e >= -22 && e <= 22 ? powers[e + 22] : pow(10.0, (double)e);
-    }
-
     // A decimal coefficient times ten to a power. Where both are exact in a
     // double, one division or multiplication rounds it once, as the number
     // written; past that, each step by an exact power of ten rounds again,
     // a few ulps at most, as only numbers out of the float range need.
     static double scaledDecimal(double coefficient, i64 exponent) {
+        static const double posPowers[23] = {1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+
         if (coefficient == 0.0 || exponent == 0) {
             return coefficient;
         }
 
-        if ((u64)(exponent + 22) <= 44ull) {
-            static const double posPowers[23] = {1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+        if ((u64)(exponent + 22) > 44ull) {
+            if (exponent < -400) {
+                return coefficient * 0.0;
+            }
 
-            return exponent < 0 ? coefficient / posPowers[-exponent] : coefficient * posPowers[exponent];
+            if (exponent > 400) {
+                return coefficient * INFINITY;
+            }
+
+            while (exponent < -22) {
+                coefficient /= 1e22;
+                exponent += 22;
+            }
+
+            while (exponent > 22) {
+                coefficient *= 1e22;
+                exponent -= 22;
+            }
         }
 
-        if (exponent < -400) {
-            return coefficient * 0.0;
-        }
-
-        if (exponent > 400) {
-            return coefficient * INFINITY;
-        }
-
-        while (exponent < -22) {
-            coefficient /= 1e22;
-            exponent += 22;
-        }
-
-        while (exponent > 22) {
-            coefficient *= 1e22;
-            exponent -= 22;
-        }
-
-        return exponent < 0 ? coefficient / tenTo(-exponent) : coefficient * tenTo(exponent);
+        return exponent < 0 ? coefficient / posPowers[-exponent] : coefficient * posPowers[exponent];
     }
 
     // The digits are gathered into an integer and a power of ten, which
@@ -20806,11 +20819,17 @@ bool Render<M>::validGeometry(u32 property, Tokens value) {
 // Four numbers apart by commas or spaces, the last two not negative: a
 // viewBox, or a view's box in a fragment.
 template <class M>
-bool Render<M>::parseViewBoxText(ObjPool& pool, StringView text, Box& out) {
+bool Render<M>::parseViewBoxText(ObjPool& pool, StringView text, Box& out, Wide* raw) {
     Wide numbers[4];
 
     if (!parseViewBoxNumbers(pool, text, numbers)) {
         return false;
+    }
+
+    if (raw) {
+        for (int i = 0; i < 4; i++) {
+            raw[i] = numbers[i];
+        }
     }
 
     R x = narrowed(numbers[0]);
@@ -20865,10 +20884,10 @@ bool Render<M>::parseViewBoxNumbers(ObjPool& pool, StringView text, Wide (&out)[
 }
 
 template <class M>
-bool Render<M>::parseViewBox(const Document& doc, const Node* node, Box& out) {
+bool Render<M>::parseViewBox(const Document& doc, const Node* node, Box& out, Wide* raw) {
     u32 value = attribute(node, AtomViewBox);
 
-    return value && parseViewBoxText(*doc.pool, textOf(doc, value), out);
+    return value && parseViewBoxText(*doc.pool, textOf(doc, value), out, raw);
 }
 
 namespace {
@@ -22941,16 +22960,14 @@ bool Render<M>::straightCubic(Point p0, Point p1, Point p2, Point p3, R* leans, 
         // from the chord, over the arm's length: as far as the stroke's
         // corners there turn if it is straight, which they weigh as they
         // do their points' rounding (strokePath).
-        if (off1 != real(0.) || off2 != real(0.)) {
-            R chord = sqrt(length);
-            R start0 = hypot(x1, y1);
-            R start1 = hypot(x2, y2);
-            R end0 = hypot(dx - x2, dy - y2);
-            R end1 = hypot(dx - x1, dy - y1);
+        R chord = sqrt(length);
+        R start0 = hypot(x1, y1);
+        R start1 = hypot(x2, y2);
+        R end0 = hypot(dx - x2, dy - y2);
+        R end1 = hypot(dx - x1, dy - y1);
 
-            leans[0] = (start0 > real(0.) ? fabs(off1) / start0 : (start1 > real(0.) ? fabs(off2) / start1 : real(0.))) / chord;
-            leans[1] = (end0 > real(0.) ? fabs(off2) / end0 : (end1 > real(0.) ? fabs(off1) / end1 : real(0.))) / chord;
-        }
+        leans[0] = (start0 > real(0.) ? fabs(off1) / start0 : (start1 > real(0.) ? fabs(off2) / start1 : real(0.))) / chord;
+        leans[1] = (end0 > real(0.) ? fabs(off2) / end0 : (end1 > real(0.) ? fabs(off1) / end1 : real(0.))) / chord;
     }
 
     return off1 == real(0.) && off2 == real(0.) && along1 >= real(0.0) && along2 >= along1 && along2 <= length;
@@ -24407,11 +24424,9 @@ void Render<M>::addArcsJoin(Vector<Point>& out, const StrokeParams& s, Point p, 
                 R gy = k.centre.y - g.centre.y;
                 R gl = lengthOf(gx, gy);
 
-                if (gl > real(0.)) {
-                    e0 = g;
-                    e1 = k;
-                    nearer(Point{g.centre.x + gx / gl * g.radius, g.centre.y + gy / gl * g.radius});
-                }
+                e0 = g;
+                e1 = k;
+                nearer(Point{g.centre.x + gx / gl * g.radius, g.centre.y + gy / gl * g.radius});
             }
         }
     } else {
@@ -24429,22 +24444,14 @@ void Render<M>::addArcsJoin(Vector<Point>& out, const StrokeParams& s, Point p, 
             nearer(Point{line.end.x + line.along.x * (t - h), line.end.y + line.along.y * (t - h)});
             nearer(Point{line.end.x + line.along.x * (t + h), line.end.y + line.along.y * (t + h)});
         } else {
-            // The circle alone grows or shrinks till it touches the line.
+            // The circle alone grows till it touches the line; only the
+            // same-side root keeps the radius positive.
             R k = c.out.x * line.along.y - c.out.y * line.along.x;
-            R best = real(0.);
-            bool found = false;
+            R denom = off > real(0.) ? real(1.) + k : real(1.) - k;
+            R delta = (fabs(off) - c.radius) / denom;
 
-            R deltas[2] = {(off - c.radius) / (real(1.) + k), (off + c.radius) / (k - real(1.))};
-
-            for (R delta : deltas) {
-                if (isfinite(delta) && c.radius + delta > real(0.) && (!found || fabs(delta) < fabs(best))) {
-                    best = delta;
-                    found = true;
-                }
-            }
-
-            if (found) {
-                c = grown(c, best);
+            if (denom > real(0.) && isfinite(delta)) {
+                c = grown(c, delta);
 
                 R along = (c.centre.x - line.end.x) * line.along.x + (c.centre.y - line.end.y) * line.along.y;
 
@@ -27961,9 +27968,7 @@ bool Render<M>::geometryWork(Lowering& l, size_t count) {
 // only to move the outline, so exact mode skips it as well.
 template <class M>
 void Render<M>::emitEdges(Lowering& l, const Flat& flat, Box& bounds, bool simplify) {
-    if constexpr (M::exact) {
-        simplify = false;
-    }
+    simplify &= !M::exact;
 
     const Point* pts = flat.points.data();
     u32 begin = 0;
@@ -29532,15 +29537,17 @@ void Render<M>::meshTriangle(u16* buffer, int width, int height, const MeshVerte
     // mesh's outside, bits 1, 2 and 4 for bc, ca and ab, could fall
     // either side of it, which inside the mesh the next triangle's
     // colour hides (D61).
-    R reach[3] = {real(-1.), real(-1.), real(-1.)};
-    bool unsure = false;
+    [[maybe_unused]] R reach[3] = {real(-1.), real(-1.), real(-1.)};
+    [[maybe_unused]] bool unsure = false;
 
-    if (error > real(0.)) {
-        const Point* ends[3][2] = {{&b.p, &c.p}, {&c.p, &a.p}, {&a.p, &b.p}};
+    if constexpr (M::fallible) {
+        if (error > real(0.)) {
+            const Point* ends[3][2] = {{&b.p, &c.p}, {&c.p, &a.p}, {&a.p, &b.p}};
 
-        for (int k = 0; k < 3; k++) {
-            if (outer & (1 << k)) {
-                reach[k] = error * hypot(ends[k][1]->x - ends[k][0]->x, ends[k][1]->y - ends[k][0]->y);
+            for (int k = 0; k < 3; k++) {
+                if (outer & (1 << k)) {
+                    reach[k] = error * hypot(ends[k][1]->x - ends[k][0]->x, ends[k][1]->y - ends[k][0]->y);
+                }
             }
         }
     }
@@ -29643,7 +29650,9 @@ void Render<M>::meshTriangle(u16* buffer, int width, int height, const MeshVerte
             R eb = edgeSide(c.p, a.p, px, py) * turn;
             R ec = edgeSide(a.p, b.p, px, py) * turn;
 
-            unsure |= fabs(ea) <= reach[0] || fabs(eb) <= reach[1] || fabs(ec) <= reach[2];
+            if constexpr (M::fallible) {
+                unsure |= fabs(ea) <= reach[0] || fabs(eb) <= reach[1] || fabs(ec) <= reach[2];
+            }
 
             if (ea < real(0.) || eb < real(0.) || ec < real(0.) || (ea == real(0.) && !edgeOwns(b.p, c.p, turn)) || (eb == real(0.) && !edgeOwns(c.p, a.p, turn)) || (ec == real(0.) && !edgeOwns(a.p, b.p, turn))) {
                 continue;
@@ -29668,8 +29677,10 @@ void Render<M>::meshTriangle(u16* buffer, int width, int height, const MeshVerte
         }
     }
 
-    if (unsure) {
-        imprecise = true;
+    if constexpr (M::fallible) {
+        if (unsure) {
+            imprecise = true;
+        }
     }
 }
 
@@ -33775,26 +33786,33 @@ void Render<M>::lowerShape(Lowering& l, Node* node, const ComputedStyle& style, 
                     Point middle{real(0.), real(0.)};
 
                     if (boxValid(box)) {
-                        if (M::fallible && culled && !dashed.dashCount && !(slack * (linearReach(drawn) * (extent + grow) + shiftReach(drawn)) <= positionTolerance)) {
-                            R margin = grow + real(2.) / minimumScale(drawn) + slack * (fabs(cull.x0) + fabs(cull.x1) + fabs(cull.y0) + fabs(cull.y1));
-                            Box keep{cull.x0 - margin, cull.y0 - margin, cull.x1 + margin, cull.y1 + margin};
+                        bool cutUsed = false;
 
-                            middle = Point{(cull.x0 + cull.x1) * real(0.5), (cull.y0 + cull.y1) * real(0.5)};
-                            cutStroke(path, keep, cut);
+                        if constexpr (M::fallible) {
+                            if (culled && !dashed.dashCount && !(slack * (linearReach(drawn) * (extent + grow) + shiftReach(drawn)) <= positionTolerance)) {
+                                R margin = grow + real(2.) / minimumScale(drawn) + slack * (fabs(cull.x0) + fabs(cull.x1) + fabs(cull.y0) + fabs(cull.y1));
+                                Box keep{cull.x0 - margin, cull.y0 - margin, cull.x1 + margin, cull.y1 + margin};
 
-                            Point* moved = cut.points.mutData();
+                                middle = Point{(cull.x0 + cull.x1) * real(0.5), (cull.y0 + cull.y1) * real(0.5)};
+                                cutStroke(path, keep, cut);
 
-                            for (size_t k = 0; k < cut.points.length(); k++) {
-                                moved[k] = Point{moved[k].x - middle.x, moved[k].y - middle.y};
+                                Point* moved = cut.points.mutData();
+
+                                for (size_t k = 0; k < cut.points.length(); k++) {
+                                    moved[k] = Point{moved[k].x - middle.x, moved[k].y - middle.y};
+                                }
+
+                                Box b = pathBox(cut, identity());
+
+                                along = multiply(drawn, exactly(translation(middle.x, middle.y), num(1.), num(0.), num(0.), num(1.), widen(middle.x), widen(middle.y)));
+                                stroked = &cut;
+                                cull = Box{cull.x0 - middle.x, cull.y0 - middle.y, cull.x1 - middle.x, cull.y1 - middle.y};
+                                positioned(along, (boxValid(b) ? maxf(fabs(b.x0), fabs(b.x1)) + maxf(fabs(b.y0), fabs(b.y1)) : real(0.)) + grow);
+                                cutUsed = true;
                             }
+                        }
 
-                            Box b = pathBox(cut, identity());
-
-                            along = multiply(drawn, exactly(translation(middle.x, middle.y), num(1.), num(0.), num(0.), num(1.), widen(middle.x), widen(middle.y)));
-                            stroked = &cut;
-                            cull = Box{cull.x0 - middle.x, cull.y0 - middle.y, cull.x1 - middle.x, cull.y1 - middle.y};
-                            positioned(along, (boxValid(b) ? maxf(fabs(b.x0), fabs(b.x1)) + maxf(fabs(b.y0), fabs(b.y1)) : real(0.)) + grow);
-                        } else {
+                        if (!cutUsed) {
                             positioned(drawn, extent + style.strokeWidth * maxf(style.miterLimit, real(1.)));
                         }
                     }
@@ -33847,14 +33865,14 @@ void Render<M>::lowerViewport(Lowering& l, Node* node, const ComputedStyle& styl
     Viewport inside{w, h, vp.screenWidth, vp.screenHeight, l.rootFontSize};
     Box viewBox;
 
-    if (parseViewBox(*l.doc, node, viewBox)) {
+    Wide numbers[4];
+
+    if (parseViewBox(*l.doc, node, viewBox, numbers)) {
         if (viewBox.x1 <= viewBox.x0 || viewBox.y1 <= viewBox.y0) {
             return;
         }
 
-        Wide numbers[4];
-
-        if (own && parseViewBoxNumbers(*l.doc->pool, textOf(*l.doc, attribute(node, AtomViewBox)), numbers)) {
+        if (own) {
             boxed = readViewBoxTransform(*l.doc, node, numbers, own[2], own[3]);
             inside = Viewport{narrowed(numbers[2]), narrowed(numbers[3]), vp.screenWidth, vp.screenHeight, l.rootFontSize};
         } else {
@@ -34054,7 +34072,7 @@ auto Render<M>::rootStretch(const Lowering& l) -> Matrix {
 
 template <class M>
 auto Render<M>::rootUnstretch(const Lowering& l) -> Matrix {
-    if (!(l.docWidth > real(0.) && l.docHeight > real(0.) && l.canvasWidth > 0 && l.canvasHeight > 0)) {
+    if (!(l.docWidth > real(0.) && l.docHeight > real(0.))) {
         return identity();
     }
 
@@ -38522,8 +38540,10 @@ void Render<M>::addAliasedEdge(u64* acc, u32 stride, u32 width, u32 height, Edge
         acc[(size_t)y * stride + column] += dir;
     }
 
-    if (unsure) {
-        imprecise = true;
+    if constexpr (M::fallible) {
+        if (unsure) {
+            imprecise = true;
+        }
     }
 }
 
@@ -39912,6 +39932,37 @@ void Render<M>::rowReach(u32* reach, R low, R high, u32 w) {
 }
 
 template <class M>
+void Render<M>::prepare(Vector<R>& v, size_t count) {
+    if constexpr (RealOf<R>::keys) {
+        v.reserve(count);
+    } else {
+        v.zero(count);
+    }
+}
+
+template <class M>
+u32 Render<M>::edgeHash(const BandEdge& e) {
+    u32 bits[RealOf<R>::keys ? sizeof(R) : 8];
+
+    if constexpr (RealOf<R>::keys) {
+        memcpy(bits, &e, sizeof(R) * 4);
+    } else {
+        double near[4] = {(double)e.x0, (double)e.y0, (double)e.x1, (double)e.y1};
+
+        memcpy(bits, near, sizeof(near));
+    }
+
+    size_t words = RealOf<R>::keys ? sizeof(R) : 8;
+    u32 hash = bits[0] * 0x9e3779b1u ^ bits[1] * 0x85ebca77u ^ bits[2] * 0xc2b2ae3du ^ bits[3] * 0x27d4eb2fu;
+
+    for (size_t w = 4; w < words; w++) {
+        hash = (hash << 13 | hash >> 19) ^ bits[w] * 0x165667b1u;
+    }
+
+    return hash;
+}
+
+template <class M>
 void Render<M>::rasterizeUnion(u64* acc, u32* reach, u32 stride, u32 w, u32 h, const Lowering& l, u32 first, u32 count, R ox, R oy, u8 rule) {
     Vector<BandEdge> edges(ctx);
 
@@ -39959,26 +40010,7 @@ void Render<M>::rasterizeUnion(u64* acc, u32* reach, u32 stride, u32 w, u32 h, c
 
         for (size_t k = 0; k < edgeCount; k++) {
             const BandEdge& e = edgeData[k];
-            // Of its coordinates' bits where those are a key, else of their
-            // nearest doubles, which equal ones share.
-            u32 bits[RealOf<R>::keys ? sizeof(R) : 8];
-
-            if constexpr (RealOf<R>::keys) {
-                memcpy(bits, &e, sizeof(R) * 4);
-            } else {
-                double near[4] = {(double)e.x0, (double)e.y0, (double)e.x1, (double)e.y1};
-
-                memcpy(bits, near, sizeof(near));
-            }
-
-            size_t words = RealOf<R>::keys ? sizeof(R) : 8;
-            u32 hash = bits[0] * 0x9e3779b1u ^ bits[1] * 0x85ebca77u ^ bits[2] * 0xc2b2ae3du ^ bits[3] * 0x27d4eb2fu;
-
-            for (size_t w = 4; w < words; w++) {
-                hash = (hash << 13 | hash >> 19) ^ bits[w] * 0x165667b1u;
-            }
-
-            size_t slot = hash & mask;
+            size_t slot = edgeHash(e) & mask;
 
             for (;; slot = (slot + 1) & mask) {
                 u32 found = tableData[slot];
@@ -40051,7 +40083,7 @@ void Render<M>::rasterizeUnion(u64* acc, u32* reach, u32 stride, u32 w, u32 h, c
                         R x0 = bandX(b, ya);
                         R x1 = bandX(b, yb);
 
-                        addEdge(acc, reach, stride, w, sideB > 0 ? Edge{x0, ya, x1, yb} : Edge{x1, yb, x0, ya});
+                        addEdge(acc, reach, stride, w, Edge{x1, yb, x0, ya});
                     }
                 }
 
@@ -40137,13 +40169,8 @@ void Render<M>::rasterizeUnion(u64* acc, u32* reach, u32 stride, u32 w, u32 h, c
     sweep.slot.reserve(edgeN);
     sweep.side.zero(edgeN);
 
-    if constexpr (RealOf<R>::keys) {
-        sweep.from.reserve(edgeN);
-        sweep.slope.reserve(edgeN);
-    } else {
-        sweep.from.zero(edgeN);
-        sweep.slope.zero(edgeN);
-    }
+    prepare(sweep.from, edgeN);
+    prepare(sweep.slope, edgeN);
 
     sweep.winding.zero(edgeN);
     sweep.stamp.zero(edgeN);
@@ -40920,11 +40947,7 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
         return;
     }
 
-    if constexpr (RealOf<R>::keys) {
-        rows.t.reserve(count);
-    } else {
-        rows.t.zero(count);
-    }
+    prepare(rows.t, count);
 
     rows.step.reserve(count);
     rows.between.reserve(count);
@@ -40974,11 +40997,7 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
         bool bounded = slack > real(0.) && (paint.restarts || paint.jumpCount > 0 || paint.steep > real(0.));
 
         if (bounded) {
-            if constexpr (RealOf<R>::keys) {
-                rows.error.reserve(count);
-            } else {
-                rows.error.zero(count);
-            }
+            prepare(rows.error, count);
         }
 
         R* errors = bounded ? rows.error.mutData() : nullptr;
@@ -41018,11 +41037,7 @@ void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16
         // the direction open, the value decides, as it does where it
         // could carry the turn across its start, a seam of the colour
         // (D61).
-        if constexpr (RealOf<R>::keys) {
-            rows.error.reserve(count);
-        } else {
-            rows.error.zero(count);
-        }
+        prepare(rows.error, count);
 
         R* errors = rows.error.mutData();
         R along = real(count) + fabs(real(x)) + real(1.);
@@ -49422,13 +49437,8 @@ void Render<M>::filterTurbulence(FilterRun& run, const FilterPrimitive& p, const
     Vector<R> noise(ctx);
     Vector<R> row(ctx);
 
-    if constexpr (RealOf<R>::keys) {
-        noise.reserve(n * 4);
-        row.reserve(n * 4);
-    } else {
-        noise.zero(n * 4);
-        row.zero(n * 4);
-    }
+    prepare(noise, n * 4);
+    prepare(row, n * 4);
 
     Stitch octStitch[150];
 
