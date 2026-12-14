@@ -17,7 +17,7 @@
     <meshgradient id="m3" href="#m3"/>
     <meshgradient id="m4" href="#m5"/>
     <meshgradient id="m5"/>
-    <radialGradient id="rg_mid" gradientUnits="userSpaceOnUse" cx="100000" cy="100000" r="100000" fx="99990" fy="99990" gradientTransform="translate(-99992 -99992)">
+    <radialGradient id="rg_mid" gradientUnits="userSpaceOnUse" cx="10000000" cy="10000000" r="10000000" fx="1000000" fy="1000000" gradientTransform="translate(-10000000 -10000000)">
       <stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/>
     </radialGradient>
     <radialGradient id="rg_off" gradientUnits="userSpaceOnUse" cx="1000000" cy="1000000" r="10" fx="1000000" fy="1000000">
@@ -44,7 +44,9 @@
   <rect x="24" y="18" width="8" height="8" fill="red" fill-opacity="0.5" filter="url(#conv_wide)"/>
   <rect x="32" y="18" width="8" height="8" fill="red" filter="url(#lit_zero)"/>
   <rect x="40" y="18" width="8" height="8" fill="blue" filter="url(#blur_huge)"/>
-  <path d="M 4 34 A 30 30 0 0 1 20 34 A 5 5 0 0 0 28 34" fill="none" stroke="navy" stroke-width="6" stroke-linejoin="arcs" stroke-miterlimit="20"/>
+  <!-- Symmetric lens (round+round) & semicircle (line+round) for addArcsJoin reach() tie-break! -->
+  <path d="M 10 34 A 15 15 0 0 1 30 34 A 15 15 0 0 1 10 34 Z" fill="none" stroke="navy" stroke-width="6" stroke-linejoin="arcs" stroke-miterlimit="20"/>
+  <path d="M 34 34 L 54 34 A 15 15 0 0 1 34 34 Z" fill="none" stroke="crimson" stroke-width="6" stroke-linejoin="arcs" stroke-miterlimit="20"/>
   <path d="M 4 44 A 6 6 0 0 1 16 44 A 6 6 0 0 0 28 44" fill="none" stroke="teal" stroke-width="8" stroke-linejoin="arcs" stroke-miterlimit="20"/>
   <path d="M 4 54 C 12 46 20 46 24 54 C 24.5 52 25 50 26 54" fill="none" stroke="purple" stroke-width="6" stroke-linejoin="arcs" stroke-miterlimit="20"/>
   <path d="M -100000 60 L 20 60 L -100000 60" fill="none" stroke="black" stroke-width="2"/>

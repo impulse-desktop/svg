@@ -117,6 +117,23 @@ def main():
         if done.returncode != 4 or 'no stable drawing' not in done.stderr:
             failures.append('unstable (expected rc=4)')
 
+        midfilter = root / 'midfilter.svg'
+        midfilter.write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4" enable-background="new">'
+            '<defs><filter id="f" x="0" y="0" width="1" height="1">'
+            '<feOffset in="BackgroundImage" color-interpolation-filters="sRGB" result="a"/>'
+            '<feOffset in="BackgroundImage" color-interpolation-filters="linearRGB" result="b"/>'
+            '<feGaussianBlur in="a" stdDeviation="0.0001" result="c"/>'
+            '<feComposite in="c" in2="b"/>'
+            '</filter></defs>'
+            '<rect width="4" height="4" fill="red"/>'
+            '<g opacity="0.5"><rect width="4" height="4" fill="blue" filter="url(#f)"/></g>'
+            '</svg>\n'
+        )
+        done = subprocess.run([binary, '--precision=precise', 'render', str(midfilter), str(root / 'midfilter.png'), '4', '4'], capture_output=True, text=True, timeout=60)
+        if done.returncode != 4 or 'no stable drawing' not in done.stderr:
+            failures.append('midfilter (expected rc=4)')
+
     if failures:
         sys.exit('precision_probes failed: ' + ', '.join(failures))
 

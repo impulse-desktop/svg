@@ -1657,7 +1657,6 @@ namespace {
         static constexpr bool keys = true;
         static constexpr bool contextual = false;
         static float pi(Context& ctx);
-        static float e(Context& ctx);
     };
 
     template <>
@@ -1695,10 +1694,6 @@ namespace {
 
 float RealOf<float>::pi(Context&) {
     return 3.14159265358979323846264338327950288f;
-}
-
-float RealOf<float>::e(Context&) {
-    return 2.71828182845904523536028747135266250f;
 }
 
 double RealOf<double>::pi(Context&) {
@@ -4357,14 +4352,6 @@ u64 ExactState::gcdOf(u64 a, u64 b) {
 // the whole numbers then take those steps at once, by the steps'
 // cofactors. Where no step holds, one step of division.
 BigInt ExactState::bigGcd(const BigInt& a, const BigInt& b) {
-    if (!a.count) {
-        return bigAbs(b);
-    }
-
-    if (!b.count) {
-        return bigAbs(a);
-    }
-
     u64 za = bigTrailingZeros(a);
     u64 zb = bigTrailingZeros(b);
     u64 twos = za < zb ? za : zb;
@@ -4536,10 +4523,6 @@ BigInt ExactState::bigRoot(const BigInt& a, u64 k) {
 double ExactState::bigToDouble(const BigInt& a) {
     u64 bits = bigBitLength(a);
 
-    if (!bits) {
-        return 0.;
-    }
-
     if (bits <= 64) {
         double v = (double)a.limbs[0];
 
@@ -4548,8 +4531,10 @@ double ExactState::bigToDouble(const BigInt& a) {
 
     // The top 64 bits, and whether any below them is set.
     u64* top = exactLimbs(a.count);
-    u32 n = magnitudeShiftRight(top, a.limbs, a.count, bits - 64);
-    u64 head = n ? top[0] : 0;
+
+    magnitudeShiftRight(top, a.limbs, a.count, bits - 64);
+
+    u64 head = top[0];
     bool sticky = trailingZeros(a.limbs, a.count) < bits - 64;
     u64 kept = head >> 11;
     u64 dropped = head & 0x7ff;
@@ -4649,35 +4634,11 @@ BigInt ExactState::bigExactDivide(const BigInt& a, const BigInt& b) {
 // denominator divides b d / g, and only g's part of it can be common
 // with the numerator.
 const Rational* ExactState::rationalAdd(const Rational& a, const Rational& b, bool subtract) {
-    if (!b.num.count) {
-        return &a;
-    }
-
-    if (!a.num.count) {
-        return subtract ? rationalNegate(b) : &b;
-    }
-
     if (bigCompare(a.den, b.den) == 0) {
         return rationalOf(bigAdd(a.num, b.num, subtract), a.den);
     }
 
-    BigInt g = bigGcd(a.den, b.den);
-
-    if (bigIsOne(g)) {
-        return rationalReduced(bigAdd(bigMultiply(a.num, b.den), bigMultiply(b.num, a.den), subtract), bigMultiply(a.den, b.den));
-    }
-
-    BigInt bg = bigExactDivide(a.den, g);
-    BigInt dg = bigExactDivide(b.den, g);
-    BigInt t = bigAdd(bigMultiply(a.num, dg), bigMultiply(b.num, bg), subtract);
-
-    if (!t.count) {
-        return rationalReduced(t, bigFromU64(1, false));
-    }
-
-    BigInt g2 = bigGcd(t, g);
-
-    return rationalReduced(bigExactDivide(t, g2), bigMultiply(bg, bigExactDivide(b.den, g2)));
+    return rationalReduced(bigAdd(bigMultiply(a.num, b.den), bigMultiply(b.num, a.den), subtract), bigMultiply(a.den, b.den));
 }
 
 // a b with the factors in lowest terms each: only a's numerator and b's
@@ -4703,13 +4664,6 @@ const Rational* ExactState::rationalDivide(const Rational& a, const Rational& b)
 }
 
 int ExactState::rationalCompare(const Rational& a, const Rational& b) {
-    int sa = rationalSign(a);
-    int sb = rationalSign(b);
-
-    if (sa != sb) {
-        return sa < sb ? -1 : 1;
-    }
-
     if (bigCompare(a.den, b.den) == 0) {
         return bigCompare(a.num, b.num);
     }
@@ -4752,10 +4706,6 @@ i64 ExactState::rationalExponent(const Rational& a) {
 // The nearest double, halves to even, of a finite fraction; past the
 // doubles an infinity, below them a zero or a subnormal.
 double ExactState::rationalToDouble(const Rational& a) {
-    if (!a.num.count) {
-        return 0.;
-    }
-
     if (bigIsOne(a.den)) {
         return bigToDouble(a.num);
     }
@@ -4771,8 +4721,10 @@ double ExactState::rationalToDouble(const Rational& a) {
 
     u64 bits = bigBitLength(q);
     u64* top = exactLimbs(q.count);
-    u32 n = magnitudeShiftRight(top, q.limbs, q.count, bits - 64);
-    u64 head = n ? top[0] : 0;
+
+    magnitudeShiftRight(top, q.limbs, q.count, bits - 64);
+
+    u64 head = top[0];
     bool sticky = r.count || bigTrailingZeros(q) < bits - 64;
     i64 exponent = (i64)bits - 64 - shift;
     // Below the normal numbers the double has fewer bits to round to.
@@ -5182,10 +5134,6 @@ Exact ExactState::exactNegate(const Exact& x0) {
 double ExactState::exactToDouble(const Exact& x0) {
     const Exact x = exactFinite(x0);
 
-    if (x.kind != NumberKind::Finite) {
-        return (double)x;
-    }
-
     return exactScoped([&]() -> double {
         return rationalToDouble(*exactRational(x));
     });
@@ -5194,10 +5142,6 @@ double ExactState::exactToDouble(const Exact& x0) {
 // The whole number toward zero, saturated.
 long long ExactState::exactTruncated(const Exact& x0) {
     const Exact x = exactFinite(x0);
-
-    if (x.kind != NumberKind::Finite) {
-        return x.truncated();
-    }
 
     return exactScoped([&]() -> long long {
         BigInt q = rationalTrunc(*exactRational(x));
@@ -5822,18 +5766,6 @@ Exact ExactState::logOf(const Exact& a0) {
 Exact ExactState::log2Of(const Exact& a0) {
     const Exact a = exactFinite(a0);
 
-    if (a.kind == NumberKind::Infinity) {
-        return own(a);
-    }
-
-    if (exactIsZero(a)) {
-        return own(exactInfinity(true));
-    }
-
-    if (isnan(a) || exactSign(a) < 0) {
-        return own(Exact::ofKind(NumberKind::NotANumber));
-    }
-
     return exactKept([&]() -> Exact {
         u64 p = exactBits + 32;
 
@@ -6112,21 +6044,8 @@ namespace {
         return s.own(s.ldexpOf(a, e));
     }
 
-    // floor(log2 |a|); of a zero, an infinity and not-a-number what C's
-    // gives.
+    // floor(log2 |a|) of a finite non-zero number.
     static inline int ilogb(const Exact& a) {
-        if (isnan(a)) {
-            return FP_ILOGBNAN;
-        }
-
-        if (isinf(a)) {
-            return 0x7fffffff;
-        }
-
-        if (exactIsZero(a)) {
-            return FP_ILOGB0;
-        }
-
         if (exactInWords(a) && a.n == 1 && a.y <= 0) {
             ExactUnsigned p = exactMagnitude(a.k);
 
@@ -9175,6 +9094,7 @@ namespace {
         PaintRows fillRows;
 
         explicit Raster(Context& ctx);
+        ~Raster();
     };
 }
 
@@ -9206,6 +9126,17 @@ Render<M>::Raster::Raster(Context& ctx)
     , fillSource(ctx)
     , fillRows(ctx)
 {
+}
+
+template <class M>
+Render<M>::Raster::~Raster() {
+    for (ObjPool* pool : pools) {
+        deletePool(pool);
+    }
+
+    for (ExactScope* scope : scopes) {
+        deletePool(scope->pool);
+    }
 }
 
 template <class M>
@@ -12898,12 +12829,6 @@ namespace {
         u32 length = c < 0xc0 ? 1 : (c < 0xe0 ? 2 : (c < 0xf0 ? 3 : 4));
 
         value = 0xfffd;
-
-        if (c < 0x80) {
-            value = c;
-
-            return 1;
-        }
 
         if (c < 0xc0 || (size_t)(end - p) < length) {
             return 1;
@@ -37587,6 +37512,15 @@ namespace {
         plane.data = nullptr;
     }
 
+    struct PlaneGuard {
+        Context& ctx;
+        Plane& plane;
+
+        ~PlaneGuard() {
+            releasePlane(ctx, plane);
+        }
+    };
+
     static int planeWidth(const Plane& plane) {
         return plane.box.x1 - plane.box.x0;
     }
@@ -40762,14 +40696,13 @@ void Render<M>::prepareTile(const Lowering& l, DevicePaint& paint) {
             int py = floorMod(ys[j], th);
             IntBox shown{px, py, px + xs[i + 1] - xs[i], py + ys[j + 1] - ys[j]};
             Plane part = makePlane(ctx, shown);
+            PlaneGuard partGuard{ctx, part};
 
             runProgram(tile, l, l.programs.data() + paint.programFirst, paint.programCount, part);
 
             for (int y = shown.y0; y < shown.y1; y++) {
                 memcpy(planeAt(whole, xs[i], ys[j] + y - shown.y0), planeAt(part, shown.x0, y), sizeof(u16) * 4 * (size_t)(shown.x1 - shown.x0));
             }
-
-            releasePlane(ctx, part);
         }
     }
 }
@@ -46150,20 +46083,21 @@ namespace {
 
     template <class M>
     struct Render<M>::FilterRun {
+        Context& ctx;
         Raster* raster;
         const Lowering* lowering;
         const Filter* filter;
         ObjPool* pool;
         IntBox canvas;
-        Plane source;
+        Plane source{nullptr, IntBox{0, 0, 0, 0}};
         Box sourceEdges;
-        Plane sourceLinear;
-        Plane sourceAlpha;
-        Plane background;
-        Plane backgroundLinear;
-        Plane backgroundAlpha;
-        Plane paint[2][2];
-        Plane empty;
+        Plane sourceLinear{nullptr, IntBox{0, 0, 0, 0}};
+        Plane sourceAlpha{nullptr, IntBox{0, 0, 0, 0}};
+        Plane background{nullptr, IntBox{0, 0, 0, 0}};
+        Plane backgroundLinear{nullptr, IntBox{0, 0, 0, 0}};
+        Plane backgroundAlpha{nullptr, IntBox{0, 0, 0, 0}};
+        Plane paint[2][2] = {{{nullptr, IntBox{0, 0, 0, 0}}, {nullptr, IntBox{0, 0, 0, 0}}}, {{nullptr, IntBox{0, 0, 0, 0}}, {nullptr, IntBox{0, 0, 0, 0}}}};
+        Plane empty{nullptr, IntBox{0, 0, 0, 0}};
         Vector<FilterResult> results;
         Vector<Plane> linearCache;
         Vector<Plane> srgbCache;
@@ -46180,17 +46114,58 @@ namespace {
         R scaleY;
 
         explicit FilterRun(Context& ctx);
+        ~FilterRun();
     };
 }
 
 template <class M>
 Render<M>::FilterRun::FilterRun(Context& ctx)
-    : results(ctx)
+    : ctx(ctx)
+    , results(ctx)
     , linearCache(ctx)
     , srgbCache(ctx)
     , straightCache(ctx)
     , readers(ctx)
 {
+}
+
+template <class M>
+Render<M>::FilterRun::~FilterRun() {
+    for (size_t k = 0; k < results.length(); k++) {
+        releasePlane(ctx, results.mut(k).plane);
+        releasePlane(ctx, results.mut(k).straight);
+    }
+
+    for (size_t k = 0; k < linearCache.length(); k++) {
+        releasePlane(ctx, linearCache.mut(k));
+    }
+
+    for (size_t k = 0; k < srgbCache.length(); k++) {
+        releasePlane(ctx, srgbCache.mut(k));
+    }
+
+    for (size_t k = 0; k < straightCache.length(); k++) {
+        releasePlane(ctx, straightCache.mut(k));
+    }
+
+    if (sourceLinear.data != source.data) {
+        releasePlane(ctx, sourceLinear);
+    }
+
+    releasePlane(ctx, sourceAlpha);
+
+    if (backgroundLinear.data != background.data) {
+        releasePlane(ctx, backgroundLinear);
+    }
+
+    releasePlane(ctx, background);
+    releasePlane(ctx, backgroundAlpha);
+
+    for (int kind = 0; kind < 2; kind++) {
+        for (int space = 0; space < 2; space++) {
+            releasePlane(ctx, paint[kind][space]);
+        }
+    }
 }
 
 template <class M>
@@ -47446,7 +47421,9 @@ void Render<M>::blurBuffer(FilterRun& run, const Plane& in, const Plane& out, co
     // The horizontal pass goes over the input itself when the input is
     // dead after the blur: a row is read whole before it is written.
     bool inPlace = consume && !edged && x0 >= in.box.x0 && y0 >= in.box.y0 && x1 <= in.box.x1 && y1 <= in.box.y1;
-    Plane horizontal = inPlace ? in : makePlane(ctx, IntBox{x0, y0, x1, y1});
+    Plane owned = inPlace ? Plane{nullptr, IntBox{0, 0, 0, 0}} : makePlane(ctx, IntBox{x0, y0, x1, y1});
+    PlaneGuard ownedGuard{ctx, owned};
+    Plane horizontal = inPlace ? in : owned;
 
     size_t rowLength = (size_t)(x1 - x0) * 4;
     ptrdiff_t across = (ptrdiff_t)planeWidth(horizontal) * 4;
@@ -47500,10 +47477,6 @@ void Render<M>::blurBuffer(FilterRun& run, const Plane& in, const Plane& out, co
                 memcpy(planeAt(out, x, y), columns.data() + (size_t)(y - y0) * lanes, sizeof(u16) * lanes);
             }
         }
-    }
-
-    if (!inPlace) {
-        releasePlane(ctx, horizontal);
     }
 }
 
@@ -47598,6 +47571,7 @@ u8 Render<M>::filterBlur(FilterRun& run, const FilterPrimitive& p, const Plane& 
             int ry = blurReach(psy);
             IntBox pad{p.box.x0 - rx, p.box.y0 - ry, p.box.x1 + rx, p.box.y1 + ry};
             Plane extended = makePlane(ctx, pad);
+            PlaneGuard extendedGuard{ctx, extended};
 
             preparePaint(*run.lowering, *paint);
 
@@ -47616,7 +47590,6 @@ u8 Render<M>::filterBlur(FilterRun& run, const FilterPrimitive& p, const Plane& 
             }
 
             blurBuffer(run, extended, out, p.box, psx, psy, true, EdgeMode::None, pad, Box{real(0.), real(0.), real(0.), real(0.)});
-            releasePlane(ctx, extended);
 
             return (keepX ? 1 : 0) | (keepY ? 2 : 0);
         }
@@ -47665,6 +47638,7 @@ bool Render<M>::filterDropShadow(FilterRun& run, const FilterPrimitive& p, const
 
     IntBox all = run.filter->region;
     Plane shadow = makePlane(ctx, all);
+    PlaneGuard shadowGuard{ctx, shadow};
 
     if (sx >= real(0.) && sy >= real(0.) && (userX(f, sx) * run.scaleX > real(0.) || userY(f, sy) * run.scaleY > real(0.))) {
         blurBuffer(run, in, shadow, all, userX(f, sx) * run.scaleX, userY(f, sy) * run.scaleY, false, EdgeMode::None, all, Box{real(0.), real(0.), real(0.), real(0.)});
@@ -47677,6 +47651,7 @@ bool Render<M>::filterDropShadow(FilterRun& run, const FilterPrimitive& p, const
     const IntBox& b = p.box;
     size_t n = (size_t)(b.x1 - b.x0);
     Plane moved = makePlane(ctx, b);
+    PlaneGuard movedGuard{ctx, moved};
     u16 flood[4];
     Vector<u16> row(ctx);
     Vector<u16> shade(ctx);
@@ -47700,9 +47675,6 @@ bool Render<M>::filterDropShadow(FilterRun& run, const FilterPrimitive& p, const
         overSpan(sh, row.data(), n);
         memcpy(planeAt(out, b.x0, y), sh, sizeof(u16) * 4 * n);
     }
-
-    releasePlane(ctx, moved);
-    releasePlane(ctx, shadow);
 
     return false;
 }
@@ -48943,6 +48915,7 @@ auto Render<M>::filterMorphology(FilterRun& run, const FilterPrimitive& p, const
     int y0 = box.y0 - iy > 0 ? box.y0 - iy : 0;
     int y1 = box.y1 + iy < height ? box.y1 + iy : height;
     Plane pass = makePlane(ctx, IntBox{box.x0, y0, box.x1, y1});
+    PlaneGuard passGuard{ctx, pass};
     size_t rowLength = (size_t)(x1 - x0) * 4;
     ptrdiff_t passAcross = (ptrdiff_t)planeWidth(pass) * 4;
     ptrdiff_t outAcross = (ptrdiff_t)planeWidth(out) * 4;
@@ -48964,8 +48937,6 @@ auto Render<M>::filterMorphology(FilterRun& run, const FilterPrimitive& p, const
 
         slideExtreme(planeAt(pass, x, y0), LineLayout{passAcross, 4}, planeAt(out, x, box.y0), LineLayout{outAcross, 4}, y1 - y0, group, iy, box.y0 - y0, box.y1 - y0, dilate, scratch);
     }
-
-    releasePlane(ctx, pass);
 
     return radius;
 }
@@ -50656,14 +50627,13 @@ void Render<M>::filterLighting(FilterRun& run, const FilterPrimitive& p, const P
 template <class M>
 void Render<M>::filterImage(FilterRun& run, const FilterPrimitive& p, const Plane& out) {
     Plane content = makePlane(ctx, p.box);
+    PlaneGuard contentGuard{ctx, content};
 
     runProgram(*run.raster, *run.lowering, run.lowering->programs.data() + p.programFirst, p.programCount, content);
 
     // lowerFilter keeps feImage in sRGB. Readers convert its result
     // when they need linear light, like any other sRGB input.
     copyBox(content, out, p.box);
-
-    releasePlane(ctx, content);
 }
 
 // Whether the primitive reads the result of the primitive at index: the
@@ -50909,7 +50879,9 @@ auto Render<M>::applyFilter(Raster& r, const Lowering& l, const Filter& lowered,
         }
 
         Plane out = makePlane(ctx, p.box);
+        PlaneGuard outGuard{ctx, out};
         Plane straight = Plane{nullptr, IntBox{0, 0, 0, 0}};
+        PlaneGuard straightGuard{ctx, straight};
         // Where the result reaches and the hard edges of what it holds,
         // before its subregion cuts them: everywhere for a primitive that
         // makes its pixels anew; its inputs' where it keeps transparent
@@ -51033,6 +51005,8 @@ auto Render<M>::applyFilter(Raster& r, const Lowering& l, const Filter& lowered,
         }
 
         run.results.mut(k) = FilterResult{out, p.linear, support, meetBoxes(p.clip, hard), straight};
+        out.data = nullptr;
+        straight.data = nullptr;
         done.mut(k) = 1;
         stack.popBack();
 
@@ -51087,30 +51061,6 @@ auto Render<M>::applyFilter(Raster& r, const Lowering& l, const Filter& lowered,
 
     for (int y = kept.y0; last.plane.data && !last.linear && y < kept.y1; y++) {
         memcpy(planeAt(layer, kept.x0, y), planeAt(last.plane, kept.x0, y), sizeof(u16) * 4 * (size_t)(kept.x1 - kept.x0));
-    }
-
-    for (u32 k = 0; k < filter.count; k++) {
-        releasePlane(ctx, run.results.mut(k).plane);
-        releasePlane(ctx, run.linearCache.mut(k));
-        releasePlane(ctx, run.srgbCache.mut(k));
-        releasePlane(ctx, run.results.mut(k).straight);
-        releasePlane(ctx, run.straightCache.mut(k));
-    }
-
-    if (run.sourceLinear.data != run.source.data) {
-        releasePlane(ctx, run.sourceLinear);
-    }
-
-    releasePlane(ctx, run.sourceAlpha);
-
-    // The last reader of the background released it.
-    releasePlane(ctx, run.background);
-    releasePlane(ctx, run.backgroundAlpha);
-
-    for (int kind = 0; kind < 2; kind++) {
-        for (int space = 0; space < 2; space++) {
-            releasePlane(ctx, run.paint[kind][space]);
-        }
     }
 
     return last.edges;
