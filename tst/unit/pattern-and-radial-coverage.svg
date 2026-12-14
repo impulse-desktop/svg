@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="96" height="64">
+  <defs>
+    <pattern id="p1" width="4" height="4" patternUnits="userSpaceOnUse" patternTransform="scale(-2 2)">
+      <rect width="2" height="2" fill="red"/><rect x="2" y="2" width="2" height="2" fill="blue"/>
+    </pattern>
+    <pattern id="p2" width="3" height="3" patternUnits="userSpaceOnUse" patternTransform="scale(0.15 0.15) rotate(27)">
+      <rect width="2" height="2" fill="lime"/><rect x="1" y="1" width="2" height="2" fill="navy"/>
+    </pattern>
+    <pattern id="p3" width="4" height="4" patternUnits="userSpaceOnUse" patternTransform="translate(3000000000 3000000000) rotate(12)">
+      <rect width="2" height="2" fill="teal"/><rect x="2" y="2" width="2" height="2" fill="gold"/>
+    </pattern>
+    <radialGradient id="rg1" gradientUnits="userSpaceOnUse" cx="5000008" cy="5000008" r="8" fx="5000006" fy="5000006" fr="1">
+      <stop offset="0" stop-color="lime"/><stop offset="1" stop-color="navy"/>
+    </radialGradient>
+    <filter id="l1" x="0" y="0" width="1" height="1">
+      <feDiffuseLighting lighting-color="white" surfaceScale="2" diffuseConstant="1" kernelUnitLength="2 2">
+        <feSpotLight x="16" y="48" z="10" pointsAtX="16" pointsAtY="48" pointsAtZ="0" specularExponent="2" limitingConeAngle="25"/>
+      </feDiffuseLighting>
+    </filter>
+    <filter id="l2" x="0" y="0" width="1" height="1">
+      <feSpecularLighting lighting-color="white" surfaceScale="2" specularConstant="1" specularExponent="0">
+        <feSpotLight x="48" y="48" z="12" pointsAtX="48" pointsAtY="48" pointsAtZ="0" specularExponent="1" limitingConeAngle="18"/>
+      </feSpecularLighting>
+    </filter>
+    <filter id="l3" x="0" y="0" width="1" height="1">
+      <feSpecularLighting lighting-color="white" surfaceScale="2" specularConstant="1" specularExponent="128">
+        <feDistantLight azimuth="45" elevation="30"/>
+      </feSpecularLighting>
+    </filter>
+    <filter id="c1" x="0" y="0" width="1" height="1">
+      <feTurbulence type="turbulence" baseFrequency="0.2" numOctaves="1" color-interpolation-filters="sRGB" result="t"/>
+      <feConvolveMatrix in="t" order="3" kernelMatrix="0 -1 0 -1 5 -1 0 -1 0" preserveAlpha="true" color-interpolation-filters="linearRGB"/>
+    </filter>
+  </defs>
+  <rect x="0" y="0" width="24" height="24" fill="url(#p1)" fill-opacity="0.7"/>
+  <rect x="24" y="0" width="24" height="24" fill="url(#p2)" fill-opacity="0.8"/>
+  <rect x="48" y="0" width="24" height="24" fill="url(#p3)"/>
+  <svg x="72" y="0" width="24" height="24" viewBox="5000000 5000000 16 16">
+    <rect x="5000000" y="5000000" width="16" height="16" fill="url(#rg1)"/>
+  </svg>
+  <rect x="4" y="34" width="24" height="24" fill="red" filter="url(#l1)"/>
+  <rect x="36" y="34" width="24" height="24" fill="green" filter="url(#l2)"/>
+  <rect x="68" y="34" width="12" height="24" fill="blue" filter="url(#l3)"/>
+  <rect x="82" y="34" width="12" height="24" fill="yellow" filter="url(#c1)"/>
+</svg>

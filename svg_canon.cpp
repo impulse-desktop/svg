@@ -13,6 +13,12 @@
     #error "svg.cpp needs SSE4.2 on x86-64: build it with -march=x86-64-v2 or later"
 #endif
 
+#if defined(__cpp_consteval)
+    #define SVG_CONSTEVAL consteval
+#else
+    #define SVG_CONSTEVAL constexpr
+#endif
+
 namespace {
     using u8 = unsigned char;
     using u16 = uint16_t;
@@ -411,18 +417,10 @@ void Context::track(void* ptr, size_t len) {
 }
 
 void Context::untrack(void* ptr) noexcept {
-    if (!capacity) {
-        return;
-    }
-
     size_t i = slot(ptr);
 
-    while (blocks[i].ptr && blocks[i].ptr != ptr) {
+    while (blocks[i].ptr != ptr) {
         i = (i + 1) & (capacity - 1);
-    }
-
-    if (!blocks[i].ptr) {
-        return;
     }
 
     blocks[i] = TrackedBlock{nullptr, 0};
@@ -485,7 +483,6 @@ namespace {
         size_t offsetOf(const void* ptr) noexcept;
         void grow(size_t size);
         void append(const void* data, size_t len);
-        void growDelta(size_t len);
         void zero(size_t len);
     };
 
@@ -1081,10 +1078,6 @@ inline void Buffer::appendUnsafe(const void* ptr, size_t len) {
         memCpy(cur, ptr, len);
         header()->used += len;
     }
-}
-
-inline void Buffer::growDelta(size_t len) {
-    grow(used() + len);
 }
 
 void Buffer::zero(size_t len) {
@@ -1843,7 +1836,7 @@ namespace {
         long double ld;
 
         template <typename T>
-        constexpr T rounded() const;
+        SVG_CONSTEVAL T rounded() const;
         explicit constexpr operator float() const;
         explicit constexpr operator double() const;
         explicit constexpr operator long double() const;
@@ -1855,7 +1848,7 @@ namespace {
 // bit past them and whether any after it is set rounding the last; then
 // over 2^scale, exactly for the normal numbers the constants are.
 template <typename T>
-constexpr T Decimal::rounded() const {
+SVG_CONSTEVAL T Decimal::rounded() const {
     if (digits == 0) {
         return T(0);
     }
@@ -1950,7 +1943,7 @@ namespace {
     };
 
     template <char... text>
-    constexpr DecimalText decimalOf() {
+    SVG_CONSTEVAL DecimalText decimalOf() {
         const char s[] = {text...};
         DecimalText out{{0, 0, 0.f, 0., 0.l}, true};
         bool point = false;
@@ -2002,7 +1995,7 @@ namespace {
     };
 
     template <char... text>
-    constexpr Decimal operator""_d() {
+    SVG_CONSTEVAL Decimal operator""_d() {
         return DecimalConstant<text...>::value;
     }
 
@@ -2133,19 +2126,13 @@ namespace {
         static constexpr Exact ofKind(NumberKind kind);
         static constexpr Exact ofParts(i64 k, u64 n, i32 x, i32 y);
         explicit operator double() const;
-        explicit operator float() const;
-        explicit constexpr operator bool() const;
         long long truncated() const;
         explicit operator int() const;
         explicit operator unsigned() const;
         explicit operator long() const;
         explicit operator unsigned long() const;
-        explicit operator long long() const;
-        explicit operator unsigned long long() const;
-        explicit operator unsigned char() const;
         explicit operator unsigned short() const;
         Exact operator-() const;
-        constexpr Exact operator+() const;
         Exact& operator+=(const Exact& b);
         Exact& operator-=(const Exact& b);
         Exact& operator*=(const Exact& b);
@@ -2763,14 +2750,6 @@ Exact::operator double() const {
     return exactDoubleSlow(*this);
 }
 
-Exact::operator float() const {
-    return (float)(double)*this;
-}
-
-constexpr Exact::operator bool() const {
-    return kind == NumberKind::Finite ? big != nullptr || k != 0 : kind != NumberKind::NegativeZero;
-}
-
 // The whole number toward zero, saturated; not-a-number's none.
 long long Exact::truncated() const {
     if (exactInWords(*this)) {
@@ -2823,18 +2802,6 @@ Exact::operator unsigned long() const {
     return (unsigned long)truncated();
 }
 
-Exact::operator long long() const {
-    return truncated();
-}
-
-Exact::operator unsigned long long() const {
-    return (unsigned long long)truncated();
-}
-
-Exact::operator unsigned char() const {
-    return (unsigned char)truncated();
-}
-
 Exact::operator unsigned short() const {
     return (unsigned short)truncated();
 }
@@ -2875,10 +2842,6 @@ Exact Exact::operator-() const {
         default:
             return exactNegateSlow(*this);
     }
-}
-
-constexpr Exact Exact::operator+() const {
-    return *this;
 }
 
 namespace {
@@ -3226,7 +3189,6 @@ namespace {
         ExactState(const ExactState&) = delete;
         ExactState& operator=(const ExactState&) = delete;
         ~ExactState();
-        Exact num(double v) const;
         Exact own(Exact x) const;
         Exact exactOfDecimal(const Decimal& d);
         Exact exactOfWritten(StringView text);
@@ -3286,7 +3248,6 @@ namespace {
         const Rational* rationalOf(BigInt num, BigInt den);
         const Rational* rationalOfInteger(BigInt v);
         int rationalSign(const Rational& a);
-        bool rationalIsZero(const Rational& a);
         bool rationalIsInteger(const Rational& a);
         const Rational* rationalNegate(const Rational& a);
         const Rational* rationalReduced(BigInt num, BigInt den);
@@ -3296,8 +3257,6 @@ namespace {
         const Rational* rationalDivide(const Rational& a, const Rational& b);
         int rationalCompare(const Rational& a, const Rational& b);
         const Rational* rationalScale(const Rational& a, i64 e);
-        BigInt rationalFloor(const Rational& a);
-        BigInt rationalCeil(const Rational& a);
         BigInt rationalTrunc(const Rational& a);
         i64 rationalExponent(const Rational& a);
         double rationalToDouble(const Rational& a);
@@ -3419,11 +3378,6 @@ ExactState::~ExactState() {
     exactCollectorClear();
     constantsClear();
     exactScratchFree();
-}
-
-// A double in the context, which operations on it reach the state by.
-Exact ExactState::num(double v) const {
-    return Exact(*ctx, v);
 }
 
 Exact ExactState::own(Exact x) const {
@@ -4679,10 +4633,6 @@ int ExactState::rationalSign(const Rational& a) {
     return bigSign(a.num);
 }
 
-bool ExactState::rationalIsZero(const Rational& a) {
-    return !a.num.count;
-}
-
 bool ExactState::rationalIsInteger(const Rational& a) {
     return bigIsOne(a.den);
 }
@@ -4799,14 +4749,6 @@ const Rational* ExactState::rationalScale(const Rational& a, i64 e) {
     }
 
     return rationalOf(a.num, bigShiftLeft(a.den, (u64)-e));
-}
-
-BigInt ExactState::rationalFloor(const Rational& a) {
-    return bigFloorDivide(a.num, a.den);
-}
-
-BigInt ExactState::rationalCeil(const Rational& a) {
-    return bigNegate(bigFloorDivide(bigNegate(a.num), a.den));
 }
 
 BigInt ExactState::rationalTrunc(const Rational& a) {
@@ -6633,11 +6575,6 @@ namespace {
     }
 
     template <typename T>
-    bool operator<(const T& a, const Exact& b) {
-        return exactCompared(b, a) < b;
-    }
-
-    template <typename T>
     bool operator>(const Exact& a, const T& b) {
         return a > exactCompared(a, b);
     }
@@ -6645,11 +6582,6 @@ namespace {
     template <typename T>
     bool operator>(const T& a, const Exact& b) {
         return exactCompared(b, a) > b;
-    }
-
-    template <typename T>
-    bool operator<=(const Exact& a, const T& b) {
-        return a <= exactCompared(a, b);
     }
 
     template <typename T>
@@ -9784,10 +9716,6 @@ namespace {
     // A colour scaled by the factor of each pixel, over the pixels: as
     // solidSpan and then overSpan do, in one pass.
     static void solidOverSpan(u16* __restrict d, const u16* __restrict color, const u16* __restrict factor, size_t count) {
-        if ((color[0] | color[1] | color[2] | color[3]) == 0) {
-            return;
-        }
-
         u16 pair[8];
 
         memcpy(pair, color, sizeof(u16) * 4);
@@ -9799,11 +9727,6 @@ namespace {
             for (; p + 2 <= count; p += 2) {
                 u32 f0 = factor[p];
                 u32 f1 = factor[p + 1];
-
-                if ((f0 | f1) == 0) {
-                    continue;
-                }
-
                 u16* dp = d + p * 4;
 
                 if ((f0 & f1) == 65535u) {
@@ -9824,11 +9747,6 @@ namespace {
 
             for (; p < count; p++) {
                 u32 f = factor[p];
-
-                if (f == 0) {
-                    continue;
-                }
-
                 u16* dp = d + p * 4;
 
                 if (f == 65535u) {
@@ -9855,11 +9773,6 @@ namespace {
         for (; p + 2 <= count; p += 2) {
             u32 f0 = factor[p];
             u32 f1 = factor[p + 1];
-
-            if ((f0 | f1) == 0) {
-                continue;
-            }
-
             u16* dp = d + p * 4;
 
             if ((f0 & f1) == 65535u) {
@@ -9883,11 +9796,6 @@ namespace {
 
         for (; p < count; p++) {
             u32 f = factor[p];
-
-            if (f == 0) {
-                continue;
-            }
-
             u16* dp = d + p * 4;
 
             if (f == 65535u) {
@@ -9952,16 +9860,10 @@ namespace {
         }
     }
 
-    // The pixels scaled by one constant factor, 65535 for 1.
+    // The pixels scaled by one constant factor, less than 65535.
     static void scaleConstSpan(u16* __restrict d, const u16* __restrict s, u32 factor, size_t count) {
         if (factor == 0) {
             memset(d, 0, sizeof(u16) * count * 4);
-
-            return;
-        }
-
-        if (factor == 65535u) {
-            memcpy(d, s, sizeof(u16) * count * 4);
 
             return;
         }
@@ -18665,7 +18567,7 @@ auto Render<M>::mathPow(Wide a, Wide b) -> Wide {
 // log() of a in base b, with its argument ranges.
 template <class M>
 auto Render<M>::mathLog(Wide a, Wide b) -> Wide {
-    if (a != a || b != b || a < 0.0 || b <= 0.0 || b == 1.0) {
+    if (a != a || b != b || a < 0.0 || b <= widen(0.0) || b == 1.0) {
         return num(NAN);
     }
 
@@ -19727,7 +19629,7 @@ void Render<M>::gamutMap(Wide (&rgb)[3], const Wide* knownOklab) {
         srgbToOklab(lab);
     }
 
-    if (lab[0] >= 1.0 || lab[0] <= 0.0) {
+    if (lab[0] >= 1.0 || lab[0] <= widen(0.0)) {
         Wide grey = num(lab[0] >= 1.0 ? 1.0 : 0.0);
 
         rgb[0] = rgb[1] = rgb[2] = grey;
@@ -20077,7 +19979,7 @@ bool Render<M>::parseFunctionColor(const Token* function, Color& out, u8* missin
 
             // The curves: sRGB's, a98's 563/256, ProPhoto's 1.8 with its
             // linear foot, rec2020's 2.4.
-            c[k] = curve == 1 ? signedSrgbToLinear(v) : (curve == 2 ? copysign(pow(a, 563.0 / 256.0), v) : (curve == 3 ? (a <= 16.0 / 512.0 ? v / 16.0 : copysign(pow(a, decimal<Wide>(1.8_d)), v)) : (curve == 4 ? copysign(pow(a, 2.4), v) : v)));
+            c[k] = curve == 1 ? signedSrgbToLinear(v) : (curve == 2 ? copysign(pow(a, 563.0 / 256.0), v) : (curve == 3 ? (a <= widen(16.0 / 512.0) ? v / 16.0 : copysign(pow(a, decimal<Wide>(1.8_d)), v)) : (curve == 4 ? copysign(pow(a, 2.4), v) : v)));
         }
 
         colorMatrix(spaces[found].toXyz, c);
@@ -28414,9 +28316,15 @@ bool Render<M>::geometryWork(Lowering& l, size_t count) {
 // two a small step apart where the offsets of two segments meet round
 // a smooth point. A run ends at 16, so the checks stay few. A fill
 // keeps every point, and an aliased stroke too: its pixels take their
-// centres, which a hair's move may carry across an edge.
+// centres, which a hair's move may carry across an edge. In exact
+// arithmetic the quartic deviation test would inflate rational bit-widths
+// only to move the outline, so exact mode skips it as well.
 template <class M>
 void Render<M>::emitEdges(Lowering& l, const Flat& flat, Box& bounds, bool simplify) {
+    if constexpr (M::exact) {
+        simplify = false;
+    }
+
     const Point* pts = flat.points.data();
     u32 begin = 0;
 
@@ -31522,8 +31430,8 @@ void Render<M>::shapeClip(Lowering& l, Node* element, const ComputedStyle& paren
             const Length& r = shape.values[shape.kind == ShapeKind::Circle ? 0 : axis];
             R reference = shape.kind == ShapeKind::Circle ? diagonalOf(w, h) : (axis ? h : w);
 
-            if (r.unit == Unit::Number && r.value < real(0.)) {
-                bool farthest = r.value < -real(1.5);
+            if (r.unit == Unit::Number && r.value < 0.) {
+                bool farthest = r.value < -1.5;
 
                 if (shape.kind == ShapeKind::Circle) {
                     R a = minf(fabs(sides[0][0]), fabs(sides[0][1]));
@@ -51559,21 +51467,11 @@ auto Render<M>::compositeLayer(Raster& r, const Lowering& l, const Op& op) -> Bo
 
 namespace {
     // The factor of each pixel of a group's row: its opacity times its clip
-    // and mask, where it has them.
+    // and mask, where both a clip and mask or opacity with one of them apply.
     static void factorRow(u16* __restrict factor, u32 opacity, const u16* __restrict clip, const u16* __restrict mask, size_t count) {
         if (opacity == 65535u) {
-            if (clip && mask) {
-                for (size_t k = 0; k < count; k++) {
-                    factor[k] = (u16)div65535((u32)clip[k] * mask[k]);
-                }
-            } else if (clip) {
-                memcpy(factor, clip, sizeof(u16) * count);
-            } else if (mask) {
-                memcpy(factor, mask, sizeof(u16) * count);
-            } else {
-                for (size_t k = 0; k < count; k++) {
-                    factor[k] = 65535u;
-                }
+            for (size_t k = 0; k < count; k++) {
+                factor[k] = (u16)div65535((u32)clip[k] * mask[k]);
             }
 
             return;
@@ -51587,13 +51485,9 @@ namespace {
             for (size_t k = 0; k < count; k++) {
                 factor[k] = (u16)div65535(opacity * clip[k]);
             }
-        } else if (mask) {
-            for (size_t k = 0; k < count; k++) {
-                factor[k] = (u16)div65535(opacity * mask[k]);
-            }
         } else {
             for (size_t k = 0; k < count; k++) {
-                factor[k] = (u16)opacity;
+                factor[k] = (u16)div65535(opacity * mask[k]);
             }
         }
     }

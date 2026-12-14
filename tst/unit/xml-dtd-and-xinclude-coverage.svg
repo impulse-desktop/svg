@@ -1,0 +1,42 @@
+<!DOCTYPE svg [
+  <!ENTITY pub PUBLIC "-//W3C//ENT" "http://example.invalid/ent">
+  <!ATTLIST rect
+    data-enum (a|b) #REQUIRED
+    data-imp CDATA #IMPLIED
+    data-not NOTATION (n1|n2) #IMPLIED
+    fill CDATA "red"
+    fill CDATA "blue"
+    data-fix CDATA #FIXED "ok"
+  >
+]>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xi="http://www.w3.org/2001/XInclude" width="64" height="32" xml:lang="en">
+  <style>
+    <xi:include parse="text" encoding="utf-16le" href="data:text/css,%FF%FE%2F%00%2A%00%3D%D8%00%DE%2A%00%2F%00%2E%00%73%00%31%00%7B%00%66%00%69%00%6C%00%6C%00%3A%00%6C%00%69%00%6D%00%65%00%7D%00"/>
+    <xi:include parse="text" encoding="utf-16be" href="data:text/css,%FE%FF%00%2F%00%2A%D8%3D%DE%00%00%2A%00%2F%00%2E%00%73%00%32%00%7B%00%66%00%69%00%6C%00%6C%00%3A%00%74%00%65%00%61%00%6C%00%7D"/>
+    <xi:include parse="text" encoding="utf-16be" href="data:text/css,%00%2E%00%73%00%33%00%7B%00%66%00%69%00%6C%00%6C%00%3A%00%6E%00%61%00%76%00%79%00%7D"/>
+    <xi:include parse="text" encoding="utf-16le" href="data:text/css,%2E%00%73%00%34%00%7B%00%66%00%69%00%6C%00%6C%00%3A%00%6F%00%6C%00%69%00%76%00%65%00%7D%00"/>
+    <xi:include parse="text" encoding="utf-8" href="data:text/css,%EF%BB%BF%2E%73%35%7B%66%69%6C%6C%3A%70%75%72%70%6C%65%7D"/>
+    <xi:include parse="text" encoding="us-ascii" href="data:text/css,%2E%73%36%7B%66%69%6C%6C%3A%6D%61%72%6F%6F%6E%7D"/>
+    <xi:include parse="text" encoding="iso-8859-1" href="data:text/css,%2F%2A%E9%2A%2F%2E%73%37%7B%66%69%6C%6C%3A%6F%72%61%6E%67%65%7D"/>
+    <xi:include parse="text" encoding="utf-8" href="data:text/css,%FF%FE%2F%00%2A%00%3D%D8%00%DE%2A%00%2F%00%2E%00%73%00%31%00%7B%00%66%00%69%00%6C%00%6C%00%3A%00%6C%00%69%00%6D%00%65%00%7D%00"><xi:fallback/></xi:include>
+    <xi:include parse="text" encoding="utf-8" href="data:text/css,%FE%FF%00%2F%00%2A%D8%3D%DE%00%00%2A%00%2F%00%2E%00%73%00%32%00%7B%00%66%00%69%00%6C%00%6C%00%3A%00%74%00%65%00%61%00%6C%00%7D"><xi:fallback/></xi:include>
+    <xi:include parse="text" encoding="us-ascii" href="data:text/css,%80%62%61%64"><xi:fallback/></xi:include>
+    <xi:include parse="text" encoding="unknown-enc" href="data:text/css,abc"><xi:fallback/></xi:include>
+    <xi:include parse="text" encoding="utf-16le" href="data:text/css,%FF%FE%41"><xi:fallback/></xi:include>
+    <xi:include parse="text" encoding="utf-16le" href="data:text/css,%FF%FE%00%D8"><xi:fallback/></xi:include>
+    <xi:include parse="text" encoding="utf-16le" href="data:text/css,%FF%FE%00%D8%41%00"><xi:fallback/></xi:include>
+    <xi:include parse="text" encoding="utf-16le" href="data:text/css,%FF%FE%00%DC"><xi:fallback/></xi:include>
+    <xi:include parse="text" encoding="utf-16le" href="data:text/css,%FF%FE%01%00"><xi:fallback/></xi:include>
+    <xi:include parse="text" href="data:text/css,"/>
+  </style>
+  <rect class="s1" x="0" y="0" width="8" height="8"/>
+  <rect class="s2" x="8" y="0" width="8" height="8"/>
+  <rect class="s3" x="16" y="0" width="8" height="8"/>
+  <rect class="s4" x="24" y="0" width="8" height="8"/>
+  <rect class="s5" x="32" y="0" width="8" height="8"/>
+  <rect class="s6" x="40" y="0" width="8" height="8"/>
+  <rect class="s7" x="48" y="0" width="8" height="8"/>
+  <rect x="0" y="16" width="8" height="8" fill="green"/>
+  <rect x="8" y="16" width="8" height="8"/>
+  <xi:include href="data:image/svg+xml,%3Crect%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20x%3D%2216%22%20y%3D%2216%22%20width%3D%228%22%20height%3D%228%22%20fill%3D%22lime%22/%3E"/>
+</svg>
