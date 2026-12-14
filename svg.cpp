@@ -2738,11 +2738,7 @@ long long Exact::truncated() const {
             return 0x7fffffffffffffffll;
         case NumberKind::NegativeInfinity:
             return -0x7fffffffffffffffll - 1;
-        case NumberKind::Pi:
-            return 3;
-        case NumberKind::E:
-            return 2;
-        case NumberKind::Finite:
+        default:
             break;
     }
 
@@ -4179,13 +4175,7 @@ int ExactState::bigSign(const BigInt& a) {
 }
 
 int ExactState::bigCompare(const BigInt& a, const BigInt& b) {
-    if (a.negative != b.negative) {
-        return a.negative ? -1 : 1;
-    }
-
-    int c = magnitudeCompare(a.limbs, a.count, b.limbs, b.count);
-
-    return a.negative ? -c : c;
+    return magnitudeCompare(a.limbs, a.count, b.limbs, b.count);
 }
 
 // a + b, or a - b where subtract.
@@ -4535,17 +4525,6 @@ const Rational* ExactState::rationalOf(BigInt num, BigInt den) {
 
         num = bigShiftRight(num, common);
         den = bigShiftRight(den, common);
-
-        if (!bigIsOne(den) && bigBitLength(den) - 1 != bigTrailingZeros(den)) {
-            BigInt g = bigGcd(num, den);
-
-            if (!bigIsOne(g)) {
-                BigInt r;
-
-                bigDivide(num, g, num, r);
-                bigDivide(den, g, den, r);
-            }
-        }
     }
 
     Rational* out = (Rational*)exactAllocate(sizeof(Rational));
@@ -5373,11 +5352,6 @@ const Rational* ExactState::rootOf(const Rational& q, u64 n) {
 // pi and e as the state takes them, a zero as zero.
 const Rational* ExactState::exactRational(const Exact& x0) {
     const Exact x = exactFinite(x0);
-
-    if (x.kind != NumberKind::Finite) {
-        return rationalReduced(BigInt{nullptr, 0, false}, bigOne());
-    }
-
     Quad q = quadOf(x);
     BigInt num = q.k;
     BigInt den = q.n;
@@ -5699,14 +5673,6 @@ Exact ExactState::logOf(const Exact& a0) {
         return own(a);
     }
 
-    if (exactIsZero(a)) {
-        return own(exactInfinity(true));
-    }
-
-    if (isnan(a) || exactSign(a) < 0) {
-        return own(Exact::ofKind(NumberKind::NotANumber));
-    }
-
     return exactKept([&]() -> Exact {
         return exactOfRational(logOf(*exactRational(a)));
     });
@@ -5739,10 +5705,6 @@ Exact ExactState::powOf(const Exact& x0, const Exact& y0) {
 
     if (isinf(y)) {
         int c = exactCompare(fabsOf(x), one);
-
-        if (c == 0) {
-            return one;
-        }
 
         return (c < 0) == (y.kind == NumberKind::NegativeInfinity) ? own(exactInfinity(false)) : own(Exact());
     }
@@ -7153,7 +7115,7 @@ namespace {
         R transformFont(const Pass& l, const Node* node, u32 property, Viewport vp, R fallback);
         bool transformAnchor(Pass& l, Node* node, const ComputedStyle& parent, Viewport vp, Point& o, TransformBasis& basis, R* z = nullptr);
         Point perspectiveOriginOf(Pass& l, Node* node, const ComputedStyle& parent, Viewport vp, const ComputedStyle& style);
-        void elementTransform(const Document& doc, const Node* node, const TransformBasis* basis, TransformBuilder& b, u32 transform, const u32* const* instance = nullptr);
+        void elementTransform(const Document& doc, const Node* node, const TransformBasis& basis, TransformBuilder& b, u32 transform, const u32* const* instance = nullptr);
         Matrix evaluateTransform(const Document& doc, const Node* node, const TransformBasis& basis, Projective* perspective, Matrix4* full, u32 transform, const u32* const* instance = nullptr);
         Matrix boxTransform(Pass& p, Node* node, const ComputedStyle& parent, Viewport vp);
         void lowerImageContent(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp, R x, R y, R w, R h, R unitX, R unitY);
@@ -7242,10 +7204,9 @@ namespace {
         static void finishPaint(Context& ctx, DevicePaint& paint);
         Box fillOp(Raster& r, const Lowering& l, const Op& op);
         void accumulateShape(Raster& r, const Lowering& l, const ClipShape& shape, u16* target, const IntBox& box, u8* parts = nullptr);
-        u16* clipBuffer(Raster& r, const Lowering& l, const Op& op, ObjPool& pool, const IntBox& box, Box& bounds, u8** parts = nullptr);
-        bool exactProgram(const Lowering& l, const Op* ops, u32 count);
-        bool exactBaked(const Lowering& l, const Op& op);
-        bool exactRaster(const Lowering& l, const Op& op);
+        u16* clipBuffer(Raster& r, const Lowering& l, const Op& op, ObjPool& pool, const IntBox& box, Box& bounds, u8** parts);
+        bool exactProgram(const Op* ops, u32 count);
+        bool exactRaster(const Op& op);
         void exactBegin(Raster& r, const IntBox& box);
         void exactCount(ExactScope& scope, int x, int y, u32 n);
         ExactSource* exactSource(Raster& r, const Op* op, const IntBox& box);
@@ -7317,6 +7278,7 @@ namespace {
         bool blurKeepsAxis(R sigma);
         void blurLine(const u16* src, LineLayout from, u16* dst, LineLayout to, int count, int groups, R sigma, BlurScratch& scratch);
         void readHeld(const Plane& in, int x, int y, const Box& support, u16* out, u8 axes = 3);
+        void capBlur(R& sx, R& sy, u64 boxW, u64 boxH);
         void blurBuffer(FilterRun& run, const Plane& in, const Plane& out, const IntBox& box, R sigmaX, R sigmaY, bool consume, EdgeMode edge, const IntBox& src, const Box& support);
         u8 filterBlur(FilterRun& run, const FilterPrimitive& p, const Plane& out);
         bool filterDropShadow(FilterRun& run, const FilterPrimitive& p, const Plane& out);
@@ -12050,7 +12012,6 @@ namespace {
         Viewport box;
         R fontSize;
         R propFont[4];
-        bool hasPropFont;
     };
 
     static Tokens readTokens(const Document& doc, u32 atom, Vector<Token>& scratch);
@@ -21389,12 +21350,6 @@ namespace {
 PathDecimal PathDecimal::minus(PathDecimal value) const {
     PathDecimal out = *this;
 
-    if (value.coefficient == (i64)(0ull - (1ull << 63))) {
-        out.known = false;
-
-        return out;
-    }
-
     value.coefficient = -value.coefficient;
     out.add(value);
 
@@ -21436,7 +21391,7 @@ namespace {
         PathSpot in{b.x.minus(a.x), b.y.minus(a.y)};
         PathSpot out{c.x.minus(b.x), c.y.minus(b.y)};
 
-        if (!a.x.known || !a.y.known || !b.x.known || !b.y.known || !c.x.known || !c.y.known || !in.x.known || !in.y.known || !out.x.known || !out.y.known) {
+        if (!in.x.known || !in.y.known || !out.x.known || !out.y.known) {
             return 0;
         }
 
@@ -21463,7 +21418,7 @@ namespace {
         for (int k = 1; k < count; k++) {
             d[k - 1] = PathSpot{p[k].x.minus(p[0].x), p[k].y.minus(p[0].y)};
 
-            if (!p[0].x.known || !p[0].y.known || !p[k].x.known || !p[k].y.known || !d[k - 1].x.known || !d[k - 1].y.known) {
+            if (!d[k - 1].x.known || !d[k - 1].y.known) {
                 return 0;
             }
         }
@@ -24036,11 +23991,6 @@ void Render<M>::cubicExtremes(R p0, R p1, R p2, R p3, R& lo, R& hi) {
         if (t > real(0.0) && t < real(1.0)) {
             R u = real(1.0) - t;
             R at = (u * u * u * p0 + real(3.0) * u * u * t * p1 + real(3.0) * u * t * t * p2 + t * t * t * p3);
-
-            if (!isfinite(at)) {
-                imprecise = true;
-                continue;
-            }
 
             lo = minf(lo, at);
             hi = maxf(hi, at);
@@ -28340,7 +28290,7 @@ template <class M>
 auto Render<M>::referencedTransform(Pass& l, Node* node, u32 transform, Box box, Viewport vp) -> Matrix {
     R ownFont = documentStyle(l, node, vp).fontSize;
     Viewport ref{box.x1 - box.x0, box.y1 - box.y0, vp.screenWidth, vp.screenHeight, vp.rootFontSize};
-    TransformBasis basis{ref, ownFont, {transformFont(l, node, AtomTranslate, vp, ownFont), transformFont(l, node, AtomRotate, vp, ownFont), transformFont(l, node, AtomScale, vp, ownFont), transformFont(l, node, AtomTransform, vp, ownFont)}, true};
+    TransformBasis basis{ref, ownFont, {transformFont(l, node, AtomTranslate, vp, ownFont), transformFont(l, node, AtomRotate, vp, ownFont), transformFont(l, node, AtomScale, vp, ownFont), transformFont(l, node, AtomTransform, vp, ownFont)}};
     Projective solid{{}, false, false, false};
     Matrix m = evaluateTransform(*l.doc, node, basis, &solid, nullptr, transform, l.instance);
 
@@ -28355,7 +28305,7 @@ auto Render<M>::referencedTransform(Pass& l, Node* node, u32 transform, Box box,
         return m;
     }
 
-    TransformBasis originBasis{ref, transformFont(l, node, AtomTransformOrigin, vp, ownFont), {}, false};
+    TransformBasis originBasis{ref, transformFont(l, node, AtomTransformOrigin, vp, ownFont), {}};
     Point o = transformOrigin(attributeTokens(*l.doc, origin, one), box.x1 - box.x0, box.y1 - box.y0, nullptr, &originBasis);
 
     return multiply(multiply(translation(box.x0 + o.x, box.y0 + o.y), m), translation(-box.x0 - o.x, -box.y0 - o.y));
@@ -28990,12 +28940,12 @@ bool Render<M>::singularTransform(Pass& l, Node* server, Viewport vp) {
     Box box = boxUnits ? Box{real(0.), real(0.), real(1.), real(1.)} : Box{real(0.), real(0.), vp.width, vp.height};
     R ownFont = documentStyle(l, server, vp).fontSize;
     Viewport ref{box.x1 - box.x0, box.y1 - box.y0, vp.screenWidth, vp.screenHeight, vp.rootFontSize};
-    TransformBasis basis{ref, ownFont, {transformFont(l, server, AtomTranslate, vp, ownFont), transformFont(l, server, AtomRotate, vp, ownFont), transformFont(l, server, AtomScale, vp, ownFont), transformFont(l, server, AtomTransform, vp, ownFont)}, true};
+    TransformBasis basis{ref, ownFont, {transformFont(l, server, AtomTranslate, vp, ownFont), transformFont(l, server, AtomRotate, vp, ownFont), transformFont(l, server, AtomScale, vp, ownFont), transformFont(l, server, AtomTransform, vp, ownFont)}};
 
     // As authored, in the parse precision (D61).
     if constexpr (M::narrow) {
         using Parse = Render<ParseMode>;
-        typename Parse::TransformBasis given{viewportAs<typename Parse::Viewport>(basis.box), widen(basis.fontSize), {widen(basis.propFont[0]), widen(basis.propFont[1]), widen(basis.propFont[2]), widen(basis.propFont[3])}, true};
+        typename Parse::TransformBasis given{viewportAs<typename Parse::Viewport>(basis.box), widen(basis.fontSize), {widen(basis.propFont[0]), widen(basis.propFont[1]), widen(basis.propFont[2]), widen(basis.propFont[3])}};
         typename Parse::Projective solid{{}, false, false, false};
         typename Parse::Matrix m = reader().evaluateTransform(doc, server, given, &solid, nullptr, transform, l.instance);
         typename Parse::Matrix inverse;
@@ -33352,8 +33302,6 @@ auto Render<M>::vertexAngle(const MarkerVertex& v) -> R {
 
             if (!above(fabs(cross), real(32 * M::wideRoundoff) * reach, slack * reach)) {
                 turn = -real(180.);
-            } else if ((cross > real(0.)) != (turn > real(0.))) {
-                turn += cross > real(0.) ? real(360.) : -real(360.);
             }
         }
 
@@ -34095,19 +34043,26 @@ bool Render<M>::givenSide(const Document& doc, const Node* node, u32 name, const
 // it, or its own size stretched to it.
 template <class M>
 auto Render<M>::rootContent(Lowering& l, Node* node) -> Matrix {
-    Box viewBox;
-    R cw = real(l.canvasWidth);
-    R ch = real(l.canvasHeight);
+    u32 value = attribute(node, AtomViewBox);
+    Wide numbers[4];
 
-    if (parseViewBox(*l.doc, node, viewBox)) {
-        Wide numbers[4];
-
+    if (value && parseViewBoxNumbers(*l.doc->pool, textOf(*l.doc, value), numbers)) {
         // The root's viewBox onto the raster, of the numbers as read.
-        if (l.docRead && node == l.doc->root && parseViewBoxNumbers(*l.doc->pool, textOf(*l.doc, attribute(node, AtomViewBox)), numbers)) {
+        if (l.docRead) {
             return readViewBoxTransform(*l.doc, node, numbers, num((double)l.canvasWidth), num((double)l.canvasHeight));
         }
 
-        return viewBoxTransform(*l.doc, node, viewBox, cw, ch);
+        R x = narrowed(numbers[0]);
+        R y = narrowed(numbers[1]);
+        R w = narrowed(numbers[2]);
+        R h = narrowed(numbers[3]);
+        Box viewBox{x, y, x + w, y + h};
+
+        if ((w > real(0.) && !(viewBox.x1 > viewBox.x0)) || (h > real(0.) && !(viewBox.y1 > viewBox.y0))) {
+            imprecise = true;
+        }
+
+        return viewBoxTransform(*l.doc, node, viewBox, real(l.canvasWidth), real(l.canvasHeight));
     }
 
     return rootStretch(l);
@@ -35547,14 +35502,14 @@ bool Render<M>::transformAnchor(Pass& l, Node* node, const ComputedStyle& parent
     Viewport fontVp = node == doc.root ? Viewport{vp.width, vp.height, vp.screenWidth, vp.screenHeight, real(16.)} : vp;
     R ownFont = computedFontSize(doc, values[AtomFontSize - firstProperty], parent.fontSize, fontVp);
 
-    basis = TransformBasis{vp, ownFont, {transformFont(l, node, AtomTranslate, vp, ownFont), transformFont(l, node, AtomRotate, vp, ownFont), transformFont(l, node, AtomScale, vp, ownFont), transformFont(l, node, AtomTransform, vp, ownFont)}, true};
+    basis = TransformBasis{vp, ownFont, {transformFont(l, node, AtomTranslate, vp, ownFont), transformFont(l, node, AtomRotate, vp, ownFont), transformFont(l, node, AtomScale, vp, ownFont), transformFont(l, node, AtomTransform, vp, ownFont)}};
 
     if (z) {
         *z = real(0.);
     }
 
     if (!(fill || stroke)) {
-        TransformBasis originBasis{basis.box, transformFont(l, node, AtomTransformOrigin, vp, ownFont), {}, false};
+        TransformBasis originBasis{basis.box, transformFont(l, node, AtomTransformOrigin, vp, ownFont), {}};
 
         o = origin ? transformOrigin(attributeTokens(doc, origin, one), vp.width, vp.height, z, &originBasis) : Point{vp.width / real(2.), vp.height / real(2.)};
 
@@ -35572,7 +35527,7 @@ bool Render<M>::transformAnchor(Pass& l, Node* node, const ComputedStyle& parent
     basis.box.width = bounds.x1 - bounds.x0;
     basis.box.height = bounds.y1 - bounds.y0;
 
-    TransformBasis originBasis{basis.box, transformFont(l, node, AtomTransformOrigin, vp, ownFont), {}, false};
+    TransformBasis originBasis{basis.box, transformFont(l, node, AtomTransformOrigin, vp, ownFont), {}};
 
     o = origin ? transformOrigin(attributeTokens(doc, origin, one), bounds.x1 - bounds.x0, bounds.y1 - bounds.y0, z, &originBasis) : (node == doc.root ? Point{(bounds.x1 - bounds.x0) / real(2.), (bounds.y1 - bounds.y0) / real(2.)} : Point{real(0.), real(0.)});
     o.x += bounds.x0;
@@ -35620,7 +35575,7 @@ namespace {
 // scale, then its transform (css-transforms-2.md,
 // transformation-matrix-computation).
 template <class M>
-void Render<M>::elementTransform(const Document& doc, const Node* node, const TransformBasis* basis, TransformBuilder& b, u32 transform, const u32* const* instance) {
+void Render<M>::elementTransform(const Document& doc, const Node* node, const TransformBasis& basis, TransformBuilder& b, u32 transform, const u32* const* instance) {
     static const u32 kept[] = {AtomTranslateProperty, AtomRotateProperty, AtomScaleProperty};
     static const u32 properties[] = {AtomTranslate, AtomRotate, AtomScale};
 
@@ -35630,13 +35585,10 @@ void Render<M>::elementTransform(const Document& doc, const Node* node, const Tr
         Tokens tokens = value ? readTokens(doc, value, scratch) : Tokens{nullptr, nullptr};
 
         if (value && !isKeyword(tokens, SV("none"))) {
-            TransformBasis step = basis ? *basis : TransformBasis{Viewport{real(0.), real(0.), real(0.), real(0.), real(16.)}, real(16.), {}, false};
+            TransformBasis step = basis;
 
-            if (basis && basis->hasPropFont) {
-                step.fontSize = basis->propFont[k];
-            }
-
-            individualTransform(b, properties[k], tokens, TransformGrammar::Either, basis ? &step : nullptr);
+            step.fontSize = basis.propFont[k];
+            individualTransform(b, properties[k], tokens, TransformGrammar::Either, &step);
         }
     }
 
@@ -35645,13 +35597,10 @@ void Render<M>::elementTransform(const Document& doc, const Node* node, const Tr
         Tokens list = readTokens(doc, transform, scratch);
 
         if (!isKeyword(list, SV("none"))) {
-            TransformBasis step = basis ? *basis : TransformBasis{Viewport{real(0.), real(0.), real(0.), real(0.), real(16.)}, real(16.), {}, false};
+            TransformBasis step = basis;
 
-            if (basis && basis->hasPropFont) {
-                step.fontSize = basis->propFont[3];
-            }
-
-            transformFunctions(b, list, TransformGrammar::Either, basis ? &step : nullptr);
+            step.fontSize = basis.propFont[3];
+            transformFunctions(b, list, TransformGrammar::Either, &step);
         }
     }
 }
@@ -35665,7 +35614,7 @@ auto Render<M>::evaluateTransform(const Document& doc, const Node* node, const T
         using Parse = Render<ParseMode>;
         typename Parse::Projective kind{};
         typename Parse::Matrix4 whole;
-        typename Parse::TransformBasis given{viewportAs<typename Parse::Viewport>(basis.box), widen(basis.fontSize), {widen(basis.propFont[0]), widen(basis.propFont[1]), widen(basis.propFont[2]), widen(basis.propFont[3])}, basis.hasPropFont};
+        typename Parse::TransformBasis given{viewportAs<typename Parse::Viewport>(basis.box), widen(basis.fontSize), {widen(basis.propFont[0]), widen(basis.propFont[1]), widen(basis.propFont[2]), widen(basis.propFont[3])}};
         Matrix m = matrixFrom(reader().evaluateTransform(doc, node, given, perspective ? &kind : nullptr, full ? &whole : nullptr, transform, instance));
 
         if (perspective) {
@@ -35680,7 +35629,7 @@ auto Render<M>::evaluateTransform(const Document& doc, const Node* node, const T
     } else {
         TransformBuilder b{identity(), false, {}};
 
-        elementTransform(doc, node, &basis, b, transform, instance);
+        elementTransform(doc, node, basis, b, transform, instance);
 
         return finishTransform(b, perspective, full);
     }
@@ -41690,7 +41639,7 @@ u16* Render<M>::clipBuffer(Raster& r, const Lowering& l, const Op& op, ObjPool& 
         Plane content{(u16*)pool.allocate(sizeof(u16) * size * 4), box};
 
         memset(content.data, 0, sizeof(u16) * size * 4);
-        bounds = runProgram(r, l, l.programs.data() + op.clipFirst, op.clipCount, content, exactProgram(l, l.programs.data() + op.clipFirst, op.clipCount));
+        bounds = runProgram(r, l, l.programs.data() + op.clipFirst, op.clipCount, content, true);
 
         for (size_t i = 0; i < size; i++) {
             mask[i] = content.data[i * 4 + 3];
@@ -41699,13 +41648,10 @@ u16* Render<M>::clipBuffer(Raster& r, const Lowering& l, const Op& op, ObjPool& 
         return mask;
     }
 
-    u8* counts = nullptr;
+    u8* counts = (u8*)pool.allocate(size);
 
-    if (parts) {
-        counts = (u8*)pool.allocate(size);
-        memset(counts, 0, size);
-        *parts = counts;
-    }
+    memset(counts, 0, size);
+    *parts = counts;
 
     for (u32 s = op.clipFirst; s < op.clipFirst + op.clipCount; s++) {
         accumulateShape(r, l, l.clips[s], mask, box, counts);
@@ -42240,7 +42186,7 @@ Render<M>::ExactScratch::ExactScratch(Context& ctx)
 // fills and of groups with no filter or mask, the programs of whose clips
 // they take too; not a layer.
 template <class M>
-bool Render<M>::exactProgram(const Lowering& l, const Op* ops, u32 count) {
+bool Render<M>::exactProgram(const Op* ops, u32 count) {
     for (u32 k = 0; k < count; k++) {
         const Op& op = ops[k];
 
@@ -42248,7 +42194,7 @@ bool Render<M>::exactProgram(const Lowering& l, const Op* ops, u32 count) {
             return false;
         }
 
-        if (op.kind == OpKind::Begin && (op.filter || op.masked || (op.clipped && op.clipProgram && !exactProgram(l, l.programs.data() + op.clipFirst, op.clipCount)))) {
+        if (op.kind == OpKind::Begin && (op.filter || op.masked)) {
             return false;
         }
     }
@@ -42256,19 +42202,11 @@ bool Render<M>::exactProgram(const Lowering& l, const Op* ops, u32 count) {
     return true;
 }
 
-// Whether a group's clip is in the pixels it lays: the coverage of a
-// program the exact pixels cannot take piece by piece scales them.
-template <class M>
-bool Render<M>::exactBaked(const Lowering& l, const Op& op) {
-    return op.clipped && op.clipProgram && !exactProgram(l, l.programs.data() + op.clipFirst, op.clipCount);
-}
-
 // Whether a group is drawn apart: a program of its own, whose pixels the
-// program it is in lays over as they are; one filtered, or with its clip
-// in its pixels.
+// program it is in lays over as they are; one filtered.
 template <class M>
-bool Render<M>::exactRaster(const Lowering& l, const Op& op) {
-    return op.filter || exactBaked(l, op);
+bool Render<M>::exactRaster(const Op& op) {
+    return op.filter != nullptr;
 }
 
 // A program, or a group drawn apart, begins (D64): none of its plane's
@@ -42346,9 +42284,9 @@ auto Render<M>::exactMask(Raster& r, const Op* op, const IntBox& box) -> ExactMa
 
     mask->op = op;
     mask->box = box;
-    mask->values = (u16*)scope.pool->allocate(sizeof(u16) * size * (op->maskLayerCount ? op->maskLayerCount : 1));
+    mask->values = (u16*)scope.pool->allocate(sizeof(u16) * size * op->maskLayerCount);
     mask->partial = (u8*)scope.pool->allocate(size);
-    memset(mask->values, 0, sizeof(u16) * size * (op->maskLayerCount ? op->maskLayerCount : 1));
+    memset(mask->values, 0, sizeof(u16) * size * op->maskLayerCount);
     memset(mask->partial, 0, size);
     scope.masks.pushBack(mask);
 
@@ -42364,11 +42302,11 @@ template <class M>
 void Render<M>::exactEnd(Raster& r, const Lowering& l, const Op* ops, u32 count, const Plane& plane, const IntBox& box, bool keep, u8* parts) {
     ExactScope* scope = r.scopes.back();
 
-    if (plane.data && scope->partial) {
+    if (plane.data) {
         exactPass(r, l, ops, count, plane, box);
     }
 
-    if (parts && scope->partial) {
+    if (parts) {
         size_t size = (size_t)(scope->box.x1 - scope->box.x0) * (size_t)(scope->box.y1 - scope->box.y0);
 
         for (size_t i = 0; i < size; i++) {
@@ -42377,7 +42315,7 @@ void Render<M>::exactEnd(Raster& r, const Lowering& l, const Op* ops, u32 count,
     }
 
     for (DevicePaint* paint : scope->deferred) {
-        if (keep && r.scopes.length() > 1) {
+        if (keep) {
             r.scopes[r.scopes.length() - 2]->deferred.pushBack(paint);
         } else {
             finishPaint(ctx, *paint);
@@ -42492,8 +42430,8 @@ void Render<M>::exactStrip(ExactPlan& plan, const Lowering& l, u32 index, int fi
 // program's steps among the plan's clips; none for one in its pixels.
 template <class M>
 void Render<M>::exactClip(Raster& r, ExactPlan& plan, const Lowering& l, const Op& op, ExactStep& step, const Vector<u64>& skipped) {
-    step.clipped = op.clipped && !exactBaked(l, op);
-    step.clipProgram = step.clipped && op.clipProgram;
+    step.clipped = op.clipped;
+    step.clipProgram = op.clipped && op.clipProgram;
 
     if (!step.clipped) {
         return;
@@ -42547,7 +42485,7 @@ void Render<M>::exactSteps(Raster& r, ExactPlan& plan, const Lowering& l, const 
             }
         } else if (op.kind == OpKind::Layer) {
             step.kind = ExactKind::Raster;
-            step.source = scope ? exactFind(scope->sources, &op) : nullptr;
+            step.source = exactFind(scope->sources, &op);
 
             if (!step.source) {
                 continue;
@@ -42559,13 +42497,13 @@ void Render<M>::exactSteps(Raster& r, ExactPlan& plan, const Lowering& l, const 
             // the program of fills is taken piece by piece, one drawing
             // apart by the values its pixels have (D64).
             if (op.masked) {
-                step.mask = scope ? exactFind(scope->masks, &op) : nullptr;
+                step.mask = exactFind(scope->masks, &op);
                 step.maskFirst = (u32)plan.layers.length();
 
                 for (u32 m = 0; m < op.maskLayerCount; m++) {
                     const MaskLayerOp& source = op.maskLayers[m];
                     const ClipShape& shape = l.clips[source.region];
-                    ExactLayer layer{exactRegion(plan, shape.first, shape.count, shape.flatFirst, shape.flatCount, shape.rule, false, shape.bounds, nullptr), exactProgram(l, l.programs.data() + source.first, source.count), 0, 0};
+                    ExactLayer layer{exactRegion(plan, shape.first, shape.count, shape.flatFirst, shape.flatCount, shape.rule, false, shape.bounds, nullptr), exactProgram(l.programs.data() + source.first, source.count), 0, 0};
 
                     if (layer.piece) {
                         Vector<ExactStep> content(ctx);
@@ -42580,11 +42518,11 @@ void Render<M>::exactSteps(Raster& r, ExactPlan& plan, const Lowering& l, const 
                 }
             }
 
-            if (exactRaster(l, op)) {
+            if (exactRaster(op)) {
                 step.kind = ExactKind::Raster;
-                step.source = scope ? exactFind(scope->sources, &op) : nullptr;
+                step.source = exactFind(scope->sources, &op);
 
-                for (u32 depth = 1; depth && k + 1 < count;) {
+                for (u32 depth = 1; depth;) {
                     k++;
                     depth += ops[k].kind == OpKind::Begin ? 1 : (ops[k].kind == OpKind::End ? (u32)-1 : 0);
                 }
@@ -42597,10 +42535,7 @@ void Render<M>::exactSteps(Raster& r, ExactPlan& plan, const Lowering& l, const 
                 open.pushBack((u32)steps.length());
             }
         } else {
-            if (!open.empty()) {
-                open.popBack();
-            }
-
+            open.popBack();
             step.parent = open.empty() ? noExact : open.back();
         }
 
@@ -42660,11 +42595,6 @@ bool Render<M>::exactInClip(Raster& r, ExactPlan& plan, ExactScratch& s, const E
 template <class M>
 u32 Render<M>::exactMaskValue(Raster& r, ExactPlan& plan, ExactScratch& s, const ExactStep& group, int px, int py) {
     const ExactMask* mask = group.mask;
-
-    if (!mask || px < mask->box.x0 || px >= mask->box.x1 || py < mask->box.y0 || py >= mask->box.y1) {
-        return 0;
-    }
-
     const Op& op = *group.op;
     size_t size = (size_t)(mask->box.x1 - mask->box.x0) * (size_t)(mask->box.y1 - mask->box.y0);
     size_t i = (size_t)(py - mask->box.y0) * (size_t)(mask->box.x1 - mask->box.x0) + (size_t)(px - mask->box.x0);
@@ -42889,11 +42819,6 @@ void Render<M>::exactColor(Raster& r, ExactPlan& plan, ExactScratch& s, const Ex
             }
         } else if (step.kind == ExactKind::Raster) {
             const ExactSource& source = *step.source;
-
-            if (px < source.box.x0 || px >= source.box.x1 || py < source.box.y0 || py >= source.box.y1) {
-                continue;
-            }
-
             const u16* pixel = source.pixels + ((size_t)(py - source.box.y0) * (size_t)(source.box.x1 - source.box.x0) + (size_t)(px - source.box.x0)) * 4;
 
             if (step.op->kind == OpKind::Layer) {
@@ -45759,7 +45684,7 @@ u16* Render<M>::maskBuffer(Raster& r, const Lowering& l, const Op& op, ObjPool& 
         // The exact pixels take a content's program of fills piece by
         // piece: it keeps its paints for them, and counts where it covers
         // a pixel in part (D64).
-        bool piece = kept && exactProgram(l, l.programs.data() + layer.first, layer.count);
+        bool piece = exactProgram(l.programs.data() + layer.first, layer.count);
         u8* parts = piece ? (u8*)pool.allocate(size) : nullptr;
 
         if (parts) {
@@ -45778,19 +45703,15 @@ u16* Render<M>::maskBuffer(Raster& r, const Lowering& l, const Op& op, ObjPool& 
 
         for (size_t i = 0; i < size; i++) {
             u32 value = maskValue(r, layer, content.data + i * 4);
-
             // The exact pixels take each layer's value, its region and its
             // content's program piece by piece where they cover a pixel in
             // part (D64).
-            if (kept) {
-                u32 n = kept->partial[i];
+            u32 n = kept->partial[i];
 
-                kept->values[(size_t)k * size + i] = (u16)value;
-                n += value && out[i] && out[i] < 65535 ? 1 : 0;
-                n += parts && parts[i] ? 1 : 0;
-                kept->partial[i] = (u8)(n < 255 ? n : 255);
-            }
-
+            kept->values[(size_t)k * size + i] = (u16)value;
+            n += value && out[i] && out[i] < 65535 ? 1 : 0;
+            n += parts && parts[i] ? 1 : 0;
+            kept->partial[i] = (u8)(n < 255 ? n : 255);
             out[i] = (u16)div65535(out[i] * value);
         }
 
@@ -47133,6 +47054,28 @@ void Render<M>::readHeld(const Plane& in, int x, int y, const Box& support, u16*
 // held there to twice src's size, which bounds the lines; past it the
 // extended input is about as flat.
 template <class M>
+void Render<M>::capBlur(R& sx, R& sy, u64 boxW, u64 boxH) {
+    constexpr u64 pixelBudget = 16ull << 20;
+    auto capAxis = [&](R sigma, u64 span, u64 other) {
+        u64 maxSpan = pixelBudget / other;
+        u64 maxReach = maxSpan > span ? (maxSpan - span) / 2 : 0;
+
+        return minf(sigma, real((double)maxReach) / real(3.));
+    };
+
+    if (sx > real(0.) && sy > real(0.)) {
+        constexpr u64 side = 4096ull;
+
+        sx = capAxis(sx, boxW, boxH > side ? boxH : side);
+        sy = capAxis(sy, boxH, boxW > side ? boxW : side);
+    } else if (sx > real(0.)) {
+        sx = capAxis(sx, boxW, boxH);
+    } else {
+        sy = capAxis(sy, boxH, boxW);
+    }
+}
+
+template <class M>
 void Render<M>::blurBuffer(FilterRun& run, const Plane& in, const Plane& out, const IntBox& box, R sigmaX, R sigmaY, bool consume, EdgeMode edge, const IntBox& src, const Box& support) {
     // An empty box is empty by its x, as boxInside leaves it.
     if (box.x1 <= box.x0 || box.y1 <= box.y0) {
@@ -47147,27 +47090,7 @@ void Render<M>::blurBuffer(FilterRun& run, const Plane& in, const Plane& out, co
     } else if (edge == EdgeMode::Duplicate) {
         // Bound the padded intermediate plane by memory budget without
         // clipping finite duplicate-edge deviations on small inputs.
-        constexpr u64 pixelBudget = 16ull << 20;
-        u64 boxW = (u64)(box.x1 - box.x0);
-        u64 boxH = (u64)(box.y1 - box.y0);
-        auto capAxis = [&](R sigma, u64 span, u64 other) {
-            u64 maxSpan = pixelBudget / (other > 0 ? other : 1);
-            u64 maxReach = maxSpan > span ? (maxSpan - span) / 2 : 0;
-            R maxSigma = real((double)maxReach) / real(3.);
-
-            return minf(sigma, maxSigma);
-        };
-
-        if (sigmaX > real(0.) && sigmaY > real(0.)) {
-            constexpr u64 side = 4096ull;
-
-            sigmaX = capAxis(sigmaX, boxW, boxH > side ? boxH : side);
-            sigmaY = capAxis(sigmaY, boxH, boxW > side ? boxW : side);
-        } else if (sigmaX > real(0.)) {
-            sigmaX = capAxis(sigmaX, boxW, boxH);
-        } else if (sigmaY > real(0.)) {
-            sigmaY = capAxis(sigmaY, boxH, boxW);
-        }
+        capBlur(sigmaX, sigmaY, (u64)(box.x1 - box.x0), (u64)(box.y1 - box.y0));
     }
 
     int reachX = blurReach(sigmaX);
@@ -47300,31 +47223,11 @@ u8 Render<M>::filterBlur(FilterRun& run, const FilterPrimitive& p, const Plane& 
         // Sample the infinite paint across the full blur support around p.box
         // so non-solid paints (such as gradients and patterns) do not bleed
         // transparent padding from the canvas boundary.
-        constexpr u64 pixelBudget = 16ull << 20;
-        u64 boxW = p.box.x1 > p.box.x0 ? (u64)(p.box.x1 - p.box.x0) : 0;
-        u64 boxH = p.box.y1 > p.box.y0 ? (u64)(p.box.y1 - p.box.y0) : 0;
-
-        if (boxW > 0 && boxH > 0) {
-            auto capAxis = [&](R sigma, u64 span, u64 other) {
-                u64 maxSpan = pixelBudget / (other > 0 ? other : 1);
-                u64 maxReach = maxSpan > span ? (maxSpan - span) / 2 : 0;
-
-                return minf(sigma, real((double)maxReach) / real(3.));
-            };
-
+        if (p.box.x1 > p.box.x0 && p.box.y1 > p.box.y0) {
             R psx = sx;
             R psy = sy;
 
-            if (psx > real(0.) && psy > real(0.)) {
-                constexpr u64 side = 4096ull;
-
-                psx = capAxis(psx, boxW, boxH > side ? boxH : side);
-                psy = capAxis(psy, boxH, boxW > side ? boxW : side);
-            } else if (psx > real(0.)) {
-                psx = capAxis(psx, boxW, boxH);
-            } else if (psy > real(0.)) {
-                psy = capAxis(psy, boxH, boxW);
-            }
+            capBlur(psx, psy, (u64)(p.box.x1 - p.box.x0), (u64)(p.box.y1 - p.box.y0));
 
             int rx = blurReach(psx);
             int ry = blurReach(psy);
@@ -47869,7 +47772,7 @@ template <class M>
 bool Render<M>::keepsInvalidColor(const Filter& f, const FilterPrimitive& p) {
     int index = (int)(&p - f.primitives);
 
-    if (f.count == 0 || (u32)index + 1 >= f.count) {
+    if ((u32)index + 1 >= f.count) {
         return false;
     }
 
@@ -51183,7 +51086,7 @@ auto Render<M>::runProgram(Raster& r, const Lowering& l, const Op* ops, u32 coun
                 r.begins.pushBack(&op);
 
                 // A group drawn apart is a program of its own (D64).
-                if (exactRaster(l, op)) {
+                if (exactRaster(op)) {
                     exactBegin(r, box);
                 }
             } break;
@@ -51207,8 +51110,7 @@ auto Render<M>::runProgram(Raster& r, const Lowering& l, const Op* ops, u32 coun
                 // its filters read them, and lays them as they are; the
                 // program it is in takes its clip and mask piece by piece,
                 // unless its clip is in them (D64).
-                bool raster = exactRaster(l, *begin);
-                bool baked = exactBaked(l, *begin);
+                bool raster = exactRaster(*begin);
 
                 if (raster) {
                     exactEnd(r, l, begin + 1, (u32)(ops + k - begin - 1), layer, boxInside(box, layer.box), false, nullptr);
@@ -51256,19 +51158,18 @@ auto Render<M>::runProgram(Raster& r, const Lowering& l, const Op* ops, u32 coun
                 // and its mask's regions cover in part, where the group drew;
                 // and keeps the pixels a group drawn apart lays.
                 ExactScope& scope = *r.scopes.back();
-                bool counted = (clip && !baked) || kept;
+                bool counted = clip || kept;
                 ExactSource* source = raster ? exactSource(r, begin, target) : nullptr;
 
-                if (n > 0 && target.y1 > target.y0) {
+                if (n > 0) {
                     bool needFactor = scaled && !((opacity == 65535u && (!clip || !mask)) || (opacity < 65535u && !clip && !mask));
-                    bool needScaledRow = scaled || (source && baked);
                     bool needBlended = begin->blend && !begin->linear;
 
                     if (needFactor) {
                         r.fillCover.reserve((size_t)n);
                     }
 
-                    if (needScaledRow) {
+                    if (scaled) {
                         r.fillSource.reserve((size_t)n * 4);
                     }
 
@@ -51277,7 +51178,7 @@ auto Render<M>::runProgram(Raster& r, const Lowering& l, const Op* ops, u32 coun
                     }
 
                     u16* factor = needFactor ? r.fillCover.mutData() : nullptr;
-                    u16* scaledRow = needScaledRow ? r.fillSource.mutData() : nullptr;
+                    u16* scaledRow = scaled ? r.fillSource.mutData() : nullptr;
                     u16* blended = needBlended ? r.fillColors.mutData() : nullptr;
 
                     ensure(parent, r.dirty.mut(r.dirty.length() - 1), target);
@@ -51298,7 +51199,7 @@ auto Render<M>::runProgram(Raster& r, const Lowering& l, const Op* ops, u32 coun
                                 // A clip of shapes counts each shape that
                                 // covers the pixel in part, as shapes meeting
                                 // in it may cover it whole.
-                                u16 c = clip && !baked ? clip[i + (size_t)x] : 0;
+                                u16 c = clip ? clip[i + (size_t)x] : 0;
                                 u32 parts = c && c < 65535 ? (clipParts ? clipParts[i + (size_t)x] : 1) : 0;
 
                                 parts += kept ? kept->partial[i + (size_t)x] : 0;
@@ -51309,10 +51210,7 @@ auto Render<M>::runProgram(Raster& r, const Lowering& l, const Op* ops, u32 coun
                             }
                         }
 
-                        if (source && baked) {
-                            scaleSpan(scaledRow, row, clip + i, (size_t)n);
-                            exactKeep(source, target.x0, y, scaledRow, n);
-                        } else if (source) {
+                        if (source) {
                             exactKeep(source, target.x0, y, row, n);
                         }
 
