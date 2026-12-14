@@ -102,6 +102,21 @@ def main():
 
             count += 1
 
+        unstable = root / 'unstable.svg'
+        unstable.write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg" width="6" height="1" shape-rendering="crispEdges">'
+            '<rect x="calc(0px + (2 - sqrt(2) * sqrt(2)) * pow(2, 96) * 1px - 0.5px)" y="0" width="1" height="1" fill="#000"/>'
+            '<rect x="calc(1px + (2 - sqrt(2) * sqrt(2)) * pow(2, 192) * 1px - 0.5px)" y="0" width="1" height="1" fill="#000"/>'
+            '<rect x="calc(2px + (2 - sqrt(2) * sqrt(2)) * pow(2, 384) * 1px - 0.5px)" y="0" width="1" height="1" fill="#000"/>'
+            '<rect x="calc(3px + (2 - sqrt(2) * sqrt(2)) * pow(2, 768) * 1px - 0.5px)" y="0" width="1" height="1" fill="#000"/>'
+            '<rect x="calc(4px + (2 - sqrt(2) * sqrt(2)) * pow(2, 1536) * 1px - 0.5px)" y="0" width="1" height="1" fill="#000"/>'
+            '<rect x="calc(5px + (2 - sqrt(2) * sqrt(2)) * pow(2, 3072) * 1px - 0.5px)" y="0" width="1" height="1" fill="#000"/>'
+            '</svg>\n'
+        )
+        done = subprocess.run([binary, '--precision=precise', 'render', str(unstable), str(root / 'unstable.png'), '6', '1'], capture_output=True, text=True, timeout=60)
+        if done.returncode != 4 or 'no stable drawing' not in done.stderr:
+            failures.append('unstable (expected rc=4)')
+
     if failures:
         sys.exit('precision_probes failed: ' + ', '.join(failures))
 

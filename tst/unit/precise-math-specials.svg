@@ -1,51 +1,49 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64">
-  <rect x="1e20" y="0" width="2" height="2" transform="translate(-1e20 0)" fill="lime"/>
-  <g color-interpolation="linearRGB">
-    <rect x="2.25" y="2.25" width="8.5" height="8.5" fill="rgba(255,0,0,0.6)"/>
-    <rect x="2.5" y="2.5" width="8.5" height="8.5" fill="rgba(0,0,255,0.6)"/>
-  </g>
-  <rect x="14" y="2" width="6" height="6" fill="oklab(0.6 0.1 -0.1)"/>
-  <rect x="22" y="2" width="6" height="6" fill="oklab(1.2 0.2 0.2)"/>
-  <rect x="30" y="2" width="6" height="6" fill="oklab(-0.1 0.2 0.2)"/>
-  <rect x="38" y="2" width="6" height="6" fill="lab(55 40 30)"/>
-  <rect x="46" y="2" width="6" height="6" fill="color(prophoto-rgb 0.01 0.5 0.9)"/>
-  <rect x="54" y="2" width="6" height="6" fill="color(a98-rgb 0.2 0.6 0.8)"/>
-  <rect x="14" y="10" width="6" height="6" fill="color(rec2020 0.3 0.7 0.4)"/>
-  <rect x="calc(e * 2px)" y="20" width="calc(pi * 2px)" height="4" fill="teal"/>
-  <rect x="calc(pow(2, 3) * 1px)" y="26" width="calc(pow(2, -1) * 8px)" height="4" fill="navy"/>
-  <rect x="calc(pow(0, 0) * 4px)" y="32" width="calc(pow(1, infinity) * 4px)" height="4" fill="purple"/>
-  <rect x="calc(pow(-2, 3) * -1px)" y="38" width="calc(pow(9, 0.5) * 2px)" height="4" fill="olive"/>
-  <rect x="calc(pow(0.5, infinity) * 10px + 2px)" y="44" width="calc(pow(0.5, -infinity) * 0px + 4px)" height="4" fill="maroon"/>
-  <rect x="calc(pow(2, infinity) * 0px + 10px)" y="44" width="calc(pow(2, -infinity) * 10px + 4px)" height="4" fill="green"/>
-  <rect x="calc(pow(-1, infinity) * 18px)" y="44" width="calc(pow(0, 2) * 4px + 4px)" height="4" fill="blue"/>
-  <rect x="calc(pow(0, -1) * 0px + 26px)" y="44" width="calc(pow(-0, -3) * 0px + 4px)" height="4" fill="red"/>
-  <rect x="calc(pow(infinity, 2) * 0px + 34px)" y="44" width="calc(pow(infinity, -2) * 4px + 4px)" height="4" fill="orange"/>
-  <rect x="calc(pow(-infinity, 3) * 0px + 42px)" y="44" width="calc(pow(-infinity, -3) * 4px + 4px)" height="4" fill="gold"/>
-  <rect x="calc(pow(-2, 0.5) * 0px + 50px)" y="44" width="calc(pow(NaN, 2) * 0px + 4px)" height="4" fill="pink"/>
-  <rect x="calc(pow(-2, 100000) * 0px + 2px)" y="50" width="calc(pow(-2, 100001) * 0px + 4px)" height="4" fill="cyan"/>
-  <rect x="calc(log(10) * 2px)" y="20" width="calc(log(8, 2) * 2px)" height="4" fill="crimson"/>
-  <rect x="calc(log(0) * 0px + 16px)" y="20" width="calc(log(-1) * 0px + 4px)" height="4" fill="coral"/>
-  <rect x="calc(log(infinity) * 0px + 24px)" y="20" width="calc(log(8, 1) * 0px + 4px)" height="4" fill="brown"/>
-  <rect x="calc(exp(1) * 2px + 30px)" y="20" width="calc(exp(-infinity) * 4px + 4px)" height="4" fill="indigo"/>
-  <rect x="calc(exp(infinity) * 0px + 42px)" y="20" width="calc(exp(NaN) * 0px + 4px)" height="4" fill="violet"/>
-  <rect x="calc(asin(0.5) / 1deg * 0.1px + 12px)" y="26" width="calc(acos(0.5) / 1deg * 0.1px)" height="4" fill="sienna"/>
-  <rect x="calc(asin(0) / 1deg * 1px + 22px)" y="26" width="calc(asin(1) / 1deg * 0.05px)" height="4" fill="tan"/>
-  <rect x="calc(asin(-1) / 1deg * -0.05px + 30px)" y="26" width="calc(asin(2) / 1deg * 0px + 4px)" height="4" fill="peru"/>
-  <rect x="calc(asin(infinity) / 1deg * 0px + 38px)" y="26" width="calc(acos(2) / 1deg * 0px + 4px)" height="4" fill="plum"/>
-  <rect x="calc(atan(1) / 1deg * 0.1px + 46px)" y="26" width="calc(atan(0) / 1deg * 1px + 4px)" height="4" fill="khaki"/>
-  <rect x="calc(atan(infinity) / 1deg * 0.05px + 54px)" y="26" width="calc(atan(-infinity) / 1deg * -0.05px)" height="4" fill="salmon"/>
-  <rect x="calc(atan(NaN) / 1deg * 0px + 12px)" y="32" width="calc(tan(45deg) * 4px)" height="4" fill="orchid"/>
-  <rect x="calc(tan(0deg) * 1px + 20px)" y="32" width="calc(tan(infinity) * 0px + 4px)" height="4" fill="tomato"/>
-  <rect x="calc(sin(0deg) * 1px + 28px)" y="32" width="calc(sin(infinity) * 0px + 4px)" height="4" fill="wheat"/>
-  <rect x="calc(cos(infinity) * 0px + 36px)" y="32" width="calc(sqrt(-1) * 0px + 4px)" height="4" fill="azure"/>
-  <rect x="calc(sqrt(0) * 1px + 44px)" y="32" width="calc(sqrt(infinity) * 0px + 4px)" height="4" fill="beige"/>
-  <rect x="calc(hypot(3px, 4px) + 50px)" y="32" width="calc(hypot(infinity * 1px, NaN * 1px) * 0 + 4px)" height="4" fill="bisque"/>
-  <rect x="calc(hypot(NaN * 1px, 1px) * 0 + 12px)" y="38" width="calc(atan2(0, 0) / 1deg * 1px + 4px)" height="4" fill="lime"/>
-  <rect x="calc(atan2(0, -1) / 1deg * 0.02px + 20px)" y="38" width="calc(atan2(1, 0) / 1deg * 0.04px)" height="4" fill="teal"/>
-  <rect x="calc(atan2(-1, 0) / 1deg * -0.04px + 28px)" y="38" width="calc(atan2(infinity, infinity) / 1deg * 0.1px)" height="4" fill="navy"/>
-  <rect x="calc(atan2(infinity, -infinity) / 1deg * 0.03px + 36px)" y="38" width="calc(atan2(infinity, 1) / 1deg * 0.04px)" height="4" fill="purple"/>
-  <rect x="calc(atan2(1, infinity) / 1deg * 1px + 44px)" y="38" width="calc(atan2(1, -infinity) / 1deg * 0.02px)" height="4" fill="olive"/>
-  <rect x="calc(atan2(-1, -1) / 1deg * -0.03px + 52px)" y="38" width="calc(atan2(NaN, 1) / 1deg * 0px + 4px)" height="4" fill="maroon"/>
-  <rect x="calc(round(nearest, 11px, 4px))" y="56" width="calc(mod(11px, 4px) + rem(-11px, 4px) + 4px)" height="4" fill="silver"/>
-  <rect x="calc((1 / 0) * 0px + (0 / 0) * 0px + (-1 / 0) * 0px + (-0) * 1px + 20px)" y="56" width="6" height="4" fill="gray"/>
+  <defs>
+    <filter id="f_inf" x="0" y="0" width="1" height="1"><feTurbulence baseFrequency="0.1" seed="calc(1 / 0)"/></filter>
+    <filter id="f_ninf" x="0" y="0" width="1" height="1"><feTurbulence baseFrequency="0.1" seed="calc(-1 / 0)"/></filter>
+    <filter id="f_nan" x="0" y="0" width="1" height="1"><feTurbulence baseFrequency="0.1" seed="calc(0 / 0)"/></filter>
+    <filter id="f_lin" x="0" y="0" width="1" height="1" color-interpolation-filters="linearRGB">
+      <feColorMatrix type="saturate" values="0.5"/>
+    </filter>
+    <meshgradient id="pm_srgb" x="48" y="48" gradientUnits="userSpaceOnUse">
+      <meshrow><meshpatch>
+        <stop path="l 8 0" stop-color="#000"/>
+        <stop path="l 0 8" stop-color="#fff"/>
+        <stop path="l -8 0" stop-color="#fff"/>
+        <stop path="l 0 -8" stop-color="#000"/>
+      </meshpatch></meshrow>
+    </meshgradient>
+    <meshgradient id="pm_lin" x="56" y="48" gradientUnits="userSpaceOnUse" color-interpolation="linearRGB">
+      <meshrow><meshpatch>
+        <stop path="l 6 0" stop-color="#000"/>
+        <stop path="l 0 6" stop-color="#fff"/>
+        <stop path="l -6 0" stop-color="#f00"/>
+        <stop path="l 0 -6" stop-color="#00f"/>
+      </meshpatch></meshrow>
+    </meshgradient>
+  </defs>
+  <rect x="0.500000000000000000000000001" y="0" width="1" height="1" shape-rendering="crispEdges" fill="#000"/>
+  <image x="2" y="0" width="2" height="2" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAALklEQVR4nBXIQREAAAzCMIQhDGEVUVm75Zkk2OCCBJNiiyvSj2GHG7IPsOBAwAM28CMBcydQ9gAAAABJRU5ErkJggg=="/>
+  <rect x="calc(sin(0) * 1px + cos(0) * 4px)" y="4" width="calc(e * 2px)" height="calc(pi * 2px)" fill="oklab(0.6 0.1 -0.1)"/>
+  <rect x="calc(tan(0.5) * 4px + atan(1) * 4px)" y="4" width="calc(asin(0.5) * 4px + acos(0.5) * 4px)" height="calc(atan2(1, 2) * 4px + hypot(3, 4) * 1px)" fill="lab(60% 20 -20)"/>
+  <rect x="calc(exp(1) * 2px + log(8, 2) * 2px + log(10) * 2px)" y="16" width="calc(sqrt(9) * 2px + pow(2, 3) * 1px)" height="calc(pow(2.5, 1.5) * 2px)" fill="color(display-p3 1.2 -0.1 0.5)"/>
+  <rect x="calc(clamp(0px, (1 / 0) * 1px, 4px))" y="28" width="calc(clamp(1px, (-1 / 0) * 1px, 4px) + 2px)" height="calc(clamp(1px, (0 / 0) * 1px, 4px) + 2px)" fill="red" filter="url(#f_inf)"/>
+  <rect x="calc(clamp(0px, -(1 / 0) * 1px, 4px) + 6px)" y="28" width="calc(clamp(1px, -(-1 / 0) * 1px, 4px) + 2px)" height="calc(clamp(1px, -(0 / 0) * 1px, 4px) + 2px)" fill="green" filter="url(#f_ninf)"/>
+  <rect x="calc(clamp(0px, ((1 / 0) - (1 / 0)) * 1px, 4px) + 12px)" y="28" width="calc(clamp(1px, ((1 / 0) + (-1 / 0)) * 1px, 4px) + 2px)" height="calc(clamp(1px, (-1 * 0) * 1px, 4px) + 2px)" fill="blue" filter="url(#f_nan)"/>
+  <rect x="calc(clamp(0px, log(1 / 0) * 1px, 4px) + 18px)" y="28" width="calc(clamp(1px, log(0) * 1px, 4px) + 2px)" height="calc(clamp(1px, log(-1) * 1px, 4px) + 2px)" fill="purple"/>
+  <rect x="calc(clamp(0px, exp(1 / 0) * 1px, 4px) + 24px)" y="28" width="calc(clamp(1px, exp(-1 / 0) * 1px, 4px) + 2px)" height="calc(clamp(1px, exp(0 / 0) * 1px, 4px) + 2px)" fill="orange"/>
+  <rect x="calc(clamp(0px, pow(0 / 0, 2) * 1px, 4px) + 30px)" y="28" width="calc(clamp(1px, pow(1, 0 / 0) * 1px, 4px) + 2px)" height="calc(clamp(1px, pow(-1, 1 / 0) * 1px, 4px) + 2px)" fill="teal"/>
+  <rect x="calc(clamp(0px, pow(2, 1 / 0) * 1px, 4px) + 36px)" y="28" width="calc(clamp(1px, pow(2, -1 / 0) * 1px, 4px) + 2px)" height="calc(clamp(1px, pow(0.5, 1 / 0) * 1px, 4px) + 2px)" fill="navy"/>
+  <rect x="calc(clamp(0px, pow(-0, 3) * 1px, 4px) + 42px)" y="28" width="calc(clamp(1px, pow(-0, -3) * 1px, 4px) + 2px)" height="calc(clamp(1px, pow(-1 / 0, 3) * 1px, 4px) + 2px)" fill="maroon"/>
+  <rect x="calc(clamp(0px, pow(-1 / 0, -3) * 1px, 4px) + 48px)" y="28" width="calc(clamp(1px, pow(-2, 0.5) * 1px, 4px) + 2px)" height="calc(clamp(1px, pow(-2, 3) * 1px, 4px) + 2px)" fill="olive"/>
+  <rect x="calc(clamp(0px, asin(1 / 0) * 1px, 4px) + 4px)" y="40" width="calc(clamp(1px, asin(0) * 1px, 4px) + 2px)" height="calc(clamp(1px, asin(2) * 1px, 4px) + 2px)" fill="cyan"/>
+  <rect x="calc(clamp(0px, asin(1) * 1px, 4px) + 10px)" y="40" width="calc(clamp(1px, asin(-1) * 1px, 4px) + 2px)" height="calc(clamp(1px, acos(2) * 1px, 4px) + 2px)" fill="magenta"/>
+  <rect x="calc(clamp(0px, sqrt(1 / 0) * 1px, 4px) + 16px)" y="40" width="calc(clamp(1px, sqrt(0) * 1px, 4px) + 2px)" height="calc(clamp(1px, sqrt(-1) * 1px, 4px) + 2px)" fill="lime"/>
+  <rect x="calc(clamp(0px, atan(1 / 0) * 1px, 4px) + 22px)" y="40" width="calc(clamp(1px, atan(-1 / 0) * 1px, 4px) + 2px)" height="calc(clamp(1px, atan(0) * 1px, 4px) + 2px)" fill="gold"/>
+  <rect x="calc(clamp(0px, atan2(0, 0) * 1px, 4px) + 28px)" y="40" width="calc(clamp(1px, atan2(0, -1) * 1px, 4px) + 2px)" height="calc(clamp(1px, atan2(1 / 0, 1 / 0) * 1px, 4px) + 2px)" fill="coral"/>
+  <rect x="calc(clamp(0px, round(nearest, 1 / 0, 1) * 1px, 4px) + 34px)" y="40" width="calc(clamp(1px, mod(1 / 0, 1) * 1px, 4px) + 2px)" height="calc(clamp(1px, rem(1, 0) * 1px, 4px) + 2px)" fill="indigo" filter="url(#f_lin)"/>
+  <rect x="calc(clamp(0px, tan(1 / 0) * 1px, 4px) + 40px)" y="40" width="calc(clamp(1px, sin(1 / 0) * 1px, 4px) + 2px)" height="calc(clamp(1px, cos(1 / 0) * 1px, 4px) + 2px)" fill="oklab(0 0 0)" opacity="calc(-0)"/>
+  <rect x="48" y="48" width="8" height="8" fill="url(#pm_srgb)"/>
+  <rect x="56" y="48" width="6" height="6" fill="url(#pm_lin)"/>
 </svg>

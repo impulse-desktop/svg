@@ -2093,7 +2093,6 @@ namespace {
     static double exactDoubleSlow(const Exact& x);
     static Exact exactNegateSlow(const Exact& x);
     static long long exactTruncatedSlow(const Exact& x);
-    static Exact exactIntegerSlow(Context& context, u64 magnitude, bool negative);
 
     // A number of the precise mode (D62): of its kind finite, exactly
     // k 2^-x 5^-y / n, k and n of no factor two or five and of none in
@@ -2616,28 +2615,9 @@ Exact::Exact(Context& context, long v)
     ctx = &context;
 }
 
-// An integer past a word's signed range whose odd part is too takes a
-// block of the state.
 Exact::Exact(Context& context, unsigned long v)
-    : Exact()
+    : Exact(context, (long)v)
 {
-    ExactUnsigned m = v;
-
-    if (m) {
-        int zeros = exactZeros(m);
-
-        m >>= zeros;
-
-        i64 fives = exactFivesOut(m);
-
-        if (m > (ExactUnsigned)0x7fffffffffffffffull) {
-            *this = exactIntegerSlow(context, v, false);
-        } else {
-            *this = ofParts((i64)(u64)m, 1, -zeros, (i32)-fives);
-        }
-    }
-
-    ctx = &context;
 }
 
 Exact::Exact(Context& context, long long v)
@@ -3295,7 +3275,6 @@ namespace {
         Exact exactNegate(const Exact& x);
         double exactToDouble(const Exact& x);
         long long exactTruncated(const Exact& x);
-        Exact exactInteger(u64 magnitude, bool negative);
         BigInt bigOne();
         BigInt fixedOf(const Rational& q, i64 s);
         BigInt fixedMultiply(const BigInt& a, const BigInt& b, u64 p);
@@ -3390,13 +3369,9 @@ Exact ExactState::own(Exact x) const {
 Exact ExactState::exactOfDecimal(const Decimal& d) {
     Exact out;
 
-    if (d.digits <= 0x7fffffffffffffffull && exactWritten((ExactWide)d.digits, 1, d.scale, d.scale, out)) {
-        return own(out);
-    }
+    exactWritten((ExactWide)d.digits, 1, d.scale, d.scale, out);
 
-    return own(exactKept([&]() -> Exact {
-        return exactStripped(bigFromU64(d.digits, false), bigOne(), d.scale, d.scale);
-    }));
+    return own(out);
 }
 
 // A number as a document writes it, exactly: a sign perhaps, digits with
@@ -5014,13 +4989,6 @@ auto ExactState::exactScoped(F f) -> decltype(f()) {
     return f();
 }
 
-// An integer of a word's magnitude and a sign, kept.
-Exact ExactState::exactInteger(u64 magnitude, bool negative) {
-    return exactKept([&]() -> Exact {
-        return exactOfInteger(bigFromU64(magnitude, negative));
-    });
-}
-
 // pi or e at the drawing's bits and 32 more, made once a drawing.
 Exact ExactState::exactConstant(NumberKind kind) {
     u32 which = kind == NumberKind::Pi ? 0 : 1;
@@ -5940,13 +5908,8 @@ Exact ExactState::powOf(const Exact& x0, const Exact& y0) {
 }
 
 namespace {
-    // The precise mode's state, which a drawing at it gives its context: a
-    // context without one fails the drawing (D62).
+    // The precise mode's state, which a drawing at it gives its context.
     static ExactState& exactStateOf(Context& ctx) {
-        if (!ctx.exact) {
-            fail(ctx.fail, SVG_RENDER_UNSTABLE);
-        }
-
         return *ctx.exact;
     }
 
@@ -5955,13 +5918,7 @@ namespace {
     // one is compared or multiplied with takes the exact one's: an
     // operation that needs the state has one.
     static ExactState& exactStateOf(const Exact& a, const Exact& b) {
-        Context* ctx = a.ctx ? a.ctx : b.ctx;
-
-        if (!ctx) {
-            __builtin_trap();
-        }
-
-        return exactStateOf(*ctx);
+        return exactStateOf(*(a.ctx ? a.ctx : b.ctx));
     }
 
     static ExactState& exactStateOf(const Exact& a) {
@@ -6004,12 +5961,6 @@ namespace {
 
     static long long exactTruncatedSlow(const Exact& x) {
         return exactStateOf(x).exactTruncated(x);
-    }
-
-    static Exact exactIntegerSlow(Context& context, u64 magnitude, bool negative) {
-        ExactState& s = exactStateOf(context);
-
-        return s.own(s.exactInteger(magnitude, negative));
     }
 
     // The whole number a mode takes a number in its words to, where its
@@ -7410,8 +7361,8 @@ namespace {
         void sweepStop(u64* acc, u32* reach, u32 stride, u32 w, const BandEdge* edges, RowSweep& s, R y);
         bool sweepRow(u64* acc, u32* reach, u32 stride, u32 w, const BandEdge* edges, R top, R bottom, u8 rule, RowSweep& s);
         void rowReach(u32* reach, R low, R high, u32 w);
-        void rasterizeUnion(u64* acc, u32* reach, u32 stride, u32 w, u32 h, const Lowering& l, u32 first, u32 count, R ox, R oy, u8 rule, u32 bands, bool aliased);
-        bool rasterize(Raster& r, const Lowering& l, u32 first, u32 count, Box bounds, bool aliased, const IntBox& clip, u32& ix0, u32& iy0, u32& w, u32& h, u8 rule, u32 bands = 0, u32 flatFirst = 0, u32 flatCount = 0, R positionError = R{});
+        void rasterizeUnion(u64* acc, u32* reach, u32 stride, u32 w, u32 h, const Lowering& l, u32 first, u32 count, R ox, R oy, u8 rule);
+        bool rasterize(Raster& r, const Lowering& l, u32 first, u32 count, Box bounds, bool aliased, const IntBox& clip, u32& ix0, u32& iy0, u32& w, u32& h, u8 rule, u32 flatFirst = 0, u32 flatCount = 0, R positionError = R{});
         void prepareTile(const Lowering& l, DevicePaint& paint);
         void overLayer(Raster& r, int x0, int y, const u16* source, int count, bool linear = false);
         void colorLayer(Raster& r, int x0, int y, const u16* color, int count);
@@ -7434,7 +7385,7 @@ namespace {
         void exactKeep(ExactSource* source, int x0, int y, const u16* row, int count);
         ExactMask* exactMask(Raster& r, const Op* op, const IntBox& box);
         void exactEnd(Raster& r, const Lowering& l, const Op* ops, u32 count, const Plane& plane, const IntBox& box, bool keep, u8* parts);
-        u32 exactRegion(ExactPlan& plan, u32 first, u32 count, u32 bands, u32 flatFirst, u32 flatCount, u32 flatBands, u8 rule, bool aliased, const Box& bounds, const Op* fill);
+        u32 exactRegion(ExactPlan& plan, u32 first, u32 count, u32 flatFirst, u32 flatCount, u8 rule, bool aliased, const Box& bounds, const Op* fill);
         void exactStrip(ExactPlan& plan, const Lowering& l, u32 index, int first, int last, u64 held, const u64* cut, size_t words, int left, int right);
         void exactClip(Raster& r, ExactPlan& plan, const Lowering& l, const Op& op, ExactStep& step, const Vector<u64>& skipped);
         void exactSteps(Raster& r, ExactPlan& plan, const Lowering& l, const Op* ops, u32 count, Vector<ExactStep>& steps, bool content, const Vector<u64>& skipped);
@@ -8393,9 +8344,6 @@ namespace {
     template <class M>
     struct Render<M>::Flat {
         Vector<Point> points;
-        // Literal straight stroke bands, united with the offset outline
-        // before coverage is integrated. All quads turn the same way.
-        Vector<Point> bands;
         Vector<u32> ends;
         Vector<u8> closed;
         // For a stroke, per subpath, the vector its close comes back to its
@@ -8455,7 +8403,6 @@ namespace {
 template <class M>
 Render<M>::Flat::Flat(Context& ctx)
     : points(ctx)
-    , bands(ctx)
     , ends(ctx)
     , closed(ctx)
     , closings(ctx)
@@ -8924,14 +8871,9 @@ namespace {
         bool aliased;
         u32 first;
         u32 count;
-        // The ordinary edge count before the straight stroke bands, or
-        // zero when this fill needs only the ordinary winding rule.
-        u32 bandStart;
-        // Its level edges among the lowering's, and how many of them are
-        // the outline's, before the bands'.
+        // Its level edges among the lowering's.
         u32 flatFirst;
         u32 flatCount;
-        u32 flatBandStart;
         Box bounds;
         // Of a fill, how far its positions can be from the next mode's
         // (D61); none where each edge's own points say.
@@ -28431,7 +28373,7 @@ void Render<M>::emitEdges(Lowering& l, const Flat& flat, Box& bounds, bool simpl
 
 template <class M>
 void Render<M>::emitFill(Lowering& l, const Flat& flat, u8 rule, DevicePaint* paint, bool aliased, bool linear, bool stroked) {
-    if (!geometryWork(l, flat.points.length() + flat.bands.length())) {
+    if (!geometryWork(l, flat.points.length())) {
         return;
     }
 
@@ -28448,24 +28390,6 @@ void Render<M>::emitFill(Lowering& l, const Flat& flat, u8 rule, DevicePaint* pa
     op.bounds = emptyBox();
     op.positionError = stroked ? real(0.) : flat.positionError;
     emitEdges(l, flat, op.bounds, stroked && !aliased);
-
-    if (flat.bands.length()) {
-        op.bandStart = (u32)l.edges.length() - op.first;
-        op.flatBandStart = (u32)l.flats.length() - op.flatFirst;
-        for (size_t k = 0; k < flat.bands.length(); k += 4) {
-            for (size_t j = 0; j < 4; j++) {
-                Point a = flat.bands[k + j];
-                Point b = flat.bands[k + (j + 1) % 4];
-                extend(op.bounds, a);
-
-                if (a.y != b.y) {
-                    l.edges.pushBack(Edge{real(a.x), real(a.y), real(b.x), real(b.y)});
-                } else if (a.x != b.x) {
-                    l.flats.pushBack(Edge{real(a.x), real(a.y), real(b.x), real(b.y)});
-                }
-            }
-        }
-    }
 
     op.count = (u32)l.edges.length() - op.first;
     op.flatCount = (u32)l.flats.length() - op.flatFirst;
@@ -29930,8 +29854,93 @@ void Render<M>::meshTriangle(u16* buffer, int width, int height, const MeshVerte
     int x1 = (int)ceil(minf(maxf(maxf(a.p.x, maxf(b.p.x, c.p.x)), real(0.)), real(width)));
     int y1 = (int)ceil(minf(maxf(maxf(a.p.y, maxf(b.p.y, c.p.y)), real(0.)), real(height)));
 
+    double ax = 0.;
+    double ay = 0.;
+    double bx = 0.;
+    double by = 0.;
+    double cx = 0.;
+    double cy = 0.;
+    double dturn = 0.;
+    double ac[4] = {};
+    double bc[4] = {};
+    double cc[4] = {};
+
+    if constexpr (M::exact) {
+        ax = (double)a.p.x;
+        ay = (double)a.p.y;
+        bx = (double)b.p.x;
+        by = (double)b.p.y;
+        cx = (double)c.p.x;
+        cy = (double)c.p.y;
+        dturn = (double)turn;
+
+        for (int k = 0; k < 4; k++) {
+            ac[k] = (double)a.c[k];
+            bc[k] = (double)b.c[k];
+            cc[k] = (double)c.c[k];
+        }
+    }
+
     for (int y = y0; y < y1; y++) {
         for (int x = x0; x < x1; x++) {
+            if constexpr (M::exact) {
+                auto edgeEpsOf = [](double ux, double uy, double vx, double vy, double px, double py) {
+                    double dx = __builtin_fabs(vx - ux);
+                    double dy = __builtin_fabs(vy - uy);
+                    double pxu = __builtin_fabs(px - ux);
+                    double pyu = __builtin_fabs(py - uy);
+                    double mx = __builtin_fabs(ux) + __builtin_fabs(vx) + __builtin_fabs(px);
+                    double my = __builtin_fabs(uy) + __builtin_fabs(vy) + __builtin_fabs(py);
+
+                    return 1e-12 * (dx * pyu + dy * pxu + mx * (dy + pyu) + my * (dx + pxu));
+                };
+                double dpx = (double)x + 0.5;
+                double dpy = (double)y + 0.5;
+                double ea0 = ((cx - bx) * (dpy - by) - (cy - by) * (dpx - bx)) * dturn;
+                double epsA = edgeEpsOf(bx, by, cx, cy, dpx, dpy);
+
+                if (ea0 < -epsA) {
+                    continue;
+                }
+
+                double eb0 = ((ax - cx) * (dpy - cy) - (ay - cy) * (dpx - cx)) * dturn;
+                double epsB = edgeEpsOf(cx, cy, ax, ay, dpx, dpy);
+
+                if (eb0 < -epsB) {
+                    continue;
+                }
+
+                double ec0 = ((bx - ax) * (dpy - ay) - (by - ay) * (dpx - ax)) * dturn;
+                double epsC = edgeEpsOf(ax, ay, bx, by, dpx, dpy);
+
+                if (ec0 < -epsC) {
+                    continue;
+                }
+
+                if (!linear && ea0 > epsA && eb0 > epsB && ec0 > epsC) {
+                    double sum0 = ea0 + eb0 + ec0;
+                    double tol = (2. * (epsA + epsB + epsC) / sum0 + 1e-12) * 65535. + 1e-5;
+                    u16 fast[4];
+                    bool settled = true;
+
+                    for (int k = 0; k < 4; k++) {
+                        double s = __builtin_fmin(__builtin_fmax((ea0 * ac[k] + eb0 * bc[k] + ec0 * cc[k]) / sum0 * 65535., 0.), 65535.);
+
+                        if (!(__builtin_fabs(s - __builtin_floor(s) - 0.5) > tol)) {
+                            settled = false;
+                            break;
+                        }
+
+                        fast[k] = (u16)(s + 0.5);
+                    }
+
+                    if (settled) {
+                        memcpy(buffer + ((size_t)y * width + x) * 4, fast, sizeof(fast));
+                        continue;
+                    }
+                }
+            }
+
             R px = real(x) + real(0.5);
             R py = real(y) + real(0.5);
             R ea = edgeSide(b.p, c.p, px, py) * turn;
@@ -34064,9 +34073,6 @@ void Render<M>::lowerShape(Lowering& l, Node* node, const ComputedStyle& style, 
                     for (Point p : hosted.points) {
                         device.points.pushBack(apply(l.host, p));
                     }
-                    for (Point p : hosted.bands) {
-                        device.bands.pushBack(apply(l.host, p));
-                    }
                 } else {
                     Matrix inverse;
                     bool culled = invert(drawn, inverse);
@@ -34114,9 +34120,6 @@ void Render<M>::lowerShape(Lowering& l, Node* node, const ComputedStyle& style, 
 
                     for (Point p : outline.points) {
                         device.points.pushBack(apply(along, p));
-                    }
-                    for (Point p : outline.bands) {
-                        device.bands.pushBack(apply(along, p));
                     }
                 }
 
@@ -40240,7 +40243,7 @@ void Render<M>::rowReach(u32* reach, R low, R high, u32 w) {
 }
 
 template <class M>
-void Render<M>::rasterizeUnion(u64* acc, u32* reach, u32 stride, u32 w, u32 h, const Lowering& l, u32 first, u32 count, R ox, R oy, u8 rule, u32 bands, bool aliased) {
+void Render<M>::rasterizeUnion(u64* acc, u32* reach, u32 stride, u32 w, u32 h, const Lowering& l, u32 first, u32 count, R ox, R oy, u8 rule) {
     Vector<BandEdge> edges(ctx);
 
     edges.reserve(count);
@@ -40250,12 +40253,7 @@ void Render<M>::rasterizeUnion(u64* acc, u32* reach, u32 stride, u32 w, u32 h, c
         Edge e = l.edges[i];
 
         if (spansRows(e)) {
-            // The ordinary winding is bounded by its M edges. Bands
-            // contribute multiples of M+1, so the sum is zero exactly
-            // when both windings are zero. This gives their union,
-            // whatever sign the original folded outline has. With B
-            // band edges, M+(M+1)*B fits i64 since M+B fits u32.
-            bandEdges(e, ox, oy, bands && i - first >= bands ? (i64)bands + 1 : 1, edges);
+            bandEdges(e, ox, oy, 1, edges);
         }
     }
 
@@ -40361,7 +40359,7 @@ void Render<M>::rasterizeUnion(u64* acc, u32* reach, u32 stride, u32 w, u32 h, c
 
     // Fast path for a non-crossing pair sharing [y0, y1] (rectangles, bars,
     // quads): emit both edges directly over [max(y0, 0), min(y1, h)].
-    if (!aliased && kept == 2) {
+    if (kept == 2) {
         BandEdge a = edges[0];
         BandEdge b = edges[1];
 
@@ -40470,56 +40468,6 @@ void Render<M>::rasterizeUnion(u64* acc, u32* reach, u32 stride, u32 w, u32 h, c
     // No row has written a cell yet.
     for (u32 y = 0; y < h; y++) {
         reach[y * 2] = ~0u;
-    }
-
-    // Aliased, a row takes the windings at its middle.
-    if (aliased) {
-        for (u32 row = 0; row < h; row++) {
-            R top = real(row);
-            R bottom = real((row + 1));
-            u64* line = acc + (size_t)row * stride;
-            i64 winding = 0;
-            R low = num(INFINITY);
-            R high = num(-INFINITY);
-            size_t kept = 0;
-
-            for (size_t k = 0; k < order.length(); k++) {
-                if (edges[order[k]].y1 > top) {
-                    order.mutData()[kept++] = order[k];
-                }
-            }
-
-            while (order.length() > kept) {
-                order.popBack();
-            }
-
-            // One that ends above the row passes it by.
-            for (size_t k = startAbove(bottom); k < next; k++) {
-                order.pushBack((u32)k);
-            }
-
-            scanCrossings(edges.data(), order, top + real(.5), real(w), crossings, scratch, rest);
-
-            for (const Crossing& c : crossings) {
-                bool before = insideWinding(winding, rule);
-
-                winding += c.dir;
-
-                bool after = insideWinding(winding, rule);
-
-                if (before != after) {
-                    R x = minf(maxf(floor(c.x + real(.5)), real(0.)), real(w));
-
-                    line[(u32)x] += after ? 0x100000000ull : 0ull - 0x100000000ull;
-                    low = minf(low, x);
-                    high = maxf(high, x);
-                }
-            }
-
-            rowReach(reach + (size_t)row * 2, low, high, w);
-        }
-
-        return;
     }
 
     RowSweep sweep(ctx);
@@ -40671,7 +40619,7 @@ void Render<M>::rasterizeUnion(u64* acc, u32* reach, u32 stride, u32 w, u32 h, c
 
 // Rasterizes the edges within the clip, the pixels the fill can reach.
 template <class M>
-bool Render<M>::rasterize(Raster& r, const Lowering& l, u32 first, u32 count, Box bounds, bool aliased, const IntBox& clip, u32& ix0, u32& iy0, u32& w, u32& h, u8 rule, u32 bands, u32 flatFirst, u32 flatCount, R positionError) {
+bool Render<M>::rasterize(Raster& r, const Lowering& l, u32 first, u32 count, Box bounds, bool aliased, const IntBox& clip, u32& ix0, u32& iy0, u32& w, u32& h, u8 rule, u32 flatFirst, u32 flatCount, R positionError) {
     R bx0 = floor(maxf(bounds.x0, real(clip.x0)));
     R by0 = floor(maxf(bounds.y0, real(clip.y0)));
     R bx1 = ceil(minf(bounds.x1, real(clip.x1)));
@@ -40698,8 +40646,8 @@ bool Render<M>::rasterize(Raster& r, const Lowering& l, u32 first, u32 count, Bo
     u64* acc = r.accumulation.mutData();
     u32* reach = r.reach.mutData();
 
-    if (!aliased || bands) {
-        rasterizeUnion(acc, reach, stride, w, h, l, first, count, real(ix0), real(iy0), rule, bands, aliased);
+    if (!aliased) {
+        rasterizeUnion(acc, reach, stride, w, h, l, first, count, real(ix0), real(iy0), rule);
 
         return true;
     }
@@ -41707,7 +41655,7 @@ auto Render<M>::fillOp(Raster& r, const Lowering& l, const Op& op) -> Box {
     // the layer of the group around it, which may pass the base.
     IntBox clip = r.layers.back().box;
 
-    if (!rasterize(r, l, op.first, op.count, op.bounds, op.aliased, clip, ix0, iy0, w, h, op.rule, op.bandStart, op.flatFirst, op.flatCount, op.positionError)) {
+    if (!rasterize(r, l, op.first, op.count, op.bounds, op.aliased, clip, ix0, iy0, w, h, op.rule, op.flatFirst, op.flatCount, op.positionError)) {
         return emptyBox();
     }
 
@@ -42082,19 +42030,15 @@ namespace {
     }
 
     // A fill, a shape of a clip or the region of a mask's layer as the
-    // exact pixels take it: its edges in the lowering, how many its
-    // outline has before its straight stroke bands, which wind past the
-    // outline, and its level edges there and how many of those its
-    // outline has; the rule they are taken by, whether it takes a pixel by
-    // its centre, its bounds, and a fill's op and step.
+    // exact pixels take it: its edges and level edges in the lowering,
+    // the rule they are taken by, whether it takes a pixel by its centre,
+    // its bounds, and a fill's op and step.
     template <class M>
     struct Render<M>::ExactRegion {
         u32 first;
         u32 count;
-        u32 bands;
         u32 flatFirst;
         u32 flatCount;
-        u32 flatBands;
         u8 rule;
         bool aliased;
         Box bounds;
@@ -42693,11 +42637,10 @@ void Render<M>::exactEnd(Raster& r, const Lowering& l, const Op* ops, u32 count,
     deletePool(pool);
 }
 
-// A region of the plan, of edges from first in the lowering, bands of
-// them before its stroke bands.
+// A region of the plan, of edges from first in the lowering.
 template <class M>
-u32 Render<M>::exactRegion(ExactPlan& plan, u32 first, u32 count, u32 bands, u32 flatFirst, u32 flatCount, u32 flatBands, u8 rule, bool aliased, const Box& bounds, const Op* fill) {
-    plan.regions.pushBack(ExactRegion{first, count, bands, flatFirst, flatCount, flatBands, rule, aliased, bounds, fill, noExact});
+u32 Render<M>::exactRegion(ExactPlan& plan, u32 first, u32 count, u32 flatFirst, u32 flatCount, u8 rule, bool aliased, const Box& bounds, const Op* fill) {
+    plan.regions.pushBack(ExactRegion{first, count, flatFirst, flatCount, rule, aliased, bounds, fill, noExact});
 
     return (u32)plan.regions.length() - 1;
 }
@@ -42732,7 +42675,6 @@ void Render<M>::exactStrip(ExactPlan& plan, const Lowering& l, u32 index, int fi
 
     for (u32 i = region.flatFirst; i < region.flatFirst + region.flatCount; i++) {
         const Edge& e = l.flats[i];
-        i64 weight = region.bands && i - region.flatFirst >= region.flatBands ? (i64)region.bands + 1 : 1;
         R y = e.y0;
 
         if (!(y > top && y < bottom) || !(y > floor(y))) {
@@ -42746,7 +42688,7 @@ void Render<M>::exactStrip(ExactPlan& plan, const Lowering& l, u32 index, int fi
         R high = maxf(xa, xb);
 
         if (((held >> row) & 1) && xa != xb && any(row, floor(low) + real(1.), floor(high))) {
-            plan.flats.pushBack(ExactFlat{xa, xb, y, xa < xb ? -weight : weight, index});
+            plan.flats.pushBack(ExactFlat{xa, xb, y, xa < xb ? -1 : 1, index});
         }
     }
 
@@ -42770,7 +42712,7 @@ void Render<M>::exactStrip(ExactPlan& plan, const Lowering& l, u32 index, int fi
 
         size_t at = plan.edges.length();
 
-        bandEdges(e, real(0.), real(0.), region.bands && i - region.first >= region.bands ? (i64)region.bands + 1 : 1, plan.edges);
+        bandEdges(e, real(0.), real(0.), 1, plan.edges);
 
         for (size_t k = at; k < plan.edges.length(); k++) {
             plan.owners.pushBack(index);
@@ -42821,7 +42763,7 @@ void Render<M>::exactClip(Raster& r, ExactPlan& plan, const Lowering& l, const O
     for (u32 k = op.clipFirst; k < op.clipFirst + op.clipCount; k++) {
         const ClipShape& shape = l.clips[k];
 
-        exactRegion(plan, shape.first, shape.count, 0, shape.flatFirst, shape.flatCount, 0, shape.rule, false, shape.bounds, nullptr);
+        exactRegion(plan, shape.first, shape.count, shape.flatFirst, shape.flatCount, shape.rule, false, shape.bounds, nullptr);
     }
 }
 
@@ -42845,7 +42787,7 @@ void Render<M>::exactSteps(Raster& r, ExactPlan& plan, const Lowering& l, const 
             }
 
             step.kind = ExactKind::Fill;
-            step.region = exactRegion(plan, op.first, op.count, op.bandStart, op.flatFirst, op.flatCount, op.flatBandStart, op.rule, op.aliased, op.bounds, &op);
+            step.region = exactRegion(plan, op.first, op.count, op.flatFirst, op.flatCount, op.rule, op.aliased, op.bounds, &op);
 
             if (content) {
                 plan.regions.mut(step.region).step = (u32)steps.length();
@@ -42870,7 +42812,7 @@ void Render<M>::exactSteps(Raster& r, ExactPlan& plan, const Lowering& l, const 
                 for (u32 m = 0; m < op.maskLayerCount; m++) {
                     const MaskLayerOp& source = op.maskLayers[m];
                     const ClipShape& shape = l.clips[source.region];
-                    ExactLayer layer{exactRegion(plan, shape.first, shape.count, 0, shape.flatFirst, shape.flatCount, 0, shape.rule, false, shape.bounds, nullptr), exactProgram(l, l.programs.data() + source.first, source.count), 0, 0};
+                    ExactLayer layer{exactRegion(plan, shape.first, shape.count, shape.flatFirst, shape.flatCount, shape.rule, false, shape.bounds, nullptr), exactProgram(l, l.programs.data() + source.first, source.count), 0, 0};
 
                     if (layer.piece) {
                         Vector<ExactStep> content(ctx);

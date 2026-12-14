@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64">
+  <defs>
+    <pattern id="p1" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="2" height="2" fill="red"/></pattern>
+    <pattern id="p2" href="#p1"><title>t</title></pattern>
+    <pattern id="p3" href="#p3"/>
+    <pattern id="p4" href="#p5"/>
+    <pattern id="p5"/>
+    <meshgradient id="m1" x="0" y="0" gradientUnits="userSpaceOnUse">
+      <meshrow><meshpatch>
+        <stop path="l 10 0" stop-color="red"/>
+        <stop path="l 0 10" stop-color="green"/>
+        <stop path="l -10 0" stop-color="blue"/>
+        <stop path="l 0 -10" stop-color="yellow"/>
+      </meshpatch></meshrow>
+    </meshgradient>
+    <meshgradient id="m2" href="#m1"/>
+    <meshgradient id="m3" href="#m3"/>
+    <meshgradient id="m4" href="#m5"/>
+    <meshgradient id="m5"/>
+    <radialGradient id="rg_mid" gradientUnits="userSpaceOnUse" cx="100000" cy="100000" r="100000" fx="99990" fy="99990" gradientTransform="translate(-99992 -99992)">
+      <stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/>
+    </radialGradient>
+    <radialGradient id="rg_off" gradientUnits="userSpaceOnUse" cx="1000000" cy="1000000" r="10" fx="1000000" fy="1000000">
+      <stop offset="0" stop-color="yellow"/><stop offset="1" stop-color="green"/>
+    </radialGradient>
+    <filter id="conv_wide" x="0" y="0" width="1" height="1">
+      <feConvolveMatrix order="3" kernelMatrix="500 0 0 0 1 0 0 0 -500" divisor="1" bias="0.1" preserveAlpha="true" edgeMode="none"/>
+    </filter>
+    <filter id="lit_zero" x="0" y="0" width="1" height="1">
+      <feDiffuseLighting surfaceScale="0" diffuseConstant="1"><feSpotLight x="0" y="0" z="1" pointsAtX="0" pointsAtY="0" pointsAtZ="0" limitingConeAngle="1"/></feDiffuseLighting>
+    </filter>
+    <filter id="blur_huge" x="0" y="0" width="1" height="1">
+      <feGaussianBlur stdDeviation="10000 10000"/>
+    </filter>
+  </defs>
+  <rect x="0" y="0" width="8" height="8" fill="url(#p2)"/>
+  <rect x="8" y="0" width="8" height="8" fill="url(#p3)"/>
+  <rect x="16" y="0" width="8" height="8" fill="url(#p4)"/>
+  <rect x="0" y="8" width="10" height="10" fill="url(#m2)"/>
+  <rect x="10" y="8" width="10" height="10" fill="url(#m3)"/>
+  <rect x="20" y="8" width="10" height="10" fill="url(#m4)"/>
+  <rect x="0" y="18" width="12" height="12" fill="url(#rg_mid)"/>
+  <rect x="12" y="18" width="12" height="12" fill="url(#rg_off)"/>
+  <rect x="24" y="18" width="8" height="8" fill="red" fill-opacity="0.5" filter="url(#conv_wide)"/>
+  <rect x="32" y="18" width="8" height="8" fill="red" filter="url(#lit_zero)"/>
+  <rect x="40" y="18" width="8" height="8" fill="blue" filter="url(#blur_huge)"/>
+  <path d="M 4 34 A 30 30 0 0 1 20 34 A 5 5 0 0 0 28 34" fill="none" stroke="navy" stroke-width="6" stroke-linejoin="arcs" stroke-miterlimit="20"/>
+  <path d="M 4 44 A 6 6 0 0 1 16 44 A 6 6 0 0 0 28 44" fill="none" stroke="teal" stroke-width="8" stroke-linejoin="arcs" stroke-miterlimit="20"/>
+  <path d="M 4 54 C 12 46 20 46 24 54 C 24.5 52 25 50 26 54" fill="none" stroke="purple" stroke-width="6" stroke-linejoin="arcs" stroke-miterlimit="20"/>
+  <path d="M -100000 60 L 20 60 L -100000 60" fill="none" stroke="black" stroke-width="2"/>
+  <path d="M 1.00000000000000000000001 56 L 10.12345678901234567890123 56 L 10 60 Z" fill="orange"/>
+  <rect x="32" y="0" width="10" height="8" style="fill: repeating-linear-gradient(red 0px, blue 0px)"/>
+  <rect x="42" y="0" width="10" height="8" style="fill: repeating-linear-gradient(red 0px)"/>
+  <rect x="52" y="0" width="10" height="8" style="fill: repeating-radial-gradient(red 0px, 50%, green 0px)"/>
+  <rect x="32" y="8" width="10" height="8" style="fill: linear-gradient(red -50%, 25%, blue 150%)"/>
+  <rect x="42" y="8" width="10" height="8" style="fill: radial-gradient(red -50%, blue 150%)"/>
+  <rect x="52" y="8" width="10" height="8" style="fill: conic-gradient(red -90deg, blue 450deg)"/>
+  <image x="32" y="36" href="data:image/svg+xml,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20style%3D'background%3Alinear-gradient(red%2Cblue)'%3E%3Crect%20width%3D'8'%20height%3D'8'%20fill%3D'lime'%2F%3E%3C%2Fsvg%3E"/>
+</svg>

@@ -5,18 +5,18 @@
       <feColorMatrix in="n" type="saturate" values="0.5" color-interpolation-filters="linearRGB"/>
     </filter>
     <filter id="t2" x="0" y="0" width="1" height="1">
-      <feTurbulence type="fractalNoise" baseFrequency="0.2" numOctaves="2" seed="7" stitchTiles="noStitch" color-interpolation-filters="linearRGB" result="n"/>
+      <feTurbulence type="fractalNoise" baseFrequency="0.2" numOctaves="2" seed="-5" stitchTiles="noStitch" color-interpolation-filters="linearRGB" result="n"/>
       <feColorMatrix in="n" type="saturate" values="0.5" color-interpolation-filters="sRGB"/>
     </filter>
     <filter id="t3" primitiveUnits="objectBoundingBox" x="0" y="0" width="1" height="1">
-      <feTurbulence type="turbulence" baseFrequency="0.5 0" numOctaves="2" seed="-5" stitchTiles="stitch"/>
+      <feTurbulence type="turbulence" baseFrequency="0.5 0" numOctaves="2" seed="-2147483647" stitchTiles="stitch"/>
     </filter>
     <filter id="t4" x="0" y="0" width="1" height="1">
-      <feTurbulence type="fractalNoise" baseFrequency="0 0.5" numOctaves="2" seed="2147483647" stitchTiles="stitch"/>
+      <feTurbulence type="fractalNoise" baseFrequency="0 0.5" numOctaves="2" seed="0" stitchTiles="stitch"/>
     </filter>
   </defs>
-  <rect x="4" y="4" width="24" height="24" transform="rotate(25 16 16)" filter="url(#t1)"/>
-  <rect x="36" y="4" width="24" height="24" transform="rotate(-30 48 16)" filter="url(#t2)"/>
-  <rect x="4" y="36" width="24" height="24" transform="rotate(15 16 48)" filter="url(#t3)"/>
+  <rect x="-10" y="-10" width="24" height="24" transform="matrix(1 1e-7 0 1 14 14)" filter="url(#t1)"/>
+  <rect x="36" y="4" width="24" height="24" transform="matrix(1 1e-7 0 1 0 0)" filter="url(#t2)"/>
+  <rect x="4" y="36" width="24" height="24" transform="matrix(1 -1e-7 0 1 0 0)" filter="url(#t3)"/>
   <rect x="36" y="36" width="24" height="24" transform="rotate(45 48 48)" filter="url(#t4)"/>
 </svg>

@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="8">
+  <defs>
+    <g id="g1"><rect width="32" height="8" fill="red" fill-opacity="0.01"/><rect width="32" height="8" fill="blue" fill-opacity="0.01"/><rect width="32" height="8" fill="green" fill-opacity="0.01"/><rect width="32" height="8" fill="yellow" fill-opacity="0.01"/></g>
+    <g id="g2"><use href="#g1"/><use href="#g1"/><use href="#g1"/><use href="#g1"/></g>
+    <g id="g3"><use href="#g2"/><use href="#g2"/><use href="#g2"/><use href="#g2"/></g>
+    <g id="g4"><use href="#g3"/><use href="#g3"/><use href="#g3"/><use href="#g3"/></g>
+    <g id="g5"><use href="#g4"/><use href="#g4"/><use href="#g4"/><use href="#g4"/></g>
+  </defs>
+  <polygon points="0,0 4,1 4,4 1,4" fill="red"/>
+  <polygon points="0,0 4,1 1,4" fill="blue"/>
+  <use href="#g5"/><use href="#g5"/><use href="#g5"/>
+</svg>
