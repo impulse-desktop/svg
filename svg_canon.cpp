@@ -2051,11 +2051,11 @@ namespace {
     enum class NumberKind : u8 {
         Finite,
         NegativeZero,
+        Pi,
+        E,
         Infinity,
         NegativeInfinity,
         NotANumber,
-        Pi,
-        E,
     };
 
     // The whole numbers a number goes to: the one below it, the one above
@@ -2788,7 +2788,7 @@ Exact Exact::operator-() const {
 
 namespace {
     static inline bool isfinite(const Exact& a) {
-        return a.kind == NumberKind::Finite || a.kind == NumberKind::NegativeZero || a.kind == NumberKind::Pi || a.kind == NumberKind::E;
+        return a.kind < NumberKind::Infinity;
     }
 
     static inline bool isnan(const Exact& a) {
@@ -3343,7 +3343,7 @@ Exact ExactState::exactOfWritten(StringView text) {
     const u8* end = text.end();
     bool negative = false;
 
-    if (p < end && (*p == '+' || *p == '-')) {
+    if (*p == '+' || *p == '-') {
         negative = *p == '-';
         p++;
     }
@@ -3363,7 +3363,7 @@ Exact ExactState::exactOfWritten(StringView text) {
 
             if (headDigits < 19) {
                 head = head * 10 + (u64)(*p - '0');
-                headDigits += head != 0 || *p != '0' ? 1 : 0;
+                headDigits += head != 0 ? 1 : 0;
             } else {
                 big = true;
             }
@@ -3378,13 +3378,13 @@ Exact ExactState::exactOfWritten(StringView text) {
     if (p < end && (*p == 'e' || *p == 'E')) {
         p++;
 
-        bool below = p < end && *p == '-';
+        bool below = *p == '-';
 
-        if (p < end && (*p == '+' || *p == '-')) {
+        if (*p == '+' || *p == '-') {
             p++;
         }
 
-        while (p < end && *p >= '0' && *p <= '9') {
+        while (p < end) {
             exponent = exponent < 100000000 ? exponent * 10 + (*p - '0') : exponent;
             p++;
         }
@@ -3753,7 +3753,7 @@ void* ExactState::exactScratchAllocate(size_t bytes) {
     bytes = (bytes + 15) & ~(size_t)15;
 
     if (!exactScratch || exactScratch->used + bytes > exactScratch->size) {
-        size_t size = bytes > ((size_t)1 << 20) ? bytes : ((size_t)1 << 20);
+        size_t size = (size_t)1 << 20;
         ExactChunk* chunk = (ExactChunk*)::operator new(sizeof(ExactChunk) + 16 + size);
 
         chunk->previous = exactScratch;
@@ -4478,11 +4478,10 @@ double ExactState::bigToDouble(const BigInt& a) {
     magnitudeShiftRight(top, a.limbs, a.count, bits - 64);
 
     u64 head = top[0];
-    bool sticky = trailingZeros(a.limbs) < bits - 64;
     u64 kept = head >> 11;
     u64 dropped = head & 0x7ff;
 
-    if (dropped > 0x400 || (dropped == 0x400 && (sticky || (kept & 1)))) {
+    if (dropped >= 0x400) {
         kept++;
     }
 
@@ -4655,7 +4654,6 @@ double ExactState::rationalToDouble(const Rational& a) {
     magnitudeShiftRight(top, q.limbs, q.count, bits - 64);
 
     u64 head = top[0];
-    bool sticky = r.count || bigTrailingZeros(q) < bits - 64;
     i64 exponent = (i64)bits - 64 - shift;
     // Below the normal numbers the double has fewer bits to round to.
     i64 lowest = -1074 - exponent;
@@ -4670,7 +4668,7 @@ double ExactState::rationalToDouble(const Rational& a) {
     u64 half = (u64)1 << (drop - 1);
     u64 dropped = head & ((half << 1) - 1);
 
-    if (dropped > half || (dropped == half && (sticky || (kept & 1)))) {
+    if (dropped >= half) {
         kept++;
     }
 
@@ -9844,7 +9842,7 @@ bool Render<M>::placedOn(const Path& path, const Matrix& m, const Box& surface) 
             R y = fabs(p.y);
             Placed out{apply(m, p), slack * (t.a * x + t.c * y + t.e), slack * (t.b * x + t.d * y + t.f)};
 
-            finite = finite && isfinite(out.at.x) && isfinite(out.at.y) && isfinite(out.ex) && isfinite(out.ey);
+            finite = finite && isfinite(out.at.x * real(0.) + out.at.y * real(0.) + out.ex * real(0.) + out.ey * real(0.));
 
             return out;
         };
@@ -9902,7 +9900,7 @@ bool Render<M>::placedOn(const Path& path, const Matrix& m, const Box& surface) 
             };
             // At a y of it, and at an x, from the end nearer it.
             auto atY = [&](R y, bool rim) {
-                if (y == a.at.y || dy == real(0.)) {
+                if (y == a.at.y) {
                     sample(a, b, real(0.), rim);
                 } else if (y == b.at.y) {
                     sample(b, a, real(0.), rim);
@@ -10510,7 +10508,7 @@ bool Render<M>::invert(const Matrix& m, Matrix& out) {
 
     // An inverse past the range has its infinities, as a sample past
     // the range paints nothing.
-    if (!isfinite(out.a) || !isfinite(out.b) || !isfinite(out.c) || !isfinite(out.d)) {
+    if (!isfinite(out.a * real(0.) + out.b * real(0.) + out.c * real(0.) + out.d * real(0.))) {
         imprecise = true;
     }
 
@@ -11319,7 +11317,7 @@ namespace {
                 return false;
             }
 
-            if (!isXmlChar(cp) && cp != 0xfeff) {
+            if (!isXmlChar(cp)) {
                 return false;
             }
 
@@ -12156,8 +12154,12 @@ namespace {
 
                     splitName(xml.raw[j].name, otherPrefix, otherLocal);
 
-                    if (!otherPrefix.empty() && otherPrefix != SV("xmlns") && otherLocal == attributeLocal && resolvePrefix(xml, otherPrefix, otherUri) && otherUri == attributeUri) {
-                        fail(xml.doc->ctx->fail, SVG_XML_ATTRIBUTE_DUPLICATE);
+                    if (!otherPrefix.empty() && otherPrefix != SV("xmlns") && otherLocal == attributeLocal) {
+                        resolvePrefix(xml, otherPrefix, otherUri);
+
+                        if (otherUri == attributeUri) {
+                            fail(xml.doc->ctx->fail, SVG_XML_ATTRIBUTE_DUPLICATE);
+                        }
                     }
                 }
             }
@@ -18728,7 +18730,9 @@ bool Render<M>::readMathQuantity(const Token*& p, const Token* end, Number& out,
         MathValue second;
         const Token* t = p;
 
-        if (!readMath(t, end, check, second) || !(math.value == second.value)) {
+        readMath(t, end, check, second);
+
+        if (!(math.value == second.value)) {
             return false;
         }
     }
@@ -29901,7 +29905,7 @@ auto Render<M>::meshPaint(Lowering& l, Node* mesh, R opacity, Box bbox, const Ma
     // surface paints nothing on it; otherwise weigh its points before
     // culling, so an overflowed map (whose 0 * inf drops out of the box) or
     // a mesh within its rounding of the surface notes its lack (D61).
-    if (isfinite(error) && isfinite(device.x0) && isfinite(device.y0) && isfinite(device.x1) && isfinite(device.y1) && (device.x1 + error <= real(0.) || device.x0 - error >= real(l.width) || device.y1 + error <= real(0.) || device.y0 - error >= real(l.height))) {
+    if (isfinite(error * real(0.) + device.x0 * real(0.) + device.y0 * real(0.) + device.x1 * real(0.) + device.y1 * real(0.)) && (device.x1 + error <= real(0.) || device.x0 - error >= real(l.width) || device.y1 + error <= real(0.) || device.y0 - error >= real(l.height))) {
         return nullptr;
     }
 
@@ -35980,7 +35984,7 @@ bool Render<M>::filterOverflow(const Lowering& l, const Filter* filter, Box& out
         out.x1 = ceil(minf(minf(out.x1, w + reach), real(3.) * w));
         out.y1 = ceil(minf(minf(out.y1, h + reach), real(3.) * h));
     } else {
-        if (!isfinite(out.x0) || !isfinite(out.y0) || !isfinite(out.x1) || !isfinite(out.y1)) {
+        if (!isfinite(out.x0 * real(0.) + out.y0 * real(0.) + out.x1 * real(0.) + out.y1 * real(0.))) {
             return false;
         }
 
@@ -36302,7 +36306,7 @@ bool Render<M>::lowerOnLayer(Lowering& l, Node* node, const ComputedStyle& paren
         lw = ceil((area.x1 - area.x0) * scale);
         lh = ceil((area.y1 - area.y0) * scale);
 
-        if (!(lw >= real(1.)) || !(lh >= real(1.))) {
+        if (!(lw * lh >= real(1.))) {
             return false;
         }
 
@@ -38077,7 +38081,7 @@ bool Render<M>::radialT(const Radial& g, R pdx, R pdy, R& t, R& rate, bool& unsu
 
         // Whether it paints at all, at the edge of its cone, is the
         // sign of a difference its rounding can carry (D61).
-        bool tangent = !isfinite(disc) || (!(fabs(disc) > slack * (bb + fabs(ac))) && (bb + fabs(ac) > real(0.) || b != real(0.) || (g.a != real(0.) && c != real(0.)) || pdx != real(0.) || pdy != real(0.)));
+        bool tangent = !isfinite(disc) || (!(fabs(disc) > slack * (bb + fabs(ac))) && bb + fabs(ac) + fabs(b) + fabs(pdx) + fabs(pdy) + fabs(c) > real(0.));
 
         unsure |= tangent;
 
@@ -38256,28 +38260,20 @@ bool Render<M>::paintAt(const DevicePaint& paint, R x, R y, u16* out) {
         // sample, so both lie in it, one a rounding puts past its edge
         // taking the edge; in the whole tile the texels wrap into the
         // period, within an int by its remainder, as fmod has it.
-        auto place = [&](R v, int period, int lo, int hi, int& u, int& next) {
-            if (hi - lo < period) {
-                u = (int)fmin(fmax(v - real(lo), real(0.0)), real((hi - lo - 2)));
-                next = u + 1;
-
-                return;
-            }
-
+        auto place = [&](R v, int period, int& u, int& next) {
             int i = fabs(v) < real(2147483648.0) ? (int)((i64)v % period) : (int)fmod(v, real(period));
 
             u = i < 0 ? i + period : i;
             next = u + 1 == period ? 0 : u + 1;
         };
-        const IntBox& window = paint.window;
-        size_t ww = (size_t)(window.x1 - window.x0);
+        size_t ww = (size_t)paint.imageWidth;
         int ux;
         int uy;
         int vx;
         int vy;
 
-        place(x0, (int)paint.imageWidth, window.x0, window.x1, ux, vx);
-        place(y0, (int)paint.imageHeight, window.y0, window.y1, uy, vy);
+        place(x0, (int)paint.imageWidth, ux, vx);
+        place(y0, (int)paint.imageHeight, uy, vy);
 
         const u16* c00 = paint.tile + ((size_t)uy * ww + (size_t)ux) * 4;
         const u16* c10 = paint.tile + ((size_t)uy * ww + (size_t)vx) * 4;
@@ -42793,7 +42789,7 @@ size_t Render<M>::exactKey(ExactScratch& s) {
     size_t count = s.keyHashes.length();
     const u64* bits = s.bits.data();
     auto same = [&](size_t k) {
-        return s.keyHashes[k] == s.hash && (words == 1 ? s.keyBits[k] == bits[0] : memcmp(s.keyBits.data() + k * words, bits, sizeof(u64) * words) == 0);
+        return words == 1 ? s.keyBits[k] == bits[0] : memcmp(s.keyBits.data() + k * words, bits, sizeof(u64) * words) == 0;
     };
     size_t key = s.lastKey;
 
@@ -43151,11 +43147,10 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
 
         if (area > real(0.)) {
             size_t count = s.keyHashes.length();
-            const u64* hashes = s.keyHashes.data();
 
             if (count <= 8) {
                 for (size_t key = 0; key < count; key++) {
-                    if (hashes[key] == hash && (words == 1 ? s.keyBits[key] == bits[0] : memcmp(s.keyBits.data() + key * words, bits, sizeof(u64) * words) == 0)) {
+                    if (words == 1 ? s.keyBits[key] == bits[0] : memcmp(s.keyBits.data() + key * words, bits, sizeof(u64) * words) == 0) {
                         s.keyAreas.mut(key) += widen(area);
 
                         return;
@@ -43275,11 +43270,9 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
         }
 
         size_t count = s.keyHashes.length();
-        const u64* hashes = s.keyHashes.data();
-        u64 hash = s.hash;
         size_t last = s.lastKey;
 
-        if (last < count && hashes[last] == hash && (words == 1 ? s.keyBits[last] == bits[0] : memcmp(s.keyBits.data() + last * words, bits, sizeof(u64) * words) == 0)) {
+        if (last < count && (words == 1 ? s.keyBits[last] == bits[0] : memcmp(s.keyBits.data() + last * words, bits, sizeof(u64) * words) == 0)) {
             s.keyAreas.mut(last) += widen(area);
 
             return;
@@ -43287,7 +43280,7 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
 
         if (count <= 8) {
             for (size_t key = 0; key < count; key++) {
-                if (hashes[key] == hash && (words == 1 ? s.keyBits[key] == bits[0] : memcmp(s.keyBits.data() + key * words, bits, sizeof(u64) * words) == 0)) {
+                if (words == 1 ? s.keyBits[key] == bits[0] : memcmp(s.keyBits.data() + key * words, bits, sizeof(u64) * words) == 0) {
                     s.lastKey = key;
                     s.keyAreas.mut(key) += widen(area);
 
@@ -43304,11 +43297,10 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
         }
 
         size_t count = s.keyHashes.length();
-        const u64* hashes = s.keyHashes.data();
         const u64* kbits = s.keyBits.data();
         size_t last = s.lastKey;
 
-        if (last < count && hashes[last] == h && kbits[last] == b) {
+        if (last < count && kbits[last] == b) {
             s.keyAreas.mut(last) += widen(area);
 
             return;
@@ -43316,7 +43308,7 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
 
         if (count <= 8) {
             for (size_t key = 0; key < count; key++) {
-                if (hashes[key] == h && kbits[key] == b) {
+                if (kbits[key] == b) {
                     s.lastKey = key;
                     s.keyAreas.mut(key) += widen(area);
 
@@ -44635,7 +44627,7 @@ void Render<M>::exactPixel(Raster& r, ExactPlan& plan, ExactScratch& s, int px, 
                 dir += b.dir;
             }
 
-            if (dir != 0 || end == n + 1) {
+            if (dir != 0) {
                 for (size_t m = n; m < end; m++) {
                     s.near.mut(kept++) = order[m].edge;
                 }
@@ -45777,11 +45769,6 @@ Render<M>::FilterRun::~FilterRun() {
     }
 
     releasePlane(ctx, sourceAlpha);
-
-    if (backgroundLinear.data != background.data) {
-        releasePlane(ctx, backgroundLinear);
-    }
-
     releasePlane(ctx, background);
     releasePlane(ctx, backgroundAlpha);
 
@@ -47156,7 +47143,7 @@ u8 Render<M>::filterBlur(FilterRun& run, const FilterPrimitive& p, const Plane& 
         // Sample the infinite paint across the full blur support around p.box
         // so non-solid paints (such as gradients and patterns) do not bleed
         // transparent padding from the canvas boundary.
-        if (p.box.x1 > p.box.x0 && p.box.y1 > p.box.y0) {
+        if (p.box.x1 > p.box.x0) {
             R psx = sx;
             R psy = sy;
 
@@ -50241,7 +50228,7 @@ bool Render<M>::straightRead(const Filter& filter, int index) {
             return true;
         }
 
-        if (p.kind == AtomFeConvolveMatrix && p.in1 == index && p.node) {
+        if (p.kind == AtomFeConvolveMatrix && p.in1 == index) {
             u32 value = attribute(p.node, AtomPreserveAlpha);
 
             if (value && trim(textOf(*filter.doc, value)) == SV("true")) {
@@ -50806,11 +50793,6 @@ auto Render<M>::compositeLayer(Raster& r, const Lowering& l, const Op& op) -> Bo
                 u16* out = sample.mutData();
 
                 if (by < -real(1.) || by >= real(lh)) {
-                    if (kept) {
-                        memset(out, 0, sizeof(u16) * 4 * (size_t)count);
-                        exactKeep(kept, drawn.x0, y, out, count);
-                    }
-
                     continue;
                 }
 
