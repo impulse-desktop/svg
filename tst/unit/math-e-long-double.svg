@@ -1,5 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+  <defs>
+    <radialGradient id="rg_f64" gradientUnits="userSpaceOnUse" cx="10000000" cy="10000000" r="10000000" fx="1000000" fy="1000000" gradientTransform="translate(-10000000 -10000000)">
+      <stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/>
+    </radialGradient>
+  </defs>
   <svg width="32" height="32" viewBox="10000000000000000 0 16 16" preserveAspectRatio="none">
     <rect x="calc(10000000000000000px + e * 2px)" y="2" width="4" height="4" fill="lime"/>
   </svg>
+  <rect x="16" y="16" width="12" height="12" fill="url(#rg_f64)"/>
 </svg>

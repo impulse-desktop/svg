@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64">
+  <defs>
+    <marker id="mk" viewBox="0 0 4 4" refX="2" refY="2" markerWidth="2" markerHeight="2"><rect width="4" height="4" fill="black"/></marker>
+    <pattern id="pat_bbox" patternUnits="objectBoundingBox" viewBox="0 0 10 10" width="0.5" height="0.5"><rect width="5" height="5" fill="red"/></pattern>
+    <pattern id="pat_win" patternUnits="userSpaceOnUse" width="200" height="200" patternTransform="rotate(20)"><rect x="0" y="0" width="100" height="100" fill="teal"/></pattern>
+    <pattern id="pat_inf1" patternUnits="userSpaceOnUse" width="4" height="4" patternTransform="scale(1e-37)"><rect width="2" height="2" fill="red"/></pattern>
+    <pattern id="pat_inf2" patternUnits="userSpaceOnUse" width="4" height="4" patternTransform="rotate(20) scale(1e-37)"><rect width="2" height="2" fill="blue"/></pattern>
+    <clipPath id="cp_shape" style="clip-path: circle(20px at 20px 20px)"><rect x="0" y="0" width="30" height="30"/></clipPath>
+    <rect id="use_clip_rect" x="0" y="0" width="12" height="12" vector-effect="non-scaling-size" style="clip-path: circle(8px at 6px 6px)"/>
+    <clipPath id="cp_use"><use href="#use_clip_rect" vector-effect="non-scaling-size"/></clipPath>
+    <g id="use_host_clip">
+      <clipPath id="cp_inside_use"><rect x="0" y="0" width="8" height="8"/></clipPath>
+      <rect x="0" y="0" width="10" height="10" fill="currentColor" clip-path="url(#cp_inside_use)"/>
+    </g>
+    <radialGradient id="rg_rim" gradientUnits="userSpaceOnUse" cx="10" cy="40" r="8" fx="18" fy="40">
+      <stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/>
+    </radialGradient>
+    <linearGradient id="lg_rep" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="10" y2="0" spreadMethod="repeat" gradientTransform="rotate(0.01)">
+      <stop offset="0" stop-color="red"/><stop offset="1" stop-color="yellow"/>
+    </linearGradient>
+    <filter id="f_ext" x="0" y="0" width="1" height="1"><feOffset dx="0" dy="0"/></filter>
+  </defs>
+  <!-- cssGradientPaint negative radial stops (all 5 branches!) -->
+  <rect x="0" y="0" width="8" height="8" style="fill: radial-gradient(red -50%, blue -10%)"/>
+  <rect x="8" y="0" width="8" height="8" style="fill: radial-gradient(red -50%, green 0%, blue 50%, yellow 100%)"/>
+  <rect x="16" y="0" width="8" height="8" style="fill: radial-gradient(red -50%, 25%, blue 50%)"/>
+  <rect x="24" y="0" width="8" height="8" style="fill: radial-gradient(red -50%, -50%, blue 50%)"/>
+  <rect x="32" y="0" width="8" height="8" style="fill: radial-gradient(red -50%, 50%, blue 50%)"/>
+  <!-- cssStops missing components (none) borrow on first, middle, last stops -->
+  <rect x="40" y="0" width="8" height="8" style="fill: linear-gradient(in oklch, oklch(0.7 0.2 none) 20%, oklch(0.5 0.2 120) 50%, oklch(0.6 0.2 none) 60%, oklch(0.5 0.2 240) 70%, oklch(0.7 0.2 none) 80%)"/>
+  <!-- flatGradient zero-extent repeating radial with identical stops + hints (h<=0, 0<h<1, h>=1) -->
+  <rect x="48" y="0" width="8" height="8" style="fill: repeating-radial-gradient(0px at 50% 50%, red 0px, orange 0px, 25%, green 10px, 10px, blue 20px, 30px, purple 30px)"/>
+  <!-- gradientMean sub-pixel repeating CSS gradients with hints -->
+  <g transform="translate(56,0) scale(0.01,1)">
+    <rect x="0" y="0" width="400" height="8" style="fill: repeating-linear-gradient(90deg, red 0px, 25%, blue 1px, 1px, green 2px, 3px, yellow 3px)"/>
+  </g>
+  <!-- gradientT conic & radial rim inside exactPass + windowed pattern inside exactPass -->
+  <rect x="0" y="10" width="12" height="12" style="fill: conic-gradient(red, blue)"/>
+  <rect x="0" y="10" width="12" height="12" fill="url(#pat_win)" fill-opacity="0.5"/>
+  <rect x="2" y="34" width="16" height="12" fill="url(#rg_rim)"/>
+  <rect x="2" y="34" width="16" height="12" fill="green" fill-opacity="0.4"/>
+  <!-- patternPaint boxUnits + viewBox, extreme scale !isfinite patterns, repeating linear gradient seam -->
+  <rect x="14" y="10" width="10" height="10" fill="url(#pat_bbox)"/>
+  <rect x="24" y="10" width="8" height="8" fill="url(#pat_inf1)"/>
+  <rect x="32" y="10" width="8" height="8" fill="url(#pat_inf2)"/>
+  <rect x="40" y="10" width="16" height="8" fill="url(#lg_rep)"/>
+  <!-- resolveClip clipShape & clipChild vectorEffects & documentStyle inside use -->
+  <rect x="0" y="22" width="12" height="12" fill="coral" clip-path="url(#cp_shape)"/>
+  <rect x="12" y="22" width="12" height="12" fill="indigo" clip-path="url(#cp_use)"/>
+  <use href="#use_host_clip" x="24" y="22" style="color: gold"/>
+  <!-- elementExtent empty ellipses (missing rx, missing ry, missing both) -->
+  <g filter="url(#f_ext)">
+    <ellipse cx="40" cy="26" ry="0" fill="red"/>
+    <ellipse cx="44" cy="26" rx="0" fill="green"/>
+    <ellipse cx="48" cy="26" fill="blue"/>
+  </g>
+  <!-- drawImage nested svg (clip-path + mask-image + background-image), bad base64, transparent Mitchell PNG, pixelated exactPass -->
+  <image x="20" y="36" width="10" height="10" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0naHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmcnIHdpZHRoPScxMCcgaGVpZ2h0PScxMCcgc3R5bGU9J2NsaXAtcGF0aDpjaXJjbGUoNXB4IGF0IDVweCA1cHgpO21hc2staW1hZ2U6bGluZWFyLWdyYWRpZW50KGJsYWNrLHRyYW5zcGFyZW50KTtiYWNrZ3JvdW5kLWltYWdlOnVybChkYXRhOmltYWdlL3BuZztiYXNlNjQsaVZCT1J3MEtHZ29BQUFBTlNVaEVVZ0FBQUFJQUFBQUNDQVlBQUFCeXRnMGtBQUFBRVVsRVFWUjRuR1A0ejhEd0g0UVpZQXdBUjhvSCtXZFpicmNBQUFBQVNVVk9SSzVDWUlJPSknPjxyZWN0IHdpZHRoPScxMCcgaGVpZ2h0PScxMCcgZmlsbD0nbGltZScvPjwvc3ZnPg=="/>
+  <image x="30" y="36" width="4" height="4" href="data:image/png;base64,A"/>
+  <image x="34" y="36" width="4" height="4" href="data:image/png;base64,AB="/>
+  <image x="38" y="36" width="2" height="2" image-rendering="smooth" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAYAAADED76LAAAAFklEQVR4nGP4z8DwH4QZcAGCCoYFAACR2Qf5K/gMugAAAABJRU5ErkJggg=="/>
+  <image x="42" y="36" width="4" height="4" image-rendering="pixelated" transform="translate(0.0000001, 0)" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEUlEQVR4nGP4z8DwH4QZYAwAR8oH+WdZbrcAAAAASUVORK5CYII="/>
+  <rect x="42" y="36" width="4" height="4" fill="yellow" fill-opacity="0.4"/>
+  <!-- buildShape needBack cache upgrade (same d without marker then with marker) + cutStroke out.back & out.bent -->
+  <path d="M -10000 54 L 20 54 L -10000 54" fill="none" stroke="red" stroke-width="2"/>
+  <path d="M -10000 54 L 20 54 L -10000 54" fill="none" stroke="blue" stroke-width="2" marker-mid="url(#mk)"/>
+  <path d="M -10000 60 C -5000 55 0 65 20 60" fill="none" stroke="green" stroke-width="2" stroke-linejoin="arcs"/>
+</svg>

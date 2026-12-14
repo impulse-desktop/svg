@@ -1,5 +1,8 @@
 <?xml-stylesheet type="text/css" href="data:text/css;base64,cmVjdHtmaWxsOnJlZH0AgMLggPCAgA=="?>
 <svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+  <defs>
+    <clipPath id="cp_flat" style="transform: translate(10%, 10%)"><rect width="20" height="20"/></clipPath>
+  </defs>
   <style>
     @import url("x") layer(foo) supports(display: block);
     @namespace svg "http://www.w3.org/2000/svg";
@@ -7,11 +10,33 @@
     @media (resolution: calc(1px)) { rect { fill: blue; } }
     @media (color-index: 1) { rect { fill: green; } }
     @media (unknown-feat: 1) { rect { fill: yellow; } }
+    .badbox1 { clip-path: circle(10px) fill-box content-box; }
+    .badbox2 { clip-path: circle(10px) fill-box half-border-box; }
+    .badbox3 { clip-path: circle(10px) fill-box view-box; }
+    .badang { background-image: conic-gradient(from calc(10px), red, blue); }
+    .varbad { --bo: solid bogus; outline: var(--bo); --bori: left right; transform-origin: var(--bori); }
   </style>
-  <rect x="0" y="0" width="8" height="8" style="transform: matrix3d(0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0); fill: oklab(0.5 1e30 1e30)"/>
-  <rect x="8" y="0" width="8" height="8" style="transform: matrix3d(1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1e-7); fill: red"/>
-  <rect x="16" y="0" width="8" height="8" style="transform: perspective(10px) rotateY(90deg); fill: green"/>
-  <rect x="24" y="0" width="8" height="8" style="transform: perspective(10px) rotateY(89.9999deg); fill: blue"/>
-  <rect x="0" y="8" width="8" height="8" style="transform: perspective(100px) rotateX(10deg); transform-origin: left right; translate: 2px 3px 0; fill: teal"/>
-  <rect x="8" y="8" width="8" height="8" style="width: calc(round(0, 5) * 1px + 4px); fill: navy"/>
+  <!-- singular4 det==0 (non-zero equal rows) & imprecise det -->
+  <rect x="0" y="0" width="8" height="8" style="transform: matrix3d(1,1,0,0, 1,1,0,0, 0,0,1,0, 0,0,0,1); fill: oklab(0.5 1e30 1e30)"/>
+  <rect x="8" y="0" width="8" height="8" style="transform: matrix3d(1,1,0,0, 1,1.0000001,0,0, 0,0,1,0, 0,0,0,1); fill: red"/>
+  <!-- invertProjective det==0, imprecise det, !isfinite out.m[i] -->
+  <rect x="16" y="0" width="8" height="8" style="transform: perspective(10px) rotateZ(45deg) rotateY(90deg); fill: green"/>
+  <rect x="24" y="0" width="8" height="8" style="transform: perspective(10px) rotateZ(45deg) rotateY(89.99999deg); fill: blue"/>
+  <rect x="0" y="8" width="8" height="8" style="transform: matrix3d(1e-37,0,0,1e-37, 0,1e-37,0,0, 0,0,1,0, 1e-37,0,0,2e-37); fill: purple"/>
+  <!-- flatTransform M::narrow with basis & perspective, plus var() bad outline/transform-origin -->
+  <rect x="8" y="8" width="8" height="8" class="varbad" clip-path="url(#cp_flat)" style="transform: perspective(100px) rotateX(10deg); translate: 2px 3px 0; fill: teal"/>
+  <!-- length3 zero and !isfinite -->
+  <rect x="16" y="8" width="4" height="4" style="transform: rotate3d(0, 0, 0, 45deg); fill: navy"/>
+  <rect x="20" y="8" width="4" height="4" style="transform: rotate3d(1e39, 0, 0, 45deg); fill: orange"/>
+  <rect x="24" y="8" width="4" height="4" style="width: calc(round(0, 5) * 1px + 4px); fill: maroon"/>
+  <!-- parseViewBoxNumbers error paths & diagonalOf zero / !isfinite -->
+  <svg x="0" y="16" width="4" height="4" viewBox="0 0 10"><rect width="4" height="4" fill="red"/></svg>
+  <svg x="4" y="16" width="4" height="4" viewBox="0 0 10 10 extra"><rect width="4" height="4" fill="green"/></svg>
+  <svg x="8" y="16" width="4" height="4" viewBox="0 0 -5 10"><rect width="4" height="4" fill="blue"/></svg>
+  <svg x="12" y="16" width="4" height="4" viewBox="0 0 calc(-5) 10"><rect width="4" height="4" fill="yellow"/></svg>
+  <svg x="16" y="16" width="4" height="4" viewBox="0 0 0 0"><circle cx="2" cy="2" r="10%" fill="cyan"/></svg>
+  <svg x="20" y="16" width="4" height="4" viewBox="0 0 1e39 1e39"><circle cx="2" cy="2" r="10%" fill="magenta"/></svg>
+  <!-- pathDecimal exponents & >19 digits via polygon points + collinear cubics in float -->
+  <polygon points="1e1,2e+1 2e1,2e0 1.5e1,2.8e+0 12345678901234567890,1e-1" fill="lime"/>
+  <path d="M 2 26 C 2 26 2 26 2 26 M 2 28 C 6 28 10 28 14 28" fill="none" stroke="black"/>
 </svg>

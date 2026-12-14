@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12">
+  <defs>
+    <filter id="fb" x="0" y="0" width="1" height="1"><feGaussianBlur stdDeviation="0.6"/></filter>
+    <filter id="fsmall" filterUnits="userSpaceOnUse" x="0" y="0" width="6" height="6"><feOffset dx="0" dy="0"/></filter>
+    <clipPath id="cb"><circle cx="6" cy="6" r="5.3"/></clipPath>
+    <clipPath id="csmall"><polygon points="0,0 12,0 12,12 0.3,11.7"/></clipPath>
+    <mask id="mr"><rect x="0" y="0" width="12" height="12" fill="white" filter="url(#fb)"/></mask>
+    <radialGradient id="rg_out" gradientUnits="userSpaceOnUse" cx="10" cy="10" r="1" fx="2" fy="2" fr="0.5"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></radialGradient>
+  </defs>
+  <!-- flat-only region in row 1 (both vertical edges outside viewport) -->
+  <rect x="-1000" y="1.5" width="2000" height="4" fill="yellow" fill-opacity="0.4"/>
+  <!-- linearRGB + mix-blend-mode inside exactPass -->
+  <g color-interpolation="linearRGB" style="mix-blend-mode: multiply"><polygon points="0.2,0.3 11.8,0.7 11.4,11.6 0.6,11.2" fill="cyan" fill-opacity="0.6"/></g>
+  <!-- raster mask inside exactPass -->
+  <g mask="url(#mr)"><polygon points="0.5,0.2 11.5,11.3 0.2,11.5" fill="magenta" fill-opacity="0.5"/></g>
+  <!-- baked filter + clip inside exactPass -->
+  <g filter="url(#fb)" clip-path="url(#cb)"><rect x="2" y="2" width="8" height="8" fill="lime" fill-opacity="0.7"/></g>
+  <!-- radial gradient paintAt false -> exactColor !paint -->
+  <polygon points="0.1,0.1 11.9,0.5 6.3,11.9" fill="url(#rg_out)" fill-opacity="0.6"/>
+  <!-- small raster image so exactPass hits pixels outside source.box -->
+  <image x="0" y="0" width="2" height="2" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEUlEQVR4nGP4z8DwH4QZYAwAR8oH+WdZbrcAAAAASUVORK5CYII="/>
+  <!-- 6 crossing shapes in pixel (2,2) to grow exactKey table past 16 -->
+  <polygon points="2.1,2.0 2.9,3.0 2.0,3.0" fill="red" fill-opacity="0.2"/>
+  <polygon points="2.9,2.0 2.1,3.0 3.0,3.0" fill="green" fill-opacity="0.2"/>
+  <polygon points="2.0,2.2 3.0,2.8 3.0,3.0 2.0,3.0" fill="blue" fill-opacity="0.2"/>
+  <polygon points="2.0,2.8 3.0,2.2 3.0,3.0 2.0,3.0" fill="orange" fill-opacity="0.2"/>
+  <polygon points="2.4,2.0 2.6,3.0 2.0,3.0" fill="purple" fill-opacity="0.2"/>
+  <polygon points="2.0,2.5 3.0,2.5 3.0,3.0 2.0,3.0" fill="teal" fill-opacity="0.2"/>
+  <!-- nested non-raster group extending past filter group box -> exactCount out-of-bounds -->
+  <g filter="url(#fsmall)"><g opacity="0.5"><g clip-path="url(#csmall)"><rect x="0" y="0" width="12" height="12" fill="navy"/></g></g></g>
+  <!-- off-screen strokes on all 4 sides of raster -->
+  <line x1="-20" y1="2" x2="-10" y2="8" stroke="red" stroke-width="2"/>
+  <line x1="25" y1="2" x2="35" y2="8" stroke="red" stroke-width="2"/>
+  <line x1="2" y1="-20" x2="8" y2="-10" stroke="red" stroke-width="2"/>
+  <line x1="2" y1="25" x2="8" y2="35" stroke="red" stroke-width="2"/>
+</svg>

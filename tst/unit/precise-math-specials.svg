@@ -22,58 +22,67 @@
   </defs>
   <rect x="0.500000000000000000000000001" y="0" width="1" height="1" shape-rendering="crispEdges" fill="#000"/>
   <image x="2" y="0" width="2" height="2" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAALklEQVR4nBXIQREAAAzCMIQhDGEVUVm75Zkk2OCCBJNiiyvSj2GHG7IPsOBAwAM28CMBcydQ9gAAAABJRU5ErkJggg=="/>
-  <rect style="x: calc(sin(0) * 1px + cos(0) * 4px); y: 4px; width: calc(e * 2px); height: calc(pi * 2px)" fill="oklab(0.6 0.1 -0.1)"/>
-  <rect style="x: calc(tan(0.5) * 4px + atan(1) * 4px); y: 4px; width: calc(asin(0.5) * 4px + acos(0.5) * 4px); height: calc(atan2(1, 2) * 4px + hypot(3, 4) * 1px)" fill="lab(60% 20 -20)"/>
-  <rect style="x: calc(exp(1) * 2px + log(8, 2) * 2px + log(10) * 2px); y: 16px; width: calc(sqrt(9) * 2px + pow(2, 3) * 1px); height: calc(pow(2.5, 1.5) * 2px)" fill="color(display-p3 1.2 -0.1 0.5)"/>
-  <!-- CSS style calc() specials with infinity, -infinity, nan, -0, pi, e, underflow -->
-  <rect x="0" y="28" width="4" height="4" fill="red" style="opacity: calc(infinity)"/>
-  <rect x="4" y="28" width="4" height="4" fill="green" style="opacity: calc(-infinity)"/>
-  <rect x="8" y="28" width="4" height="4" fill="blue" style="opacity: calc(nan)"/>
-  <rect x="12" y="28" width="4" height="4" fill="purple" style="opacity: calc(-0)"/>
-  <rect x="16" y="28" width="4" height="4" fill="orange" style="opacity: calc(-(infinity))"/>
-  <rect x="20" y="28" width="4" height="4" fill="teal" style="opacity: calc(-(-infinity))"/>
-  <rect x="24" y="28" width="4" height="4" fill="navy" style="opacity: calc(-(nan))"/>
-  <rect x="28" y="28" width="4" height="4" fill="maroon" style="opacity: calc(infinity - infinity)"/>
-  <rect x="32" y="28" width="4" height="4" fill="olive" style="opacity: calc(infinity + (-infinity))"/>
-  <rect x="36" y="28" width="4" height="4" fill="cyan" style="opacity: calc(log(infinity))"/>
-  <rect x="40" y="28" width="4" height="4" fill="magenta" style="opacity: calc(log(0))"/>
-  <rect x="44" y="28" width="4" height="4" fill="lime" style="opacity: calc(log(-1))"/>
-  <rect x="48" y="28" width="4" height="4" fill="gold" style="opacity: calc(exp(infinity))"/>
-  <rect x="52" y="28" width="4" height="4" fill="coral" style="opacity: calc(exp(-infinity))"/>
-  <rect x="56" y="28" width="4" height="4" fill="indigo" style="opacity: calc(exp(nan))"/>
-  <rect x="0" y="34" width="4" height="4" fill="red" style="opacity: calc(hypot(infinity, 1))"/>
-  <rect x="4" y="34" width="4" height="4" fill="green" style="opacity: calc(tan(infinity))"/>
-  <rect x="8" y="34" width="4" height="4" fill="blue" style="opacity: calc(sin(infinity))"/>
-  <rect x="12" y="34" width="4" height="4" fill="purple" style="opacity: calc(cos(infinity))"/>
-  <rect x="16" y="34" width="4" height="4" fill="orange" style="opacity: calc(asin(infinity))"/>
-  <rect x="20" y="34" width="4" height="4" fill="teal" style="opacity: calc(asin(0))"/>
-  <rect x="24" y="34" width="4" height="4" fill="navy" style="opacity: calc(asin(2))"/>
-  <rect x="28" y="34" width="4" height="4" fill="maroon" style="opacity: calc(asin(1))"/>
-  <rect x="32" y="34" width="4" height="4" fill="olive" style="opacity: calc(asin(-1))"/>
-  <rect x="36" y="34" width="4" height="4" fill="cyan" style="opacity: calc(acos(2))"/>
-  <rect x="40" y="34" width="4" height="4" fill="magenta" style="opacity: calc(sqrt(infinity))"/>
-  <rect x="44" y="34" width="4" height="4" fill="lime" style="opacity: calc(sqrt(0))"/>
-  <rect x="48" y="34" width="4" height="4" fill="gold" style="opacity: calc(sqrt(-1))"/>
-  <rect x="52" y="34" width="4" height="4" fill="coral" style="opacity: calc(atan(infinity))"/>
-  <rect x="56" y="34" width="4" height="4" fill="indigo" style="opacity: calc(atan(-infinity))"/>
-  <rect x="0" y="40" width="4" height="4" fill="red" style="opacity: calc(pow(nan, 2))"/>
-  <rect x="4" y="40" width="4" height="4" fill="green" style="opacity: calc(pow(1, nan))"/>
-  <rect x="8" y="40" width="4" height="4" fill="blue" style="opacity: calc(pow(-1, infinity))"/>
-  <rect x="12" y="40" width="4" height="4" fill="purple" style="opacity: calc(pow(2, infinity))"/>
-  <rect x="16" y="40" width="4" height="4" fill="orange" style="opacity: calc(pow(2, -infinity))"/>
-  <rect x="20" y="40" width="4" height="4" fill="teal" style="opacity: calc(pow(-0, 3))"/>
-  <rect x="24" y="40" width="4" height="4" fill="navy" style="opacity: calc(pow(-0, -3))"/>
-  <rect x="28" y="40" width="4" height="4" fill="maroon" style="opacity: calc(pow(-infinity, 3))"/>
-  <rect x="32" y="40" width="4" height="4" fill="olive" style="opacity: calc(pow(-infinity, -3))"/>
-  <rect x="36" y="40" width="4" height="4" fill="cyan" style="opacity: calc(pow(-2, 0.5))"/>
-  <rect x="40" y="40" width="4" height="4" fill="magenta" style="opacity: calc(pow(-2, 3))"/>
-  <rect x="44" y="40" width="4" height="4" fill="lime" style="opacity: calc(round(0, 5) + round(nearest, infinity, 1) * 0)"/>
-  <rect x="48" y="40" width="4" height="4" fill="gold" style="opacity: calc(pow(2, -1200) / 3 + pow(2, -1060) / 3)"/>
-  <rect x="52" y="40" width="4" height="4" fill="coral" style="opacity: calc(pi); transform: scale(1)"/>
-  <rect x="56" y="40" width="4" height="4" fill="indigo" style="opacity: calc(e)" filter="url(#f_lin)"/>
-  <rect x="0" y="48" width="4" height="4" fill="red" style="x: calc(infinity * 1px)"/>
-  <rect x="4" y="48" width="4" height="4" fill="green" style="x: calc(-infinity * 1px)"/>
-  <rect x="8" y="48" width="4" height="4" fill="blue" style="x: calc(nan * 1px)"/>
+  <!-- Valid angle math in rotate(): covers atan(Context&, Exact), atanOf, asinOf, acosOf, atan2Of -->
+  <rect x="4" y="2" width="4" height="4" fill="oklab(0 0 0)" style="transform: rotate(atan(1))"/>
+  <rect x="8" y="2" width="4" height="4" fill="oklab(0.6 0.1 -0.1)" style="transform: rotate(atan(0))"/>
+  <rect x="12" y="2" width="4" height="4" fill="lab(60% 20 -20)" style="transform: rotate(atan(-0))"/>
+  <rect x="16" y="2" width="4" height="4" fill="red" style="transform: rotate(atan(nan))"/>
+  <rect x="20" y="2" width="4" height="4" fill="green" style="transform: rotate(atan(infinity))"/>
+  <rect x="24" y="2" width="4" height="4" fill="blue" style="transform: rotate(atan(-infinity))"/>
+  <rect x="28" y="2" width="4" height="4" fill="purple" style="transform: rotate(asin(0.5))"/>
+  <rect x="32" y="2" width="4" height="4" fill="orange" style="transform: rotate(asin(0))"/>
+  <rect x="36" y="2" width="4" height="4" fill="teal" style="transform: rotate(asin(1))"/>
+  <rect x="40" y="2" width="4" height="4" fill="navy" style="transform: rotate(asin(-1))"/>
+  <rect x="44" y="2" width="4" height="4" fill="maroon" style="transform: rotate(asin(2))"/>
+  <rect x="48" y="2" width="4" height="4" fill="olive" style="transform: rotate(asin(infinity))"/>
+  <rect x="52" y="2" width="4" height="4" fill="cyan" style="transform: rotate(asin(nan))"/>
+  <rect x="56" y="2" width="4" height="4" fill="magenta" style="transform: rotate(acos(0.5))"/>
+  <rect x="0" y="8" width="4" height="4" fill="lime" style="transform: rotate(acos(2))"/>
+  <rect x="4" y="8" width="4" height="4" fill="gold" style="transform: rotate(acos(infinity))"/>
+  <rect x="8" y="8" width="4" height="4" fill="coral" style="transform: rotate(acos(nan))"/>
+  <rect x="12" y="8" width="4" height="4" fill="indigo" style="transform: rotate(atan2(1, 2))"/>
+  <rect x="16" y="8" width="4" height="4" fill="red" style="transform: rotate(atan2(nan, 1))"/>
+  <rect x="20" y="8" width="4" height="4" fill="green" style="transform: rotate(atan2(1, nan))"/>
+  <rect x="24" y="8" width="4" height="4" fill="blue" style="transform: rotate(atan2(infinity, infinity))"/>
+  <rect x="28" y="8" width="4" height="4" fill="purple" style="transform: rotate(atan2(infinity, -infinity))"/>
+  <rect x="32" y="8" width="4" height="4" fill="orange" style="transform: rotate(atan2(infinity, 1))"/>
+  <rect x="36" y="8" width="4" height="4" fill="teal" style="transform: rotate(atan2(1, infinity))"/>
+  <rect x="40" y="8" width="4" height="4" fill="navy" style="transform: rotate(atan2(1, -infinity))"/>
+  <rect x="44" y="8" width="4" height="4" fill="maroon" style="transform: rotate(atan2(-infinity, -infinity))"/>
+  <!-- Unitless stroke-width calc(): raw NumberKind directly into Exact::operator double() -->
+  <rect x="0" y="16" width="4" height="4" fill="none" stroke="red" style="stroke-width: calc(-0)"/>
+  <rect x="4" y="16" width="4" height="4" fill="none" stroke="green" style="stroke-width: calc(infinity)"/>
+  <rect x="8" y="16" width="4" height="4" fill="none" stroke="blue" style="stroke-width: calc(-infinity)"/>
+  <rect x="12" y="16" width="4" height="4" fill="none" stroke="purple" style="stroke-width: calc(nan)"/>
+  <rect x="16" y="16" width="4" height="4" fill="none" stroke="orange" style="stroke-width: calc(pi)"/>
+  <rect x="20" y="16" width="4" height="4" fill="none" stroke="teal" style="stroke-width: calc(e)"/>
+  <rect x="24" y="16" width="4" height="4" fill="none" stroke="navy" style="stroke-width: calc(-(infinity))"/>
+  <rect x="28" y="16" width="4" height="4" fill="none" stroke="maroon" style="stroke-width: calc(-(-infinity))"/>
+  <rect x="32" y="16" width="4" height="4" fill="none" stroke="olive" style="stroke-width: calc(9223372036854775809)"/>
+  <rect x="36" y="16" width="4" height="4" fill="none" stroke="cyan" style="stroke-width: calc(-9223372036854775809)"/>
+  <rect x="40" y="16" width="4" height="4" fill="none" stroke="magenta" style="stroke-width: calc(pow(2, 1100))"/>
+  <rect x="44" y="16" width="4" height="4" fill="none" stroke="lime" style="stroke-width: calc(-pow(2, 1100))"/>
+  <rect x="48" y="16" width="4" height="4" fill="none" stroke="gold" style="stroke-width: calc(pow(2, -1080) * 3)"/>
+  <rect x="52" y="16" width="4" height="4" fill="none" stroke="coral" style="stroke-width: calc(infinity / 2)"/>
+  <rect x="56" y="16" width="4" height="4" fill="none" stroke="indigo" style="stroke-width: calc(infinity / infinity)"/>
+  <rect x="60" y="16" width="4" height="4" fill="none" stroke="black" style="stroke-width: calc(1 / infinity)"/>
+  <!-- More Exact specials: tan, log, exp(-0), hypot(nan), pow, round, exactAdd cancel, bigCompare, rationalOf(den<0), oversized exactKeep -->
+  <rect x="0" y="24" width="4" height="4" fill="red" style="width: calc(tan(0) * 1px + 4px); height: calc(tan(0.5) * 1px + 4px)"/>
+  <rect x="4" y="24" width="4" height="4" fill="green" style="width: calc(tan(infinity) * 1px); height: calc(exp(-0) * 4px)"/>
+  <rect x="8" y="24" width="4" height="4" fill="blue" style="width: calc(log(infinity) * 1px); height: calc(log(0) * 1px)"/>
+  <rect x="12" y="24" width="4" height="4" fill="purple" style="width: calc(log(-1) * 1px); height: calc(log(nan) * 1px)"/>
+  <rect x="16" y="24" width="4" height="4" fill="orange" style="width: calc(hypot(nan, 1) * 1px); height: calc(pow(nan, 2) * 1px)"/>
+  <rect x="20" y="24" width="4" height="4" fill="teal" style="width: calc(pow(-1, infinity) * 1px); height: calc(pow(-3, -5) * 100px)"/>
+  <rect x="24" y="24" width="4" height="4" fill="navy" style="width: calc(pow(-1.0000001, 2000) * 2px); height: calc(pow(-1.0000001, 2001) * -2px)"/>
+  <rect x="28" y="24" width="4" height="4" fill="maroon" style="width: calc((pow(3, 100) - pow(3, 100)) * 1px + 2px); height: calc(max(-pow(3, 100), pow(3, 100)) * 0px + 2px)"/>
+  <rect x="32" y="24" width="4" height="4" fill="olive" style="width: calc(round(0, 5) * 1px + 2px); height: calc(round(nearest, nan, 1) * 1px + 2px)"/>
+  <rect x="36" y="24" width="4" height="4" fill="cyan" style="width: calc(pow(3, 21800) * pow(3, 21800) * pow(3, 21800) * pow(3, 21800) * 0px + 2px)"/>
+  <rect x="40" y="24" width="4" height="4" fill="magenta" style="width: calc(-0.0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 * 1px + 2px)"/>
+  <rect x="44" y="24" width="4" height="4" fill="lime" style="width: calc(1 / -infinity * 1px + 2px); height: calc(exp(1) * 2px + log(8, 2) * 2px + log(10) * 2px)"/>
+  <rect x="48" y="24" width="4" height="4" fill="color(display-p3 1.2 -0.1 0.5)" filter="url(#f_lin)"/>
+  <rect x="52" y="24" width="4" height="4" fill="oklab(calc(nan) 0 0)"/>
+  <!-- collinearExact return 1 in Precise -->
+  <path d="M 4 36 C 12 36 20 36 28 36" fill="none" stroke="red" stroke-width="2"/>
   <rect x="48" y="48" width="8" height="8" fill="url(#pm_srgb)"/>
   <rect x="56" y="48" width="6" height="6" fill="url(#pm_lin)"/>
 </svg>

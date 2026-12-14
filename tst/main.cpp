@@ -1867,18 +1867,51 @@ int main(int argc, char** argv) {
     int result = 2;
 
     // --precision=auto, float, double, long-double or precise before the
-    // command.
-    if (argc >= 2 && strncmp(argv[1], "--precision=", 12) == 0) {
-        if (!choosePrecision(argv[1] + 12)) {
-            fprintf(stderr, "svg: --precision is auto, float, double, long-double or precise\n");
+    // command; --x87-double lowers x87 precision to 53 bits for the run (D67).
+    bool x87Double = false;
 
-            return 2;
+    while (argc >= 2) {
+        if (strncmp(argv[1], "--precision=", 12) == 0) {
+            if (!choosePrecision(argv[1] + 12)) {
+                fprintf(stderr, "svg: --precision is auto, float, double, long-double or precise\n");
+
+                return 2;
+            }
+        } else if (strcmp(argv[1], "--x87-double") == 0) {
+            x87Double = true;
+        } else {
+            break;
         }
 
         argv[1] = argv[0];
         argv++;
         argc--;
     }
+
+#if defined(__x86_64__) || defined(__i386__)
+    struct X87Guard {
+        unsigned short saved = 0;
+        bool active = false;
+
+        explicit X87Guard(bool enable)
+            : active(enable)
+        {
+            if (active) {
+                __asm__ __volatile__("fnstcw %0" : "=m"(saved));
+                unsigned short cw = (unsigned short)((saved & ~0x0300u) | 0x0200u);
+                __asm__ __volatile__("fldcw %0" : : "m"(cw));
+            }
+        }
+
+        ~X87Guard() {
+            if (active) {
+                __asm__ __volatile__("fldcw %0" : : "m"(saved));
+            }
+        }
+    } x87Guard(x87Double);
+#else
+    (void)x87Double;
+#endif
 
     try {
         if (argc >= 2 && strcmp(argv[1], "render") == 0) {

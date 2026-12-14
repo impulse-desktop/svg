@@ -126,13 +126,32 @@ def main():
             '<feGaussianBlur in="a" stdDeviation="0.0001" result="c"/>'
             '<feComposite in="c" in2="b"/>'
             '</filter></defs>'
-            '<rect width="4" height="4" fill="red"/>'
-            '<g opacity="0.5"><rect width="4" height="4" fill="blue" filter="url(#f)"/></g>'
+            '<g opacity="0.5" enable-background="new">'
+            '<image width="2" height="2" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="/>'
+            '<rect width="4" height="4" fill="#804020"/>'
+            '<rect width="4" height="4" fill="blue" filter="url(#f)"/>'
+            '</g>'
             '</svg>\n'
         )
         done = subprocess.run([binary, '--precision=precise', 'render', str(midfilter), str(root / 'midfilter.png'), '4', '4'], capture_output=True, text=True, timeout=60)
         if done.returncode != 4 or 'no stable drawing' not in done.stderr:
             failures.append('midfilter (expected rc=4)')
+
+        huge_five = root / 'huge-five.svg'
+        huge_five.write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2">'
+            '<path d="M 1 0 l 1e-1000000 0 L 1 1 L 0 1 Z" fill="#000"/>'
+            '</svg>\n'
+        )
+        done = subprocess.run([binary, '--precision=precise', 'render', str(huge_five), str(root / 'huge-five.png'), '2', '2'], capture_output=True, text=True, timeout=60)
+        if done.returncode != 4 or 'no stable drawing' not in done.stderr:
+            failures.append('huge-five (expected rc=4)')
+
+        plain_tiny = root / 'tiny.svg'
+        plain_tiny.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2" fill="red"/></svg>\n')
+        done = subprocess.run([binary, '--x87-double', '--precision=long-double', 'render', str(plain_tiny), str(root / 'x87.png'), '2', '2'], capture_output=True, text=True, timeout=60)
+        if done.returncode != 3 or 'needs more precision' not in done.stderr:
+            failures.append('x87-double (expected rc=3)')
 
     if failures:
         sys.exit('precision_probes failed: ' + ', '.join(failures))

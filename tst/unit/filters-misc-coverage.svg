@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48">
+  <defs>
+    <linearGradient id="lg_f"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient>
+    <filter id="blur_x" x="0" y="0" width="1" height="1"><feGaussianBlur in="FillPaint" stdDeviation="2 0"/></filter>
+    <filter id="blur_y" x="0" y="0" width="1" height="1"><feGaussianBlur in="FillPaint" stdDeviation="0 2"/></filter>
+    <filter id="comp_str" x="0" y="0" width="1" height="1">
+      <feTurbulence type="fractalNoise" baseFrequency="0.2" numOctaves="1" seed="2" result="t"/>
+      <feComponentTransfer in="t"><feFuncR type="linear" slope="0.8" intercept="0.1"/></feComponentTransfer>
+    </filter>
+    <filter id="conv_empty" filterUnits="userSpaceOnUse" x="0" y="16" width="8" height="8">
+      <feConvolveMatrix order="3" kernelMatrix="0 0 0 0 1 0 0 0 0" kernelUnitLength="2 2"/>
+    </filter>
+    <filter id="turb_neg" x="0" y="0" width="1" height="1">
+      <feTurbulence baseFrequency="0.3" numOctaves="1" seed="-1e20"/>
+    </filter>
+    <filter id="turb_far" filterUnits="userSpaceOnUse" x="-3000000000" y="0" width="8" height="8">
+      <feTurbulence baseFrequency="0.3" numOctaves="1" seed="1"/>
+    </filter>
+    <filter id="lit_calc" x="0" y="0" width="1" height="1">
+      <feDiffuseLighting diffuseConstant="calc(1 + 1)"><feDistantLight azimuth="45" elevation="45"/></feDiffuseLighting>
+    </filter>
+    <filter id="lit_neg" x="0" y="0" width="1" height="1">
+      <feDiffuseLighting diffuseConstant="calc(-1)"><feDistantLight azimuth="45" elevation="45"/></feDiffuseLighting>
+    </filter>
+    <filter id="lit_empty" filterUnits="userSpaceOnUse" x="16" y="16" width="6" height="6">
+      <feDiffuseLighting kernelUnitLength="2 2"><feDistantLight azimuth="45" elevation="45"/></feDiffuseLighting>
+    </filter>
+    <filter id="lit_1px_w" filterUnits="userSpaceOnUse" x="24" y="16" width="1" height="6">
+      <feDiffuseLighting><feDistantLight azimuth="45" elevation="45"/></feDiffuseLighting>
+    </filter>
+    <filter id="lit_1px_h" filterUnits="userSpaceOnUse" x="28" y="16" width="6" height="1">
+      <feDiffuseLighting><feDistantLight azimuth="45" elevation="45"/></feDiffuseLighting>
+    </filter>
+  </defs>
+  <rect x="0" y="0" width="8" height="8" fill="url(#lg_f)" filter="url(#blur_x)"/>
+  <rect x="10" y="0" width="8" height="8" fill="url(#lg_f)" filter="url(#blur_y)"/>
+  <rect x="20" y="0" width="8" height="8" fill="red" filter="url(#comp_str)"/>
+  <g filter="url(#conv_empty)"/>
+  <rect x="30" y="0" width="8" height="8" fill="red" filter="url(#turb_neg)"/>
+  <g transform="translate(3000000000, 30)"><rect x="-3000000000" y="0" width="8" height="8" fill="blue" filter="url(#turb_far)"/></g>
+  <rect x="0" y="28" width="8" height="8" fill="red" filter="url(#lit_calc)"/>
+  <rect x="10" y="28" width="8" height="8" fill="red" filter="url(#lit_neg)"/>
+  <g filter="url(#lit_empty)"/>
+  <rect x="24" y="16" width="1" height="6" fill="red" filter="url(#lit_1px_w)"/>
+  <rect x="28" y="16" width="6" height="1" fill="red" filter="url(#lit_1px_h)"/>
+</svg>

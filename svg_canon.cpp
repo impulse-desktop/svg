@@ -2214,10 +2214,6 @@ namespace {
 
     // The greatest common divisor, by Stein's algorithm.
     static u64 exactDivisor(u64 a, u64 b) {
-        if (!a || !b) {
-            return a | b;
-        }
-
         int shift = __builtin_ctzll(a | b);
 
         a >>= __builtin_ctzll(a);
@@ -2241,10 +2237,6 @@ namespace {
     static ExactUnsigned exactDivisorWide(ExactUnsigned a, ExactUnsigned b) {
         if (!(a >> 64) && !(b >> 64)) {
             return exactDivisor((u64)a, (u64)b);
-        }
-
-        if (!a || !b) {
-            return a | b;
         }
 
         int shift = exactZeros(a | b);
@@ -2272,10 +2264,6 @@ namespace {
     static bool exactScaled(ExactUnsigned& v, i64 d, i64 e) {
         if (!v) {
             return true;
-        }
-
-        if (v >> 126) {
-            return false;
         }
 
         while (e > 0) {
@@ -3190,7 +3178,7 @@ namespace {
         u32 magnitudeShiftLeft(u64* r, const u64* a, u32 an, u64 bits);
         u32 magnitudeShiftRight(u64* r, const u64* a, u32 an, u64 bits);
         u64 bitLength(const u64* a, u32 an);
-        u64 trailingZeros(const u64* a, u32 an);
+        u64 trailingZeros(const u64* a);
         u64 wordReciprocal(u64 d);
         u64 wordDivide(u64 hi, u64 lo, u64 d, u64 v, u64& rest);
         u64 magnitudeDivideWord(u64* q, const u64* a, u32 an, u64 d);
@@ -3586,10 +3574,6 @@ void ExactState::exactMark(const void* p) {
 // Every word of a range that could be an address into a page marks its
 // block.
 [[gnu::noinline]] __attribute__((no_sanitize("address"))) void ExactState::exactMarkRange(const void* from, const void* to) {
-    if (!exactPageCount) {
-        return;
-    }
-
     uintptr_t lowest = (uintptr_t)exactPages[0]->blocks;
     uintptr_t highest = (uintptr_t)(exactPages[exactPageCount - 1]->blocks + exactPages[exactPageCount - 1]->blockSize * exactPages[exactPageCount - 1]->blockCount);
     const uintptr_t* w = (const uintptr_t*)(((uintptr_t)from + 7) & ~(uintptr_t)7);
@@ -3941,10 +3925,6 @@ u32 ExactState::magnitudeMultiply(u64* r, const u64* a, u32 an, const u64* b, u3
 
 // r = a 2^bits, r of an + bits / 64 + 1 limbs, not a.
 u32 ExactState::magnitudeShiftLeft(u64* r, const u64* a, u32 an, u64 bits) {
-    if (!an) {
-        return 0;
-    }
-
     u32 whole = (u32)(bits / 64);
     u32 part = (u32)(bits % 64);
 
@@ -3989,14 +3969,14 @@ u64 ExactState::bitLength(const u64* a, u32 an) {
     return an ? (u64)an * 64 - (u64)__builtin_clzll(a[an - 1]) : 0;
 }
 
-u64 ExactState::trailingZeros(const u64* a, u32 an) {
-    for (u32 i = 0; i < an; i++) {
-        if (a[i]) {
-            return (u64)i * 64 + (u64)__builtin_ctzll(a[i]);
-        }
+u64 ExactState::trailingZeros(const u64* a) {
+    u32 i = 0;
+
+    while (!a[i]) {
+        i++;
     }
 
-    return 0;
+    return (u64)i * 64 + (u64)__builtin_ctzll(a[i]);
 }
 
 // Division by a word whose top bit is set, by its reciprocal v =
@@ -4305,7 +4285,7 @@ BigInt ExactState::bigFloorDivide(const BigInt& a, const BigInt& b) {
 }
 
 u64 ExactState::bigTrailingZeros(const BigInt& a) {
-    return trailingZeros(a.limbs, a.count);
+    return trailingZeros(a.limbs);
 }
 
 u64 ExactState::bigBitLength(const BigInt& a) {
@@ -4492,10 +4472,6 @@ BigInt ExactState::bigPower(BigInt base, u64 exponent) {
 
 // floor(a^(1/k)) of a not negative, by Newton's method from above.
 BigInt ExactState::bigRoot(const BigInt& a, u64 k) {
-    if (!a.count || k == 1) {
-        return a;
-    }
-
     BigInt x = bigShiftLeft(bigFromU64(1, false), (bigBitLength(a) + k - 1) / k);
     BigInt kBig = bigFromU64(k, false);
     BigInt kLess = bigFromU64(k - 1, false);
@@ -4535,7 +4511,7 @@ double ExactState::bigToDouble(const BigInt& a) {
     magnitudeShiftRight(top, a.limbs, a.count, bits - 64);
 
     u64 head = top[0];
-    bool sticky = trailingZeros(a.limbs, a.count) < bits - 64;
+    bool sticky = trailingZeros(a.limbs) < bits - 64;
     u64 kept = head >> 11;
     u64 dropped = head & 0x7ff;
 
@@ -4827,10 +4803,6 @@ Quad ExactState::quadOf(const Exact& a) {
 // hold them, else in a block of the operation's scratch, which the
 // outermost operation keeps where it returns it.
 Exact ExactState::exactCanonical(BigInt k, BigInt n, i64 x, i64 y) {
-    if (!k.count) {
-        return own(Exact());
-    }
-
     if (k.count == 1 && k.limbs[0] <= 0x7fffffffffffffffull && n.count == 1 && x >= -0x7fffffff && x <= 0x7fffffff && y >= -0x7fffffff && y <= 0x7fffffff) {
         return own(Exact::ofParts(k.negative ? -(i64)k.limbs[0] : (i64)k.limbs[0], n.limbs[0], (i32)x, (i32)y));
     }
@@ -6976,7 +6948,7 @@ namespace {
         bool transformFunction(TransformBuilder& b, StringView name, const Tokens* arguments, u32 count, TransformGrammar grammar, const TransformBasis* basis);
         bool transformFunctions(TransformBuilder& b, Tokens list, TransformGrammar grammar, const TransformBasis* basis);
         Matrix finishTransform(const TransformBuilder& b, Projective* perspective, Matrix4* full);
-        bool parseTransform(Tokens value, Matrix& out, TransformGrammar grammar, Projective* perspective = nullptr, const TransformBasis* basis = nullptr, Matrix4* full = nullptr);
+        bool parseTransform(Tokens value, Matrix& out, TransformGrammar grammar, Projective* perspective = nullptr, const TransformBasis* basis = nullptr);
         bool readOrigin(const Token*& p, const Token* end, R extentX, R extentY, R& x, R& y, int& axis, const TransformBasis* basis = nullptr);
         Point transformOrigin(Tokens value, R extentX, R extentY, R* z = nullptr, const TransformBasis* basis = nullptr);
         bool individualTransform(TransformBuilder& b, u32 property, Tokens value, TransformGrammar grammar, const TransformBasis* basis);
@@ -7195,7 +7167,7 @@ namespace {
         bool fragmentView(ObjPool& pool, StringView view, Box& viewBox, Matrix& transform, StringView& aspect, bool& setsBox);
         bool loadImageFrom(Pass& l, const void* key, StringView reference, ImageSource& out);
         bool loadImage(Pass& l, Node* node, ImageSource& out);
-        void releaseImage(ImageSource& source);
+        static void releaseImage(ImageSource& source);
         bool imageGridAxis(R along, R across, R origin, R first, u64 count, R otherFirst, u64 other);
         bool imageNativeGrid(const Matrix& inverse, const Matrix& place, const Box& part);
         DevicePaint* rasterPaint(Lowering& l, CachedImage* cached, const Matrix& place, u8 rendering, bool tent, u8 wraps, const Box& part, const Wide* exact = nullptr);
@@ -7291,7 +7263,7 @@ namespace {
         void paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16* cover, u16* out, PaintRows& rows);
         void prepareImage(const Lowering& l, DevicePaint& paint);
         void preparePaint(const Lowering& l, DevicePaint& paint);
-        void finishPaint(DevicePaint& paint);
+        static void finishPaint(Context& ctx, DevicePaint& paint);
         Box fillOp(Raster& r, const Lowering& l, const Op& op);
         void accumulateShape(Raster& r, const Lowering& l, const ClipShape& shape, u16* target, const IntBox& box, u8* parts = nullptr);
         u16* clipBuffer(Raster& r, const Lowering& l, const Op& op, ObjPool& pool, const IntBox& box, Box& bounds, u8** parts = nullptr);
@@ -9135,6 +9107,10 @@ Render<M>::Raster::~Raster() {
     }
 
     for (ExactScope* scope : scopes) {
+        for (DevicePaint* paint : scope->deferred) {
+            finishPaint(scope->pool->context(), *paint);
+        }
+
         deletePool(scope->pool);
     }
 }
@@ -15660,9 +15636,9 @@ namespace {
             {"scripting", {"none", "initial-only", "enabled", nullptr, nullptr, nullptr}},
         };
 
-        for (const auto& entry : allowed) {
-            if (name == StringView(entry.feature)) {
-                for (const char* kw : entry.keywords) {
+        for (size_t i = 0;; i++) {
+            if (name == StringView(allowed[i].feature)) {
+                for (const char* kw : allowed[i].keywords) {
                     if (kw && isKeyword(value, StringView(kw))) {
                         return true;
                     }
@@ -15671,8 +15647,6 @@ namespace {
                 return false;
             }
         }
-
-        return false;
     }
 }
 
@@ -15802,29 +15776,25 @@ bool Render<M>::mediaValue(Viewport view, StringView name, Tokens value, R& out)
         return true;
     }
 
-    if (name == SV("color") || name == SV("color-index") || name == SV("monochrome") || name == SV("grid")) {
-        if (p->type == TokenType::Number) {
-            if (!(p->flags & TokenInteger)) {
-                return false;
-            }
-
-            out = narrowed(written(*p));
-        } else if (p->type == TokenType::Function) {
-            const Token* q = p;
-
-            if (!readMathNumber(q, value.end, out) || q != value.end) {
-                return false;
-            }
-
-            out = round(out);
-        } else {
+    if (p->type == TokenType::Number) {
+        if (!(p->flags & TokenInteger)) {
             return false;
         }
 
-        return name == SV("grid") ? (out == real(0.) || out == real(1.)) : out >= real(0.);
+        out = narrowed(written(*p));
+    } else if (p->type == TokenType::Function) {
+        const Token* q = p;
+
+        if (!readMathNumber(q, value.end, out) || q != value.end) {
+            return false;
+        }
+
+        out = round(out);
+    } else {
+        return false;
     }
 
-    return parseNumber(value, out);
+    return name == SV("grid") ? (out == real(0.) || out == real(1.)) : out >= real(0.);
 }
 
 // One media feature, the contents of its ()-block: a name alone, a
@@ -20595,19 +20565,18 @@ auto Render<M>::matrix4From(const From& m) -> Matrix4 {
 // rounded to the mode's once (D61). Where it does not parse, what it
 // would set is left as it was.
 template <class M>
-bool Render<M>::parseTransform(Tokens value, Matrix& out, TransformGrammar grammar, Projective* perspective, const TransformBasis* basis, Matrix4* full) {
+bool Render<M>::parseTransform(Tokens value, Matrix& out, TransformGrammar grammar, Projective* perspective, const TransformBasis* basis) {
     if constexpr (M::narrow) {
         using Parse = Render<ParseMode>;
         typename Parse::Matrix m;
         typename Parse::Projective kind{};
-        typename Parse::Matrix4 whole;
         typename Parse::TransformBasis given;
 
         if (basis) {
             given = typename Parse::TransformBasis{viewportAs<typename Parse::Viewport>(basis->box), widen(basis->fontSize), {widen(basis->propFont[0]), widen(basis->propFont[1]), widen(basis->propFont[2]), widen(basis->propFont[3])}, basis->hasPropFont};
         }
 
-        if (!reader().parseTransform(value, m, grammar, perspective ? &kind : nullptr, basis ? &given : nullptr, full ? &whole : nullptr)) {
+        if (!reader().parseTransform(value, m, grammar, perspective ? &kind : nullptr, basis ? &given : nullptr)) {
             return false;
         }
 
@@ -20615,10 +20584,6 @@ bool Render<M>::parseTransform(Tokens value, Matrix& out, TransformGrammar gramm
 
         if (perspective) {
             settle(*perspective, kind);
-        }
-
-        if (full) {
-            *full = matrix4From(whole);
         }
 
         return true;
@@ -20629,7 +20594,7 @@ bool Render<M>::parseTransform(Tokens value, Matrix& out, TransformGrammar gramm
             return false;
         }
 
-        out = finishTransform(b, perspective, full);
+        out = finishTransform(b, perspective, nullptr);
 
         return true;
     }
@@ -21288,16 +21253,10 @@ void Render<M>::cubicTo(Path& path, Point c1, Point c2, Point p, const Point* st
 // points as this precision computes it.
 template <class M>
 void Render<M>::closePath(Path& path) {
-    if (path.subpath < path.points.length()) {
-        Point to = path.points[path.subpath];
-        Point from = path.points.back();
+    Point to = path.points[path.subpath];
+    Point from = path.points.back();
 
-        closePath(path, Point{to.x - from.x, to.y - from.y}, fabs(to.x) + fabs(to.y) + fabs(from.x) + fabs(from.y));
-
-        return;
-    }
-
-    path.verbs.pushBack(VerbClose);
+    closePath(path, Point{to.x - from.x, to.y - from.y}, fabs(to.x) + fabs(to.y) + fabs(from.x) + fabs(from.y));
 }
 
 template <class M>
@@ -23468,6 +23427,10 @@ void Render<M>::bendParameters(const Powers& q, R t0, R t1, R bend, const PieceE
 
     R t = (t0 + t1) / real(2.0);
 
+    if (!((t - t0) * (t1 - t) > real(0.0))) {
+        return;
+    }
+
     bendParameters(q, t0, t, bend, ends, depth - 1, out);
     out.pushBack(t);
     bendParameters(q, t, t1, bend, ends, depth - 1, out);
@@ -23628,8 +23591,55 @@ void Render<M>::strokePiece(Flat& out, Point p0, Point p3, const Powers& q, R ta
     // its own.
     int n = steps >= real(2.0) ? (steps < real(512.0) ? (int)steps : 512) : 2;
     R step = span / real(n);
-    int head = refinements(q, ta, step, real(1.0), cuspA, turn, tol);
-    int tail = refinements(q, tb, step, -real(1.0), cuspB, turn, tol);
+    R bend = sqrt(real(8.0) * turn);
+    int head;
+    int tail;
+    using Parse = Render<ParseMode>;
+    typename Parse::Powers dq{};
+    typename Parse::PieceEnds dends{};
+    double dbend = 0.;
+
+    if constexpr (M::exact) {
+        // Choosing subdivision counts and parameters does not alter the curve's
+        // exact evaluation (addCurvePoint still evaluates in Exact). Scale by a
+        // power of two into double so refinements, openness and bendParameters
+        // avoid multi-limb roots/atan2/GCD while returning dyadic parameters.
+        R peak = maxf(maxf(maxf(fabs(q.a.x), fabs(q.a.y)), maxf(fabs(q.b.x), fabs(q.b.y))), maxf(maxf(fabs(q.c.x), fabs(q.c.y)), maxf(maxf(fabs(q.middle.x), fabs(q.middle.y)), maxf(maxf(fabs(q.last.x), fabs(q.last.y)), maxf(maxf(fabs(q.span.x), fabs(q.span.y)), maxf(half, tol))))));
+        int shift = ilogb(peak);
+        auto scaled = [&](R v) {
+            return (double)ldexp(v, -shift);
+        };
+        auto dp = [&](DPoint p) {
+            return typename Parse::DPoint{scaled(p.x), scaled(p.y)};
+        };
+        double dta = (double)ta;
+        double dtb = (double)tb;
+        double dstep = (double)step;
+        double dhalf = scaled(half);
+        double dtol = scaled(tol);
+        double dturn = (double)turn;
+        auto& base = reader();
+
+        dq = typename Parse::Powers{dp(q.a), dp(q.b), dp(q.c), dp(q.middle), dp(q.last), dp(q.span)};
+        dbend = (double)bend;
+        head = base.refinements(dq, dta, dstep, 1.0, cuspA, dturn, dtol);
+        tail = base.refinements(dq, dtb, dstep, -1.0, cuspB, dturn, dtol);
+        dends = typename Parse::PieceEnds{
+            base.powerAt(dq, dta),
+            base.powerAt(dq, dtb),
+            capA,
+            capB,
+            base.openness(dq, dta, dhalf),
+            base.openness(dq, dtb, dhalf),
+            dhalf,
+            dtol,
+            dturn,
+        };
+    } else {
+        head = refinements(q, ta, step, real(1.0), cuspA, turn, tol);
+        tail = refinements(q, tb, step, -real(1.0), cuspB, turn, tol);
+    }
+
     Vector<R> ts(ctx);
 
     ts.pushBack(ta);
@@ -23651,12 +23661,29 @@ void Render<M>::strokePiece(Flat& out, Point p0, Point p3, const Powers& q, R ta
     // The joins between the points keep within the tolerance of the
     // turn the offset allows, sqrt(8 turn), and near the ends within
     // what their normals leave.
-    PieceEnds ends{powerAt(q, ta), powerAt(q, tb), capA, capB, openness(q, ta, half), openness(q, tb, half), half, tol, turn};
     Vector<R> all(ctx);
 
-    for (size_t i = 1; i < ts.length(); i++) {
-        bendParameters(q, ts[i - 1], ts[i], sqrt(real(8.0) * turn), ends, 24, all);
-        all.pushBack(ts[i]);
+    if constexpr (M::exact) {
+        auto& base = reader();
+        Vector<double> sub(ctx);
+
+        for (size_t i = 1; i < ts.length(); i++) {
+            sub.clear();
+            base.bendParameters(dq, (double)ts[i - 1], (double)ts[i], dbend, dends, 24, sub);
+
+            for (double dt : sub) {
+                all.pushBack(real(dt));
+            }
+
+            all.pushBack(ts[i]);
+        }
+    } else {
+        PieceEnds ends{powerAt(q, ta), powerAt(q, tb), capA, capB, openness(q, ta, half), openness(q, tb, half), half, tol, turn};
+
+        for (size_t i = 1; i < ts.length(); i++) {
+            bendParameters(q, ts[i - 1], ts[i], bend, ends, 24, all);
+            all.pushBack(ts[i]);
+        }
     }
 
     R from = ta;
@@ -25381,6 +25408,21 @@ auto Render<M>::arcLength(const Powers& q, R t0, R t1) -> R {
 // steps along the speed, kept between the two.
 template <class M>
 auto Render<M>::lengthParameter(const Powers& q, R t0, R t1, R length, R whole) -> R {
+    if constexpr (M::exact) {
+        using Parse = Render<ParseMode>;
+        R peak = maxf(maxf(maxf(fabs(q.a.x), fabs(q.a.y)), maxf(fabs(q.b.x), fabs(q.b.y))), maxf(maxf(fabs(q.c.x), fabs(q.c.y)), maxf(maxf(fabs(q.middle.x), fabs(q.middle.y)), maxf(maxf(fabs(q.last.x), fabs(q.last.y)), maxf(maxf(fabs(q.span.x), fabs(q.span.y)), maxf(length, whole))))));
+        int shift = ilogb(peak);
+        auto scaled = [&](R v) {
+            return (double)ldexp(v, -shift);
+        };
+        auto dp = [&](DPoint p) {
+            return typename Parse::DPoint{scaled(p.x), scaled(p.y)};
+        };
+        typename Parse::Powers dq{dp(q.a), dp(q.b), dp(q.c), dp(q.middle), dp(q.last), dp(q.span)};
+
+        return real(reader().lengthParameter(dq, (double)t0, (double)t1, scaled(length), scaled(whole)));
+    }
+
     R lo = t0;
     R hi = t1;
     R t = t0 + (t1 - t0) * (length / whole);
@@ -29028,44 +29070,40 @@ bool Render<M>::stopsOff(const Lowering& l, const DevicePaint* paint, const Matr
             return low - error > real(1.) || high + error < real(0.);
         }
 
-        if (paint->type == PaintType::Radial) {
-            R cx = paint->cx;
-            R cy = paint->cy;
+        R cx = paint->cx;
+        R cy = paint->cy;
 
-            // Its t is past 1 outside its end circle only where the focal
-            // circle is within it.
-            if (!(paint->r > paint->fr + hypot(cx - paint->fx, cy - paint->fy) + slack * (paint->r + fabs(cx) + fabs(cy) + fabs(paint->fx) + fabs(paint->fy)))) {
-                return false;
-            }
-
-            // The surface's nearest point to the centre: none away where the
-            // centre is within it, else along an edge.
-            R nearest = INFINITY;
-            int side = 0;
-
-            for (int k = 0; k < 4; k++) {
-                Point a = g[k];
-                Point b = g[(k + 1) & 3];
-                R ex = b.x - a.x;
-                R ey = b.y - a.y;
-                R cross = ex * (cy - a.y) - ey * (cx - a.x);
-
-                side |= cross > real(0.) ? 1 : (cross < real(0.) ? 2 : 0);
-
-                R square = ex * ex + ey * ey;
-                R t = square > real(0.) ? minf(maxf(((cx - a.x) * ex + (cy - a.y) * ey) / square, real(0.)), real(1.)) : real(0.);
-
-                nearest = minf(nearest, hypot(cx - (a.x + ex * t), cy - (a.y + ey * t)));
-            }
-
-            if (side != 3) {
-                return false;
-            }
-
-            return nearest - off - slack * (far + fabs(cx) + fabs(cy)) > paint->r * (real(1.) + slack);
+        // Its t is past 1 outside its end circle only where the focal
+        // circle is within it.
+        if (!(paint->r > paint->fr + hypot(cx - paint->fx, cy - paint->fy) + slack * (paint->r + fabs(cx) + fabs(cy) + fabs(paint->fx) + fabs(paint->fy)))) {
+            return false;
         }
 
-        return false;
+        // The surface's nearest point to the centre: none away where the
+        // centre is within it, else along an edge.
+        R nearest = INFINITY;
+        int side = 0;
+
+        for (int k = 0; k < 4; k++) {
+            Point a = g[k];
+            Point b = g[(k + 1) & 3];
+            R ex = b.x - a.x;
+            R ey = b.y - a.y;
+            R cross = ex * (cy - a.y) - ey * (cx - a.x);
+
+            side |= cross > real(0.) ? 1 : (cross < real(0.) ? 2 : 0);
+
+            R square = ex * ex + ey * ey;
+            R t = square > real(0.) ? minf(maxf(((cx - a.x) * ex + (cy - a.y) * ey) / square, real(0.)), real(1.)) : real(0.);
+
+            nearest = minf(nearest, hypot(cx - (a.x + ex * t), cy - (a.y + ey * t)));
+        }
+
+        if (side != 3) {
+            return false;
+        }
+
+        return nearest - off - slack * (far + fabs(cx) + fabs(cy)) > paint->r * (real(1.) + slack);
     } else {
         return false;
     }
@@ -31661,16 +31699,6 @@ void Render<M>::cssStops(const CssGradient& g, R length, Viewport vp, R fs, Vect
         m = next;
     }
 
-    if (cn == 0) {
-        return;
-    }
-
-    if (cn == 1) {
-        out.pushBack(GradientStop{at[colors[0]], g.stops[colors[0]].color, {}, real(0.5), real(0.), false});
-
-        return;
-    }
-
     auto borrow = [](Color a, u8 aMiss, Color b, u8 bMiss) {
         if ((aMiss & 1) && !(bMiss & 1)) {
             a.r = b.r;
@@ -31750,10 +31778,6 @@ auto Render<M>::flatGradient(Lowering& l, const CssGradient& g, R length, Viewpo
             if (!stop.hint) {
                 colors.pushBack(stop.color);
             }
-        }
-
-        if (colors.length() < 2) {
-            return solidPaint(l, Color{last.r, last.g, last.b, real(1.)}, last.a);
         }
 
         R weight = real(1.) / real((colors.length() - 1)) / real(2.);
@@ -32754,10 +32778,6 @@ namespace {
     // Decodes a single CSS identifier token from an attribute (handling CSS
     // backslash escapes), falling back to the trimmed raw attribute text.
     static StringView attributeIdent(const Document& doc, u32 atom) {
-        if (!atom) {
-            return StringView();
-        }
-
         Token one;
         const Token* t = single(attributeTokens(doc, atom, one));
 
@@ -33963,14 +33983,23 @@ void Render<M>::lowerShape(Lowering& l, Node* node, const ComputedStyle& style, 
                 emitFill(l, flat, style.fillRule, fill, style.aliased, style.linearColors);
             }
         } else if (layer == 1 && style.visible && style.strokeWidth > real(0.)) {
+            Box raster{real(0.), real(0.), real(l.width), real(l.height)};
+
+            if (!style.nonScaling && boxValid(box)) {
+                Box mapped = deviceBox(drawn, Box{from.x0 - grow, from.y0 - grow, from.x1 + grow, from.y1 + grow});
+                R err = real(4.) * slack * (linearReach(drawn) * (extent + grow) + shiftReach(drawn)) + real(2.);
+
+                if (mapped.x1 + err < raster.x0 || mapped.x0 - err > raster.x1 || mapped.y1 + err < raster.y0 || mapped.y0 - err > raster.y1) {
+                    continue;
+                }
+            }
+
             ContextFrame& strokeFrame = style.stroke.context == 1 ? l.contextFillFrame : l.contextStrokeFrame;
 
             if (DevicePaint* stroke = devicePaint(l, node, AtomStroke, style.stroke, style.strokeOpacity, style, style.stroke.context ? contextBoxOf(l, strokeFrame) : box, style.stroke.context ? strokeFrame.matrix : m, vp)) {
                 ComputedStyle dashed = authorDashes(l, node, path, style, vp);
                 Flat outline(ctx);
                 Flat device(ctx);
-
-                Box raster{real(0.), real(0.), real(l.width), real(l.height)};
                 Box cull;
 
                 if (style.nonScaling) {
@@ -41539,11 +41568,7 @@ void Render<M>::preparePaint(const Lowering& l, DevicePaint& paint) {
 // After its fill outside patterns' content, a paint lets its tile or
 // pixels go, and an image the last paint of it.
 template <class M>
-void Render<M>::finishPaint(DevicePaint& paint) {
-    if (!paint.once) {
-        return;
-    }
-
+void Render<M>::finishPaint(Context& ctx, DevicePaint& paint) {
     if (paint.tile) {
         ctx.release(paint.tile);
     }
@@ -42168,14 +42193,14 @@ namespace {
     template <class M>
     struct Render<M>::ExactScratch {
         Vector<u32> slot;
-        Vector<u32> live;
+        Vector<u64> live;
         Vector<u8> fixed;
-        Vector<u32> flatStamp;
+        Vector<u64> flatStamp;
         Vector<u64> bandRows;
         Vector<int> heldRow;
         Vector<u8> held;
         Vector<i64> farTop;
-        Vector<u32> paintStamp;
+        Vector<u64> paintStamp;
         Vector<u16> regionPaints;
         Vector<u8> regionPainted;
         Vector<u32> regions;
@@ -42196,7 +42221,7 @@ namespace {
         size_t liveEdgeCount = 0;
         size_t liveFlatCount = 0;
         size_t work = 0;
-        u32 pixel = 0;
+        u64 pixel = 0;
         Vector<u32> active;
         Vector<i64> winding;
         Vector<i64> left;
@@ -42227,7 +42252,7 @@ namespace {
         Vector<u32> open;
         Vector<u32> contentStart;
         Vector<u32> chain;
-        Vector<u32> stateStamp;
+        Vector<u64> stateStamp;
         Vector<u8> state;
         Vector<ExactStep> compact;
         Vector<R> slope;
@@ -42265,8 +42290,8 @@ namespace {
         Vector<i64> sweepWinding;
         Vector<u32> sweepTouched;
         Vector<R> sweepX;
-        Vector<u32> sweepXStamp;
-        u32 sweepStamp = 0;
+        Vector<u64> sweepXStamp;
+        u64 sweepStamp = 0;
         Vector<u64> sweepBits;
         Vector<u64> sweepHashes;
         Vector<u8> sweepTaken;
@@ -42497,29 +42522,15 @@ auto Render<M>::exactSource(Raster& r, const Op* op, const IntBox& box) -> Exact
 // are in the source's box.
 template <class M>
 void Render<M>::exactKeep(ExactSource* source, int x0, int y, const u16* row, int count) {
-    if (!source) {
-        return;
-    }
-
     const IntBox& b = source->box;
-    int from = x0 > b.x0 ? x0 : b.x0;
-    int to = x0 + count < b.x1 ? x0 + count : b.x1;
 
-    if (y < b.y0 || y >= b.y1 || to <= from) {
-        return;
-    }
-
-    memcpy(source->pixels + ((size_t)(y - b.y0) * (size_t)(b.x1 - b.x0) + (size_t)(from - b.x0)) * 4, row + (size_t)(from - x0) * 4, sizeof(u16) * 4 * (size_t)(to - from));
+    memcpy(source->pixels + ((size_t)(y - b.y0) * (size_t)(b.x1 - b.x0) + (size_t)(x0 - b.x0)) * 4, row, sizeof(u16) * 4 * (size_t)count);
 }
 
 // Where the program keeps the mask of op's group over box for its exact
-// pixels; none for an empty box.
+// pixels.
 template <class M>
 auto Render<M>::exactMask(Raster& r, const Op* op, const IntBox& box) -> ExactMask* {
-    if (box.x1 <= box.x0 || box.y1 <= box.y0) {
-        return nullptr;
-    }
-
     ExactScope& scope = *r.scopes.back();
     size_t size = (size_t)(box.x1 - box.x0) * (size_t)(box.y1 - box.y0);
     ExactMask* mask = (ExactMask*)scope.pool->allocate(sizeof(ExactMask));
@@ -42560,7 +42571,7 @@ void Render<M>::exactEnd(Raster& r, const Lowering& l, const Op* ops, u32 count,
         if (keep && r.scopes.length() > 1) {
             r.scopes[r.scopes.length() - 2]->deferred.pushBack(paint);
         } else {
-            finishPaint(*paint);
+            finishPaint(ctx, *paint);
         }
     }
 
@@ -43336,11 +43347,7 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
     size_t changeCount = 0;
 
     for (size_t v = 0; v < eventCount; v++) {
-        if (inputs[v].y > y0) {
-            changes[changeCount++] = inputs[v];
-        } else {
-            left[inputs[v].slot] += inputs[v].dir;
-        }
+        changes[changeCount++] = inputs[v];
     }
 
     for (size_t n = 0; n < edgeCount; n++) {
@@ -43349,13 +43356,8 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
         R ta = maxf(e.y0, y0);
         R tb = minf(e.y1, y1);
 
-        if (!(tb > ta)) {
-            continue;
-        }
-
         // Going right down the part, an edge crosses x0 and then x1; going
-        // left, x1 and then x0. Skip runs division when the edge lies
-        // wholly left or right of [x0, x1].
+        // left, x1 and then x0.
         R ia = ta;
         R ib = tb;
         R la = ta;
@@ -43366,28 +43368,21 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
                 continue;
             }
 
-            if (x0 - e.x1 > (e.x1 - e.x0) * real(1e-4)) {
-                lb = tb;
-                ib = ta;
-            } else {
-                if (!runKnown[k]) {
-                    runs[k] = (e.y1 - e.y0) / (e.x1 - e.x0);
-                    runKnown[k] = 1;
-                }
-
-                R c0 = e.y0 + (x0 - e.x0) * runs[k];
-                R c1 = e.y0 + (x1 - e.x0) * runs[k];
-
-                lb = minf(c0, tb);
-                ia = maxf(c0, ta);
-                ib = minf(c1, tb);
+            if (!runKnown[k]) {
+                runs[k] = (e.y1 - e.y0) / (e.x1 - e.x0);
+                runKnown[k] = 1;
             }
+
+            R c0 = e.y0 + (x0 - e.x0) * runs[k];
+            R c1 = e.y0 + (x1 - e.x0) * runs[k];
+
+            lb = minf(c0, tb);
+            ia = maxf(c0, ta);
+            ib = minf(c1, tb);
         } else if (e.x1 < e.x0) {
             if (e.x0 <= x0) {
                 lb = tb;
                 ib = ta;
-            } else if (e.x1 - x1 > (e.x0 - e.x1) * real(1e-4)) {
-                continue;
             } else {
                 if (!runKnown[k]) {
                     runs[k] = (e.y1 - e.y0) / (e.x1 - e.x0);
@@ -43402,11 +43397,6 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
                 la = maxf(c0, ta);
                 lb = tb;
             }
-        } else if (e.x0 < x0) {
-            lb = tb;
-            ib = ta;
-        } else if (e.x0 > x1) {
-            continue;
         }
 
         if (lb > la) {
@@ -43566,9 +43556,6 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
 
         for (;;) {
             for (; fromTop < withinCount && !(within[fromTop].top > y0); fromTop++) {
-            }
-
-            for (; fromChange < changeCount && !(changes[fromChange].y < y1); fromChange++) {
             }
 
             R a = fromTop < withinCount ? within[fromTop].top : y1;
@@ -44020,7 +44007,7 @@ auto Render<M>::exactSweep(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R
     u64* gapBits = s.sweepBits.mutData();
     u64* gapHashes = s.sweepHashes.mutData();
     R* xNow = s.sweepX.mutData();
-    u32* xStamp = s.sweepXStamp.mutData();
+    u64* xStamp = s.sweepXStamp.mutData();
     i64* next = s.sweepWinding.mutData();
     u32* touched = s.sweepTouched.mutData();
     u8* taken = s.sweepTaken.mutData();
@@ -44041,16 +44028,10 @@ auto Render<M>::exactSweep(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R
 
         return at == e.y0 ? e.x0 : (at == e.y1 ? e.x1 : e.x0 + (at - e.y0) * slopes[k]);
     };
-    u32 stamp = 0;
+    u64 stamp = 0;
     auto height = [&](R at) {
         y = at;
-
-        if (++s.sweepStamp == 0) {
-            memset(xStamp, 0, sizeof(u32) * s.sweepXStamp.length());
-            s.sweepStamp = 1;
-        }
-
-        stamp = s.sweepStamp;
+        stamp = ++s.sweepStamp;
     };
     auto here = [&](u32 k) {
         if (xStamp[k] != stamp) {
@@ -44240,11 +44221,6 @@ auto Render<M>::exactSweep(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R
         u32 a = order[i];
         u32 b = order[i + 1];
         R end = minf(partEnd[a], partEnd[b]);
-
-        if (!(end > y)) {
-            return;
-        }
-
         R da = here(b) - here(a);
         R db = rawX(b, end) - rawX(a, end);
 
@@ -44742,18 +44718,8 @@ void Render<M>::exactPixel(Raster& r, ExactPlan& plan, ExactScratch& s, int px, 
     const u32* owners = plan.owners.data();
     const ExactRegion* regions = plan.regions.data();
     u32* slotOf = s.slot.mutData();
-    u32* live = s.live.mutData();
-
-    // The pixels' stamps go round: past the last, all are cleared.
-    if (++s.pixel == 0) {
-        memset(live, 0, sizeof(u32) * s.live.length());
-        memset(s.flatStamp.mutData(), 0, sizeof(u32) * s.flatStamp.length());
-        memset(s.paintStamp.mutData(), 0, sizeof(u32) * s.paintStamp.length());
-        memset(s.stateStamp.mutData(), 0, sizeof(u32) * s.stateStamp.length());
-        s.pixel = 1;
-    }
-
-    u32 pixel = s.pixel;
+    u64* live = s.live.mutData();
+    u64 pixel = ++s.pixel;
 
     const u32* liveRegions = s.liveRegions.data();
     size_t liveRegionCount = s.liveRegionCount;
@@ -45049,7 +45015,7 @@ void Render<M>::exactPixel(Raster& r, ExactPlan& plan, ExactScratch& s, int px, 
     });
 
     const ExactStep* steps = plan.steps.data();
-    u32* stateStamp = s.stateStamp.mutData();
+    u64* stateStamp = s.stateStamp.mutData();
     u8* state = s.state.mutData();
     // A step's groups at the pixel: none if a clip of them holds none of
     // it, else whether one of them is kept.
@@ -47156,8 +47122,6 @@ void Render<M>::blurLine(const u16* src, LineLayout from, u16* dst, LineLayout t
     if (boxes) {
         scratch.second.reserve((size_t)total * lanes);
         scratch.sum.reserve(lanes);
-    } else if (sigma < real(2.) && lanes > 32) {
-        scratch.second.reserve(lanes);
     }
 
     u32* __restrict first = scratch.first.mutData();
@@ -47233,8 +47197,7 @@ void Render<M>::blurLine(const u16* src, LineLayout from, u16* dst, LineLayout t
             return;
         }
 
-        u32 accBuf[32];
-        u32* __restrict acc = lanes <= 32 ? accBuf : second;
+        u32 acc[32];
 
         for (int i = 0; i < count; i++) {
             int k0 = i < radius ? -i : -radius;
@@ -47384,10 +47347,6 @@ void Render<M>::blurBuffer(FilterRun& run, const Plane& in, const Plane& out, co
         u64 boxW = (u64)(box.x1 - box.x0);
         u64 boxH = (u64)(box.y1 - box.y0);
         auto capAxis = [&](R sigma, u64 span, u64 other) {
-            if (!(sigma > real(0.))) {
-                return sigma;
-            }
-
             u64 maxSpan = pixelBudget / (other > 0 ? other : 1);
             u64 maxReach = maxSpan > span ? (maxSpan - span) / 2 : 0;
             R maxSigma = real((double)maxReach) / real(3.);
@@ -47543,10 +47502,6 @@ u8 Render<M>::filterBlur(FilterRun& run, const FilterPrimitive& p, const Plane& 
 
         if (boxW > 0 && boxH > 0) {
             auto capAxis = [&](R sigma, u64 span, u64 other) {
-                if (!(sigma > real(0.))) {
-                    return sigma;
-                }
-
                 u64 maxSpan = pixelBudget / (other > 0 ? other : 1);
                 u64 maxReach = maxSpan > span ? (maxSpan - span) / 2 : 0;
 
@@ -49514,14 +49469,6 @@ namespace {
 
 template <class M>
 void Render<M>::turbulenceInit(Turbulence& t, long seed) {
-    if (seed <= 0) {
-        seed = -(seed % (2147483647 - 1)) + 1;
-    }
-
-    if (seed > 2147483647 - 1) {
-        seed = 2147483647 - 1;
-    }
-
     int i;
     int j;
     int k;
@@ -51438,8 +51385,17 @@ auto Render<M>::runProgram(Raster& r, const Lowering& l, const Op* ops, u32 coun
             } break;
             default: {
                 // OpKind::End.
+                struct LocalPool {
+                    ObjPool* pool;
+
+                    ~LocalPool() {
+                        deletePool(pool);
+                    }
+                };
+
                 Plane layer = r.layers.popBack();
-                ObjPool* pool = r.pools.popBack();
+                LocalPool poolGuard{r.pools.popBack()};
+                ObjPool* pool = poolGuard.pool;
                 const Op* begin = r.begins.popBack();
                 IntBox box = r.dirty.popBack();
                 Box painted = r.painted.popBack();
@@ -51456,7 +51412,6 @@ auto Render<M>::runProgram(Raster& r, const Lowering& l, const Op* ops, u32 coun
 
                 // A group of no pixels draws nothing.
                 if (!layer.data) {
-                    deletePool(pool);
                     break;
                 }
 
@@ -51583,7 +51538,6 @@ auto Render<M>::runProgram(Raster& r, const Lowering& l, const Op* ops, u32 coun
                     }
                 }
 
-                deletePool(pool);
                 break;
             }
         }
