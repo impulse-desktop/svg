@@ -3143,7 +3143,6 @@ namespace {
         // their series.
         u64* constantLimbs[2] = {nullptr, nullptr};
         u32 constantCount[2] = {0, 0};
-        u64 constantPlaces[2] = {0, 0};
         // pi and e as the mode takes them at its bits, kept for the drawing.
         Exact exactConstants[2];
         bool exactConstantsMade[2] = {false, false};
@@ -3456,10 +3455,6 @@ Exact ExactState::exactOfWritten(StringView text) {
             }
 
             k = bigAdd(bigMultiply(k, bigFromU64(power, false)), bigFromU64(chunk, false), false);
-        }
-
-        if (!k.count) {
-            return negative ? Exact::ofKind(NumberKind::NegativeZero) : Exact();
         }
 
         return exactStripped(negative ? bigNegate(k) : k, bigOne(), scale, scale);
@@ -5199,13 +5194,9 @@ BigInt ExactState::constantFixed(u32 which, u64 p) {
         return which ? log2Series(p) : piSeries(p);
     }
 
-    if (constantPlaces[which] != places) {
+    if (!constantLimbs[which]) {
         BigInt v = which ? log2Series(places) : piSeries(places);
         u64* limbs = (u64*)::operator new(sizeof(u64) * v.count);
-
-        if (constantLimbs[which]) {
-            ::operator delete(constantLimbs[which]);
-        }
 
         for (u32 i = 0; i < v.count; i++) {
             limbs[i] = v.limbs[i];
@@ -5213,7 +5204,6 @@ BigInt ExactState::constantFixed(u32 which, u64 p) {
 
         constantLimbs[which] = limbs;
         constantCount[which] = v.count;
-        constantPlaces[which] = places;
     }
 
     return bigShiftRight(BigInt{constantLimbs[which], constantCount[which], false}, places - p);
@@ -5227,7 +5217,6 @@ void ExactState::constantsClear() {
 
         constantLimbs[i] = nullptr;
         constantCount[i] = 0;
-        constantPlaces[i] = 0;
     }
 }
 
@@ -10080,8 +10069,7 @@ bool Render<M>::placedOn(const Path& path, const Matrix& m, const Box& surface) 
 
                     line(last, next);
                     last = next;
-                    break;
-                }
+                } break;
                 case VerbCubic:
                 case VerbArcCubic:
                 case VerbConicCubic: {
@@ -21896,9 +21884,7 @@ namespace {
         } else {
             const u8* fallback = first;
 
-            if (!readDoubleSyntax(fallback, s, val)) {
-                return false;
-            }
+            readDoubleSyntax(fallback, s, val);
         }
 
         if (!isfinite((float)val)) {
@@ -23876,11 +23862,6 @@ void Render<M>::flatten(const Path& path, const Matrix& m, R tol, R half, Flat& 
 
             out.kinds.pushBack(PointCorner);
             out.dirs.pushBack(length > real(0.0) ? Point{(dx / length), (dy / length)} : Point{real(0.), real(0.)});
-
-            while (out.reaches.length() < k) {
-                out.reaches.pushBack(-real(1.));
-            }
-
             out.reaches.pushBack(given ? givenReach : -real(1.));
 
             while (out.spans.length() < k) {
@@ -26041,10 +26022,6 @@ void Render<M>::strokePath(const Path& path, const ComputedStyle& style, R scale
 
         while (flat.leans.length() < flat.points.length()) {
             flat.leans.pushBack(real(0.));
-        }
-
-        while (flat.reaches.length() < flat.points.length()) {
-            flat.reaches.pushBack(-real(1.));
         }
 
         while (flat.spans.length() < flat.points.length()) {
@@ -29118,20 +29095,16 @@ bool Render<M>::stopsOff(const Lowering& l, const DevicePaint* paint, const Matr
 // than the document's (D61).
 template <class M>
 bool Render<M>::surfaceMiddle(const Lowering& l, const Matrix& plain, Point& middle, Matrix& moved, Matrix& inverse) {
-    if constexpr (M::narrow) {
-        Matrix back;
+    Matrix back;
 
-        if (!plain.wide || !invert(plain, back)) {
-            return false;
-        }
-
-        middle = apply(back, Point{real(l.width) * real(0.5), real(l.height) * real(0.5)});
-        moved = multiply(plain, exactly(translation(middle.x, middle.y), num(1.), num(0.), num(0.), num(1.), widen(middle.x), widen(middle.y)));
-
-        return invert(moved, inverse);
-    } else {
+    if (!plain.wide || !invert(plain, back)) {
         return false;
     }
+
+    middle = apply(back, Point{real(l.width) * real(0.5), real(l.height) * real(0.5)});
+    moved = multiply(plain, exactly(translation(middle.x, middle.y), num(1.), num(0.), num(0.), num(1.), widen(middle.x), widen(middle.y)));
+
+    return invert(moved, inverse);
 }
 
 template <class M>
@@ -29357,26 +29330,28 @@ auto Render<M>::gradientPaint(Lowering& l, Node* gradient, R opacity, Box bbox, 
 
         // Still past the tolerance, from the middle of the surface where
         // that is tighter.
-        Point middle;
-        Matrix moved;
-        Matrix movedInverse;
-        R bound = linearReach(space) * surfaceReach(l, paint->inverse, extent) + shiftReach(space);
+        if constexpr (M::narrow) {
+            Point middle;
+            Matrix moved;
+            Matrix movedInverse;
+            R bound = linearReach(space) * surfaceReach(l, paint->inverse, extent) + shiftReach(space);
 
-        if (own && !(slack * bound <= positionTolerance) && !stopsOff(l, paint, space, extent) && surfaceMiddle(l, plain, middle, moved, movedInverse)) {
-            R ax = narrowed(x1 - widen(middle.x));
-            R ay = narrowed(y1 - widen(middle.y));
-            R bx = narrowed(x2 - widen(middle.x));
-            R by = narrowed(y2 - widen(middle.y));
-            R reach = maxf(fabs(ax), fabs(bx)) + maxf(fabs(ay), fabs(by));
+            if (own && !(slack * bound <= positionTolerance) && !stopsOff(l, paint, space, extent) && surfaceMiddle(l, plain, middle, moved, movedInverse)) {
+                R ax = narrowed(x1 - widen(middle.x));
+                R ay = narrowed(y1 - widen(middle.y));
+                R bx = narrowed(x2 - widen(middle.x));
+                R by = narrowed(y2 - widen(middle.y));
+                R reach = maxf(fabs(ax), fabs(bx)) + maxf(fabs(ay), fabs(by));
 
-            if (linearReach(moved) * surfaceReach(l, movedInverse, reach) + shiftReach(moved) < bound) {
-                space = moved;
-                paint->inverse = movedInverse;
-                paint->x1 = ax;
-                paint->y1 = ay;
-                paint->x2 = bx;
-                paint->y2 = by;
-                extent = reach;
+                if (linearReach(moved) * surfaceReach(l, movedInverse, reach) + shiftReach(moved) < bound) {
+                    space = moved;
+                    paint->inverse = movedInverse;
+                    paint->x1 = ax;
+                    paint->y1 = ay;
+                    paint->x2 = bx;
+                    paint->y2 = by;
+                    extent = reach;
+                }
             }
         }
 
@@ -29442,26 +29417,28 @@ auto Render<M>::gradientPaint(Lowering& l, Node* gradient, R opacity, Box bbox, 
 
         // Still past the tolerance, from the middle of the surface where
         // that is tighter.
-        Point middle;
-        Matrix moved;
-        Matrix movedInverse;
-        R bound = linearReach(space) * surfaceReach(l, paint->inverse, extent) + shiftReach(space);
+        if constexpr (M::narrow) {
+            Point middle;
+            Matrix moved;
+            Matrix movedInverse;
+            R bound = linearReach(space) * surfaceReach(l, paint->inverse, extent) + shiftReach(space);
 
-        if (own && !(slack * bound <= positionTolerance) && !stopsOff(l, paint, space, extent) && surfaceMiddle(l, plain, middle, moved, movedInverse)) {
-            R mcx = narrowed(cx - widen(middle.x));
-            R mcy = narrowed(cy - widen(middle.y));
-            R mfx = narrowed(fx - widen(middle.x));
-            R mfy = narrowed(fy - widen(middle.y));
-            R span = maxf(fabs(mcx) + paint->r, fabs(mfx) + paint->fr) + maxf(fabs(mcy) + paint->r, fabs(mfy) + paint->fr);
+            if (own && !(slack * bound <= positionTolerance) && !stopsOff(l, paint, space, extent) && surfaceMiddle(l, plain, middle, moved, movedInverse)) {
+                R mcx = narrowed(cx - widen(middle.x));
+                R mcy = narrowed(cy - widen(middle.y));
+                R mfx = narrowed(fx - widen(middle.x));
+                R mfy = narrowed(fy - widen(middle.y));
+                R span = maxf(fabs(mcx) + paint->r, fabs(mfx) + paint->fr) + maxf(fabs(mcy) + paint->r, fabs(mfy) + paint->fr);
 
-            if (linearReach(moved) * surfaceReach(l, movedInverse, span) + shiftReach(moved) < bound) {
-                space = moved;
-                paint->inverse = movedInverse;
-                paint->cx = mcx;
-                paint->cy = mcy;
-                paint->fx = mfx;
-                paint->fy = mfy;
-                extent = span;
+                if (linearReach(moved) * surfaceReach(l, movedInverse, span) + shiftReach(moved) < bound) {
+                    space = moved;
+                    paint->inverse = movedInverse;
+                    paint->cx = mcx;
+                    paint->cy = mcy;
+                    paint->fx = mfx;
+                    paint->fy = mfy;
+                    extent = span;
+                }
             }
         }
 
@@ -43142,11 +43119,6 @@ size_t Render<M>::exactKey(ExactScratch& s) {
 
         if (size < count * 2 + 2) {
             size = size ? size * 2 : 64;
-
-            while (size < count * 2 + 2) {
-                size *= 2;
-            }
-
             s.keyTable.zero(size);
 
             for (size_t k = 0; k < count; k++) {
@@ -51515,7 +51487,7 @@ auto Render<M>::runProgram(Raster& r, const Lowering& l, const Op* ops, u32 coun
                         if (scaled) {
                             if (opacity == 65535u && clip && !mask) {
                                 scaleSpan(scaledRow, row, clip + i, (size_t)n);
-                            } else if (opacity == 65535u && !clip && mask) {
+                            } else if (opacity == 65535u && !clip) {
                                 scaleSpan(scaledRow, row, mask + i, (size_t)n);
                             } else if (opacity < 65535u && !clip && !mask) {
                                 scaleConstSpan(scaledRow, row, opacity, (size_t)n);
@@ -51814,8 +51786,10 @@ void Render<M>::draw(SvgDocument& document, ObjPool& scratch, u16* base, u32 wid
     // A decision lowering could not make in this precision fails the
     // drawing before any pixel is drawn; one rasterizing could not, once
     // it has finished, all its buffers released.
-    if (M::fallible && M::margin > real(0.) && imprecise) {
-        fail(document.fail, SVG_RENDER_PRECISION);
+    if constexpr (M::fallible) {
+        if (imprecise) {
+            fail(document.fail, SVG_RENDER_PRECISION);
+        }
     }
 
     {
@@ -51827,8 +51801,10 @@ void Render<M>::draw(SvgDocument& document, ObjPool& scratch, u16* base, u32 wid
         runProgram(raster, l, l.ops.data(), (u32)l.ops.length(), Plane{base, IntBox{0, 0, (int)width, (int)height}});
     }
 
-    if (M::fallible && M::margin > real(0.) && imprecise) {
-        fail(document.fail, SVG_RENDER_PRECISION);
+    if constexpr (M::fallible) {
+        if (imprecise) {
+            fail(document.fail, SVG_RENDER_PRECISION);
+        }
     }
 }
 
