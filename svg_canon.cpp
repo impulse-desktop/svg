@@ -1641,6 +1641,7 @@ namespace {
     static const StringView xlinkNamespace = SV("http://www.w3.org/1999/xlink");
     static const StringView xhtmlNamespace = SV("http://www.w3.org/1999/xhtml");
     static const StringView xmlNamespace = SV("http://www.w3.org/XML/1998/namespace");
+    static const StringView xmlnsNamespace = SV("http://www.w3.org/2000/xmlns/");
     static const StringView xincludeNamespace = SV("http://www.w3.org/2001/XInclude");
 
     // What the renderer asks of a type a drawing's numbers are in, or are
@@ -8120,6 +8121,7 @@ namespace {
         StringView name;
         StringView value;
         bool external;
+        bool unparsed;
     };
 
     struct Scope {
@@ -8128,6 +8130,12 @@ namespace {
     };
 
     struct RawAttribute {
+        StringView name;
+        StringView value;
+    };
+
+    struct DefaultAttribute {
+        StringView element;
         StringView name;
         StringView value;
     };
@@ -8142,6 +8150,7 @@ namespace {
         Vector<Entity> entities;
         Vector<Scope> scopes;
         Vector<RawAttribute> raw;
+        Vector<DefaultAttribute> defaults;
         size_t expanded;
         u32 entityDepth;
 
@@ -8153,6 +8162,7 @@ Xml::Xml(Context& ctx)
     : entities(ctx)
     , scopes(ctx)
     , raw(ctx)
+    , defaults(ctx)
 {
 }
 
@@ -11444,14 +11454,14 @@ namespace {
     }
 
     static bool isNameStart(u8 c) {
-        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == ':' || c >= 0x80;
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 0x80;
     }
 
     static bool isNameChar(u8 c) {
         return isNameStart(c) || (c >= '0' && c <= '9') || c == '-' || c == '.';
     }
 
-    static StringView readName(const Xml& xml, Cursor& c) {
+    static StringView readNCName(const Xml& xml, Cursor& c) {
         const u8* start = c.p;
 
         if (c.p >= c.end || !isNameStart(*c.p)) {
@@ -11460,6 +11470,40 @@ namespace {
 
         while (c.p < c.end && isNameChar(*c.p)) {
             c.p++;
+        }
+
+        if (c.p < c.end && *c.p == ':') {
+            fail(xml.doc->ctx->fail, SVG_XML_NAME);
+        }
+
+        return StringView(start, c.p);
+    }
+
+    static StringView readQName(const Xml& xml, Cursor& c) {
+        const u8* start = c.p;
+
+        if (c.p >= c.end || !isNameStart(*c.p)) {
+            fail(xml.doc->ctx->fail, SVG_XML_NAME);
+        }
+
+        while (c.p < c.end && isNameChar(*c.p)) {
+            c.p++;
+        }
+
+        if (c.p < c.end && *c.p == ':') {
+            c.p++;
+
+            if (c.p >= c.end || !isNameStart(*c.p)) {
+                fail(xml.doc->ctx->fail, SVG_XML_NAME);
+            }
+
+            while (c.p < c.end && isNameChar(*c.p)) {
+                c.p++;
+            }
+
+            if (c.p < c.end && *c.p == ':') {
+                fail(xml.doc->ctx->fail, SVG_XML_NAME);
+            }
         }
 
         return StringView(start, c.p);
@@ -11477,6 +11521,44 @@ namespace {
         }
 
         fail(xml.doc->ctx->fail, unterminated);
+    }
+
+    static void skipComment(const Xml& xml, Cursor& c) {
+        while ((size_t)(c.end - c.p) >= 2) {
+            if (c.p[0] == '-' && c.p[1] == '-') {
+                if ((size_t)(c.end - c.p) >= 3 && c.p[2] == '>') {
+                    c.p += 3;
+
+                    return;
+                }
+
+                fail(xml.doc->ctx->fail, SVG_XML_UNTERMINATED_COMMENT);
+            }
+
+            c.p++;
+        }
+
+        fail(xml.doc->ctx->fail, SVG_XML_UNTERMINATED_COMMENT);
+    }
+
+    static StringView skipPi(const Xml& xml, Cursor& c) {
+        const u8* start = c.p;
+
+        readNCName(xml, c);
+
+        if (startsWith(c, SV("?>"))) {
+            c.p += 2;
+
+            return StringView(start, c.p - 2);
+        }
+
+        if (!skipSpaces(c)) {
+            fail(xml.doc->ctx->fail, SVG_XML_UNTERMINATED_PI);
+        }
+
+        skipPast(xml, c, SV("?>"), SVG_XML_UNTERMINATED_PI);
+
+        return StringView(start, c.p - 2);
     }
 
     static StringView readQuoted(const Xml& xml, Cursor& c) {
@@ -11541,6 +11623,72 @@ namespace {
         out.append(bytes, length);
     }
 
+    static bool isXmlChar(u32 code) {
+        return code == 0x9 || code == 0xa || code == 0xd || (code >= 0x20 && code <= 0xd7ff) || (code >= 0xe000 && code <= 0xfffd) || (code >= 0x10000 && code <= 0x10ffff);
+    }
+
+    static bool decodeUtf16(const u8* data, size_t len, bool littleEndian, Buffer& out) {
+        if (len & 1) {
+            return false;
+        }
+
+        for (size_t i = 0; i < len;) {
+            u16 w = littleEndian ? (u16)(data[i] | ((u16)data[i + 1] << 8)) : (u16)(((u16)data[i] << 8) | data[i + 1]);
+
+            i += 2;
+
+            u32 cp = w;
+
+            if (w >= 0xd800 && w <= 0xdbff) {
+                if (i >= len) {
+                    return false;
+                }
+
+                u16 low = littleEndian ? (u16)(data[i] | ((u16)data[i + 1] << 8)) : (u16)(((u16)data[i] << 8) | data[i + 1]);
+
+                i += 2;
+
+                if (low < 0xdc00 || low > 0xdfff) {
+                    return false;
+                }
+
+                cp = 0x10000u + (((u32)(w - 0xd800u) << 10) | (u32)(low - 0xdc00u));
+            } else if (w >= 0xdc00 && w <= 0xdfff) {
+                return false;
+            }
+
+            if (!isXmlChar(cp) && cp != 0xfeff) {
+                return false;
+            }
+
+            appendUtf8(out, cp);
+        }
+
+        return true;
+    }
+
+    static StringView decodeXmlSource(Document& doc, StringView text) {
+        if (text.length() >= 2) {
+            bool bomLE = text[0] == 0xff && text[1] == 0xfe;
+            bool bomBE = text[0] == 0xfe && text[1] == 0xff;
+            bool autoLE = !bomLE && !bomBE && text[0] != 0 && text[1] == 0;
+            bool autoBE = !bomLE && !bomBE && text[0] == 0 && text[1] != 0;
+
+            if (bomLE || bomBE || autoLE || autoBE) {
+                size_t skip = (bomLE || bomBE) ? 2 : 0;
+                Buffer utf8(*doc.ctx);
+
+                if (!decodeUtf16(text.data() + skip, text.length() - skip, bomLE || autoLE, utf8)) {
+                    fail(doc.ctx->fail, SVG_XML_NO_ROOT);
+                }
+
+                return keep(*doc.pool, utf8.data(), utf8.length());
+            }
+        }
+
+        return text;
+    }
+
     static u32 characterReference(const Xml& xml, StringView body) {
         u32 code = 0;
         size_t i = 1;
@@ -11573,7 +11721,7 @@ namespace {
             }
         }
 
-        if (code == 0 || (code >= 0xd800 && code <= 0xdfff)) {
+        if (!isXmlChar(code)) {
             fail(xml.doc->ctx->fail, SVG_XML_REFERENCE_CHARACTER);
         }
 
@@ -11715,9 +11863,12 @@ namespace {
         bool plain = true;
 
         for (u8 c : literal) {
+            if (c == '%') {
+                fail(xml.doc->ctx->fail, SVG_XML_DOCTYPE_MARKUP);
+            }
+
             if (c == '&') {
                 plain = false;
-                break;
             }
         }
 
@@ -11755,7 +11906,7 @@ namespace {
             skipSpaces(c);
         }
 
-        Entity entity{readName(xml, c), StringView(), false};
+        Entity entity{readNCName(xml, c), StringView(), false, false};
 
         skipSpaces(c);
 
@@ -11763,6 +11914,29 @@ namespace {
             entity.value = expandCharacterReferences(xml, readQuoted(xml, c));
         } else {
             entity.external = true;
+
+            if (startsWith(c, SV("SYSTEM"))) {
+                c.p += 6;
+                skipSpaces(c);
+                readQuoted(xml, c);
+            } else if (startsWith(c, SV("PUBLIC"))) {
+                c.p += 6;
+                skipSpaces(c);
+                readQuoted(xml, c);
+                skipSpaces(c);
+                readQuoted(xml, c);
+            }
+
+            if (skipSpaces(c) && startsWith(c, SV("NDATA")) && (c.end - c.p == 5 || isSpace(c.p[5]))) {
+                if (parameter) {
+                    fail(xml.doc->ctx->fail, SVG_XML_DOCTYPE_MARKUP);
+                }
+
+                c.p += 5;
+                skipSpaces(c);
+                readNCName(xml, c);
+                entity.unparsed = true;
+            }
         }
 
         skipDeclaration(xml, c);
@@ -11772,10 +11946,96 @@ namespace {
         }
     }
 
+    static void parseAttlist(Xml& xml, Cursor& c) {
+        c.p += 9;
+
+        if (!skipSpaces(c)) {
+            fail(xml.doc->ctx->fail, SVG_XML_DOCTYPE_MARKUP);
+        }
+
+        StringView element = readQName(xml, c);
+
+        for (;;) {
+            bool spaced = skipSpaces(c);
+
+            if (c.p >= c.end) {
+                fail(xml.doc->ctx->fail, SVG_XML_UNTERMINATED_DECLARATION);
+            }
+
+            if (*c.p == '>') {
+                c.p++;
+
+                return;
+            }
+
+            if (!spaced) {
+                fail(xml.doc->ctx->fail, SVG_XML_DOCTYPE_MARKUP);
+            }
+
+            StringView attr = readQName(xml, c);
+
+            if (!skipSpaces(c) || c.p >= c.end) {
+                fail(xml.doc->ctx->fail, SVG_XML_DOCTYPE_MARKUP);
+            }
+
+            if (*c.p == '(') {
+                c.p++;
+                skipPast(xml, c, SV(")"), SVG_XML_UNTERMINATED_DECLARATION);
+            } else {
+                StringView type = readNCName(xml, c);
+
+                if (type == SV("NOTATION")) {
+                    if (!skipSpaces(c) || c.p >= c.end || *c.p != '(') {
+                        fail(xml.doc->ctx->fail, SVG_XML_DOCTYPE_MARKUP);
+                    }
+
+                    c.p++;
+                    skipPast(xml, c, SV(")"), SVG_XML_UNTERMINATED_DECLARATION);
+                }
+            }
+
+            if (!skipSpaces(c)) {
+                fail(xml.doc->ctx->fail, SVG_XML_DOCTYPE_MARKUP);
+            }
+
+            if (startsWith(c, SV("#REQUIRED"))) {
+                c.p += 9;
+            } else if (startsWith(c, SV("#IMPLIED"))) {
+                c.p += 8;
+            } else {
+                if (startsWith(c, SV("#FIXED"))) {
+                    c.p += 6;
+
+                    if (!skipSpaces(c)) {
+                        fail(xml.doc->ctx->fail, SVG_XML_DOCTYPE_MARKUP);
+                    }
+                }
+
+                StringView value = readQuoted(xml, c);
+                Buffer check(*xml.doc->ctx);
+
+                decodeAttribute(xml, value, check);
+
+                bool exists = false;
+
+                for (const DefaultAttribute& existing : xml.defaults) {
+                    if (existing.element == element && existing.name == attr) {
+                        exists = true;
+                        break;
+                    }
+                }
+
+                if (!exists) {
+                    xml.defaults.pushBack(DefaultAttribute{element, attr, value});
+                }
+            }
+        }
+    }
+
     static void parseDoctype(Xml& xml, Cursor& c) {
         c.p += 9;
         skipSpaces(c);
-        readName(xml, c);
+        readQName(xml, c);
         skipSpaces(c);
 
         if (startsWith(c, SV("SYSTEM"))) {
@@ -11807,18 +12067,27 @@ namespace {
                     break;
                 }
 
-                if (startsWith(c, SV("<!ENTITY"))) {
+                if (startsWith(c, SV("<!ENTITY")) && (c.end - c.p == 8 || isSpace(c.p[8]))) {
                     parseEntity(xml, c);
+                } else if (startsWith(c, SV("<!ATTLIST")) && (c.end - c.p == 9 || isSpace(c.p[9]))) {
+                    parseAttlist(xml, c);
                 } else if (startsWith(c, SV("<!--"))) {
                     c.p += 4;
-                    skipPast(xml, c, SV("-->"), SVG_XML_UNTERMINATED_COMMENT);
+                    skipComment(xml, c);
                 } else if (startsWith(c, SV("<?"))) {
                     c.p += 2;
-                    skipPast(xml, c, SV("?>"), SVG_XML_UNTERMINATED_PI);
+                    skipPi(xml, c);
                 } else if (startsWith(c, SV("<!"))) {
                     skipDeclaration(xml, c);
                 } else if (*c.p == '%') {
-                    skipPast(xml, c, SV(";"), SVG_XML_UNTERMINATED_REFERENCE);
+                    c.p++;
+                    readNCName(xml, c);
+
+                    if (c.p >= c.end || *c.p != ';') {
+                        fail(xml.doc->ctx->fail, SVG_XML_UNTERMINATED_REFERENCE);
+                    }
+
+                    c.p++;
                 } else {
                     fail(xml.doc->ctx->fail, SVG_XML_DOCTYPE_MARKUP);
                 }
@@ -11881,9 +12150,10 @@ namespace {
         parent->last = node;
     }
 
-    // A failed xi:include, whose xi:fallback stands in for it: the text the
-    // include's parent keeps, if any.
+    // A failed xi:include, whose xi:fallback stands in for it: the parent and
+    // text the include's parent keeps, if any.
     struct Fallback {
+        Node* parent;
         Buffer* text;
     };
 
@@ -11923,7 +12193,7 @@ namespace {
 
                 if (startsWith(c, SV("<!--"))) {
                     c.p += 4;
-                    skipPast(xml, c, SV("-->"), SVG_XML_UNTERMINATED_COMMENT);
+                    skipComment(xml, c);
                     continue;
                 }
 
@@ -11944,7 +12214,7 @@ namespace {
 
                 if (startsWith(c, SV("<?"))) {
                     c.p += 2;
-                    skipPast(xml, c, SV("?>"), SVG_XML_UNTERMINATED_PI);
+                    skipPi(xml, c);
                     continue;
                 }
 
@@ -11984,6 +12254,10 @@ namespace {
                         fail(xml.doc->ctx->fail, SVG_XML_UNKNOWN_ENTITY);
                     }
 
+                    if (entity->unparsed) {
+                        fail(xml.doc->ctx->fail, SVG_XML_EXTERNAL_ENTITY);
+                    }
+
                     if (!entity->external) {
                         Cursor inner{entity->value.begin(), entity->value.end()};
 
@@ -12000,6 +12274,10 @@ namespace {
             const u8* start = c.p;
 
             while (c.p < c.end && *c.p != '<' && *c.p != '&') {
+                if (*c.p == ']' && (size_t)(c.end - c.p) >= 3 && c.p[1] == ']' && c.p[2] == '>') {
+                    fail(xml.doc->ctx->fail, SVG_XML_UNTERMINATED_CDATA);
+                }
+
                 c.p++;
             }
 
@@ -12044,7 +12322,7 @@ namespace {
 
         c.p++;
 
-        StringView name = readName(xml, c);
+        StringView name = readQName(xml, c);
         size_t rawBase = xml.raw.length();
         bool empty = false;
 
@@ -12076,7 +12354,7 @@ namespace {
                 fail(xml.doc->ctx->fail, SVG_XML_ATTRIBUTE_SPACE);
             }
 
-            StringView attributeName = readName(xml, c);
+            StringView attributeName = readQName(xml, c);
 
             skipSpaces(c);
 
@@ -12098,15 +12376,47 @@ namespace {
             xml.raw.pushBack(RawAttribute{attributeName, value});
         }
 
+        for (const DefaultAttribute& def : xml.defaults) {
+            if (def.element != name) {
+                continue;
+            }
+
+            bool present = false;
+
+            for (size_t i = rawBase; i < xml.raw.length(); i++) {
+                if (xml.raw[i].name == def.name) {
+                    present = true;
+                    break;
+                }
+            }
+
+            if (!present) {
+                xml.raw.pushBack(RawAttribute{def.name, def.value});
+            }
+        }
+
         size_t scopeBase = xml.scopes.length();
 
         for (size_t i = rawBase; i < xml.raw.length(); i++) {
             StringView attributeName = xml.raw[i].name;
 
             if (attributeName == SV("xmlns")) {
-                xml.scopes.pushBack(Scope{StringView(), textOf(*xml.doc, internAttribute(xml, xml.raw[i].value))});
+                StringView bound = textOf(*xml.doc, internAttribute(xml, xml.raw[i].value));
+
+                if (bound == xmlNamespace || bound == xmlnsNamespace) {
+                    fail(xml.doc->ctx->fail, SVG_XML_UNDECLARED_PREFIX);
+                }
+
+                xml.scopes.pushBack(Scope{StringView(), bound});
             } else if (attributeName.length() > 6 && memcmp(attributeName.data(), "xmlns:", 6) == 0) {
-                xml.scopes.pushBack(Scope{StringView(attributeName.begin() + 6, attributeName.end()), textOf(*xml.doc, internAttribute(xml, xml.raw[i].value))});
+                StringView boundPrefix(attributeName.begin() + 6, attributeName.end());
+                StringView bound = textOf(*xml.doc, internAttribute(xml, xml.raw[i].value));
+
+                if (boundPrefix == SV("xmlns") || bound.empty() || bound == xmlnsNamespace || (boundPrefix == SV("xml")) != (bound == xmlNamespace)) {
+                    fail(xml.doc->ctx->fail, SVG_XML_UNDECLARED_PREFIX);
+                }
+
+                xml.scopes.pushBack(Scope{boundPrefix, bound});
             }
         }
 
@@ -12147,6 +12457,8 @@ namespace {
             attach(parent, foreignNode);
         }
 
+        Vector<Attribute> attributes(*xml.doc->ctx);
+
         if (svg) {
             node = xml.doc->pool->make<Node>();
             node->name = intern(xml.doc->atoms, local);
@@ -12157,61 +12469,85 @@ namespace {
             } else {
                 xml.doc->root = node;
             }
+        }
 
-            Vector<Attribute> attributes(*xml.doc->ctx);
+        for (size_t i = rawBase; i < xml.raw.length(); i++) {
+            StringView attributeName = xml.raw[i].name;
+            StringView attributePrefix;
+            StringView attributeLocal;
+            StringView attributeUri;
 
-            for (size_t i = rawBase; i < xml.raw.length(); i++) {
-                StringView attributeName = xml.raw[i].name;
-                StringView attributePrefix;
-                StringView attributeLocal;
-                StringView attributeUri;
+            splitName(attributeName, attributePrefix, attributeLocal);
 
-                splitName(attributeName, attributePrefix, attributeLocal);
-
-                if (attributeName == SV("xmlns") || attributePrefix == SV("xmlns")) {
-                    continue;
-                }
-
-                u32 atom;
-
-                if (attributePrefix.empty()) {
-                    atom = intern(xml.doc->atoms, attributeLocal);
-                } else {
-                    if (!resolvePrefix(xml, attributePrefix, attributeUri)) {
-                        fail(xml.doc->ctx->fail, SVG_XML_UNDECLARED_PREFIX);
-                    }
-
-                    if (attributeUri == xmlNamespace && attributeLocal == SV("lang")) {
-                        atom = AtomXmlLang;
-                    } else if (attributeUri == xlinkNamespace && attributeLocal == SV("href")) {
-                        atom = AtomXlinkHref;
-                    } else {
-                        continue;
-                    }
-                }
-
-                u32 value = internAttribute(xml, xml.raw[i].value);
-
-                // A transform attribute takes SVG's grammar: CSS's functions
-                // and units only a declaration takes. One past it is as if
-                // it were not there, as CSS Transforms 1 defines it. So is
-                // a pathLength but a number of px.
-                Render<ParseMode>::Matrix parsed;
-                Render<ParseMode>::R number;
-
-                Vector<Token> scratch(*xml.doc->ctx);
-
-                if ((atom == AtomTransform || atom == AtomGradientTransform || atom == AtomPatternTransform) && !Render<ParseMode>(*xml.doc->ctx).parseTransform(readTokens(*xml.doc, value, scratch), parsed, TransformGrammar::Attribute)) {
-                    continue;
-                }
-
-                if (atom == AtomPathLength && !Render<ParseMode>(*xml.doc->ctx).parseNumber(readTokens(*xml.doc, value, scratch), number)) {
-                    continue;
-                }
-
-                attributes.pushBack(Attribute{atom, value});
+            if (attributeName == SV("xmlns") || attributePrefix == SV("xmlns")) {
+                continue;
             }
 
+            if (!attributePrefix.empty()) {
+                if (!resolvePrefix(xml, attributePrefix, attributeUri)) {
+                    fail(xml.doc->ctx->fail, SVG_XML_UNDECLARED_PREFIX);
+                }
+
+                for (size_t j = rawBase; j < i; j++) {
+                    StringView otherPrefix;
+                    StringView otherLocal;
+                    StringView otherUri;
+
+                    splitName(xml.raw[j].name, otherPrefix, otherLocal);
+
+                    if (!otherPrefix.empty() && otherPrefix != SV("xmlns") && otherLocal == attributeLocal && resolvePrefix(xml, otherPrefix, otherUri) && otherUri == attributeUri) {
+                        fail(xml.doc->ctx->fail, SVG_XML_ATTRIBUTE_DUPLICATE);
+                    }
+                }
+            }
+
+            u32 atom = 0;
+
+            if (svg) {
+                if (attributePrefix.empty()) {
+                    atom = intern(xml.doc->atoms, attributeLocal);
+                } else if (attributeUri == xmlNamespace && attributeLocal == SV("lang")) {
+                    atom = AtomXmlLang;
+                } else if (attributeUri == xlinkNamespace && attributeLocal == SV("href")) {
+                    atom = AtomXlinkHref;
+                }
+            }
+
+            if (!atom) {
+                StringView rawVal = xml.raw[i].value;
+
+                if (memchr(rawVal.data(), '&', rawVal.length()) || memchr(rawVal.data(), '<', rawVal.length())) {
+                    Buffer ignored(*xml.doc->ctx);
+
+                    decodeAttribute(xml, rawVal, ignored);
+                }
+
+                continue;
+            }
+
+            u32 value = internAttribute(xml, xml.raw[i].value);
+
+            // A transform attribute takes SVG's grammar: CSS's functions
+            // and units only a declaration takes. One past it is as if
+            // it were not there, as CSS Transforms 1 defines it. So is
+            // a pathLength but a number of px.
+            Render<ParseMode>::Matrix parsed;
+            Render<ParseMode>::R number;
+
+            Vector<Token> scratch(*xml.doc->ctx);
+
+            if ((atom == AtomTransform || atom == AtomGradientTransform || atom == AtomPatternTransform) && !Render<ParseMode>(*xml.doc->ctx).parseTransform(readTokens(*xml.doc, value, scratch), parsed, TransformGrammar::Attribute)) {
+                continue;
+            }
+
+            if (atom == AtomPathLength && !Render<ParseMode>(*xml.doc->ctx).parseNumber(readTokens(*xml.doc, value, scratch), number)) {
+                continue;
+            }
+
+            attributes.pushBack(Attribute{atom, value});
+        }
+
+        if (svg) {
             node->count = (u32)attributes.length();
             node->attributes = (Attribute*)xml.doc->pool->allocate(sizeof(Attribute) * (attributes.length() + 1));
 
@@ -12228,19 +12564,19 @@ namespace {
             Buffer own(*xml.doc->ctx);
             bool collect = node && node->name == AtomStyle;
 
-            Fallback failed{text};
+            Fallback failed{parent, text};
 
             if (includes) {
-                parseContent(xml, c, parent, true, nullptr, depth, false, included ? nullptr : &failed);
+                parseContent(xml, c, nullptr, true, nullptr, depth, false, included ? nullptr : &failed);
             } else if (falls) {
-                parseContent(xml, c, parent, false, fallback->text, depth, false, nullptr);
+                parseContent(xml, c, fallback->parent, false, fallback->text, depth, false, nullptr);
             } else {
                 parseContent(xml, c, node ? node : parent, !node, collect ? &own : nullptr, depth, false, nullptr);
             }
 
             c.p += 2;
 
-            StringView endName = readName(xml, c);
+            StringView endName = readQName(xml, c);
 
             if (endName != name) {
                 fail(xml.doc->ctx->fail, SVG_XML_END_TAG_MISMATCH);
@@ -12438,15 +12774,13 @@ namespace {
 
             if (startsWith(c, SV("<!--"))) {
                 c.p += 4;
-                skipPast(xml, c, SV("-->"), SVG_XML_UNTERMINATED_COMMENT);
+                skipComment(xml, c);
             } else if (startsWith(c, SV("<?"))) {
                 c.p += 2;
-                const u8* start = c.p;
-
-                skipPast(xml, c, SV("?>"), SVG_XML_UNTERMINATED_PI);
+                StringView pi = skipPi(xml, c);
 
                 if (sheets) {
-                    linkedSheet(*xml.doc, StringView(start, c.p - 2));
+                    linkedSheet(*xml.doc, pi);
                 }
             } else {
                 return;
@@ -12477,17 +12811,14 @@ namespace {
             c.p += 3;
         }
 
-        for (;;) {
-            skipMisc(xml, c, !parent);
+        skipMisc(xml, c, !parent);
 
-            if (startsWith(c, SV("<!DOCTYPE"))) {
-                parseDoctype(xml, c);
-            } else {
-                break;
-            }
+        if (startsWith(c, SV("<!DOCTYPE")) && (c.end - c.p == 9 || isSpace(c.p[9]))) {
+            parseDoctype(xml, c);
+            skipMisc(xml, c, !parent);
         }
 
-        if (c.p >= c.end || *c.p != '<') {
+        if (c.p >= c.end || *c.p != '<' || startsWith(c, SV("<!"))) {
             fail(xml.doc->ctx->fail, SVG_XML_NO_ROOT);
         }
 
@@ -12497,6 +12828,80 @@ namespace {
         if (c.p != c.end) {
             fail(xml.doc->ctx->fail, SVG_XML_TRAILING);
         }
+    }
+
+    static StringView inheritedXmlLang(const Document& doc, const Node* node) {
+        for (const Node* up = node; up; up = up->parent) {
+            u32 value = attribute(up, AtomXmlLang);
+
+            if (value) {
+                return textOf(doc, value);
+            }
+        }
+
+        return StringView();
+    }
+
+    static bool decodeIncludedText(StringView bytes, StringView encoding, Buffer& out) {
+        const u8* d = bytes.data();
+        size_t n = bytes.length();
+
+        if (n >= 2 && d[0] == 0xff && d[1] == 0xfe) {
+            if (!encoding.empty() && !equalsIgnoreCase(encoding, SV("utf-16")) && !equalsIgnoreCase(encoding, SV("utf-16le"))) {
+                return false;
+            }
+
+            return decodeUtf16(d + 2, n - 2, true, out);
+        }
+
+        if (n >= 2 && d[0] == 0xfe && d[1] == 0xff) {
+            if (!encoding.empty() && !equalsIgnoreCase(encoding, SV("utf-16")) && !equalsIgnoreCase(encoding, SV("utf-16be"))) {
+                return false;
+            }
+
+            return decodeUtf16(d + 2, n - 2, false, out);
+        }
+
+        if (encoding.empty() || equalsIgnoreCase(encoding, SV("utf-8"))) {
+            if (n >= 3 && d[0] == 0xef && d[1] == 0xbb && d[2] == 0xbf) {
+                d += 3;
+                n -= 3;
+            }
+
+            out.append(d, n);
+
+            return true;
+        }
+
+        if (equalsIgnoreCase(encoding, SV("utf-16")) || equalsIgnoreCase(encoding, SV("utf-16be"))) {
+            return decodeUtf16(d, n, false, out);
+        }
+
+        if (equalsIgnoreCase(encoding, SV("utf-16le"))) {
+            return decodeUtf16(d, n, true, out);
+        }
+
+        if (equalsIgnoreCase(encoding, SV("us-ascii")) || equalsIgnoreCase(encoding, SV("ascii"))) {
+            for (size_t i = 0; i < n; i++) {
+                if (d[i] >= 0x80) {
+                    return false;
+                }
+            }
+
+            out.append(d, n);
+
+            return true;
+        }
+
+        if (equalsIgnoreCase(encoding, SV("iso-8859-1")) || equalsIgnoreCase(encoding, SV("latin1"))) {
+            for (size_t i = 0; i < n; i++) {
+                appendUtf8(out, d[i]);
+            }
+
+            return true;
+        }
+
+        return false;
     }
 
     // What an xi:include names, put in its place, as XML Inclusions has it: a
@@ -12510,6 +12915,7 @@ namespace {
     static bool include(Xml& xml, size_t rawBase, Node* parent, u32 depth, Buffer* text) {
         StringView href;
         StringView parse = SV("xml");
+        StringView encoding;
         bool linked = false;
 
         for (size_t i = rawBase; i < xml.raw.length(); i++) {
@@ -12520,6 +12926,8 @@ namespace {
                 linked = true;
             } else if (attribute.name == SV("parse")) {
                 parse = textOf(*xml.doc, internAttribute(xml, attribute.value));
+            } else if (attribute.name == SV("encoding")) {
+                encoding = trim(textOf(*xml.doc, internAttribute(xml, attribute.value)));
             }
         }
 
@@ -12541,14 +12949,23 @@ namespace {
         StringView data = keep(*xml.doc->pool, bytes.data(), bytes.length());
 
         if (parse == SV("text")) {
-            if (text) {
-                text->append(data.data(), data.length());
+            Buffer decoded(*xml.doc->ctx);
+
+            if (!decodeIncludedText(data, encoding, decoded)) {
+                return false;
+            }
+
+            if (text && decoded.length()) {
+                text->append(decoded.data(), decoded.length());
             }
 
             return true;
         }
 
+        data = decodeXmlSource(*xml.doc, data);
+
         // The included document has its own entities and namespaces.
+        Node* before = parent ? parent->last : nullptr;
         Xml inner(*xml.doc->ctx);
         Cursor c{data.begin(), data.end()};
 
@@ -12557,12 +12974,22 @@ namespace {
         inner.entityDepth = 0;
         parseDocument(inner, c, parent, depth + 1);
 
+        // XInclude language fixup (XInclude 1.0 4.5.6): preserve the
+        // included root's untagged language when the include parent has one.
+        Node* added = parent ? (before ? before->next : parent->first) : xml.doc->root;
+
+        if (added && added->name != 0 && !attribute(added, AtomXmlLang) && !inheritedXmlLang(*xml.doc, parent).empty()) {
+            added->attributes[added->count++] = Attribute{AtomXmlLang, intern(xml.doc->atoms, SV(""))};
+        }
+
         return true;
     }
 
     // A document's text parsed; what it cannot be goes to the fail of the
     // document's context.
     static void parseXml(Document& doc, StringView text) {
+        text = decodeXmlSource(doc, text);
+
         Xml xml(*doc.ctx);
 
         xml.doc = &doc;
