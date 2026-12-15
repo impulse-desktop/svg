@@ -2880,6 +2880,22 @@ def cases():
         '<rect width="8" height="8" fill="lime" opacity="0.5" filter="url(#f17_lat)"/>'
     ), 'imprecise', ['--precision=float']
 
+    # Deterministic ASLR-independent linear-probe collision in ExactState::exactBucketSlot:
+    # 2048 Exact::k values in [0x6000_0000_0001, 0x6000_7ff0_0003] sit between a live 21KB brk
+    # ExactPage and 1MB mmap ExactPages during exactCollect, covering all <=1024 bucket slots.
+    bcol_pts = []
+    for j in range(2048):
+        v = 0x600000000001 + j * (1 << 20)
+        if v % 5 == 0:
+            v += 2
+        bcol_pts.append(f'L {v} {j % 2}')
+    bcol_d = 'M 0 0 ' + ' '.join(bcol_pts) + ' Z'
+    big20_col = 'pow(2147483647, 5500)'
+    yield 'exact-bucket-collision-pr', (
+        f'<path d="{bcol_d}" fill="lime" opacity="0.5"/>'
+        f'<rect x="0" y="0" width="calc(({big20_col} + ({big15} + {adds4500})) * 0 + 8)" height="8" fill="lime"/>'
+    ), (8, 8), ['--precision=precise']
+
 
 def main():
     binary = str(Path(sys.argv[1]).resolve())
