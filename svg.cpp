@@ -2033,11 +2033,11 @@ namespace {
     // draw, and fails as unstable (D62).
     static constexpr u64 exactLimbLimit = (u64)1 << 15;
     // Cumulative limb-work base budget for a single precise-mode render pass,
-    // plus a per-pixel allowance scaled by exactBits / 64: bounds superlinear
+    // plus a per-pixel allowance scaled by pass depth: bounds superlinear
     // gcd/multiply chains on adversarial inputs while leaving ample headroom
     // for legitimate large drawings.
-    static constexpr u64 exactLimbWorkLimit = 1000000000ull;
-    static constexpr u64 exactPixelWorkLimit = 100000ull;
+    static constexpr u64 exactLimbWorkLimit = 400000000ull;
+    static constexpr u64 exactPixelWorkLimit = 25000ull;
 
     // An integer: its magnitude's limbs, least significant first, none high
     // of zero, and its sign; zero has no limbs and is not negative.
@@ -51584,7 +51584,7 @@ namespace {
         for (u64 bits = 64; bits <= 4096; bits *= 2) {
             {
                 // The stack below this frame holds the drawing's numbers.
-                u64 workLimit = exactLimbWorkLimit + (u64)width * height * exactPixelWorkLimit * (bits / 64);
+                u64 workLimit = (exactLimbWorkLimit + (u64)width * height * exactPixelWorkLimit) * (u64)(__builtin_ctzll(bits) - 5);
                 ExactState state(context, bits, __builtin_frame_address(0), workLimit);
                 ObjPool pool(context);
 
