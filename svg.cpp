@@ -3145,6 +3145,7 @@ namespace {
         Exact own(Exact x) const;
         Exact exactOfDecimal(const Decimal& d);
         Exact exactOfWritten(StringView text);
+        size_t exactBucketSlot(u64 key);
         bool exactInBucket(uintptr_t p);
         void exactBucketAdd(uintptr_t p);
         ExactPage* exactPageOf(const void* p);
@@ -3420,7 +3421,9 @@ Exact ExactState::exactOfWritten(StringView text) {
 
         Exact out;
 
-        if (head <= 0x7fffffffffffffffull && exactWritten(negative ? -(ExactWide)head : (ExactWide)head, 1, scale, scale, out)) {
+        if (head <= 0x7fffffffffffffffull) {
+            exactWritten(negative ? -(ExactWide)head : (ExactWide)head, 1, scale, scale, out);
+
             return own(out);
         }
     }
@@ -3458,21 +3461,7 @@ Exact ExactState::exactOfWritten(StringView text) {
     }));
 }
 
-bool ExactState::exactInBucket(uintptr_t p) {
-    u64 key = (u64)(p >> 20) + 1;
-    size_t mask = exactBucketCapacity - 1;
-
-    for (size_t i = (size_t)((key * 0x9e3779b97f4a7c15ull) >> 40) & mask; exactBuckets[i]; i = (i + 1) & mask) {
-        if (exactBuckets[i] == key) {
-            return true;
-        }
-    }
-
-    return false;
-}
-
-void ExactState::exactBucketAdd(uintptr_t p) {
-    u64 key = (u64)(p >> 20) + 1;
+size_t ExactState::exactBucketSlot(u64 key) {
     size_t mask = exactBucketCapacity - 1;
     size_t i = (size_t)((key * 0x9e3779b97f4a7c15ull) >> 40) & mask;
 
@@ -3480,7 +3469,17 @@ void ExactState::exactBucketAdd(uintptr_t p) {
         i = (i + 1) & mask;
     }
 
-    exactBuckets[i] = key;
+    return i;
+}
+
+bool ExactState::exactInBucket(uintptr_t p) {
+    return exactBuckets[exactBucketSlot((u64)(p >> 20) + 1)] != 0;
+}
+
+void ExactState::exactBucketAdd(uintptr_t p) {
+    u64 key = (u64)(p >> 20) + 1;
+
+    exactBuckets[exactBucketSlot(key)] = key;
 }
 
 // The page holding an address, by the pages in order of address.
@@ -10339,7 +10338,7 @@ void Render<M>::cutStroke(const Path& path, const Box& keep, Path& out) {
 
                 // A close of no length comes back along the segment
                 // before it, its join there that segment's.
-                if (p.verb == VerbClose && step.x == real(0.) && step.y == real(0.) && a.x == b.x && a.y == b.y) {
+                if (p.verb == VerbClose && step.x == real(0.) && step.y == real(0.)) {
                     continue;
                 }
 
@@ -12134,7 +12133,7 @@ namespace {
         // nearest SVG element.
         bool sheet = parent && uri == xhtmlNamespace && local == SV("style");
         bool svg = (!foreign && uri == svgNamespace) || sheet;
-        bool placeholder = !svg && !foreign && !includes && !falls && parent != nullptr;
+        bool placeholder = !svg && !foreign && !includes && parent != nullptr;
         Node* node = nullptr;
 
         // Only the first element of the file has no parent: a foreign
@@ -14155,7 +14154,7 @@ bool Render<M>::cssAngle(Tokens word, Wide& out, bool allowPercent) {
     const Token* p = v.begin;
     bool unit;
 
-    return readAngle(p, v.end, out, unit, allowPercent) && p == v.end && (unit || (out == 0. && v.begin->type == TokenType::Number));
+    return readAngle(p, v.end, out, unit, allowPercent) && (unit || (out == 0. && v.begin->type == TokenType::Number));
 }
 
 // The line of a linear gradient: an angle with its unit, zero without,
@@ -15181,7 +15180,7 @@ namespace {
 
         u32 atom = value & ~atomValue;
         StringView text = textOf(doc, atom);
-        bool named = !doc.atoms.texts[atom].data() || findByte(text, '\\') != nullptr;
+        bool named = findByte(text, '\\') != nullptr;
 
         for (const u8* p = text.length() > 3 ? text.begin() + 3 : text.end(); p < text.end() && !named; p++) {
             named = *p == '(' && (equalsIgnoreCase(StringView(p - 3, p), SV("var")) || equalsIgnoreCase(StringView(p - 3, p), SV("env")));
@@ -17796,10 +17795,8 @@ u32* Render<M>::cascadeNode(Document& doc, Node* node, const Node* boundary, u32
         if (!outer && (geometryApplies(node->name, declaration.property) || declaration.property == AtomD || node->name == AtomG || node->name == AtomA || node->name == AtomSwitch)) {
             int slot = geometrySlot(geometryAttribute(node->name, declaration.property));
 
-            if (slot >= 0) {
-                geom[slot] = value ? geometryAtom(doc, declaration.property, value) : intern(doc.atoms, geometryInitial(declaration.property));
-                hasGeom = true;
-            }
+            geom[slot] = value ? geometryAtom(doc, declaration.property, value) : intern(doc.atoms, geometryInitial(declaration.property));
+            hasGeom = true;
         }
     }
 
@@ -19183,7 +19180,13 @@ auto Render<M>::computedFontSize(const Document& doc, u32 value, R parent, Viewp
     Token one;
     Length length;
 
-    return parseLength(valueTokens(doc, value, one), length) && nonNegative(length) ? real(resolveAgainst(length, widen(parent), vp, widen(parent))) : parent;
+    if (parseLength(valueTokens(doc, value, one), length)) {
+        nonNegative(length);
+
+        return real(resolveAgainst(length, widen(parent), vp, widen(parent)));
+    }
+
+    return parent;
 }
 
 // A refX or refY: a length, or a keyword for 0%, 50% or 100% of the
@@ -19747,7 +19750,7 @@ bool Render<M>::parseFunctionColor(const Token* function, Color& out, u8* missin
     if (missing) {
         u8 m = 0;
 
-        if (rgb || (kind == 9 && colorSpace >= 0 && colorSpace <= 6)) {
+        if (rgb || (kind == 9 && colorSpace <= 6)) {
             for (int k = 0; k < 3; k++) {
                 if (values[k].kind == ColorToken::None) {
                     m |= (u8)(1u << k);
@@ -23381,7 +23384,7 @@ int Render<M>::turnPoints(const Powers& q, R* out, u8& kind, bool& line, u8 line
             // Taken along the line or round it, a cubic that keeps going one
             // way draws the same band; one that turns back on the line does
             // not.
-            if (near && !axis && steps > real(0.)) {
+            if (near && !axis) {
                 DPoint u = la > real(0.) ? q.a : q.b;
                 R back[2] = {-real(1.0), -real(1.0)};
 
@@ -24382,7 +24385,7 @@ void Render<M>::addArcsJoin(Vector<Point>& out, const StrokeParams& s, Point p, 
         // The roots apart, one of them from the other's product.
         R q = -(qb + copysign(root, qb)) / real(2.);
         R m0 = q / qa;
-        R m1 = q != real(0.) ? qc / q : m0;
+        R m1 = qc / q;
 
         R roots[2] = {m0, m1};
 
@@ -25094,12 +25097,12 @@ void Render<M>::strokePolyline(Flat& out, const StrokeParams& s, const Point* po
             R armIn = k == 0 ? closingArm : armOf[k];
             R armOut = backOut ? closingArm : armOf[after];
             R lean = (kind[before] == PointSmooth ? (k == 0 ? closingLean : leanOf[k]) : real(0.)) + (smoothOut ? (backOut ? closingLean : leanOf[after]) : real(0.));
-            bool closeIn = k == 0 && closed && !returned && closingStep;
-            bool closeOut = k + 1 == n && closed && !returned && closingStep;
+            bool closeIn = k == 0 && !returned && closingStep;
+            bool closeOut = k + 1 == n && !returned && closingStep;
             R reachIn = closeIn ? closingStepReach : (k == 0 ? closingReach : reachOf[k]);
             R reachOut = closeOut ? closingStepReach : (backOut ? closingReach : reachOf[after]);
             R legacy = real(2.) * (fabs(p.x) + fabs(p.y));
-            R wobble = turnOver(reachIn >= real(0.) ? reachIn : legacy, kind[before] == PointSmooth ? armIn : lengths[k == 0 ? segments - 1 : k - 1]) + turnOver(reachOut >= real(0.) ? reachOut : legacy, smoothOut ? armOut : lengths[k == segments ? k - 1 : k]);
+            R wobble = turnOver(reachIn >= real(0.) ? reachIn : legacy, kind[before] == PointSmooth ? armIn : lengths[k == 0 ? segments - 1 : k - 1]) + turnOver(reachOut >= real(0.) ? reachOut : legacy, smoothOut ? armOut : lengths[k]);
 
             addJoin(sides[outer], s, p, d0, d1, wobble + lean, k == 0 && returned ? closingBend : inOf[k], outOf[k]);
         }
@@ -25502,7 +25505,7 @@ void Render<M>::dashPolyline(Flat& out, const StrokeParams& s, const Point* poin
                 pieceReaches.pushBack(-real(1.));
             }
 
-            if (ta == real(0.) && start < piece.length()) {
+            if (ta == real(0.)) {
                 pieceArms.mut(start) = armOf[runFirst];
                 pieceLeans.mut(start) = leanOf[runFirst];
                 pieceReaches.mut(start) = reachOf[runFirst];
@@ -25538,7 +25541,7 @@ void Render<M>::dashPolyline(Flat& out, const StrokeParams& s, const Point* poin
             R span = i + 1 < count ? spans[i + 1] : closingSpan;
             R spanReach = i + 1 < count ? reaches[i + 1] : closingReach;
 
-            if (span >= real(0.) && spanReach >= real(0.)) {
+            if (span >= real(0.)) {
                 length = span;
                 ends = slack * spanReach;
             }
@@ -33956,7 +33959,8 @@ auto Render<M>::rootFontSizeOf(const Document& doc, const Node* root) -> R {
     Token one;
     R fontSize = real(16.);
 
-    if (sizeValue && parseLength(valueTokens(doc, sizeValue, one), size) && nonNegative(size)) {
+    if (sizeValue && parseLength(valueTokens(doc, sizeValue, one), size)) {
+        nonNegative(size);
         fontSize = resolveAgainst(size, real(16.), none, real(16.));
     }
 
@@ -36923,7 +36927,7 @@ auto Render<M>::vectorEffectMatrix(const Matrix& host, const Matrix& m, const Ma
     } else if (size) {
         linear = Matrix{ldexp(ctm.a, -half) / rootUnit, ldexp(ctm.b, -half) / rootUnit, ldexp(ctm.c, -half) / rootUnit, ldexp(ctm.d, -half) / rootUnit, real(0.), real(0.)};
     } else if (rotation) {
-        if (det > real(0.) && (!isfinite(root) || !(root > real(0.)))) {
+        if (det > real(0.) && !isfinite(root)) {
             imprecise = true;
         }
 
@@ -37186,7 +37190,7 @@ void Render<M>::lowerElementIn(Lowering& l, Node* node, const ComputedStyle& par
         l.out->pushBack(op);
     }
 
-    bool rootOuter = node == l.doc->root && !offscreen && !complex;
+    bool rootOuter = node == l.doc->root && !complex;
 
     // The canvas, the root's background, is painted into the root
     // element group, under the root's filter, clip-path, mask and
@@ -39745,9 +39749,7 @@ bool Render<M>::sweepRow(u64* acc, u32* reach, u32 stride, u32 w, const BandEdge
             i64 winding = s.winding[first];
 
             if (s.group.length() == 2) {
-                if (sweepTie(s, s.group[1], s.group[0])) {
-                    xchg(s.group.mut(0), s.group.mut(1));
-                }
+                xchg(s.group.mut(0), s.group.mut(1));
             } else {
                 quickSort(ctx, s.group.mutBegin(), s.group.mutEnd(), [&](u32 p, u32 q) {
                     return sweepTie(s, p, q);
@@ -40919,7 +40921,7 @@ void Render<M>::paintPatternSpan(const DevicePaint& paint, int x, int y, u32 cou
 template <class M>
 void Render<M>::paintSpan(const DevicePaint& paint, int x, int y, u32 count, u16* cover, u16* out, PaintRows& rows) {
     if (paint.type != PaintType::Linear && paint.type != PaintType::Radial && paint.type != PaintType::Conic) {
-        if (paint.type == PaintType::Image && !(paint.sharpX > real(0.)) && paint.smooth && !paint.tent && paint.imageInverse[1] == real(0.)) {
+        if (paint.type == PaintType::Image && paint.smooth && !paint.tent && paint.imageInverse[1] == real(0.)) {
             paintMitchellSpan(paint, x, y, count, out);
 
             return;
@@ -42249,7 +42251,7 @@ void Render<M>::exactEnd(Raster& r, const Lowering& l, const Op* ops, u32 count,
         size_t size = (size_t)(scope->box.x1 - scope->box.x0) * (size_t)(scope->box.y1 - scope->box.y0);
 
         for (size_t i = 0; i < size; i++) {
-            parts[i] = (u8)(scope->partial[i] && parts[i] < 255 ? parts[i] + 1 : parts[i]);
+            parts[i] = scope->partial[i] ? 1 : 0;
         }
     }
 
@@ -43205,7 +43207,7 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
 
     levels[levelCount++] = y0;
 
-    if (bottomCount > 0 || changeCount > 0 || (withinCount > 0 && within[withinCount - 1].top > y0)) {
+    if (bottomCount > 0 || changeCount > 0 || within[withinCount - 1].top > y0) {
         if (bottomCount > 1) {
             exactSortRange(bottoms, bottomCount, s.cutLevelScratch, [](const R& a, const R& b) {
                 return a < b;
@@ -43259,7 +43261,6 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
     size_t next = 0;
     size_t work = 0;
     size_t budget = 4 * withinCount * (levelCount + 4) + 256;
-    size_t most = levelCount + withinCount * withinCount + 64;
     R ya = y0;
     size_t level = 1;
 
@@ -43449,7 +43450,7 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
                 R top = b.xa - a.xa;
                 R bottom = b.xb - a.xb;
 
-                if (((top < real(0.) && bottom > real(0.)) || (top > real(0.) && bottom < real(0.))) && levelCount < most) {
+                if ((top < real(0.) && bottom > real(0.)) || (top > real(0.) && bottom < real(0.))) {
                     R y = ya + (yb - ya) * (top / (top - bottom));
 
                     if (y > ya && y < yb) {
@@ -45070,9 +45071,7 @@ void Render<M>::exactRow(Raster& r, ExactPlan& plan, ExactScratch& s, const Plan
         u32 g = regions[m];
         int in = (int)minf(maxf(floor(all[g].bounds.x0), real(lo)), real(hi));
 
-        if (in < hi) {
-            enterCols[enterCount++] = ExactColItem{(u32)(in - lo), g};
-        }
+        enterCols[enterCount++] = ExactColItem{(u32)(in - lo), g};
     }
 
     exactSortColumns(enterCols, enterCount, columns, s.colCounts, s.colScratch);
@@ -45099,12 +45098,10 @@ void Render<M>::exactRow(Raster& r, ExactPlan& plan, ExactScratch& s, const Plan
             int from = (int)minf(maxf(floor(low) + real(1.), real(lo)), real(hi));
             int past = (int)minf(maxf(floor(high) + real(1.), real(lo)), real(hi));
 
-            if (from < past) {
-                rowFlats[flatTaken] = (u32)f;
-                flatPast[flatTaken] = past;
-                flatCols[flatTaken] = ExactColItem{(u32)(from - lo), (u32)flatTaken};
-                flatTaken++;
-            }
+            rowFlats[flatTaken] = (u32)f;
+            flatPast[flatTaken] = past;
+            flatCols[flatTaken] = ExactColItem{(u32)(from - lo), (u32)flatTaken};
+            flatTaken++;
         }
 
         exactSortColumns(flatCols, flatTaken, columns, s.colCounts, s.colScratch);
@@ -47301,7 +47298,7 @@ namespace {
 
 template <class M>
 auto Render<M>::fixedCoefficient(R v) -> R {
-    return v == v ? real(minf(maxf(v, -real(0x1p24)), real(0x1p24))) : real(0.0);
+    return real(minf(maxf(v, -real(0x1p24)), real(0x1p24)));
 }
 
 // Fixes the coefficients into factors, and the constant, in stored
@@ -48859,7 +48856,15 @@ bool Render<M>::filterConvolve(FilterRun& run, const FilterPrimitive& p, const P
             R spanR = real(extent);
             R rel = fmod(coord - real(lo), spanR);
 
-            if (!isfinite(rel) || !(fabs(coord) * slack <= samplingTolerance)) {
+            if (!isfinite(rel)) {
+                imprecise = true;
+                i0 = i1 = lo;
+                w = real(0.);
+
+                return;
+            }
+
+            if (!(fabs(coord) * slack <= samplingTolerance)) {
                 imprecise = true;
             }
 
@@ -48870,7 +48875,7 @@ bool Render<M>::filterConvolve(FilterRun& run, const FilterPrimitive& p, const P
             R f = floor(rel);
             int b0 = (int)f;
 
-            if (b0 < 0 || b0 >= extent) {
+            if (b0 >= extent) {
                 b0 = 0;
             }
 
