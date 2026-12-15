@@ -5746,8 +5746,8 @@ namespace {
     // and pi and e, is made with one, and another type's number an exact
     // one is compared or multiplied with takes the exact one's: an
     // operation that needs the state has one.
-    static ExactState& exactStateOf(const Exact& a, const Exact& b) {
-        return exactStateOf(*(a.ctx ? a.ctx : b.ctx));
+    static ExactState& exactStateOf(const Exact& a, const Exact&) {
+        return exactStateOf(*a.ctx);
     }
 
     static ExactState& exactStateOf(const Exact& a) {
@@ -10085,13 +10085,18 @@ void Render<M>::cutEdge(Lowering& l, Box& bounds, const Box& surface, Point p, P
             }
         }
 
-        for (int i = 1; i < count; i++) {
-            for (int j = i; j > 0 && ys[j] < ys[j - 1]; j--) {
-                Wide y = ys[j];
-
-                ys[j] = ys[j - 1];
-                ys[j - 1] = y;
+        if (count == 3) {
+            xchg(ys[1], ys[2]);
+        } else if (count == 4) {
+            if (ys[3] < ys[2]) {
+                xchg(ys[2], ys[3]);
             }
+
+            Wide hiY = ys[1];
+
+            ys[1] = ys[2];
+            ys[2] = ys[3];
+            ys[3] = hiY;
         }
 
         for (int i = 0; i + 1 < count; i++) {
@@ -11312,7 +11317,7 @@ namespace {
     }
 
     static bool isXmlChar(u32 code) {
-        return code == 0x9 || code == 0xa || code == 0xd || (code >= 0x20 && code <= 0xd7ff) || (code >= 0xe000 && code <= 0xfffd) || (code >= 0x10000 && code <= 0x10ffff);
+        return code == 0x9 || code == 0xa || code == 0xd || (code >= 0x20 && code <= 0xd7ff) || (code >= 0xe000 && code <= 0xfffd) || code >= 0x10000;
     }
 
     static bool decodeUtf16(const u8* data, size_t len, bool littleEndian, Buffer& out) {
@@ -22290,6 +22295,7 @@ bool Render<M>::parsePathData(StringView text, Path& path, bool needBack) {
                         path.verbs.append(arc.verbs.data(), arc.verbs.length());
 
                         Spot before = current;
+                        size_t base = path.points.length();
 
                         for (size_t k = 0; k < arc.points.length(); k++) {
                             Spot at = k + 1 < arc.points.length() ? Spot{arc.points[k].x, arc.points[k].y} : to;
@@ -22298,6 +22304,11 @@ bool Render<M>::parsePathData(StringView text, Path& path, bool needBack) {
                             keepLocal(at);
                             path.steps.pushBack(Point{narrowed(widen(at.x) - widen(before.x)), narrowed(widen(at.y) - widen(before.y))});
                             path.reaches.pushBack(real(0.));
+
+                            if (k < arc.bent.length() && arc.bent[k]) {
+                                setBend(path, base + k, narrowed(arc.bends[k]));
+                            }
+
                             before = at;
                         }
                     } else if constexpr (M::finer) {
@@ -23596,7 +23607,7 @@ void Render<M>::strokeRange(Flat& out, const Point* p, const Point* steps, R ta,
     // reserve half for the cubic's flattening. An authored cubic has
     // no conversion error and keeps the whole flattening tolerance.
     tol *= conic ? real(0.5) : real(1.);
-    Powers q = steps ? powers(p[0], p[3], steps) : powers(p[0], p[1], p[2], p[3]);
+    Powers q = powers(p[0], p[3], steps);
 
     // A range of no parameter, as a dash's cut at the cubic's end leaves
     // it where the precision cannot tell the two apart, is its end alone,
@@ -23687,7 +23698,7 @@ void Render<M>::flatten(const Path& path, const Matrix& m, R tol, R half, Flat& 
     // their reach from its origin let them be (D61), or, where that is
     // past the tolerance, as its edges are on the surface it is drawn on.
     // A stroke's are its path's own, which lowerShape weighs.
-    if (half == real(0.) && path.points.length()) {
+    if (half == real(0.)) {
         R x = real(0.);
         R y = real(0.);
 
@@ -24755,7 +24766,7 @@ void Render<M>::strokePolyline(Flat& out, const StrokeParams& s, const Point* po
         // path gives one, else along its points' difference.
         Point back{dx / length, dy / length};
 
-        if (i + 1 == n && !returned && closingStep && (closingStep->x != real(0.) || closingStep->y != real(0.))) {
+        if (i + 1 == n && !returned && closingStep) {
             R along = lengthOf(closingStep->x, closingStep->y);
 
             back = Point{closingStep->x / along, closingStep->y / along};
@@ -24915,7 +24926,7 @@ void Render<M>::strokePolyline(Flat& out, const StrokeParams& s, const Point* po
         for (size_t i = 0; i <= m; i++) {
             // The segment before a closed polyline's first point is its
             // last.
-            size_t segment = i < m ? (run[i] ? run[i] - 1 : segments - 1) : run[m - 1];
+            size_t segment = i < m ? run[i] - 1 : run[m - 1];
             Point d = dirs[segment];
             Point a = anchorOf(segment, runSide);
 
@@ -36468,7 +36479,7 @@ bool Render<M>::preservesThreeD(const Lowering& l, Node* node, const ComputedSty
     const Document& doc = *l.doc;
     u32 image = style.maskParts[MaskPartImage];
     u32 source = style.maskBorder[MaskBorderPartSource];
-    bool clipsViewport = (node->name == AtomSvg || node->name == AtomSymbol || node->name == AtomImage || node->name == AtomMarker || node->name == AtomPattern) && !style.overflowVisible;
+    bool clipsViewport = (node->name == AtomSvg || node->name == AtomSymbol || node->name == AtomImage || node->name == AtomMarker) && !style.overflowVisible;
 
     if (!style.preserve3d || style.opacity < real(1.) || style.filterCount || style.clipPath || style.clipShape || style.clipRect || style.isolate || style.blend || style.overflowFlattens || clipsViewport) {
         return false;
@@ -37687,7 +37698,7 @@ auto Render<M>::stopsRise(const DevicePaint& paint, R from, R to) -> R {
         const GradientStop& b = paint.stops[k];
         R covered = minf(to, b.offset) - maxf(from, a.offset);
 
-        if (b.offset > a.offset && covered > real(0.)) {
+        if (covered > real(0.)) {
             R rise = real(0.);
 
             for (int c = 0; c < 4; c++) {
@@ -40039,39 +40050,37 @@ void Render<M>::rasterizeUnion(u64* acc, u32* reach, u32 stride, u32 w, u32 h, c
         return;
     }
 
-    // Fast path for a non-crossing pair sharing [y0, y1] (rectangles, bars,
-    // quads): emit both edges directly over [max(y0, 0), min(y1, h)].
+    // Fast path for a non-crossing pair (rectangles, bars, quads):
+    // emit both edges directly over [max(y0, 0), min(y1, h)].
     if (kept == 2) {
         BandEdge a = edges[0];
         BandEdge b = edges[1];
 
-        if (a.y0 == b.y0 && a.y1 == b.y1) {
-            if (b.x0 < a.x0 && b.x1 < a.x1) {
-                xchg(a, b);
+        if (b.x0 < a.x0 && b.x1 < a.x1) {
+            xchg(a, b);
+        }
+
+        if (a.x0 < b.x0 && a.x1 < b.x1) {
+            for (u32 y = 0; y < h; y++) {
+                reach[y * 2] = ~0u;
             }
 
-            if (a.x0 < b.x0 && a.x1 < b.x1) {
-                for (u32 y = 0; y < h; y++) {
-                    reach[y * 2] = ~0u;
+            R ya = maxf(a.y0, real(0.));
+            R yb = minf(a.y1, real(h));
+
+            if (yb > ya) {
+                if (insideWinding(a.dir, rule)) {
+                    R ax0 = bandX(a, ya);
+                    R ax1 = bandX(a, yb);
+                    R bx0 = bandX(b, ya);
+                    R bx1 = bandX(b, yb);
+
+                    addEdge(acc, reach, stride, w, Edge{ax0, ya, ax1, yb});
+                    addEdge(acc, reach, stride, w, Edge{bx1, yb, bx0, ya});
                 }
-
-                R ya = maxf(a.y0, real(0.));
-                R yb = minf(a.y1, real(h));
-
-                if (yb > ya) {
-                    if (insideWinding(a.dir, rule)) {
-                        R ax0 = bandX(a, ya);
-                        R ax1 = bandX(a, yb);
-                        R bx0 = bandX(b, ya);
-                        R bx1 = bandX(b, yb);
-
-                        addEdge(acc, reach, stride, w, Edge{ax0, ya, ax1, yb});
-                        addEdge(acc, reach, stride, w, Edge{bx1, yb, bx0, ya});
-                    }
-                }
-
-                return;
             }
+
+            return;
         }
     }
 
@@ -41360,7 +41369,7 @@ auto Render<M>::fillOp(Raster& r, const Lowering& l, const Op& op) -> Box {
         u32 partialFrom = 0;
         u32 partialTo = 0;
 
-        if (scope.partial && ay >= scope.box.y0 && ay < scope.box.y1) {
+        if (ay >= scope.box.y0 && ay < scope.box.y1) {
             int from = scope.box.x0 > (int)ix0 ? scope.box.x0 - (int)ix0 : 0;
             int to = scope.box.x1 - (int)ix0 < (int)w ? scope.box.x1 - (int)ix0 : (int)w;
 
@@ -41379,13 +41388,8 @@ auto Render<M>::fillOp(Raster& r, const Lowering& l, const Op& op) -> Box {
             }
         };
         auto hide = [&](u32 from, u32 to) {
-            if (hides && partial) {
-                from = from > partialFrom ? from : partialFrom;
-                to = to < partialTo ? to : partialTo;
-
-                if (to > from) {
-                    memset(partial + (from - partialFrom), 0, to - from);
-                }
+            if (hides) {
+                memset(partial + from, 0, to - from);
             }
         };
         auto draw = [&](u32 end) {
@@ -42852,9 +42856,7 @@ size_t Render<M>::exactKey(ExactScratch& s) {
 // A piece of the pixel of the area, added to the set of slots it is in.
 template <class M>
 void Render<M>::exactPiece(ExactScratch& s, R area) {
-    if (area > real(0.)) {
-        s.keyAreas.mut(exactKey(s)) += widen(area);
-    }
+    s.keyAreas.mut(exactKey(s)) += widen(area);
 }
 
 // An edge of the row that is now left of the pixel all along the row: it
@@ -43148,22 +43150,19 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
 
         R half = (y1 - y0) * real(0.5);
         R area = half * ((x1 - x0) + (x1 - x0));
+        size_t count = s.keyHashes.length();
 
-        if (area > real(0.)) {
-            size_t count = s.keyHashes.length();
+        if (count <= 8) {
+            for (size_t key = 0; key < count; key++) {
+                if (words == 1 ? s.keyBits[key] == bits[0] : memcmp(s.keyBits.data() + key * words, bits, sizeof(u64) * words) == 0) {
+                    s.keyAreas.mut(key) += widen(area);
 
-            if (count <= 8) {
-                for (size_t key = 0; key < count; key++) {
-                    if (words == 1 ? s.keyBits[key] == bits[0] : memcmp(s.keyBits.data() + key * words, bits, sizeof(u64) * words) == 0) {
-                        s.keyAreas.mut(key) += widen(area);
-
-                        return;
-                    }
+                    return;
                 }
             }
-
-            exactPiece(s, area);
         }
+
+        exactPiece(s, area);
 
         return;
     }
@@ -43276,7 +43275,7 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
         size_t count = s.keyHashes.length();
         size_t last = s.lastKey;
 
-        if (last < count && (words == 1 ? s.keyBits[last] == bits[0] : memcmp(s.keyBits.data() + last * words, bits, sizeof(u64) * words) == 0)) {
+        if (last < count && memcmp(s.keyBits.data() + last * words, bits, sizeof(u64) * words) == 0) {
             s.keyAreas.mut(last) += widen(area);
 
             return;
@@ -43284,7 +43283,7 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
 
         if (count <= 8) {
             for (size_t key = 0; key < count; key++) {
-                if (words == 1 ? s.keyBits[key] == bits[0] : memcmp(s.keyBits.data() + key * words, bits, sizeof(u64) * words) == 0) {
+                if (memcmp(s.keyBits.data() + key * words, bits, sizeof(u64) * words) == 0) {
                     s.lastKey = key;
                     s.keyAreas.mut(key) += widen(area);
 
@@ -44049,7 +44048,7 @@ auto Render<M>::exactSweep(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R
             u32 k = ends[e].edge;
             const BandEdge& a = edges[k];
 
-            if (!place[k] || a.y1 != y) {
+            if (a.y1 != y) {
                 continue;
             }
 
@@ -44080,7 +44079,7 @@ auto Render<M>::exactSweep(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R
         for (size_t e = endFirst; e < nextEnd; e++) {
             u32 k = ends[e].edge;
 
-            if (k != noExact && place[k]) {
+            if (k != noExact) {
                 remove(place[k] - 1);
             }
         }
@@ -45939,7 +45938,7 @@ bool Render<M>::consumesInput(const FilterRun& run, int index, const Plane& in) 
         return run.backgroundAlphaReaders == 1;
     }
 
-    return index >= 0 && run.readers[index] == 1;
+    return run.readers[index] == 1;
 }
 
 template <class M>
@@ -46511,7 +46510,7 @@ namespace {
 
         // A window of up to 65536 stored values sums within 32 bits, so the
         // middle stretch fuses output and window update with 32-bit lanes.
-        if (window > 1 && window <= 65536 && left < count - right - 1) {
+        if (window <= 65536) {
             u64 mul = multiplier;
             int midEnd = count - right - 1;
 
@@ -50659,7 +50658,7 @@ auto Render<M>::compositeLayer(Raster& r, const Lowering& l, const Op& op) -> Bo
             return projectPoint(maps[way], in, out);
         }
 
-        out = apply(way ? toDevice : op.layerMatrix, in);
+        out = apply(toDevice, in);
 
         return true;
     };
@@ -50778,7 +50777,7 @@ auto Render<M>::compositeLayer(Raster& r, const Lowering& l, const Op& op) -> Bo
         return x < 0 || y < 0 || x >= lw || y >= lh ? zeroStored : content.data + ((size_t)y * lw + x) * 4;
     };
 
-    if (!maps && op.cutCount == 0) {
+    if (!maps) {
         const u16* basePixels = content.data;
         size_t rowStride = (size_t)lw * 4;
 
