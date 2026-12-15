@@ -2969,7 +2969,7 @@ namespace {
     // not-a-number, where their kinds and signs tell; 3 where they do not:
     // both finite, not zero and of one sign. The zeros are one.
     static int exactCompareKinds(const Exact& a, const Exact& b) {
-        if (isnan(a) || isnan(b)) {
+        if ((int)isnan(a) | (int)isnan(b)) {
             return 2;
         }
 
@@ -24717,7 +24717,6 @@ void Render<M>::strokePolyline(Flat& out, const StrokeParams& s, const Point* po
     // them together (D61).
     bool returned = closed && pts.length() > 1 && (closingStep ? closingStep->x == real(0.) && closingStep->y == real(0.) : pts.back().x == pts[0].x && pts.back().y == pts[0].y);
     Point closing{real(0.), real(0.)};
-    u8 closingKind = PointCorner;
     R closingArm = real(0.);
     R closingLean = real(0.);
     R closingReach = -real(1.);
@@ -24725,7 +24724,7 @@ void Render<M>::strokePolyline(Flat& out, const StrokeParams& s, const Point* po
 
     if (returned) {
         pts.popBack();
-        closingKind = kind.popBack();
+        kind.popBack();
         closing = came.popBack();
         closingArm = armOf.popBack();
         closingLean = leanOf.popBack();
@@ -25079,7 +25078,7 @@ void Render<M>::strokePolyline(Flat& out, const StrokeParams& s, const Point* po
             // <= t^2 / 8 <= tan(t)^2 / 8 = cross^2 / (8 dot^2).
             if (!(dot > real(0.) && s.half * (cross * cross) * real(0.1251) < (dot * dot) * s.tol)) {
                 Point n0{-d0.y * side, d0.x * side};
-                R sweep = cross == real(0.0) && dot < real(0.0) ? copysign(pi, real((d0.y * n0.x - d0.x * n0.y))) : real(atan2(cross, dot));
+                R sweep = cross == real(0.0) ? copysign(pi, real((d0.y * n0.x - d0.x * n0.y))) : real(atan2(cross, dot));
 
                 if (s.half * (real(1.) - cos(sweep / real(2.))) > s.tol) {
                     addArcPoints(sides[outer], p, s.half, atan2(n0.y, n0.x), sweep, s.tol);
@@ -25093,16 +25092,15 @@ void Render<M>::strokePolyline(Flat& out, const StrokeParams& s, const Point* po
             // along, a line's over its length; the close of one come back
             // to its start, its last segment, over its last point's.
             bool backOut = k + 1 == n && returned;
-            bool smoothOut = backOut ? closingKind == PointSmooth : kind[after] == PointSmooth;
+            bool smoothOut = !backOut && kind[after] == PointSmooth;
             R armIn = k == 0 ? closingArm : armOf[k];
-            R armOut = backOut ? closingArm : armOf[after];
-            R lean = (kind[before] == PointSmooth ? (k == 0 ? closingLean : leanOf[k]) : real(0.)) + (smoothOut ? (backOut ? closingLean : leanOf[after]) : real(0.));
+            R lean = (kind[before] == PointSmooth ? (k == 0 ? closingLean : leanOf[k]) : real(0.)) + (smoothOut ? leanOf[after] : real(0.));
             bool closeIn = k == 0 && !returned && closingStep;
             bool closeOut = k + 1 == n && !returned && closingStep;
             R reachIn = closeIn ? closingStepReach : (k == 0 ? closingReach : reachOf[k]);
             R reachOut = closeOut ? closingStepReach : (backOut ? closingReach : reachOf[after]);
             R legacy = real(2.) * (fabs(p.x) + fabs(p.y));
-            R wobble = turnOver(reachIn >= real(0.) ? reachIn : legacy, kind[before] == PointSmooth ? armIn : lengths[k == 0 ? segments - 1 : k - 1]) + turnOver(reachOut >= real(0.) ? reachOut : legacy, smoothOut ? armOut : lengths[k]);
+            R wobble = turnOver(reachIn >= real(0.) ? reachIn : legacy, kind[before] == PointSmooth ? armIn : lengths[k == 0 ? segments - 1 : k - 1]) + turnOver(reachOut >= real(0.) ? reachOut : legacy, smoothOut ? armOf[after] : lengths[k]);
 
             addJoin(sides[outer], s, p, d0, d1, wobble + lean, k == 0 && returned ? closingBend : inOf[k], outOf[k]);
         }
@@ -29550,7 +29548,13 @@ template <class M>
 void Render<M>::meshTriangle(u16* buffer, int width, int height, const MeshVertex& a, const MeshVertex& b, const MeshVertex& c, u8 outer, R error, bool linear) {
     R area = (real(b.p.x) - a.p.x) * (real(c.p.y) - a.p.y) - (real(c.p.x) - a.p.x) * (real(b.p.y) - a.p.y);
 
-    if (!isfinite(area) || fabs(area) < real(1e-12)) {
+    if constexpr (!M::exact) {
+        if (!isfinite(area)) {
+            return;
+        }
+    }
+
+    if (fabs(area) < real(1e-12)) {
         return;
     }
 

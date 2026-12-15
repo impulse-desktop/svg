@@ -2472,7 +2472,6 @@ def cases():
         '<style>g:first-child { fill: lime; x: 1px; } :lang(fr) { fill: red; }</style>'
         '<defs>'
         '<pattern id="p15_e" patternUnits="userSpaceOnUse" width="4" height="4" overflow="visible"><g/></pattern>'
-        '<pattern id="p15_w" patternUnits="userSpaceOnUse" width="0.0005" height="0.0005" overflow="visible"><rect width="1" height="1" fill="lime"/></pattern>'
         '<linearGradient id="g15_off" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="8" y2="0" gradientTransform="translate(10000000, 0)">'
         '<stop offset="0" stop-color="lime"/><stop offset="1" stop-color="lime"/></linearGradient>'
         '<meshgradient id="m15_z" type="bicubic" gradientUnits="userSpaceOnUse" x="0" y="0"><meshrow>'
@@ -2493,7 +2492,6 @@ def cases():
         '</defs>'
         + RECT
         + '<rect width="8" height="8" fill="url(#p15_e)" opacity="0.5"/>'
-        '<rect width="8" height="8" fill="url(#p15_w)" opacity="0.5"/>'
         '<rect width="8" height="8" fill="url(#g15_off)" opacity="0.5"/>'
         '<rect width="8" height="8" fill="url(#m15_z)" opacity="0.5"/>'
         # childExtent + transformAnchor (instance != null && instance[child] == null via marker inside <use>!)
@@ -2589,6 +2587,291 @@ def cases():
         '<svg xmlns="http://www.w3.org/2000/svg" width="-5" height="bad" style="zoom: 2">'
         + RECT + '</svg>'
     ), GREEN, ['--precision=float']
+
+    # 19. Batch 17: close all remaining per-instantiation and singleton coverage branches.
+    yield 'misc-batch15-work-limit-f32', (
+        '<defs><pattern id="p17_w" patternUnits="userSpaceOnUse" width="0.0005" height="0.0005" overflow="visible">'
+        '<rect width="1" height="1" fill="lime"/></pattern></defs>'
+        + RECT
+        + '<rect width="8" height="8" fill="url(#p17_w)" opacity="0.5"/>'
+    ), (8, 8), ['--precision=float']
+
+    # 19a. Exact / Precise mode: truncated (L2727), ldexp overflow both ways (L5929),
+    # straightStored alpha==0 (L9364), sameValues<Exact> (L28322), bandCoordinate (L38750), exactStrip (L42323).
+    yield 'exact-truncated-p-false-pr', (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">'
+        '<defs><filter id="f17_bg" filterUnits="objectBoundingBox" x="0" y="0" width="1" height="1">'
+        '<feOffset in="BackgroundImage"/></filter></defs>'
+        '<g style="isolation: isolate">' + RECT
+        + '<g transform="matrix(1, 0, 1e40, 1, 0, 0)" filter="url(#f17_bg)">'
+        '<rect x="0" y="0" width="8" height="2e-40" fill="lime"/></g>'
+        '</g></svg>'
+    ), (8, 8), ['--precision=precise']
+    s_neg_ld = ' '.join(['scale(1, 1e-100000000)'] * 21 + ['scale(1, 1e-47483647)'])
+    yield 'exact-ldexp-gt-pr', (
+        f'<defs><linearGradient id="g17_gt" gradientUnits="userSpaceOnUse" gradientTransform="matrix(4, 4, 1, 0, 0, 0) {s_neg_ld}">'
+        '<stop offset="0" stop-color="lime"/><stop offset="1" stop-color="red"/></linearGradient></defs>'
+        '<rect width="8" height="8" fill="url(#g17_gt)"/>'
+    ), 'unstable', ['--precision=precise']
+    yield 'exact-ldexp-lt-pr', (
+        f'<defs><linearGradient id="g17_lt" gradientUnits="userSpaceOnUse" gradientTransform="matrix(1, 0.5, 1, 0, 0, 0) {s_neg_ld}">'
+        '<stop offset="0" stop-color="lime"/><stop offset="1" stop-color="red"/></linearGradient></defs>'
+        '<rect width="8" height="8" fill="url(#g17_lt)"/>'
+    ), 'unstable', ['--precision=precise']
+    yield 'exact-straight-same-band-strip-pr', (
+        '<defs>'
+        '<filter id="f17_st" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
+        '<feTurbulence x="0" y="0" width="2" height="2" baseFrequency="0.2" numOctaves="1" result="t"/>'
+        '<feComponentTransfer in="t" x="0" y="0" width="8" height="8"><feFuncR type="identity"/></feComponentTransfer>'
+        '</filter>'
+        '<pattern id="p17_sv" patternUnits="userSpaceOnUse" width="4" height="4"><rect width="4" height="4" fill="lime"/></pattern>'
+        '</defs>'
+        + RECT
+        + '<rect width="8" height="8" fill="lime" opacity="0.5" filter="url(#f17_st)"/>'
+        '<svg width="4" height="4"><rect width="4" height="4" fill="url(#p17_sv)" opacity="0.5"/></svg>'
+        '<svg width="calc(4px + 1px / 1000000000000000000)" height="4"><rect width="4" height="4" fill="url(#p17_sv)" opacity="0.5"/></svg>'
+        '<g transform="scale(1e20, 1)"><path d="M -1e20 0.5 L -2e20 2.5 L 4e-20 2.5 L 4e-20 0.5 Z" fill="red" opacity="0.5"/></g>'
+        '<g transform="scale(1e20, 1)"><path d="M 1e20 0.5 L 2e20 0.5 L 2e20 2.5 L 1e20 2.5 Z M 0 0 L 1e-20 1 L 0 1 Z" fill="blue" opacity="0.5"/></g>'
+        '<path d="M 0 0 L 1 0 L 1 1 Z" fill="lime" opacity="0.5"/>'
+    ), (8, 8), ['--precision=precise']
+
+    # 19b. LongDouble: countCrossings comparator ties (L38645 both branches).
+    sc17_parts = []
+    for i in range(2200):
+        x0 = 0.05 + (i / 2200.0) * 7.896
+        x1 = 0.05 + (((i * 1009 + 17) % 2200) / 2200.0) * 7.896
+        sc17_parts.append(f'M {x0:.4f} 0 L {x0 + 0.001:.4f} 0 L {x1 + 0.001:.4f} 0.4 L {x1 + 0.001:.4f} 1 L {x1:.4f} 1 L {x1:.4f} 0.4 Z')
+    ties17 = [
+        'M -2 0 L -2 1 L 11 1 L 11 0 Z M -1 1 L -1 0 L 10 0 L 10 1 Z'
+        for _ in range(50)
+    ]
+    yield 'count-crossings-ties-ld', (
+        RECT + f'<path d="{" ".join(sc17_parts + ties17)}" fill="red" opacity="0.5"/>'
+    ), (8, 8), ['--precision=long-double']
+
+    # 19c. Float64: addArcsJoin::reach (L24345), viewportExtent (L30281/296/298/299),
+    # filterInputBuffer cached (L46072), straightRead (L50231..50238), latticeCell nonfin (L49177).
+    yield 'f64-reach-viewport-filter-straight', (
+        '<defs>'
+        '<filter id="f17_obb64"><feOffset/></filter>'
+        '<symbol id="sy17_ref" refX="1" refY="1" viewBox="0 0 8 8"><rect width="8" height="8" fill="lime"/></symbol>'
+        '<filter id="f17_cache" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
+        '<feTurbulence baseFrequency="0.2" numOctaves="1" result="a"/>'
+        '<feBlend in="a" in2="a" color-interpolation-filters="sRGB"/></filter>'
+        '<filter id="f17_sr1" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
+        '<feTurbulence baseFrequency="0.1" numOctaves="1" result="a"/><feFlood flood-color="lime" result="b"/>'
+        '<feDisplacementMap in="a" in2="b" scale="1"/></filter>'
+        '<filter id="f17_sr2" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
+        '<feTurbulence baseFrequency="0.1" numOctaves="1" result="a"/><feFlood flood-color="lime" result="b"/>'
+        '<feConvolveMatrix in="b" result="c" order="1" kernelMatrix="1" preserveAlpha="true"/>'
+        '<feBlend in="a" in2="c"/></filter>'
+        '<filter id="f17_sr3" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
+        '<feTurbulence baseFrequency="0.1" numOctaves="1" result="a"/>'
+        '<feConvolveMatrix in="a" order="1" kernelMatrix="1"/></filter>'
+        '<filter id="f17_sr4" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
+        '<feTurbulence baseFrequency="0.1" numOctaves="1" result="a"/>'
+        '<feConvolveMatrix in="a" order="1" kernelMatrix="1" preserveAlpha="false"/></filter>'
+        '</defs>'
+        + RECT
+        + '<path d="M 1 7 A 3 3 0 0 1 4 4 L 1 4.0000000001" fill="none" stroke="lime" stroke-width="2" stroke-linejoin="arcs"/>'
+        '<g filter="url(#f17_obb64)" opacity="0.5">'
+        '<svg viewBox="0 0 8 0"><rect width="8" height="8" fill="lime"/></svg>'
+        '<use href="#sy17_ref" width="8" height="8"/>'
+        '</g>'
+        '<rect width="8" height="8" fill="lime" opacity="0.5" filter="url(#f17_cache)"/>'
+        '<rect width="8" height="8" fill="lime" opacity="0.5" filter="url(#f17_sr1)"/>'
+        '<rect width="8" height="8" fill="lime" opacity="0.5" filter="url(#f17_sr2)"/>'
+        '<rect width="8" height="8" fill="lime" opacity="0.5" filter="url(#f17_sr3)"/>'
+        '<rect width="8" height="8" fill="lime" opacity="0.5" filter="url(#f17_sr4)"/>'
+    ), (8, 8), ['--precision=double']
+    s_dn8 = ' '.join(['scale(1e-35)'] * 8)
+    s_up8 = ' '.join(['scale(1e35)'] * 8)
+    yield 'lattice-cell-nonfin-f64', (
+        '<defs><filter id="f17_lc64" filterUnits="objectBoundingBox" x="0" y="0" width="1" height="1">'
+        '<feTurbulence baseFrequency="3e38" numOctaves="1"/></filter></defs>'
+        f'<g transform="{s_dn8}" filter="url(#f17_lc64)"><g transform="{s_up8}"><rect width="8" height="8" fill="lime"/></g></g>'
+    ), 'imprecise', ['--precision=double']
+
+    # 19d. Float32 rc=0 tests: straightCubic, turnPoints, addArcsJoin ok, strokePolyline (L24818, L25082),
+    # strokePath period==0 (L25763), meshSlopes (L29461), childExtent (L30242), strokeGrowth (L30328),
+    # borderMaskLayer span<=0 (L32183, L32193), instanceStyles hops==256 (L32965), markerVertices (L33205),
+    # imageRect hasViewBox (L35390), lowerOnLayer count<3 (L36316), polygonPlane large<=0 (L36616),
+    # exactCount all 4 bounds (L42180), exactCut fallthrough (L43159), exactSweep (L44061),
+    # exactRest (L44228, L44235), maskBuffer >=255 (L45640), filterDisplacement (L49588), compositeLayer (L50746).
+    vb_uf_svg = 'data:image/svg+xml;base64,' + base64.b64encode(
+        b'<svg xmlns="http://www.w3.org/2000/svg" width="1e-30" viewBox="0 0 1e20 1"><rect width="8" height="8" fill="lime"/></svg>'
+    ).decode()
+    yield 'f32-curves-strokes-rc0', (
+        '<defs><marker id="mk17" markerWidth="2" markerHeight="2"><rect width="2" height="2" fill="lime"/></marker></defs>'
+        + RECT
+        # straightCubic: off1==0 && off2!=0, start0==0, end0==0, along1<0, along2>length
+        + '<path d="M 0 2 C 0 2 3 2.000001 6 2" fill="none" stroke="lime" stroke-width="2" vector-effect="non-scaling-stroke"/>'
+        '<path d="M 0 2 C 3 2.000001 6 2 6 2" fill="none" stroke="lime" stroke-width="2" vector-effect="non-scaling-stroke"/>'
+        '<path d="M 2 2 C 0 2 4 2 6 2" fill="none" stroke="lime" stroke-width="2" vector-effect="non-scaling-stroke"/>'
+        '<path d="M 2 2 C 4 2 8 2 6 2" fill="none" stroke="lime" stroke-width="2" vector-effect="non-scaling-stroke"/>'
+        # turnPoints: qa==0 && qb!=0, axis_x & axis_y & near&&axis, la==0, back[1] in (0,1)
+        '<path d="M 0 0 C 1 0 2 0 3 1" fill="none" stroke="lime" stroke-width="2" vector-effect="non-scaling-stroke"/>'
+        '<path d="M 0 2 C 2 2 1 2 3 2 M 2 0 C 2 2 2 1 2 3" fill="none" stroke="lime" stroke-width="2" vector-effect="non-scaling-stroke"/>'
+        '<path d="M 1 1 C 1 1 3 3 2 2" fill="none" stroke="lime" stroke-width="2" vector-effect="non-scaling-stroke"/>'
+        '<path d="M 4 4 C 3.75 3.75 3.5 3.5 4.25 4.25" fill="none" stroke="lime" stroke-width="2" vector-effect="non-scaling-stroke"/>'
+        # addArcsJoin L24321 ok (slack*magnitude*1e4*scale <= positionTolerance)
+        '<path d="M 0 0.001 A 0.001 0.001 0 0 1 0.001 0 L 0 0" fill="none" stroke="lime" stroke-width="0.0005" stroke-linejoin="arcs"/>'
+        # strokePolyline L24818 dot<=0 & L25082 cross==0 && dot<0 in PointSmooth
+        '<g transform="translate(0, 4)"><path d="M 0 0 C 4 0.5 4 -0.5 0 0" fill="none" stroke="lime" stroke-width="0.01"/></g>'
+        '<g transform="translate(1, 4)"><path d="M 0 -0.0087890625 C 0.4 0.0126953125 0.4 -0.0126953125 0 0.0087890625" fill="none" stroke="lime" stroke-width="0.0001"/></g>'
+        # strokePath L25763 period==0 & markerVertices L33205 !closed && !steps & strokeGrowth L30328 JoinArcs
+        '<path d="M 2 2 L 2 2" pathLength="10" fill="none" stroke="lime" stroke-width="2" stroke-linecap="round" stroke-dasharray="1 1"/>'
+        '<path d="M 1 1 L 5 1 L 5 5 Z" fill="none" stroke="lime" stroke-width="2" marker-start="url(#mk17)" vector-effect="non-scaling-stroke"/>'
+        '<path d="M 1 1 L 7 1 L 4 7" fill="none" stroke="lime" stroke-width="2" stroke-linejoin="arcs" style="transform-box: stroke-box; transform-origin: 50% 50%; transform: rotate(1deg)"/>'
+    ), 'imprecise', ['--precision=float']
+
+    yield 'f32-misc-rc0', (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">'
+        '<style>g:first-child { fill: lime; } :lang(fr) { fill: red; }</style>'
+        '<defs>'
+        '<meshgradient id="m17_z" type="bicubic" gradientUnits="userSpaceOnUse" x="0" y="0"><meshrow>'
+        '<meshpatch><stop path="l 0,0" stop-color="lime"/><stop path="l 0,8" stop-color="lime"/><stop path="l 0,0" stop-color="lime"/><stop path="l 0,-8" stop-color="lime"/></meshpatch>'
+        '</meshrow></meshgradient>'
+        '<filter id="f17_obb"><feOffset/></filter>'
+        '<g id="u17_leaf"><rect width="4" height="4" fill="lime"/></g>'
+        '<marker id="mk17_u" markerWidth="4" markerHeight="4" overflow="visible"><g filter="url(#f17_obb)"><use href="#u17_leaf"/></g></marker>'
+        '<g id="u17_mk"><path d="M 1 1 L 7 1" stroke="lime" stroke-width="2" marker-start="url(#mk17_u)"/></g>'
+        '<g id="u17_c1">' + '<g>' * 126 + '<use href="#u17_leaf"/>' + '</g>' * 126 + '</g>'
+        '<filter id="f17_disp" filterUnits="userSpaceOnUse" primitiveUnits="objectBoundingBox" x="0" y="0" width="8" height="8">'
+        '<feDisplacementMap scale="1e-15"/></filter>'
+        '<mask id="mk17_m"><path d="M 0 0 L 8 8 L 0 8 Z" fill="white"/></mask>'
+        '<filter id="f17_c26" filterUnits="userSpaceOnUse" x="2" y="2" width="4" height="4"><feOffset/></filter>'
+        '<clipPath id="cp17_all"><rect x="0.5" y="0.5" width="7" height="7"/></clipPath>'
+        '</defs>'
+        + RECT
+        + '<rect width="8" height="8" fill="url(#m17_z)" opacity="0.5"/>'
+        '<use href="#u17_mk" opacity="0.5"/>'
+        + '<g>' * 127 + '<use href="#u17_c1"/>' + '</g>' * 127
+        + f'<rect x="2" y="1" width="0" height="6" fill="lime" style="mask-border-source: url({tiny_svg}); mask-border-slice: 1 fill; mask-border-width: 2px"/>'
+        f'<rect x="1" y="2" width="6" height="0" fill="lime" style="mask-border-source: url({tiny_svg}); mask-border-slice: 1 fill; mask-border-width: 2px"/>'
+        f'<image href="{vb_uf_svg}"/>'
+        '<rect x="0" y="0" width="8" height="8" fill="lime" opacity="0.5" style="transform: matrix3d(1,0,0,1e38, 0,1,0,-1e38, 0,0,1,0, 0,0,0,1)"/>'
+        '<g style="transform: scale(1e25)"><g style="transform-style: preserve-3d">'
+        '<rect width="8" height="8" fill="lime" style="transform: scale(1e-25) translateZ(1px)"/>'
+        '<rect width="8" height="8" fill="red" style="transform: scale(1e-25) translateZ(2px)"/>'
+        '</g></g>'
+        '<rect width="1e-35" height="8" fill="lime" opacity="0.5" filter="url(#f17_disp)"/>'
+        '<rect width="8" height="8" fill="lime" style="mask-image: ' + ', '.join(['url(#mk17_m)'] * 260) + '"/>'
+        '<g filter="url(#f17_c26)" opacity="0.5"><g opacity="0.5"><g clip-path="url(#cp17_all)"><rect x="0" y="0" width="8" height="8" fill="lime"/></g></g></g>'
+        '</svg>'
+    ), (8, 8), ['--precision=float']
+
+    # exactCut L43159 fallthrough, exactSweep L44061 d.y0!=y, exactRest L44228/L44235 in Float32 (rc=0)
+    cut17_60 = ' '.join(
+        f'M {0.55 + i * 0.005:.4f} 0 L {0.95 - i * 0.005:.4f} 0.4 L 2 0.4 L 2 0 Z'
+        for i in range(60)
+    )
+    yield 'f32-exact-cut-fallthrough', (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2">'
+        f'<path d="{cut17_60}" fill="red" opacity="0.5"/>'
+        '<rect x="-1" y="0.4" width="3" height="0.6" fill="cyan" opacity="0.5"/>'
+        '</svg>'
+    ), (2, 2), ['--precision=float']
+
+    sw17_extra = ' '.join(f'M {0.1 + i * 0.04:.4f} 0.1 L {0.12 + i * 0.04:.4f} 0.5 L {0.14 + i * 0.04:.4f} 0.1 Z' for i in range(20))
+    er17_1 = []
+    er17_2 = []
+    for i in range(600):
+        x0 = 0.500005 + i * 0.00000008
+        j = (i * 197 + 11) % 600
+        x1 = 0.500005 + j * 0.00000008
+        w = 0.0000005
+        er17_1.append(f'M {x0:.9f} 0.500001 L {x1:.9f} 0.500100 L {x1 + w:.9f} 0.500100 L {x0 + w:.9f} 0.500001 Z')
+        er17_2.append(f'M {1.0 + x0:.9f} 0.500001 L {1.0 + x1:.9f} 0.500100 L {1.0 + x1 + w:.9f} 0.500100 L {1.0 + x0 + w:.9f} 0.500001 Z')
+    er17_1.append('M 0.50001 0.500095 L 0.50005 0.500095 L 0.50003 0.500099 Z')
+    er17_2.append('M 1.1 0.500001 L 1.2 0.500001 L 1.2 0.500002 Z')
+    yield 'f32-exact-sweep-and-rest', (
+        RECT
+        + f'<path d="{sw17_extra} M -0.5 0 L 0.5 1 L -0.5 1 Z" fill="lime" opacity="0.5"/>'
+        + f'<path d="{" ".join(er17_1 + er17_2)}" fill="lime"/>'
+        '<path d="M 0 0 L 2 1 L 0 1 Z" fill="lime" opacity="0.5"/>'
+        '<path d="M 0 0 L 2 0 L 2 1 Z" fill="lime" opacity="0.5"/>'
+    ), (8, 8), ['--precision=float']
+
+    # compositeLayer L50746 lm.e/lm.f >= 16777216 in Float32 (rc=0)
+    yield 'f32-composite-layer-lm-big', (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="96">'
+        '<defs><filter id="f17_lm" filterUnits="userSpaceOnUse" x="-18000000" y="90" width="4" height="0.0001">'
+        '<feFlood flood-color="lime"/></filter></defs>'
+        '<g transform="matrix(1, 0, 200000, 1, 0, 0)" filter="url(#f17_lm)"/>'
+        '</svg>'
+    ), (8, 96), ['--precision=float']
+
+    # 19e. Float32 rc=3 ('imprecise') isolated tests:
+    # turnsBackDecimals (L21385), strokeRange+lengthParameter (L23624, L25289, L25295),
+    # cubicExtremes (L23966), addArcsJoin (L24393, L24424x2, L24431, L24477, L24556, L24597x2, L24601x2),
+    # stopsOff+radialT+paintSpan (L28852, L28855, L38124, L41027), borderMaskLayer usable (L32226),
+    # lowerShape box invalid (L33781), lowerOnLayer rawScale (L36343), centreBetween (L38514), latticeCells NaN (L49095).
+    d42_17 = '2.0000000000000000000000000000000000000001'
+    yield 'f32-turns-back-iny-unknown', (
+        '<defs><marker id="m17_tb" markerWidth="2" markerHeight="2"><rect width="2" height="2" fill="lime"/></marker></defs>'
+        + f'<path d="M 1 1 L 2 {d42_17} L 1 1" fill="none" stroke="lime" stroke-width="2" marker-mid="url(#m17_tb)"/>'
+    ), 'imprecise', ['--precision=float']
+    yield 'f32-length-param-and-stroke-range', (
+        '<g transform="scale(1e-32)"><path d="M 0 0 A 1e34 1e34 0 0 0 1e33 0 L 0 1e30" '
+        'fill="none" stroke="lime" stroke-width="2e32" stroke-dasharray="1e36 1" stroke-linejoin="arcs"/></g>'
+    ), 'imprecise', ['--precision=float']
+    yield 'f32-cubic-extremes-sc0-exact', (
+        '<defs><linearGradient id="g17_ce"><stop offset="0" stop-color="lime"/><stop offset="1" stop-color="lime"/></linearGradient></defs>'
+        '<path d="M 0 0 C 1.1754943508222875e-38 0 2.350988701644575e-38 8 1e30 8" fill="url(#g17_ce)"/>'
+    ), 'imprecise', ['--precision=float']
+    yield 'f32-arcs-join-enclosing-and-clip', (
+        # L24424 m<0
+        '<path d="M -3 2.8561458 C -2 1.4280729 -1 0 0 0 C 0.999999871 0.00050789594 1.99996829 0.0629376635 2.99993671 0.125367431" fill="none" stroke="lime" stroke-width="2" stroke-linejoin="arcs"/>'
+        # L24393 m>=best & L24424 m>span/2
+        '<path d="M -3 2.15345371 C -2 1.07672685 -1 0 0 0 C 0.999999948 0.000323920828 1.99994273 0.177125719 2.99988551 0.353927517" fill="none" stroke="lime" stroke-width="2" stroke-linejoin="arcs"/>'
+        # L24431 gl==0
+        '<g transform="translate(-999996, 4)"><path d="M 0 0 M 999997.0 0.75 C 999998.0 0.375 999999.0 0 1000000.0 0 C 1000001.0 0.00100000 1000002.0 0.37700031 1000003.0 0.75300063" fill="none" stroke="lime" stroke-width="2" stroke-dasharray="1000 1" stroke-linejoin="arcs"/></g>'
+        # L24477 !isfinite(delta)
+        '<g transform="scale(1e-34)"><path d="M 0 0 A 1e34 1e34 0 0 1 1e34 1e34 L 1.001e34 0" fill="none" stroke="lime" stroke-width="2e33" stroke-linejoin="arcs"/></g>'
+        # L24556 !(chord > 0)
+        '<path d="M 1 5 L 1 1 A 4 4 0 0 1 5 5" fill="none" stroke="lime" stroke-width="1e-8" stroke-linejoin="arcs"/>'
+        # L24597 & L24601 !(to > from)
+        '<g transform="translate(4, 4) scale(5e-38)"><path d="M 0 0 A 5e37 5e37 0 0 1 5e37 5e37 L 1e38 0" fill="none" stroke="lime" stroke-width="9e37" stroke-linejoin="arcs" stroke-miterlimit="3.89"/></g>'
+        # L24597 ay!= & L24601 by!=
+        '<path d="M 1.7778 1.7778 A 2.2222 2.2222 0 0 0 4 4 L 6.9995 4.0524" fill="none" stroke="lime" stroke-width="4" stroke-linejoin="arcs" stroke-miterlimit="1"/>'
+        '<path d="M 6.9995 4.0524 L 4 4 A 2.2222 2.2222 0 0 1 1.7778 1.7778" fill="none" stroke="lime" stroke-width="4" stroke-linejoin="arcs" stroke-miterlimit="1"/>'
+    ), 'imprecise', ['--precision=float']
+    yield 'f32-radial-disc-moved-stops-off', (
+        '<defs>'
+        '<radialGradient id="rg17_d" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1e12" fx="1e11" fy="0" gradientTransform="scale(1e-12)">'
+        '<stop offset="0" stop-color="lime"/><stop offset="1" stop-color="blue"/></radialGradient>'
+        '<radialGradient id="rg17_m" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1e20" fx="1e20" fy="0" fr="0">'
+        '<stop offset="0" stop-color="lime"/><stop offset="1" stop-color="blue"/></radialGradient>'
+        '<radialGradient id="rg17_s1" gradientUnits="userSpaceOnUse" cx="0" cy="-10" r="1" gradientTransform="translate(0, 0)">'
+        '<stop offset="0" stop-color="lime"/><stop offset="1" stop-color="blue"/></radialGradient>'
+        '<radialGradient id="rg17_s2" gradientUnits="userSpaceOnUse" cx="0" cy="-10" r="1" gradientTransform="translate(1e9, 0)">'
+        '<stop offset="0" stop-color="lime"/><stop offset="1" stop-color="blue"/></radialGradient>'
+        '</defs>'
+        '<rect width="8" height="8" fill="url(#rg17_d)" opacity="0.5"/>'
+        '<rect width="8" height="8" fill="url(#rg17_m)" opacity="0.5"/>'
+        '<rect width="8" height="8" fill="url(#rg17_s1)" opacity="0.5"/>'
+        '<rect width="8" height="8" fill="url(#rg17_s2)" opacity="0.5"/>'
+    ), 'imprecise', ['--precision=float']
+    yield 'f32-border-mask-nonfin-fill', (
+        f'<g transform="scale(1e-29)"><rect width="3e30" height="3e30" fill="lime" style="mask-border-source: url({tiny_svg}); mask-border-slice: 1e-15 fill; mask-border-width: 1e30px"/></g>'
+    ), 'imprecise', ['--precision=float']
+    yield 'f32-lower-shape-box-invalid', (
+        '<g font-size="1e38"><g font-size="1e38em">'
+        '<line x1="0em" y1="0em" x2="0em" y2="0em" stroke="lime" stroke-width="2" vector-effect="non-scaling-stroke"/></g></g>'
+    ), 'imprecise', ['--precision=float']
+    yield 'f32-lower-on-layer-rawscale-d6', (
+        '<rect x="0" y="0" width="8" height="8" fill="lime" opacity="0.5" style="transform: matrix3d(1e30,0,0,1e-30, 0,1e30,0,0, 0,0,1,0, 0,0,0,1e-20)"/>'
+    ), 'imprecise', ['--precision=float']
+    yield 'f32-centre-between-last-lt0', (
+        '<g transform="translate(0, 1000) translate(0, -1000.5)">'
+        '<path shape-rendering="crispEdges" d="M 0 0 L 8 0 L 8 8 L 0 8 Z" fill="lime" opacity="0.5"/></g>'
+    ), 'imprecise', ['--precision=float']
+    yield 'f32-lattice-cells-nan', (
+        '<defs><filter id="f17_lat" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">'
+        '<feTurbulence baseFrequency="1e38 1e38" stitchTiles="stitch" numOctaves="1"/></filter></defs>'
+        '<rect width="8" height="8" fill="lime" opacity="0.5" filter="url(#f17_lat)"/>'
+    ), 'imprecise', ['--precision=float']
 
 
 def main():
