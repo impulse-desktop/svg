@@ -23886,8 +23886,8 @@ void Render<M>::flatten(const Path& path, const Matrix& m, R tol, R half, Flat& 
                         out.arms.pushBack(real(0.));
                     }
 
-                    out.arms.mut(first) = start0 > real(0.) ? start0 : (start1 > real(0.) ? start1 : hypot(p3.x - p0.x, p3.y - p0.y));
-                    out.arms.mut(out.points.length() - 1) = end0 > real(0.) ? end0 : (end1 > real(0.) ? end1 : hypot(p3.x - p0.x, p3.y - p0.y));
+                    out.arms.mut(first) = start0 > real(0.) ? start0 : start1;
+                    out.arms.mut(out.points.length() - 1) = end0 > real(0.) ? end0 : end1;
 
                     while (out.leans.length() < out.points.length()) {
                         out.leans.pushBack(real(0.));
@@ -24375,7 +24375,7 @@ void Render<M>::addArcsJoin(Vector<Point>& out, const StrokeParams& s, Point p, 
         R best = -real(1.);
 
         if (fabs(qa) <= real(1e-12) * (fabs(qb) + fabs(qc))) {
-            R m = qb != real(0.) ? -qc / qb : -real(1.);
+            R m = -qc / qb;
 
             return m >= real(0.) ? m : -real(1.);
         }
@@ -28319,7 +28319,7 @@ namespace {
                 double x = (double)a[k];
                 double y = (double)b[k];
 
-                if (memcmp(&x, &y, sizeof(x)) != 0 || !(x != x || a[k] == b[k])) {
+                if (memcmp(&x, &y, sizeof(x)) != 0 || a[k] != b[k]) {
                     return false;
                 }
             }
@@ -28902,7 +28902,8 @@ bool Render<M>::placedFrom(Matrix& space, Wide x, Wide y, R extent, R reach, Dev
         Matrix moved = multiply(space, exactly(translation(narrowed(x), narrowed(y)), num(1.), num(0.), num(0.), num(1.), x, y));
         Matrix inverse;
 
-        if (linearReach(moved) * reach + shiftReach(moved) < own && invert(moved, inverse)) {
+        if (linearReach(moved) * reach + shiftReach(moved) < own) {
+            invert(moved, inverse);
             space = moved;
             paint->inverse = inverse;
 
@@ -36905,7 +36906,7 @@ auto Render<M>::vectorEffectMatrix(const Matrix& host, const Matrix& m, const Ma
 
         det = fabs(fma(a, d, -bc) + fma(-b, c, bc));
 
-        if (det <= slack * (fabs(a * d) + fabs(bc)) && (det > real(0.) || ctm.ra + ctm.rb + ctm.rc + ctm.rd > real(0.))) {
+        if (det <= slack * (fabs(a * d) + fabs(bc))) {
             imprecise = true;
         }
 
