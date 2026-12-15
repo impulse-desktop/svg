@@ -45940,7 +45940,7 @@ bool Render<M>::consumesInput(const FilterRun& run, int index, const Plane& in) 
         return run.backgroundAlphaReaders == 1;
     }
 
-    return run.readers[index] == 1;
+    return index >= 0 && run.readers[index] == 1;
 }
 
 template <class M>
