@@ -1462,6 +1462,24 @@ stored unit, and a pixel's value is within half a stored unit of exact
 unless more than 2048 of its parts are taken so. Over the corpus at
 256 px, 2 of the 15.8 million pixels cut take any part so, 4 at most.
 
+A program's cut is bounded too: the work of its cuts and sweeps is
+counted, a level's by the edges kept across it and a sweep's gap by its
+slots, and past 2^24 and 2^14 more for each pixel of the box it cuts in
+the cut ends, the pixel it is in and those not yet cut staying as the
+product of shares left them, in every mode and without a note. The bound
+is for input made to be slow, as the fuzzer makes it: `exact-work-limit`,
+combs of slivers laid over each other by `use` on 64 by 32 pixels, took
+11 seconds in float and takes 0.5, and three of the fuzzer's 169 seeds,
+drawn 64 pixels a side, take over four minutes without it and under
+three seconds with it. It grows with the pixels as a drawing's work
+does, so that no corpus file reaches it: the most a pass takes over the
+corpus at 256 px is 250 million (inkscape/c69528e29bc146f2), a quarter
+of what a pass over that many pixels may take, and at 1024 px 299
+million (gecko's explosive-use), under a fiftieth. At 2^24 for a pass of
+any size 8 files reached it at 256 px and 4 at 1024: at 256, up to 4961
+of a file's pixels were left as products, off by up to 253/255, to spare
+0.4 seconds at most.
+
 The cut is past the speed budget (`tst/spec/README.md`: 1-2% in all, 10%
 on a file). Over the corpus at 256 px the drawing takes 1.30 times as
 long in all, 1.24 times as long per file at the median and 2.41 at the

@@ -41728,9 +41728,11 @@ namespace {
     // along x. For the parts of a pixel cut: the edges spanning a level,
     // and the parts' edges, windings left of them at their tops, the
     // changes down them and their levels, a stack of each with its top.
-    // Bound exact pixel cutting per pass so adversarial stacked geometry
-    // falls back to the already rasterized pixels instead of timing out.
-    static constexpr size_t exactWorkLimit = (size_t)1 << 24;
+    // The work a pass may take cutting its pixels, and what each pixel of
+    // its box adds to that: past them the pixels not yet cut stay as the
+    // raster left them, so that geometry stacked to be slow ends (D64).
+    static constexpr u64 exactWorkLimit = (u64)1 << 24;
+    static constexpr u64 exactPixelWork = (u64)1 << 14;
 
     template <class M>
     struct Render<M>::ExactScratch {
@@ -41762,7 +41764,8 @@ namespace {
         size_t liveRegionCount = 0;
         size_t liveEdgeCount = 0;
         size_t liveFlatCount = 0;
-        size_t work = 0;
+        u64 work = 0;
+        u64 limit = exactWorkLimit;
         u64 pixel = 0;
         Vector<u32> active;
         Vector<i64> winding;
@@ -43225,7 +43228,7 @@ void Render<M>::exactCut(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y
 
         // Past its share, the rest of the part is cut as four, or taken by
         // its centre.
-        if (work > budget || s.work > exactWorkLimit) {
+        if (work > budget || s.work > s.limit) {
             s.levelTop = levelFirst;
             s.withinTop = withinFirst;
             s.changeTop = changeFirst;
@@ -43872,7 +43875,7 @@ auto Render<M>::exactSweep(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R
 
         height(at);
 
-        if (swaps > budget || s.work > exactWorkLimit) {
+        if (swaps > budget || s.work > s.limit) {
             stopped = true;
             break;
         }
@@ -44024,7 +44027,7 @@ auto Render<M>::exactSweep(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R
 // the edges not cut, at y0, and their changes below.
 template <class M>
 void Render<M>::exactRest(ExactPlan& plan, ExactScratch& s, R x0, R x1, R y0, R y1, u32 depth, size_t edgeFirst, size_t edgeCount, size_t baseFirst, size_t eventFirst, size_t eventCount) {
-    if (s.work > exactWorkLimit) {
+    if (s.work > s.limit) {
         return;
     }
 
@@ -44652,7 +44655,7 @@ void Render<M>::exactPixel(Raster& r, ExactPlan& plan, ExactScratch& s, int px, 
     s.changeTop = 0;
     exactCut(plan, s, x0, x1, y0, y1, 0, 0, s.near.length(), 0, 0, s.events.length());
 
-    if (s.work > exactWorkLimit) {
+    if (s.work > s.limit) {
         for (u32 g : s.active) {
             slotOf[g] = noExact;
         }
@@ -44973,7 +44976,7 @@ void Render<M>::exactRow(Raster& r, ExactPlan& plan, ExactScratch& s, const Plan
     size_t enterAt = 0;
     size_t flatAt = 0;
 
-    for (size_t c = 0; c < cutCount && s.work <= exactWorkLimit; c++) {
+    for (size_t c = 0; c < cutCount && s.work <= s.limit; c++) {
         int x = cuts[c];
         u32 col = (u32)(x - lo);
         R left = real(x);
@@ -45152,6 +45155,8 @@ void Render<M>::exactPass(Raster& r, const Lowering& l, const Op* ops, u32 count
 
     ExactScratch s(ctx);
     size_t regions = plan.regions.length();
+
+    s.limit += (u64)span * (u64)(within.y1 - within.y0) * exactPixelWork;
 
     for (size_t g = 0; g < regions; g++) {
         s.slot.pushBack(noExact);
@@ -45363,7 +45368,7 @@ void Render<M>::exactPass(Raster& r, const Lowering& l, const Op* ops, u32 count
 
             exactRow(r, plan, s, plane, row, y, y - y0, cuts.data() + first, last - first, flatStarts[(size_t)(y - y0)], flatStarts[(size_t)(y - y0) + 1]);
 
-            if (s.work > exactWorkLimit) {
+            if (s.work > s.limit) {
                 return;
             }
         }
