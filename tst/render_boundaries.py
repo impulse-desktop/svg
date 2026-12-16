@@ -2896,6 +2896,28 @@ def cases():
         f'<rect x="0" y="0" width="calc(({big20_col} + ({big15} + {adds4500})) * 0 + 8)" height="8" fill="lime"/>'
     ), (8, 8), ['--precision=precise']
 
+    # The precise mode's numbers taken to their nearest doubles, where a
+    # pattern's key hashes them and a math function's length is kept: a
+    # root font size of negative zero; a tile's map and its origin past
+    # the doubles either way, in a number's own words, by a viewBox
+    # 2^-1060 wide; a map past them of a number past its words, whole by
+    # a tile 1e-700 wide and a fraction by one 3e-1300 wide; and lengths
+    # half way between two doubles, 1 + 3 * 2^-53 with nothing left, which
+    # goes to the even one above, and a quotient with a remainder left.
+    hair = str(5 ** 1060)
+    hair = '0.' + '0' * (1060 - len(hair)) + hair
+    tiles = [('k_zero', '2', ''), ('k_far', '2', f' viewBox="1 0 {hair} 2" preserveAspectRatio="none"'), ('k_big', '1e-700', ''), ('k_third', '3e-1300', '')]
+    yield 'exact-double-keys', (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8" font-size="-0">'
+        '<defs>'
+        + ''.join(f'<pattern id="{name}" width="{width}" height="2" patternUnits="userSpaceOnUse"{more}><rect width="{width}" height="2" fill="lime"/></pattern>' for name, width, more in tiles)
+        + '</defs>'
+        + ''.join(f'<rect width="4" height="4" fill="url(#{name})"/>' for name, width, more in tiles)
+        + '<rect x="calc(9007199254740995px / 9007199254740992)" width="1" height="1" fill="lime"/>'
+        '<rect x="calc(9016206453995733992px / 9016206453995732991)" width="1" height="1" fill="lime"/>'
+        + RECT + '</svg>'
+    ), GREEN, ['--precision=precise']
+
 
 def main():
     binary = str(Path(sys.argv[1]).resolve())

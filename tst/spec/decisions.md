@@ -929,6 +929,14 @@ against its annulus, a polyline that wiggles by a thousandth of a pixel
 against its band, and a cubic hooked back a hair at its start, whose tip's
 outline points lie thousandths of a pixel apart, some behind the chord.
 
+The precise mode keeps every point. The leeway is for speed, and that
+mode is the reference the others are measured against (D62): leaving
+points out would move the reference by what the others may be off, and
+in its numbers the test of a point against its chord, a product of four
+lengths, costs more than the edges it spares. With the points left out
+the units and expected drawings take it 1.35 times as long; of the 1571
+it draws, 63 come out otherwise, by 1/255.
+
 ## D61. A drawing is made at a precision it reports it lacks
 
 `svg_document_render` takes a precision: float, double, long double
@@ -951,11 +959,17 @@ lacks precision and decides as the value says. The exact cases the
 renderer recognizes in computed geometry take a tolerance, by what a
 wrong outcome costs:
 
-- Coverage, 2^-10 px: whole tile and repeat counts, layer and pixel
-  boxes, a layer placed on whole pixels; a dash that ends at a vertex;
-  tiles that fill a background or border image area, and one that passes
-  it. Taking the case wrongly moves coverage by under 2^-10 px. A pixel
-  box's side is noted only where the two pixels it could take are apart
+- Coverage, 2^-10 px: whole tile and repeat counts, a layer placed on
+  whole pixels; a dash that ends at a vertex; tiles that fill a
+  background or border image area, and one that passes it. Taking the
+  case wrongly moves coverage by under 2^-10 px.
+- A box's side, 2^-17 px: a layer's or a pixel box's side that near a
+  whole pixel is on it, else the box takes the pixel the side reaches
+  into. That is half a stored unit of coverage, the most of a pixel no
+  stored value shows; a side taken onto the pixel's edge from further in
+  left out a share that what is drawn next may make opaque, as a gamma
+  does the alpha of a flood 0.00009 px wide (`filter-pixel-box-epsilon`).
+  A side is noted only where the two pixels it could take are apart
   within the limit it is clamped to.
 - Sampling, 2^-20 px: an image on its native grid or placed on whole
   pixels, a pixelated image at a whole multiple, a nearest texel on a
@@ -1263,7 +1277,16 @@ mode parses a path for each drawing, and its tables of numbers are made
 where they are used.
 
 Every operation is carried out at once and exactly: nothing is put off
-or bounded in doubles, and the mode holds no double. A drawing whose
+or bounded in doubles, and the mode holds no double. What it decides, it
+decides in its own numbers, as it computes: how a stroke's cubic is
+divided, where a dash is cut along one, and which pixels a mesh's
+triangle takes and what they hold were for a time decided in doubles and
+only then computed exactly, a triangle's pixels within a bound on the
+doubles' error. The units and expected drawings took 7% less time so,
+201 seconds for 216, and one of the 1576 drawn came out otherwise, in
+one pixel by 1/255; but a drawing the mode is asked for is one the
+doubles did not do for, and a decision made in them rests on their
+rounding wherever it is near its bound. A drawing whose
 exact numbers grow past 2^21 bits is not one it can draw, and fails as
 unstable through the fail of its context: the sum of one and
 e^(−5·10^7), which a Gaussian of deviation 10^−4 takes, has 72 million,
@@ -1277,6 +1300,25 @@ most of its time goes to the greatest common divisors that keep them in
 lowest terms; left unreduced they grow past any use. The units and
 expected drawings took 2.3 times as long as when operations were put
 off and bounded in doubles.
+
+Its work at one precision is bounded. The limbs of the numbers it makes
+are counted, and a drawing that makes more than 400 million and 25
+thousand more for each pixel of its image, times one at 64 bits and one
+more at each precision after, seven at 4096, fails as unstable too,
+through the fail of its context. The bound is for input made to be
+slow: the fuzzer draws its inputs 64 pixels a side and gives each two
+minutes, which some took whole, and with the bound the slowest of its
+169 seeds takes 6 seconds. It ends drawings the mode would finish as
+well. Of the units and expected drawings, eight it drew before the
+bound, in 20 to 360 seconds, fail by it: `raster-work-limit`, at 54
+times the bound, `raster-fan-scan`, `stroke-folded-open`,
+`stroke-half-ellipse-caps`, `stroke-round-dash-union`,
+`stroke-ellipse-normal-probes`, `stroke-hairpin-subdivision` and
+`stroke-hairpin-tip`, at 1.004 times; `stroke-wider-than-shape` is
+drawn at 0.90 of it. The other modes draw all of them, so no unit
+reaches the precise mode for them. `exact-work-limit` of
+`tst/render_boundaries.py` multiplies numbers of 62 thousand bits past
+the bound.
 
 It reads the document's numbers as they are written, exactly: the decimal
 of each number a token, a length, path data or a mesh's edges give,

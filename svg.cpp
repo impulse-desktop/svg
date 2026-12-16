@@ -23474,51 +23474,8 @@ void Render<M>::strokePiece(Flat& out, Point p0, Point p3, const Powers& q, R ta
     R bend = sqrt(real(8.0) * turn);
     int head;
     int tail;
-    using Parse = Render<ParseMode>;
-    typename Parse::Powers dq{};
-    typename Parse::PieceEnds dends{};
-    double dbend = 0.;
-
-    if constexpr (M::exact) {
-        // Choosing subdivision counts and parameters does not alter the curve's
-        // exact evaluation (addCurvePoint still evaluates in Exact). Scale by a
-        // power of two into double so refinements, openness and bendParameters
-        // avoid multi-limb roots/atan2/GCD while returning dyadic parameters.
-        R peak = maxf(maxf(maxf(fabs(q.a.x), fabs(q.a.y)), maxf(fabs(q.b.x), fabs(q.b.y))), maxf(maxf(fabs(q.c.x), fabs(q.c.y)), maxf(maxf(fabs(q.middle.x), fabs(q.middle.y)), maxf(maxf(fabs(q.last.x), fabs(q.last.y)), maxf(maxf(fabs(q.span.x), fabs(q.span.y)), maxf(half, tol))))));
-        int shift = ilogb(peak);
-        auto scaled = [&](R v) {
-            return (double)ldexp(v, -shift);
-        };
-        auto dp = [&](DPoint p) {
-            return typename Parse::DPoint{scaled(p.x), scaled(p.y)};
-        };
-        double dta = (double)ta;
-        double dtb = (double)tb;
-        double dstep = (double)step;
-        double dhalf = scaled(half);
-        double dtol = scaled(tol);
-        double dturn = (double)turn;
-        auto& base = reader();
-
-        dq = typename Parse::Powers{dp(q.a), dp(q.b), dp(q.c), dp(q.middle), dp(q.last), dp(q.span)};
-        dbend = (double)bend;
-        head = base.refinements(dq, dta, dstep, 1.0, cuspA, dturn, dtol);
-        tail = base.refinements(dq, dtb, dstep, -1.0, cuspB, dturn, dtol);
-        dends = typename Parse::PieceEnds{
-            base.powerAt(dq, dta),
-            base.powerAt(dq, dtb),
-            capA,
-            capB,
-            base.openness(dq, dta, dhalf),
-            base.openness(dq, dtb, dhalf),
-            dhalf,
-            dtol,
-            dturn,
-        };
-    } else {
-        head = refinements(q, ta, step, real(1.0), cuspA, turn, tol);
-        tail = refinements(q, tb, step, -real(1.0), cuspB, turn, tol);
-    }
+    head = refinements(q, ta, step, real(1.0), cuspA, turn, tol);
+    tail = refinements(q, tb, step, -real(1.0), cuspB, turn, tol);
 
     Vector<R> ts(ctx);
 
@@ -23543,27 +23500,11 @@ void Render<M>::strokePiece(Flat& out, Point p0, Point p3, const Powers& q, R ta
     // what their normals leave.
     Vector<R> all(ctx);
 
-    if constexpr (M::exact) {
-        auto& base = reader();
-        Vector<double> sub(ctx);
+    PieceEnds ends{powerAt(q, ta), powerAt(q, tb), capA, capB, openness(q, ta, half), openness(q, tb, half), half, tol, turn};
 
-        for (size_t i = 1; i < ts.length(); i++) {
-            sub.clear();
-            base.bendParameters(dq, (double)ts[i - 1], (double)ts[i], dbend, dends, 24, sub);
-
-            for (double dt : sub) {
-                all.pushBack(real(dt));
-            }
-
-            all.pushBack(ts[i]);
-        }
-    } else {
-        PieceEnds ends{powerAt(q, ta), powerAt(q, tb), capA, capB, openness(q, ta, half), openness(q, tb, half), half, tol, turn};
-
-        for (size_t i = 1; i < ts.length(); i++) {
-            bendParameters(q, ts[i - 1], ts[i], bend, ends, 24, all);
-            all.pushBack(ts[i]);
-        }
+    for (size_t i = 1; i < ts.length(); i++) {
+        bendParameters(q, ts[i - 1], ts[i], bend, ends, 24, all);
+        all.pushBack(ts[i]);
     }
 
     R from = ta;
@@ -25253,54 +25194,39 @@ auto Render<M>::arcLength(const Powers& q, R t0, R t1) -> R {
 // steps along the speed, kept between the two.
 template <class M>
 auto Render<M>::lengthParameter(const Powers& q, R t0, R t1, R length, R whole) -> R {
-    if constexpr (M::exact) {
-        using Parse = Render<ParseMode>;
-        R peak = maxf(maxf(maxf(fabs(q.a.x), fabs(q.a.y)), maxf(fabs(q.b.x), fabs(q.b.y))), maxf(maxf(fabs(q.c.x), fabs(q.c.y)), maxf(maxf(fabs(q.middle.x), fabs(q.middle.y)), maxf(maxf(fabs(q.last.x), fabs(q.last.y)), maxf(maxf(fabs(q.span.x), fabs(q.span.y)), maxf(length, whole))))));
-        int shift = ilogb(peak);
-        auto scaled = [&](R v) {
-            return (double)ldexp(v, -shift);
-        };
-        auto dp = [&](DPoint p) {
-            return typename Parse::DPoint{scaled(p.x), scaled(p.y)};
-        };
-        typename Parse::Powers dq{dp(q.a), dp(q.b), dp(q.c), dp(q.middle), dp(q.last), dp(q.span)};
+    R lo = t0;
+    R hi = t1;
+    R t = t0 + (t1 - t0) * (length / whole);
+    R eps = maxf(real(M::roundoff), real(1e-12));
+    R lengthTol = eps * real(4.) * whole;
+    R paramTol = eps * real(4.) * (t1 - t0);
 
-        return real(reader().lengthParameter(dq, (double)t0, (double)t1, scaled(length), scaled(whole)));
-    } else {
-        R lo = t0;
-        R hi = t1;
-        R t = t0 + (t1 - t0) * (length / whole);
-        R eps = maxf(real(M::roundoff), real(1e-12));
-        R lengthTol = eps * real(4.) * whole;
-        R paramTol = eps * real(4.) * (t1 - t0);
+    for (int k = 0; k < 48; k++) {
+        R at = arcLength(q, t0, t);
+        R diff = at - length;
 
-        for (int k = 0; k < 48; k++) {
-            R at = arcLength(q, t0, t);
-            R diff = at - length;
-
-            if (diff < real(0.)) {
-                lo = t;
-            } else {
-                hi = t;
-            }
-
-            if (fabs(diff) <= lengthTol || hi - lo <= paramTol) {
-                break;
-            }
-
-            DPoint v = powerVelocity(q, t);
-            R speed = real(3.0) * lengthOf(v.x, v.y);
-            R next = speed > real(0.) ? t - diff / speed : (lo + hi) * real(0.5);
-
-            if (!(next > lo && next < hi)) {
-                next = (lo + hi) * real(0.5);
-            }
-
-            t = next;
+        if (diff < real(0.)) {
+            lo = t;
+        } else {
+            hi = t;
         }
 
-        return t;
+        if (fabs(diff) <= lengthTol || hi - lo <= paramTol) {
+            break;
+        }
+
+        DPoint v = powerVelocity(q, t);
+        R speed = real(3.0) * lengthOf(v.x, v.y);
+        R next = speed > real(0.) ? t - diff / speed : (lo + hi) * real(0.5);
+
+        if (!(next > lo && next < hi)) {
+            next = (lo + hi) * real(0.5);
+        }
+
+        t = next;
     }
+
+    return t;
 }
 
 template <class M>
@@ -29582,93 +29508,8 @@ void Render<M>::meshTriangle(u16* buffer, int width, int height, const MeshVerte
     int x1 = (int)ceil(minf(maxf(maxf(a.p.x, maxf(b.p.x, c.p.x)), real(0.)), real(width)));
     int y1 = (int)ceil(minf(maxf(maxf(a.p.y, maxf(b.p.y, c.p.y)), real(0.)), real(height)));
 
-    double ax = 0.;
-    double ay = 0.;
-    double bx = 0.;
-    double by = 0.;
-    double cx = 0.;
-    double cy = 0.;
-    double dturn = 0.;
-    double ac[4] = {};
-    double bc[4] = {};
-    double cc[4] = {};
-
-    if constexpr (M::exact) {
-        ax = (double)a.p.x;
-        ay = (double)a.p.y;
-        bx = (double)b.p.x;
-        by = (double)b.p.y;
-        cx = (double)c.p.x;
-        cy = (double)c.p.y;
-        dturn = (double)turn;
-
-        for (int k = 0; k < 4; k++) {
-            ac[k] = (double)a.c[k];
-            bc[k] = (double)b.c[k];
-            cc[k] = (double)c.c[k];
-        }
-    }
-
     for (int y = y0; y < y1; y++) {
         for (int x = x0; x < x1; x++) {
-            if constexpr (M::exact) {
-                auto edgeEpsOf = [](double ux, double uy, double vx, double vy, double px, double py) {
-                    double dx = __builtin_fabs(vx - ux);
-                    double dy = __builtin_fabs(vy - uy);
-                    double pxu = __builtin_fabs(px - ux);
-                    double pyu = __builtin_fabs(py - uy);
-                    double mx = __builtin_fabs(ux) + __builtin_fabs(vx) + __builtin_fabs(px);
-                    double my = __builtin_fabs(uy) + __builtin_fabs(vy) + __builtin_fabs(py);
-
-                    return 1e-12 * (dx * pyu + dy * pxu + mx * (dy + pyu) + my * (dx + pxu));
-                };
-                double dpx = (double)x + 0.5;
-                double dpy = (double)y + 0.5;
-                double ea0 = ((cx - bx) * (dpy - by) - (cy - by) * (dpx - bx)) * dturn;
-                double epsA = edgeEpsOf(bx, by, cx, cy, dpx, dpy);
-
-                if (ea0 < -epsA) {
-                    continue;
-                }
-
-                double eb0 = ((ax - cx) * (dpy - cy) - (ay - cy) * (dpx - cx)) * dturn;
-                double epsB = edgeEpsOf(cx, cy, ax, ay, dpx, dpy);
-
-                if (eb0 < -epsB) {
-                    continue;
-                }
-
-                double ec0 = ((bx - ax) * (dpy - ay) - (by - ay) * (dpx - ax)) * dturn;
-                double epsC = edgeEpsOf(ax, ay, bx, by, dpx, dpy);
-
-                if (ec0 < -epsC) {
-                    continue;
-                }
-
-                if (!linear && ea0 > epsA && eb0 > epsB && ec0 > epsC) {
-                    double sum0 = ea0 + eb0 + ec0;
-                    double tol = (2. * (epsA + epsB + epsC) / sum0 + 1e-12) * 65535. + 1e-5;
-                    u16 fast[4];
-                    bool settled = true;
-
-                    for (int k = 0; k < 4; k++) {
-                        double s = __builtin_fmin(__builtin_fmax((ea0 * ac[k] + eb0 * bc[k] + ec0 * cc[k]) / sum0 * 65535., 0.), 65535.);
-
-                        if (!(__builtin_fabs(s - __builtin_floor(s) - 0.5) > tol)) {
-                            settled = false;
-                            break;
-                        }
-
-                        fast[k] = (u16)(s + 0.5);
-                    }
-
-                    if (settled) {
-                        memcpy(buffer + ((size_t)y * width + x) * 4, fast, sizeof(fast));
-                        continue;
-                    }
-                }
-            }
-
             R px = real(x) + real(0.5);
             R py = real(y) + real(0.5);
             R ea = edgeSide(b.p, c.p, px, py) * turn;
