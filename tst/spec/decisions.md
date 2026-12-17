@@ -953,13 +953,33 @@ against its annulus, a polyline that wiggles by a thousandth of a pixel
 against its band, and a cubic hooked back a hair at its start, whose tip's
 outline points lie thousandths of a pixel apart, some behind the chord.
 
-The precise mode keeps every point. The leeway is for speed, and that
-mode is the reference the others are measured against (D62): leaving
-points out would move the reference by what the others may be off, and
-in its numbers the test of a point against its chord, a product of four
-lengths, costs more than the edges it spares. With the points left out
-the units and expected drawings take it 1.35 times as long; of the 1571
-it draws, 63 come out otherwise, by 1/255.
+The precise mode passes over the same points: it draws with the same
+algorithms (D62), and this test is one of them. Made of its numbers
+alone the test was dear. A point of a stroke's outline is there a
+fraction of a thousand bits and more, its denominator its own, and with
+the test's products of four such lengths the units and expected drawings
+took 1.35 times as long and a sample of the corpus, every hundredth
+file, 1.77 times. So a contour's points are first placed in whole steps
+of a power of two, each between two steps a word holds, and the test is
+made of those brackets in words of 128 and 256 bits: where it holds, or
+fails, for every number in the brackets it does for the points, and
+where the brackets do not tell, at a right angle or a point on the
+test's very bound, the numbers themselves are taken. The decisions are
+the numbers' own: each of the 1574 drawings and 188 corpus files that
+the test made of the numbers alone draws comes out the same, and a
+build that makes both tests of every point found none they differ on.
+In the corpus sample the brackets tell 95 tests of 100, and the placing
+and the tests left to the numbers are a third of a hundredth of the
+mode's work. The units and expected drawings take 0.96 of the time they
+took with every point kept and the corpus sample 1.05: a chord between
+two points kept is a longer fraction than the short steps it stands
+for, and the exact pixels (D64) cost more to cut by it, in some
+drawings twice the work. Of the 1579 drawings the mode drew with every
+point kept, 65 come out otherwise; `outline-points-passed` in
+`tst/render_boundaries.py` is a ring two of whose pixels were a level
+off the other modes'. A contour wider than 2^50 px has no such places,
+and points nearer each other than 2^-59 of their contour's width are
+one to them: there every test is made of the numbers.
 
 ## D61. A drawing is made at a precision it reports it lacks
 
@@ -1326,20 +1346,23 @@ expected drawings took 2.3 times as long as when operations were put
 off and bounded in doubles.
 
 Its work at one precision is bounded. The limbs of the numbers it makes
-are counted, and a drawing that makes more than 400 million and 25
-thousand more for each pixel of its image, times one at 64 bits and one
-more at each precision after, seven at 4096, fails as unstable too,
+are counted, and a drawing that makes more than a thousand million and
+25 thousand more for each pixel of its image, times one at 64 bits and
+one more at each precision after, seven at 4096, fails as unstable too,
 through the fail of its context. The bound is for input made to be
 slow: the fuzzer draws its inputs 64 pixels a side and gives each two
 minutes, which some took whole, and with the bound the slowest of its
-169 seeds takes 6 seconds. It ends drawings the mode would finish as
-well. Of the units and expected drawings, eight it drew before the
-bound, in 20 to 360 seconds, fail by it: `raster-work-limit`, at 54
-times the bound, `raster-fan-scan`, `stroke-folded-open`,
-`stroke-half-ellipse-caps`, `stroke-round-dash-union`,
-`stroke-ellipse-normal-probes`, `stroke-hairpin-subdivision` and
-`stroke-hairpin-tip`, at 1.004 times; `stroke-wider-than-shape` is
-drawn at 0.90 of it. The other modes draw all of them, so no unit
+169 seeds takes 10 seconds. It was 400 million while the mode kept
+every point of a stroke's outline (D60): `huge-coordinates`, shapes
+10^38 px wide and a ring 10^-38 px thin, whose points whole steps do
+not tell apart, makes 2.1 times that with the points passed over, and
+the mode is to draw it. The bound ends drawings the mode would finish
+as well. Of the units and expected drawings, five it drew before the
+bound, in 20 to 320 seconds, fail by it: `raster-work-limit`, at 27
+times the bound, `stroke-round-dash-union`, `stroke-folded-open`,
+`raster-fan-scan` and `stroke-half-ellipse-caps`, at 1.7 times;
+`stroke-hairpin-subdivision` is drawn at 0.89 of it and
+`huge-coordinates` at 0.87. The other modes draw the five, so no unit
 reaches the precise mode for them. `exact-work-limit` of
 `tst/render_boundaries.py` multiplies numbers of 62 thousand bits past
 the bound.

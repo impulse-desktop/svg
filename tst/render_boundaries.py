@@ -2986,6 +2986,17 @@ def cases():
     yield 'precise-hue-angle-as-written', turned + RECT.replace('/>', ' filter="url(#turned)"/>'), GREEN, ['--precision=precise']
     lit = '<filter id="lit" x="0" y="0" width="1" height="1"><feDiffuseLighting lighting-color="lime"><feDistantLight azimuth="100000000000000000000080" elevation="100000000000000000000170"/></feDiffuseLighting></filter>'
     yield 'precise-light-angle-as-written', lit + RECT.replace('lime', 'red').replace('/>', ' filter="url(#lit)"/>'), GREEN, ['--precision=precise']
+    # The precise mode passes over the points of a stroke's outline that
+    # the others do, within 2^-9 px of a chord: a ring's pixels are theirs.
+    # With every point kept two of them were a level off.
+    ring = '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><circle cx="4" cy="4" r="2" fill="none" stroke="lime" stroke-width="1.5"/></svg>'
+    passed = {(3, 1): (0, 255, 0, 174), (3, 2): (0, 255, 0, 224), (0, 0): (0, 0, 0, 0)}
+    for mode in ('double', 'long-double', 'precise'):
+        yield 'outline-points-passed-' + mode, ring, (8, 8, passed), ['--precision=' + mode]
+    # A contour 2^67 px long has no places in whole steps a word holds, and
+    # its points are tested as the numbers they are: the middle one of
+    # three along a line is passed over.
+    yield 'precise-outline-wide-contour', '<path d="M -1e20 4 L 4 4 L 1e20 4" fill="none" stroke="lime" stroke-width="20"/>', GREEN, ['--precision=precise']
 
 
 def main():

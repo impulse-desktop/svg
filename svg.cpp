@@ -2037,7 +2037,7 @@ namespace {
     // plus a per-pixel allowance scaled by pass depth: bounds superlinear
     // gcd/multiply chains on adversarial inputs while leaving ample headroom
     // for legitimate large drawings.
-    static constexpr u64 exactLimbWorkLimit = 400000000ull;
+    static constexpr u64 exactLimbWorkLimit = 1000000000ull;
     static constexpr u64 exactPixelWorkLimit = 25000ull;
 
     // An integer: its magnitude's limbs, least significant first, none high
@@ -2146,6 +2146,25 @@ namespace {
 
     using ExactWide = __int128;
     using ExactUnsigned = unsigned __int128;
+
+    // A whole number between two, lo <= it <= hi: a number of the precise
+    // mode by the steps it lies between (ExactState::exactPlaces), and
+    // what the sums and products of such numbers come to.
+    struct Bracket {
+        i64 lo;
+        i64 hi;
+    };
+
+    struct BracketWide {
+        ExactWide lo;
+        ExactWide hi;
+    };
+
+    // A whole number of 256 bits, none below zero.
+    struct ExactWidest {
+        ExactUnsigned hi;
+        ExactUnsigned lo;
+    };
 
     // 5^e for e to 27, the powers a word holds.
     static constexpr u64 exactFives[28] = {
@@ -3271,6 +3290,9 @@ namespace {
         const Rational* atanOf(const Rational& q);
         const Rational* rootOf(const Rational& q, u64 n);
         const Rational* exactRational(const Exact& x0);
+        BigInt exactFloor(const Exact& a, i64 s, bool& whole);
+        template <typename F>
+        bool exactPlaces(size_t count, F at, Bracket* places, u32& twos);
         Exact exactHalfPi(bool below);
         Exact exactWhole(const Exact& a0, ExactRounding mode);
         Exact fabsOf(const Exact& a0);
@@ -5357,6 +5379,93 @@ const Rational* ExactState::exactRational(const Exact& x0) {
     }
 
     return rationalReduced(num, den);
+}
+
+// floor(a 2^s) of a finite number, and whether a 2^s is that whole
+// number.
+BigInt ExactState::exactFloor(const Exact& a, i64 s, bool& whole) {
+    Quad q = quadOf(exactFinite(a));
+    BigInt num = bigAbs(q.k);
+    BigInt den = q.n;
+    i64 twos = s - q.x;
+    BigInt quotient;
+    BigInt rest;
+
+    if (twos < 0) {
+        den = bigShiftLeft(den, (u64)-twos);
+    } else {
+        num = bigShiftLeft(num, (u64)twos);
+    }
+
+    if (q.y < 0) {
+        num = bigTimesFive(num, (u64)-q.y);
+    } else {
+        den = bigTimesFive(den, (u64)q.y);
+    }
+
+    bigDivide(num, den, quotient, rest);
+    whole = !rest.count;
+
+    if (q.k.negative) {
+        quotient = bigNegate(whole ? quotient : bigAdd(quotient, bigOne(), false));
+    }
+
+    return quotient;
+}
+
+// The places of numbers in whole steps of a power of two, for tests of
+// the differences between them that words make at once and the numbers
+// themselves at length: at(i) for i below count, two at least, those of
+// even i along one line and those of odd i along another. A place is
+// counted from a point by the first number of its line, in steps of
+// 2^-twos: the number is places[i].lo steps from it or less than one
+// more, hi the next step or, where the number is at a step, lo too.
+// twos is the most to 72 that leaves every place within 2^59, and no
+// less than 9. False, with no places, where a number is not finite or
+// the places would take smaller twos.
+template <typename F>
+bool ExactState::exactPlaces(size_t count, F at, Bracket* places, u32& twos) {
+    ExactOperation operation(*this);
+    bool whole;
+    BigInt origin[2] = {exactFloor(at(0), 72, whole), exactFloor(at(1), 72, whole)};
+    ExactChunk* chunk = exactScratch;
+    size_t used = exactScratch->used;
+    u64 bits = 0;
+    bool placed = true;
+
+    // A place in half steps of 2^-72 in the bracket's two words, an odd
+    // one where the number is past its step: what is left of it at the
+    // steps the longest place gives tells as much.
+    for (size_t i = 0; i < count; i++) {
+        const Exact& a = at(i);
+        BigInt place = bigAdd(exactFloor(a, 72, whole), origin[i & 1], true);
+        u64 length = bigBitLength(place);
+        ExactWide steps = (ExactWide)(((ExactUnsigned)(place.count > 1 ? place.limbs[1] : 0) << 64) | (place.count ? place.limbs[0] : 0));
+        ExactWide halves = 2 * (place.negative ? -steps : steps) + (whole ? 0 : 1);
+
+        placed &= isfinite(a);
+        placed &= length <= 122;
+        bits = length > bits ? length : bits;
+        places[i] = Bracket{(i64)(u64)halves, (i64)(halves >> 64)};
+        exactScratchRelease(chunk, used);
+    }
+
+    if (!placed) {
+        return false;
+    }
+
+    u32 shift = bits > 59 ? (u32)bits - 59 : 0;
+
+    twos = 72 - shift;
+
+    for (size_t i = 0; i < count; i++) {
+        ExactWide halves = (ExactWide)(((ExactUnsigned)(u64)places[i].hi << 64) | (u64)places[i].lo);
+        i64 lo = (i64)(halves >> (shift + 1));
+
+        places[i] = Bracket{lo, lo + ((halves & (((ExactWide)1 << (shift + 1)) - 1)) != 0)};
+    }
+
+    return true;
 }
 
 // pi / 2 of a sign.
@@ -28004,15 +28113,145 @@ bool Render<M>::geometryWork(Lowering& l, size_t count) {
 // two a small step apart where the offsets of two segments meet round
 // a smooth point. A run ends at 16, so the checks stay few. A fill
 // keeps every point, and an aliased stroke too: its pixels take their
-// centres, which a hair's move may carry across an edge. In exact
-// arithmetic the quartic deviation test would inflate rational bit-widths
-// only to move the outline, so exact mode skips it as well.
+// centres, which a hair's move may carry across an edge.
+//
+// The precise mode makes the same test and leaves out the same points. A
+// point of a stroke's outline is there a fraction of a thousand bits and
+// more, its denominator its own, and the test's products of such numbers
+// took longer than drawing the points it leaves out: three quarters of a
+// stroke's time went to the common divisors of their sums. So a contour's
+// points are first placed in whole steps (ExactState::exactPlaces), each
+// between two a step apart, and the test is made of those brackets in
+// words (chordTold): where it holds, or fails, for every number in them
+// it does for the points, and only where the brackets do not tell, at a
+// right angle or a point on the test's very bound, are the numbers
+// themselves taken.
+namespace {
+    static constexpr Bracket bracketDifference(Bracket a, Bracket b) {
+        return Bracket{a.lo - b.hi, a.hi - b.lo};
+    }
+
+    static constexpr BracketWide bracketDifference(BracketWide a, BracketWide b) {
+        return BracketWide{a.lo - b.hi, a.hi - b.lo};
+    }
+
+    static constexpr BracketWide bracketSum(BracketWide a, BracketWide b) {
+        return BracketWide{a.lo + b.lo, a.hi + b.hi};
+    }
+
+    // Of the products of the brackets' ends the least and the most.
+    static constexpr BracketWide bracketProduct(Bracket a, Bracket b) {
+        ExactWide ll = (ExactWide)a.lo * b.lo;
+        ExactWide lh = (ExactWide)a.lo * b.hi;
+        ExactWide hl = (ExactWide)a.hi * b.lo;
+        ExactWide hh = (ExactWide)a.hi * b.hi;
+
+        return BracketWide{minf(minf(ll, lh), minf(hl, hh)), maxf(maxf(ll, lh), maxf(hl, hh))};
+    }
+
+    // How far from zero a number in a bracket is at the least, and at the
+    // most.
+    static constexpr ExactUnsigned bracketLeast(BracketWide a) {
+        return a.lo > 0 ? (ExactUnsigned)a.lo : a.hi < 0 ? (ExactUnsigned)-a.hi : 0;
+    }
+
+    static constexpr ExactUnsigned bracketMost(BracketWide a) {
+        return (ExactUnsigned)maxf(-a.lo, a.hi);
+    }
+
+    static constexpr BracketWide bracketSquare(Bracket a) {
+        ExactWide least = (ExactWide)bracketLeast(BracketWide{a.lo, a.hi});
+        ExactWide most = (ExactWide)bracketMost(BracketWide{a.lo, a.hi});
+
+        return BracketWide{least * least, most * most};
+    }
+
+    // What a bracket tells of its number being above zero, or at it where
+    // not strict: 2 that it is, 0 that it is not, 1 nothing.
+    static constexpr int bracketTold(BracketWide a, bool strict) {
+        return (strict ? a.lo > 0 : a.lo >= 0) ? 2 : (strict ? a.hi <= 0 : a.hi < 0) ? 0 : 1;
+    }
+
+    // a b, of 128 bits each.
+    static constexpr ExactWidest widestProduct(ExactUnsigned a, ExactUnsigned b) {
+        ExactUnsigned a0 = (u64)a;
+        ExactUnsigned a1 = a >> 64;
+        ExactUnsigned b0 = (u64)b;
+        ExactUnsigned b1 = b >> 64;
+        ExactUnsigned low = a0 * b0;
+        ExactUnsigned middle = a0 * b1 + (low >> 64);
+        ExactUnsigned upper = a1 * b0 + (u64)middle;
+
+        return ExactWidest{a1 * b1 + (middle >> 64) + (upper >> 64), (upper << 64) | (u64)low};
+    }
+
+    // What the least and the most of a and of b tell of a >= b, as
+    // bracketTold does.
+    static constexpr int widestTold(ExactWidest aLeast, ExactWidest aMost, ExactWidest bLeast, ExactWidest bMost) {
+        bool holds = aLeast.hi != bMost.hi ? aLeast.hi > bMost.hi : aLeast.lo >= bMost.lo;
+        bool fails = aMost.hi != bLeast.hi ? aMost.hi < bLeast.hi : aMost.lo < bLeast.lo;
+
+        return holds ? 2 : fails ? 0 : 1;
+    }
+
+    // What the places of a contour's points, x and y by turns in steps of
+    // 2^-twos px, tell of emitEdges' test of point k, from the last point
+    // kept, a, to the one after it, next: 2 that the point is passed
+    // over, 0 that it is kept, 1 nothing. The test is the one emitEdges
+    // makes, part by part: a part that fails for every number in its
+    // brackets fails the test, and the test holds where every part does
+    // for every number in them. Places are within 2^59, so the sums of
+    // their differences' products fit 128 bits, and those sums' products
+    // 256.
+    static constexpr int chordTold(const Bracket* at, u32 a, u32 k, u32 next, u32 twos) {
+        Bracket px = at[2 * a];
+        Bracket py = at[2 * a + 1];
+        Bracket ux = bracketDifference(at[2 * k], px);
+        Bracket uy = bracketDifference(at[2 * k + 1], py);
+        Bracket vx = bracketDifference(at[2 * next], at[2 * k]);
+        Bracket vy = bracketDifference(at[2 * next + 1], at[2 * k + 1]);
+        BracketWide turn = bracketSum(bracketProduct(ux, vx), bracketProduct(uy, vy));
+        BracketWide uu = bracketSum(bracketSquare(ux), bracketSquare(uy));
+        BracketWide vv = bracketSum(bracketSquare(vx), bracketSquare(vy));
+        ExactUnsigned least = 2 * bracketLeast(turn);
+        ExactUnsigned most = 2 * bracketMost(turn);
+        // A turn forward, by sixty degrees at most: 4 turn^2 >= |u|^2 |v|^2.
+        int told = minf(bracketTold(turn, true), widestTold(widestProduct(least, least), widestProduct(most, most), widestProduct((ExactUnsigned)uu.lo, (ExactUnsigned)vv.lo), widestProduct((ExactUnsigned)uu.hi, (ExactUnsigned)vv.hi)));
+        Bracket dx = bracketDifference(at[2 * next], px);
+        Bracket dy = bracketDifference(at[2 * next + 1], py);
+        BracketWide length = bracketSum(bracketSquare(dx), bracketSquare(dy));
+        // 2^-18 px^2 of the chord's length squared, in steps.
+        ExactUnsigned reach = (ExactUnsigned)1 << (2 * twos - 18);
+        ExactWidest reachLeast = widestProduct((ExactUnsigned)length.lo, reach);
+        ExactWidest reachMost = widestProduct((ExactUnsigned)length.hi, reach);
+
+        for (u32 j = k; told && j > a; j--) {
+            Bracket qx = bracketDifference(at[2 * j], px);
+            Bracket qy = bracketDifference(at[2 * j + 1], py);
+            BracketWide cross = bracketDifference(bracketProduct(qx, dy), bracketProduct(qy, dx));
+            BracketWide along = bracketSum(bracketProduct(qx, dx), bracketProduct(qy, dy));
+            ExactUnsigned near = bracketLeast(cross);
+            ExactUnsigned far = bracketMost(cross);
+
+            // Within reach of the chord, and between its ends: along it
+            // by no less than nothing and no more than its length.
+            told = minf(told, widestTold(reachLeast, reachMost, widestProduct(near, near), widestProduct(far, far)));
+            told = minf(told, minf(bracketTold(along, false), bracketTold(bracketDifference(length, along), false)));
+        }
+
+        return told;
+    }
+}
+
 template <class M>
 void Render<M>::emitEdges(Lowering& l, const Flat& flat, Box& bounds, bool simplify) {
-    simplify &= !M::exact;
-
     const Point* pts = flat.points.data();
     u32 begin = 0;
+    // In the precise mode, the places of the points of the contour at
+    // hand, where it has them, and their steps.
+    Vector<Bracket> places(ctx);
+    bool placed = false;
+    u32 twos = 0;
 
     if (!flat.cuts) {
         l.edges.reserve(l.edges.length() + flat.points.length());
@@ -28050,41 +28289,67 @@ void Render<M>::emitEdges(Lowering& l, const Flat& flat, Box& bounds, bool simpl
             u32 run = 0;
             Point p = pts[a];
 
+            // The precise mode's points have no error for an outline to
+            // carry cuts for: its contours come here to be simplified.
+            if constexpr (M::exact) {
+                places.clear();
+                places.zero((size_t)(end - begin) * 2);
+                placed = exactStateOf(ctx).exactPlaces((size_t)(end - begin) * 2, [&](size_t i) -> const Exact& {
+                    return i & 1 ? pts[begin + i / 2].y : pts[begin + i / 2].x;
+                }, places.mutData(), twos);
+            }
+
             for (u32 k = begin + 1; k <= end; k++) {
                 if (!flat.cuts) {
                     extend(bounds, pts[k - 1]);
                 }
 
                 if (simplify && k < end && run < 16) {
-                    Point b = pts[k];
-                    Point c = pts[k + 1 < end ? k + 1 : begin];
-                    R dx = c.x - p.x;
-                    R dy = c.y - p.y;
-                    R length = dx * dx + dy * dy;
-                    R ux = b.x - p.x;
-                    R uy = b.y - p.y;
-                    R vx = c.x - b.x;
-                    R vy = c.y - b.y;
-                    R turn = ux * vx + uy * vy;
-                    // A turn forward leaves the chord some length.
-                    bool near = turn > real(0.0) && turn * turn >= real(0.25) * (ux * ux + uy * uy) * (vx * vx + vy * vy);
+                    u32 next = k + 1 < end ? k + 1 : begin;
+                    // What the points' places tell of the test.
+                    int told = 1;
 
-                    if (near) {
-                        if (run == 0) {
-                            R cross = ux * dy - uy * dx;
-                            R along = ux * dx + uy * dy;
+                    if constexpr (M::exact) {
+                        if (placed) {
+                            told = chordTold(places.data(), a - begin, k - begin, next - begin, twos);
+                        }
+                    }
 
-                            near = cross * cross <= real(0x1p-18) * length && fabs(real(2.0) * along - length) <= length;
-                        } else {
-                            // Between the ends when its projection along the
-                            // chord is within half the length of its middle.
-                            for (u32 j = k; near && j > a; j--) {
-                                R qx = pts[j].x - p.x;
-                                R qy = pts[j].y - p.y;
-                                R cross = qx * dy - qy * dx;
-                                R along = qx * dx + qy * dy;
+                    bool near = told == 2;
+
+                    if (told == 1) {
+                        Point b = pts[k];
+                        Point c = pts[next];
+                        R ux = b.x - p.x;
+                        R uy = b.y - p.y;
+                        R vx = c.x - b.x;
+                        R vy = c.y - b.y;
+                        R turn = ux * vx + uy * vy;
+
+                        // A turn forward leaves the chord some length.
+                        near = turn > real(0.0) && turn * turn >= real(0.25) * (ux * ux + uy * uy) * (vx * vx + vy * vy);
+
+                        if (near) {
+                            R dx = c.x - p.x;
+                            R dy = c.y - p.y;
+                            R length = dx * dx + dy * dy;
+
+                            if (run == 0) {
+                                R cross = ux * dy - uy * dx;
+                                R along = ux * dx + uy * dy;
 
                                 near = cross * cross <= real(0x1p-18) * length && fabs(real(2.0) * along - length) <= length;
+                            } else {
+                                // Between the ends when its projection along the
+                                // chord is within half the length of its middle.
+                                for (u32 j = k; near && j > a; j--) {
+                                    R qx = pts[j].x - p.x;
+                                    R qy = pts[j].y - p.y;
+                                    R cross = qx * dy - qy * dx;
+                                    R along = qx * dx + qy * dy;
+
+                                    near = cross * cross <= real(0x1p-18) * length && fabs(real(2.0) * along - length) <= length;
+                                }
                             }
                         }
                     }
