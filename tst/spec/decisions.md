@@ -1263,15 +1263,7 @@ precise mode draws the noise as the reference code defines it.
 
 ## D62. The precise mode is the reference the others are measured against
 
-The precise mode is to be the drawing made exactly, and float, double and
-long double approximations of it. What they leave out or round for speed,
-as the outline points of D60, it does not. It is not exact yet where an
-outline curves: every mode draws a curve as chords within the flattening
-tolerance of 0.025 px (D1) and an arc as cubics, so the edge pixels of a
-circle are as far from their exact coverage in the precise mode as in
-float, 945 of the 1204 of a disk of radius 150.7 px by up to 3.7/255.
-
-`SVG_PRECISION_PRECISE` is the renderer's one template in a class of its
+`SVG_PRECISION_PRECISE` draws with the same algorithms in a class of its
 own numbers, exact under addition, subtraction, multiplication, division
 and comparison. A finite one is k·2^−x·5^−y/n, of integers k and n of
 any size with no factor two or five and none in common, n above zero, so
@@ -1363,6 +1355,27 @@ data decide of its structure it takes as the other modes do (D61). A
 decimal is k 2^−x 5^−y with n one, no dearer than a double: the expected
 drawing of `stroke-linejoin-arcs`, hundreds of thousands of decimal
 points, takes 2.6 seconds read so, and 2.9 read in double.
+
+The document's own size is a number of the document too. A drawing took
+the float the API reports for it in every mode: of a document 100.1
+wide drawn 10010 px wide, an edge that halves a pixel lay 0.00008 px
+off, and the pixel was 127 of 255 for 128 in double, long double and
+precise. A drawing takes the size the document was read with, in
+double, and a finer mode reads it itself and measures a root that gives
+none in its own numbers; float keeps to the float, which stretched is
+the raster. An angle's whole turns come off before it is rounded to the
+drawing's numbers, so the angle of a hue rotation and those of a light
+are the double read in float alone, and what the mode reads in the
+others, as a transform's angle is; a turbulence's seed likewise. The
+root of two is computed where 1.41421356 stood, in the ellipse through
+a box's corner and in the bound of a square cap. No unit, expected or
+probe drawing differs for it in float; in double `mask-layers` has 17
+pixels another by 1/255, and in long double and precise
+`filter-fixed-sums` turns its hue by 3e38 degrees as written.
+`precise-root-size-as-written`, `precise-root-size-measured`,
+`precise-hue-angle-as-written` and `precise-light-angle-as-written` of
+`tst/render_boundaries.py` draw a document 100.1 wide and angles of
+10^23 degrees and some.
 
 ## D63. A clip cuts the pixels its edge crosses exactly
 

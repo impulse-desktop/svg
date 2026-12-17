@@ -1304,10 +1304,11 @@ struct SvgDocument {
     SvgFail fail;
     void* context;
     Document* doc;
-    float width;
-    float height;
+    // Its own size, in the precision it was read in.
+    double width;
+    double height;
 
-    SvgDocument(Context* ctx, ObjPool* pool, SvgDecode decode, SvgDecompress decompress, SvgFail fail, void* context, Document* doc, float width, float height);
+    SvgDocument(Context* ctx, ObjPool* pool, SvgDecode decode, SvgDecompress decompress, SvgFail fail, void* context, Document* doc, double width, double height);
 };
 
 struct SvgLibrary {
@@ -1321,7 +1322,7 @@ struct SvgLibrary {
     SvgLibrary(Context* ctx, ObjPool* pool, SvgDecode decode, SvgDecompress decompress, SvgFail fail, void* context);
 };
 
-SvgDocument::SvgDocument(Context* ctx_, ObjPool* pool_, SvgDecode decode_, SvgDecompress decompress_, SvgFail fail_, void* context_, Document* doc_, float width_, float height_)
+SvgDocument::SvgDocument(Context* ctx_, ObjPool* pool_, SvgDecode decode_, SvgDecompress decompress_, SvgFail fail_, void* context_, Document* doc_, double width_, double height_)
     : ctx(ctx_)
     , pool(pool_)
     , decode(decode_)
@@ -7142,6 +7143,7 @@ namespace {
         R rootFontSizeOf(const Document& doc, const Node* root);
         void rootGivenSides(const Document& doc, const Node* root, R& width, R& height, bool& hasWidth, bool& hasHeight);
         void givenSize(const Document& doc, const Node* root, R& width, R& height);
+        void documentSize(Document& doc, ObjPool& scratch, SvgDecode decode, SvgDecompress decompress, SvgFail fail, void* context, R& width, R& height);
         bool explicitSide(const Document& doc, const Node* root, u32 name);
         bool isAuto(const Document& doc, const Node* node, u32 name, const u32* const* instance = nullptr);
         bool givenSide(const Document& doc, const Node* node, u32 name, const u32* const* instance = nullptr);
@@ -7332,6 +7334,7 @@ namespace {
         void keepSupport(const Plane& plane, const Box& support);
         IntBox inputBox(const FilterRun& run, int index);
         R numberOf(const Document& doc, const Node* node, u32 name, R fallback);
+        Wide wideNumberOf(const Document& doc, const Node* node, u32 name, double fallback);
         int integerOf(const Document& doc, const Node* node, u32 name, int fallback);
         bool numberList(const Document& doc, const Node* node, u32 name, Vector<R>& out);
         bool numberPair(const Document& doc, const Node* node, u32 name, R& a, R& b);
@@ -30367,7 +30370,7 @@ bool Render<M>::viewportExtentBegin(Pass& p, Node* node, const ComputedStyle& st
 template <class M>
 auto Render<M>::strokeGrowth(const Node* node, const ComputedStyle& style) -> R {
     R half = style.strokeWidth / real(2.);
-    R root2 = real(1.41421356);
+    R root2 = sqrt(real(2.));
 
     if (style.stroke.kind == PaintKind::None || !(half > real(0.))) {
         return real(0.);
@@ -31808,9 +31811,10 @@ auto Render<M>::cssGradientPaint(Lowering& l, const CssGradient& g, R w, R h, co
             // Through the corner, a circle, or an ellipse of the sides'
             // ratio.
             R corner = hypot(side[0], side[1]);
+            R root2 = sqrt(real(2.));
 
-            rx = g.circle ? corner : side[0] * real(1.41421356);
-            ry = g.circle ? corner : side[1] * real(1.41421356);
+            rx = g.circle ? corner : side[0] * root2;
+            ry = g.circle ? corner : side[1] * root2;
         }
 
         // CSS Images draws a circle of no radius as one a hair across,
@@ -34275,6 +34279,22 @@ void Render<M>::givenSize(const Document& doc, const Node* root, R& width, R& he
     } else if (!hasWidth && !hasHeight && hasViewBox) {
         width = viewBox.x1 - viewBox.x0;
         height = viewBox.y1 - viewBox.y0;
+    }
+}
+
+// A document's own size: what its root gives itself, and for a root
+// without a viewBox the sides it leaves open, as large as what it draws.
+template <class M>
+void Render<M>::documentSize(Document& doc, ObjPool& scratch, SvgDecode decode, SvgDecompress decompress, SvgFail fail, void* context, R& width, R& height) {
+    Box viewBox;
+
+    givenSize(doc, doc.root, width, height);
+
+    if ((width <= real(0.) || height <= real(0.)) && !parseViewBox(doc, doc.root, viewBox)) {
+        Pass pass(ctx);
+
+        beginPass(pass, doc, scratch, decode, decompress, fail, context);
+        measureRoot(pass, width, height);
     }
 }
 
@@ -46900,6 +46920,20 @@ auto Render<M>::numberOf(const Document& doc, const Node* node, u32 name, R fall
     return atom && parseNumber(attributeTokens(doc, atom, one), value) ? value : fallback;
 }
 
+// A number attribute where the drawing's own numbers would round it too
+// soon: an angle's whole turns come off before it is rounded
+// (sinCosDegrees), and a seed is cut to a whole number. A narrow mode
+// takes the double it was read as; the others read it as they read
+// their numbers, a finer mode what is written (D62, D67).
+template <class M>
+auto Render<M>::wideNumberOf(const Document& doc, const Node* node, u32 name, double fallback) -> Wide {
+    if constexpr (M::narrow) {
+        return widen(reader().numberOf(doc, node, name, fallback));
+    } else {
+        return widen(numberOf(doc, node, name, real(fallback)));
+    }
+}
+
 // An integer attribute: an integer, the closest of the ints' range past
 // it (css-values-4 5), or a math function of a number, rounded to the
 // nearest integer, a half up (10.9).
@@ -47982,10 +48016,22 @@ bool Render<M>::filterColorMatrix(FilterRun& run, const FilterPrimitive& p, cons
     } else if (kind == SV("hueRotate")) {
         R cs;
         R sn;
+        Wide degrees = widen(0.);
 
-        Vector<double> degrees(ctx);
+        // The angle as wideNumberOf takes a number: a narrow mode reads
+        // the list again in double, the others have it in values.
+        if (hasValues && values.length() == 1) {
+            if constexpr (M::narrow) {
+                Vector<double> read(ctx);
 
-        sinCosDegrees(widen(reader().numberList(doc, p.node, AtomValues, degrees) && degrees.length() == 1 ? degrees[0] : 0.), sn, cs);
+                reader().numberList(doc, p.node, AtomValues, read);
+                degrees = widen(read[0]);
+            } else {
+                degrees = widen(values[0]);
+            }
+        }
+
+        sinCosDegrees(degrees, sn, cs);
         R t[20] = {
             decimal<R>(0.213_d) + cs * decimal<R>(0.787_d) - sn * decimal<R>(0.213_d),
             decimal<R>(0.715_d) - cs * decimal<R>(0.715_d) - sn * decimal<R>(0.715_d),
@@ -49968,15 +50014,7 @@ void Render<M>::filterTurbulence(FilterRun& run, const FilterPrimitive& p, const
 
     // Filter Effects truncates seed toward zero before normalizing
     // non-positive values modulo (2^31 - 2) without saturating to 32 bits.
-    Wide rawSeed = widen(0.0);
-
-    if constexpr (M::fallible) {
-        rawSeed = widen(reader().numberOf(doc, p.node, AtomSeed, 0.));
-    } else {
-        rawSeed = numberOf(doc, p.node, AtomSeed, real(0.));
-    }
-
-    Wide seedValue = trunc(rawSeed);
+    Wide seedValue = trunc(wideNumberOf(doc, p.node, AtomSeed, 0.));
     long seed;
 
     if (seedValue > widen(2147483646.0)) {
@@ -50448,8 +50486,8 @@ void Render<M>::filterLighting(FilterRun& run, const FilterPrimitive& p, const P
         R elevationSin;
         R elevationCos;
 
-        sinCosDegrees(num(reader().numberOf(doc, light, AtomAzimuth, 0.)), azimuthSin, azimuthCos);
-        sinCosDegrees(num(reader().numberOf(doc, light, AtomElevation, 0.)), elevationSin, elevationCos);
+        sinCosDegrees(wideNumberOf(doc, light, AtomAzimuth, 0.), azimuthSin, azimuthCos);
+        sinCosDegrees(wideNumberOf(doc, light, AtomElevation, 0.), elevationSin, elevationCos);
         direction = Vector3{azimuthCos * elevationCos, azimuthSin * elevationCos, elevationSin};
     } else {
         lightPosition = position(AtomX, AtomY, AtomZ);
@@ -50463,7 +50501,7 @@ void Render<M>::filterLighting(FilterRun& run, const FilterPrimitive& p, const P
             // A cone given, of any angle, leaves no light past it; one
             // of half a turn or more leaves out nothing.
             if (attribute(light, AtomLimitingConeAngle)) {
-                Wide angle = num(fabs(reader().numberOf(doc, light, AtomLimitingConeAngle, 90.)));
+                Wide angle = fabs(wideNumberOf(doc, light, AtomLimitingConeAngle, 90.));
 
                 limited = angle < 180.;
                 outer = limited ? radians(angle) : pi;
@@ -52025,6 +52063,18 @@ void Render<M>::draw(SvgDocument& document, ObjPool& scratch, u16* base, u32 wid
 
     imprecise = false;
 
+    // The document's own size is its root's, a length of the document
+    // as its others are: a finer mode reads it itself, what is written,
+    // and measures a root that gives none in its own numbers; the others
+    // take the double it was read as (D61, D62). The float the caller is
+    // told is the caller's alone.
+    R docWidth = real(real(document.width));
+    R docHeight = real(real(document.height));
+
+    if constexpr (M::finer) {
+        documentSize(doc, scratch, document.decode, document.decompress, document.fail, document.context, docWidth, docHeight);
+    }
+
     Lowering l(ctx);
 
     beginPass(l, doc, scratch, document.decode, document.decompress, document.fail, document.context);
@@ -52040,10 +52090,12 @@ void Render<M>::draw(SvgDocument& document, ObjPool& scratch, u16* base, u32 wid
     l.height = height;
     l.canvasWidth = width;
     l.canvasHeight = height;
-    l.docWidth = real(real(document.width));
-    l.docHeight = real(real(document.height));
-    l.docWidthRead = num(document.width);
-    l.docHeightRead = num(document.height);
+    l.docWidth = docWidth;
+    l.docHeight = docHeight;
+    // A narrow mode stretches by its own size in double, so the size
+    // stretched is the raster's.
+    l.docWidthRead = widen(docWidth);
+    l.docHeightRead = widen(docHeight);
     l.docRead = true;
     l.depth = 0;
     l.patternDepth = 0;
@@ -52191,11 +52243,11 @@ void svg_document_destroy(SvgDocument* document) {
 }
 
 float svg_document_width(const SvgDocument* document) {
-    return document->width;
+    return (float)document->width;
 }
 
 float svg_document_height(const SvgDocument* document) {
-    return document->height;
+    return (float)document->height;
 }
 
 namespace {
@@ -52383,18 +52435,11 @@ SvgDocument* svg_library_parse(SvgLibrary* library, const void* file, size_t len
 
     Render<ParseMode>::R width;
     Render<ParseMode>::R height;
-    Render<ParseMode>::Box viewBox;
 
-    reader.givenSize(*doc, doc->root, width, height);
-
-    // A root without a viewBox that gives no width or height is as large
-    // as what it draws.
-    if ((width <= 0.f || height <= 0.f) && !reader.parseViewBox(*doc, doc->root, viewBox)) {
+    {
         ObjPool scratch(*guard.ctx);
-        Render<ParseMode>::Pass pass(*guard.ctx);
 
-        reader.beginPass(pass, *doc, scratch, library->decode, library->decompress, library->fail, library->context);
-        reader.measureRoot(pass, width, height);
+        reader.documentSize(*doc, scratch, library->decode, library->decompress, library->fail, library->context, width, height);
     }
 
     SvgDocument* document = pool.make<SvgDocument>(guard.ctx, &pool, library->decode, library->decompress, library->fail, library->context, doc, width, height);

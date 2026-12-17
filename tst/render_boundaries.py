@@ -2968,6 +2968,25 @@ def cases():
         if name != 'filter-images':
             yield 'precise-deepest-' + name, document(make(most)), GREEN, ['--precision=precise']
 
+    # The precise mode takes the document's numbers as they are written,
+    # none through a float or a double. A document 100.1 wide, which no
+    # float is, drawn a hundred times as large: the rectangle's left edge
+    # at 50.045 halves a pixel exactly, as it does where the root gives no
+    # size and has what it draws, 50.045 and 50.055. Through the float
+    # nearest 100.1 the edge was 0.00008 px further and the pixel a level
+    # under its half.
+    half = {(5003, 0): (0, 0, 0, 0), (5004, 0): (0, 255, 0, 128), (5004, 7): (0, 255, 0, 128), (5005, 0): (0, 255, 0, 255)}
+    wide = '<rect x="50.045" width="50.055" height="0.08" fill="lime"/>'
+    yield 'precise-root-size-as-written', '<svg xmlns="http://www.w3.org/2000/svg" width="100.1" height="0.08">' + wide + '</svg>', (10010, 8, half), ['--precision=precise']
+    yield 'precise-root-size-measured', '<svg xmlns="http://www.w3.org/2000/svg">' + wide + '</svg>', (10010, 8, half), ['--precision=precise']
+    # An angle's whole turns come off the number written: 10^23 + 80 is
+    # whole turns, and 10^23 + 170 a quarter turn past them, a light
+    # straight above. The double nearest either is 248 degrees short.
+    turned = '<filter id="turned" x="0" y="0" width="1" height="1"><feColorMatrix type="hueRotate" values="100000000000000000000080"/></filter>'
+    yield 'precise-hue-angle-as-written', turned + RECT.replace('/>', ' filter="url(#turned)"/>'), GREEN, ['--precision=precise']
+    lit = '<filter id="lit" x="0" y="0" width="1" height="1"><feDiffuseLighting lighting-color="lime"><feDistantLight azimuth="100000000000000000000080" elevation="100000000000000000000170"/></feDiffuseLighting></filter>'
+    yield 'precise-light-angle-as-written', lit + RECT.replace('lime', 'red').replace('/>', ' filter="url(#lit)"/>'), GREEN, ['--precision=precise']
+
 
 def main():
     binary = str(Path(sys.argv[1]).resolve())
@@ -2984,7 +3003,7 @@ def main():
             else:
                 raw_svg = content.startswith('<svg ') or content.startswith('<!DOCTYPE') or content.startswith('<?xml')
                 source.write_text(content if raw_svg else document(content))
-            w, h = expected if isinstance(expected, tuple) else (SIDE, SIDE)
+            w, h = expected[:2] if isinstance(expected, tuple) else (SIDE, SIDE)
             cmd = [binary, *extra, 'render', str(source), str(output), str(w), str(h)]
             done = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
             if expected == 'unstable':
@@ -3006,7 +3025,9 @@ def main():
                 continue
             width, height, pixels = canon.decode(output)
             if isinstance(expected, tuple):
-                if (width, height) != expected:
+                # A size, and the pixels named at some places of it.
+                named = expected[2] if len(expected) > 2 else {}
+                if (width, height) != (w, h) or any(tuple(pixels[4 * (y * width + x):4 * (y * width + x) + 4]) != rgba for (x, y), rgba in named.items()):
                     failures.append(name)
             elif (width, height) != (SIDE, SIDE) or bytes(pixels) != expected:
                 failures.append(name)
