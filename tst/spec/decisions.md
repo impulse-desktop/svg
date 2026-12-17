@@ -815,6 +815,30 @@ remain each paint's own. A partial program, or one that changes reference
 or binding state, is not shared. This keeps the same visit budget while a
 finite graph of repeated patterns can finish instead of expanding as a tree.
 
+Nor is anything drawn that is nested past 256 levels. What an element holds
+is a level deeper than it: its children, and what clips, masks and filters
+it, so that a chain of masks, of clip paths or of filters' images is as
+deep as it is long, as one of uses, patterns or markers is. Those three
+were followed as far as the document made them, and a chain of 4000
+overflowed the stack in every mode. Of each kind the longest chain that
+draws and the one past it are in `render_boundaries` (`deepest-*`,
+`too-deep-*`, `long-*`).
+
+The renderer goes down the nesting a call a level, and a level keeps on the
+stack only what its content is lowered with: the element's style, the map
+to its space and the groups it opened. What is found before the content,
+of the element, its clip, mask, filters, pattern tile, layer or plane, is
+found by functions that return before the content is entered, and so is
+the style of an ancestor a referenced element takes its own from. With all
+of an element on the stack, 256 levels took in the precise mode, whose
+numbers are 48 bytes each, 8.9 MB of plain groups and 16.2 MB of the planes
+of a 3D rendering context, where a stack has 8: three units drawn in it
+ended in a segmentation fault, and in double a chain of 300 patterns under
+filters took 8.2 MB. At the limit of depth the deepest of every kind takes
+now at most 0.9 MB in float, 1.2 in double, 2.0 in long double and 5.3 in
+the precise mode, there a chain of filters' images, plain groups 1.2
+(`precise-deepest-*`).
+
 ## D55. A Bézier that turns back at a cusp ends flat there
 
 `svg2/paths.md#TermPathDirection`: at a cusp of a Bézier the direction is
@@ -1239,7 +1263,15 @@ precise mode draws the noise as the reference code defines it.
 
 ## D62. The precise mode is the reference the others are measured against
 
-`SVG_PRECISION_PRECISE` draws with the same algorithms in a class of its
+The precise mode is to be the drawing made exactly, and float, double and
+long double approximations of it. What they leave out or round for speed,
+as the outline points of D60, it does not. It is not exact yet where an
+outline curves: every mode draws a curve as chords within the flattening
+tolerance of 0.025 px (D1) and an arc as cubics, so the edge pixels of a
+circle are as far from their exact coverage in the precise mode as in
+float, 945 of the 1204 of a disk of radius 150.7 px by up to 3.7/255.
+
+`SVG_PRECISION_PRECISE` is the renderer's one template in a class of its
 own numbers, exact under addition, subtraction, multiplication, division
 and comparison. A finite one is k·2^−x·5^−y/n, of integers k and n of
 any size with no factor two or five and none in common, n above zero, so

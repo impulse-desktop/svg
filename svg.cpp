@@ -6173,6 +6173,36 @@ namespace {
     // The mode the parser computes the values it validates in.
     using ParseMode = Float64;
 
+    // What an element's setup finds for it: nothing to draw, a plane of its
+    // own in a 3D rendering context, such a context of its own, a layer of
+    // its own to be seen in perspective, or its groups and content; and
+    // what its groups find: its content within them, or all of it apart on
+    // a layer for its filters.
+    enum class ElementStep : u8 {
+        None,
+        Plane,
+        Context,
+        Layer,
+        Draw,
+        Apart,
+    };
+
+    // What a clip path leaves to resolve: nothing, the clip ignored; its
+    // clip found; or its program to draw.
+    enum class ClipStep : u8 {
+        None,
+        Done,
+        Program,
+    };
+
+    // What a mask element's region leaves to lower: nothing, the mask
+    // ignored; a region of no area; or its content.
+    enum class MaskStep : u8 {
+        None,
+        Empty,
+        Content,
+    };
+
     struct Applied;
     struct Attribute;
     struct BlurScratch;
@@ -6667,6 +6697,14 @@ namespace {
         struct ClipChild;
         struct MarkerVertex;
         struct LayerPlan;
+        struct ElementFrame;
+        struct LayerFrame;
+        struct TileFrame;
+        struct FilterFrame;
+        struct ApartFrame;
+        struct ElementSetup;
+        struct ViewportFrame;
+        struct ViewportPlace;
         struct Plane3D;
         struct Context3D;
         struct Cut3D;
@@ -6988,6 +7026,7 @@ namespace {
         void resolveDashes(Pass& l, ComputedStyle& style, Viewport vp);
         ComputedStyle computeStyle(Pass& l, const Node* node, const ComputedStyle& parent, Viewport vp);
         const ComputedStyle& documentStyle(Pass& l, Node* node, Viewport vp);
+        [[gnu::noinline]] const ComputedStyle& keepStyle(Pass& l, Node* node, const ComputedStyle* parent, Viewport vp, bool instanced);
         bool geometryWork(Lowering& l, size_t count);
         void emitEdges(Lowering& l, const Flat& flat, Box& bounds, bool simplify = false);
         void emitFill(Lowering& l, const Flat& flat, u8 rule, DevicePaint* paint, bool aliased, bool linear = false, bool stroked = false);
@@ -7002,10 +7041,15 @@ namespace {
         u64 patternProgramHash(const PatternProgramKey& key, const Vector<Node*>& active);
         const PatternProgram* findPatternProgram(const Lowering& l, const PatternProgramKey& key, u64 hash);
         void rememberPatternProgram(Lowering& l, const PatternProgramKey& key, u64 hash, u32 first, u32 count);
-        DevicePaint* patternPaint(Lowering& l, Node* pattern, R opacity, Box bbox, const Matrix& ctm, Viewport vp, bool& disabled);
+        [[gnu::noinline]] DevicePaint* patternPaint(Lowering& l, Node* pattern, R opacity, Box bbox, const Matrix& ctm, Viewport vp, bool& disabled);
+        [[gnu::noinline]] bool patternTile(Lowering& l, Node* pattern, R opacity, Box bbox, const Matrix& ctm, Viewport vp, bool& disabled, TileFrame& f);
+        [[gnu::noinline]] void lowerTile(Lowering& l, Node* pattern, Viewport vp, TileFrame& f);
+        [[gnu::noinline]] bool cutTile(Lowering& l, Node* pattern, Viewport vp, const TileFrame& f);
+        [[gnu::noinline]] void lowerTiles(Lowering& l, Viewport vp, TileFrame& f);
+        [[gnu::noinline]] void keepTile(Lowering& l, Node* pattern, Viewport vp, const TileFrame& f);
         Wide gradientLength(Lowering& l, Node* gradient, u32 name, bool boxUnits, Axis axis, Viewport vp, Wide fallback, bool nonNeg = false);
         bool singularTransform(Pass& l, Node* server, Viewport vp);
-        DevicePaint* gradientPaint(Lowering& l, Node* gradient, R opacity, Box bbox, const Matrix& ctm, Viewport vp, bool& invalid);
+        [[gnu::noinline]] DevicePaint* gradientPaint(Lowering& l, Node* gradient, R opacity, Box bbox, const Matrix& ctm, Viewport vp, bool& invalid);
         bool meshEdge(StringView text, const Wide* start, Wide* out, const Wide* closing = nullptr);
         Point bezierAt(const Point* c, R t);
         R meshSlope(R before, R value, R after, R left, R right);
@@ -7015,13 +7059,21 @@ namespace {
         R edgeSide(Point u, Point v, R px, R py);
         bool edgeOwns(Point u, Point v, R turn);
         void meshTriangle(u16* buffer, int width, int height, const MeshVertex& a, const MeshVertex& b, const MeshVertex& c, u8 outer, R error, bool linear);
-        DevicePaint* meshPaint(Lowering& l, Node* mesh, R opacity, Box bbox, const Matrix& ctm, Viewport vp);
+        [[gnu::noinline]] DevicePaint* meshPaint(Lowering& l, Node* mesh, R opacity, Box bbox, const Matrix& ctm, Viewport vp);
         DevicePaint* devicePaint(Lowering& l, Node* node, u32 property, const PaintValue& value, R opacity, const ComputedStyle& style, Box bbox, const Matrix& ctm, Viewport vp);
         void extendBy(Box& box, const Matrix& m, const Box& inner);
         void childExtent(Pass& p, Node* child, const Matrix& m, const ComputedStyle& inherited, Viewport vp, Extent how, u32 depth, Box& box);
+        [[gnu::noinline]] void childMap(Pass& p, Node* child, const Matrix& m, const ComputedStyle& inherited, Viewport vp, Matrix& full);
         void viewportExtent(Pass& p, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp, R x, R y, R w, R h, bool openWidth, bool openHeight, Extent how, u32 depth, Box& box);
+        [[gnu::noinline]] bool viewportExtentBegin(Pass& p, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp, R x, R y, R w, R h, bool openWidth, bool openHeight, ViewportFrame& f);
         R strokeGrowth(const Node* node, const ComputedStyle& style);
         void elementExtent(Pass& p, Node* node, const ComputedStyle& parent, const Matrix& m, Viewport vp, Extent how, u32 depth, Box& box);
+        [[gnu::noinline]] void symbolExtent(Pass& p, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp, Extent how, u32 depth, Box& box);
+        [[gnu::noinline]] void shapeExtent(Pass& p, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp, Extent how, u32 depth, Box& box);
+        [[gnu::noinline]] void imageExtent(Pass& p, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp, Box& box);
+        [[gnu::noinline]] void svgExtent(Pass& p, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp, Extent how, u32 depth, Box& box);
+        [[gnu::noinline]] void useExtent(Pass& p, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp, Extent how, u32 depth, Box& box);
+        [[gnu::noinline]] void useViewportExtent(Pass& p, Node* node, Node* target, const ComputedStyle& style, const Matrix& m, Viewport vp, u32** outerInstance, Extent how, u32 depth, Box& box);
         bool elementBox(Pass& p, Node* node, const ComputedStyle& parent, Viewport vp, Box& out, u32 depth);
         Box strokeBox(Pass& p, Node* node, const ComputedStyle& parent, Viewport vp);
         Op groupOp(R opacity);
@@ -7032,14 +7084,19 @@ namespace {
         bool clipChild(Lowering& l, Node* child, const Matrix& space, Viewport vp, ClipChild& out);
         bool clipNeedsProgram(Lowering& l, Node* clip, Viewport vp);
         bool effectBox(Lowering& l, Node* element, const ComputedStyle& parent, Viewport vp, Box& out);
-        bool resolveClip(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp, Op& op);
+        [[gnu::noinline]] bool resolveClip(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp, Op& op);
+        [[gnu::noinline]] ClipStep clipShapes(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp, Op& op, Node*& clip, Matrix& space);
+        [[gnu::noinline]] bool clipGroup(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp);
+        [[gnu::noinline]] void clipProgramChild(Lowering& l, Node* child, const ComputedStyle& clipStyle, const Matrix& space, Viewport vp);
+        [[gnu::noinline]] void clipFill(Lowering& l, Path& path, const ClipChild& item);
         void roundedRectPath(Path& path, R x0, R y0, R x1, R y1, const Length* radii, R w, R h, Viewport vp, R fs);
         void roundedRectPath(Path& path, R x0, R y0, R x1, R y1, R* rx, R* ry);
-        bool rootCornerClip(Lowering& l, const ComputedStyle& style, const Matrix& m, Viewport vp, R x, R y, R w, R h);
+        [[gnu::noinline]] bool rootCornerClip(Lowering& l, const ComputedStyle& style, const Matrix& m, Viewport vp, R x, R y, R w, R h);
         void shapeCommandsPath(const BasicShape& shape, R w, R h, Viewport vp, R fs, Path& path);
-        void shapeClip(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp, Op& op);
+        [[gnu::noinline]] void shapeClip(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp, Op& op);
         R unitFraction(const Document& doc, const Node* node, u32 name, Viewport vp, R fontSize, R fallback);
-        bool maskElementLayer(Lowering& l, Node* element, const ComputedStyle& parent, Node* mask, u8 mode, const Matrix& m, Viewport vp, MaskLayerOp& out);
+        [[gnu::noinline]] bool maskElementLayer(Lowering& l, Node* element, const ComputedStyle& parent, Node* mask, u8 mode, const Matrix& m, Viewport vp, MaskLayerOp& out);
+        [[gnu::noinline]] MaskStep maskRegion(Lowering& l, Node* element, const ComputedStyle& parent, Node* mask, u8 mode, const Matrix& m, Viewport vp, MaskLayerOp& out, Matrix& content, const ComputedStyle*& style);
         void cssStops(const CssGradient& g, R length, Viewport vp, R fs, Vector<GradientStop>& out, bool zeroPercent = false);
         DevicePaint* flatGradient(Lowering& l, const CssGradient& g, R length, Viewport vp, R fs, bool zeroPercent = false);
         DevicePaint* cssGradientPaint(Lowering& l, const CssGradient& g, R w, R h, const Matrix& space, Viewport vp, R fs);
@@ -7048,21 +7105,24 @@ namespace {
         DevicePaint* tilePaint(Lowering& l, const Matrix& space, R pw, R ph, Draw draw);
         void imageNatural(const ImageSource& image, R (&natural)[2], R& ratio);
         bool drawLayer(Lowering& l, const ComputedStyle& style, const MaskLayer& layer, const ImageSource* image, const Matrix& m, Viewport vp, Box area, Box painted);
-        void imageMaskLayer(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const MaskLayer& layer, const ImageSource* image, const Matrix& m, Viewport vp, MaskLayerOp& out);
-        void borderMaskLayer(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const MaskBorder& border, const ImageSource* image, const Matrix& m, Viewport vp, MaskLayerOp& out);
+        [[gnu::noinline]] void imageMaskLayer(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const MaskLayer& layer, const ImageSource* image, const Matrix& m, Viewport vp, MaskLayerOp& out);
+        [[gnu::noinline]] void borderMaskLayer(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const MaskBorder& border, const ImageSource* image, const Matrix& m, Viewport vp, MaskLayerOp& out);
         void maskLayersOf(const Document& doc, const u32 (&parts)[MaskParts], bool background, Vector<MaskLayer>& out);
         void resolveMask(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp, Op& op);
         R filterLength(const Document& doc, u32 value, bool boxUnits, Axis axis, Viewport vp, R fontSize, R fallback);
         Box deviceBox(const Matrix& m, const Box& box);
         IntBox pixelBox(const Box& box, const IntBox& limit);
         int filterInput(const Document& doc, const Node* node, u32 name, const Vector<FilterPrimitive>& done, int fallback);
-        Filter* lowerFilter(Lowering& l, Node* element, const ComputedStyle& parent, const Matrix& m, Viewport vp, Node* filterNode);
+        [[gnu::noinline]] Filter* lowerFilter(Lowering& l, Node* element, const ComputedStyle& parent, const Matrix& m, Viewport vp, Node* filterNode);
+        [[gnu::noinline]] bool filterRegion(Lowering& l, Node* element, const ComputedStyle& parent, const Matrix& m, Viewport vp, Node* filterNode, FilterFrame& f);
+        [[gnu::noinline]] const ComputedStyle& lowerPrimitive(Lowering& l, Node* child, const Matrix& m, Viewport vp, const FilterFrame& f, const Vector<FilterPrimitive>& primitives, const Vector<Box>& userBoxes, FilterPrimitive& primitive, Box& user);
         Filter* functionFilter(Lowering& l, const FilterItem& item, const Matrix& m, bool linear);
         Box contextBoxOf(Lowering& l, ContextFrame& frame);
         Filter* lowerFilters(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp);
         void lowerChildren(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& ctm, Viewport vp);
         u32** instanceStyles(Pass& l, Node* target, Node* host);
         PaintValue contextPaint(const PaintValue& paint, const ComputedStyle& style);
+        [[gnu::noinline]] void enterContext(Lowering& l, const ComputedStyle& style, const Matrix& m, Node* target, Viewport vp, R width, R height, const ContextFrame& outerFill, const ContextFrame& outerStroke);
         void markerVertices(const Path& path, bool completing, Vector<MarkerVertex>& out);
         R angleOf(Point d);
         R vertexAngle(const MarkerVertex& v);
@@ -7074,8 +7134,11 @@ namespace {
         void markerExtent(Pass& p, Node* node, const Path& path, const ComputedStyle& style, const Matrix& m, Viewport vp, Extent how, u32 depth, Box& box);
         R pathLength(const Path& path, R& error);
         ComputedStyle authorDashes(Lowering& l, const Node* node, const Path& path, const ComputedStyle& style, Viewport vp);
-        void lowerShape(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp);
+        [[gnu::noinline]] void lowerShape(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp);
+        [[gnu::noinline]] void strokeShape(Lowering& l, Node* node, const Path& path, const ComputedStyle& style, const Matrix& m, const Matrix& drawn, const Box& box, R extent, R grow, DevicePaint* stroke, Viewport vp);
+        [[gnu::noinline]] void shapeMarkers(Lowering& l, Node* node, const Path& path, const ComputedStyle& style, const Matrix& m, const Matrix& drawn, const Box& box, Viewport vp);
         void lowerViewport(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp, Node* content, R x, R y, R w, R h, bool clip, const Wide* own = nullptr);
+        [[gnu::noinline]] bool lowerViewportBegin(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp, R x, R y, R w, R h, bool clip, const Wide* own, ViewportFrame& f);
         R rootFontSizeOf(const Document& doc, const Node* root);
         void rootGivenSides(const Document& doc, const Node* root, R& width, R& height, bool& hasWidth, bool& hasHeight);
         void givenSize(const Document& doc, const Node* root, R& width, R& height);
@@ -7086,8 +7149,11 @@ namespace {
         Matrix rootStretch(const Lowering& l);
         Matrix rootUnstretch(const Lowering& l);
         Box rootBox(const Lowering& l);
-        void lowerSvg(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp);
-        void lowerUse(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp);
+        [[gnu::noinline]] void lowerSvg(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp);
+        [[gnu::noinline]] void lowerRootSvg(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp);
+        [[gnu::noinline]] void svgPlace(Lowering& l, Node* node, const ComputedStyle& style, Viewport vp, ViewportPlace& place);
+        [[gnu::noinline]] void lowerUse(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp);
+        [[gnu::noinline]] void lowerSymbol(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp);
         bool fragmentView(ObjPool& pool, StringView view, Box& viewBox, Matrix& transform, StringView& aspect, bool& setsBox);
         bool loadImageFrom(Pass& l, const void* key, StringView reference, ImageSource& out);
         bool loadImage(Pass& l, Node* node, ImageSource& out);
@@ -7097,35 +7163,53 @@ namespace {
         DevicePaint* rasterPaint(Lowering& l, CachedImage* cached, const Matrix& place, u8 rendering, bool tent, u8 wraps, const Box& part, const Wide* exact = nullptr);
         void drawImage(Lowering& l, Node* node, const ImageSource& source, const Matrix& m, Viewport vp, R x, R y, R w, R h, u8 rendering, const Box* concrete = nullptr, bool clip = true);
         bool imageRect(Pass& p, Node* node, const ComputedStyle& style, Viewport vp, ImageSource& source, R& x, R& y, R& w, R& h);
-        void lowerImage(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp);
+        [[gnu::noinline]] void lowerImage(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp);
         R transformFont(const Pass& l, const Node* node, u32 property, Viewport vp, R fallback);
         bool transformAnchor(Pass& l, Node* node, const ComputedStyle& parent, Viewport vp, Point& o, TransformBasis& basis, R* z = nullptr);
         Point perspectiveOriginOf(Pass& l, Node* node, const ComputedStyle& parent, Viewport vp, const ComputedStyle& style);
         void elementTransform(const Document& doc, const Node* node, const TransformBasis& basis, TransformBuilder& b, u32 transform, const u32* const* instance = nullptr);
         Matrix evaluateTransform(const Document& doc, const Node* node, const TransformBasis& basis, Projective* perspective, Matrix4* full, u32 transform, const u32* const* instance = nullptr);
         Matrix boxTransform(Pass& p, Node* node, const ComputedStyle& parent, Viewport vp);
-        void lowerImageContent(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp, R x, R y, R w, R h, R unitX, R unitY);
+        [[gnu::noinline]] void lowerImageContent(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp, R x, R y, R w, R h, R unitX, R unitY);
         void lowerContent(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp);
         bool primitiveReach(const Filter& f, const FilterPrimitive& p, R scaleX, R scaleY, R& reach);
         R filterReach(const Filter* filter);
-        bool filterOverflow(const Lowering& l, const Filter* filter, Box& out);
-        void lowerOutline(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp);
-        bool lowerFilteredLayer(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp, const Box* fixed, const Filter* measured);
-        bool lowerOnLayer(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Projective& device, Viewport vp, const Matrix4* plane, LayerPlan& out);
+        [[gnu::noinline]] bool filterOverflow(const Lowering& l, const Filter* filter, Box& out);
+        [[gnu::noinline]] void lowerOutline(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp);
+        [[gnu::noinline]] bool lowerFilteredLayer(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp, const Box* fixed, const Filter* measured);
+        [[gnu::noinline]] bool apartLayer(Lowering& l, Node* node, const Matrix& m, const Box* fixed, const Filter* measured, ApartFrame& a);
+        [[gnu::noinline]] void apartEnter(Lowering& l, ApartFrame& a);
+        [[gnu::noinline]] void pushApart(Lowering& l, const ApartFrame& a, Filter* filter, const Vector<Op>& content);
+        [[gnu::noinline]] bool lowerOnLayer(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Projective& device, Viewport vp, const Matrix4* plane, LayerPlan& out);
+        [[gnu::noinline]] bool layerEnter(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Projective& device, Viewport vp, const Matrix4* plane, LayerFrame& f);
+        [[gnu::noinline]] void layerLeave(Lowering& l, const LayerFrame& f, const Vector<Op>& content, LayerPlan& out);
         Op layerOp(const Lowering& l, const LayerPlan& layer);
-        void lowerProjectiveLayer(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& ctm, const Projective& perspective, Viewport vp);
+        [[gnu::noinline]] void lowerProjectiveLayer(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& ctm, const Projective& perspective, Viewport vp);
         bool elementMatrix4(Pass& l, Node* node, const ComputedStyle& parent, Viewport vp, Matrix4& out, bool& solid);
         Matrix4 perspectiveMatrix(const ComputedStyle& style);
         bool preservesThreeD(const Lowering& l, Node* node, const ComputedStyle& style);
-        void lowerPlane(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Matrix4& acc, Viewport vp);
+        [[gnu::noinline]] void lowerPlane(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Matrix4& acc, Viewport vp);
+        [[gnu::noinline]] u32 pushPlane(Lowering& l, const ComputedStyle& style, const Matrix4& acc);
+        [[gnu::noinline]] bool planeOnLayer(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Matrix4& acc, Viewport vp, LayerPlan& layer);
+        [[gnu::noinline]] void planeDevice(Lowering& l, const Matrix4& acc, Projective& device);
+        [[gnu::noinline]] void keepPlane(Lowering& l, u32 index, const LayerPlan& layer);
         void polygonPlane(const Piece3D& piece, R* n);
         void sortPieces(Lowering& l, const Piece3D* pieces, u32 count, Vector<Piece3D>& out);
         void emitContext(Lowering& l, const Context3D& context);
-        void lowerContext(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& ctm, const Matrix4& own, Viewport vp);
+        [[gnu::noinline]] void lowerContext(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& ctm, const Matrix4& own, Viewport vp);
         Matrix vectorEffectMatrix(const Matrix& host, const Matrix& m, const Matrix& own, u8 effects);
-        void paintCanvas(Lowering& l, const ComputedStyle& style, Viewport vp, const Matrix* space = nullptr);
+        [[gnu::noinline]] void paintCanvas(Lowering& l, const ComputedStyle& style, Viewport vp, const Matrix* space = nullptr);
         void lowerElement(Lowering& l, Node* node, const ComputedStyle& parent, const Matrix& ctm, Viewport vp);
-        void lowerElementIn(Lowering& l, Node* node, const ComputedStyle& parent, const Matrix& ctm, Viewport vp, bool participates);
+        [[gnu::noinline]] void lowerElementIn(Lowering& l, Node* node, const ComputedStyle& parent, const Matrix& ctm, Viewport vp, bool participates);
+        [[gnu::noinline]] void lowerElementOnPlane(Lowering& l, Node* node, const ComputedStyle& parent, const Matrix& ctm, Viewport vp, bool extends);
+        [[gnu::noinline]] bool lowerElementBegin(Lowering& l, Node* node, const ComputedStyle& parent, const Matrix& ctm, Viewport vp, bool participates, ElementFrame& f);
+        [[gnu::noinline]] ElementStep elementSetup(Lowering& l, Node* node, const ComputedStyle& parent, const Matrix& ctm, Viewport vp, bool participates, ElementFrame& f, ElementSetup& s);
+        [[gnu::noinline]] ElementStep elementGroups(Lowering& l, Node* node, const ComputedStyle& parent, Viewport vp, ElementFrame& f, ElementSetup& s);
+        [[gnu::noinline]] ElementStep elementLayer(Lowering& l, Node* node, const ComputedStyle& parent, Viewport vp, ElementFrame& f, ElementSetup& s, Op& op);
+        [[gnu::noinline]] void pushCorner(Lowering& l, u32 clip);
+        [[gnu::noinline]] void pushFiltered(Lowering& l, Filter* filter);
+        [[gnu::noinline]] void lowerApart(Lowering& l, Node* node, const ComputedStyle& parent, Viewport vp, ElementFrame& f, const ElementSetup& s);
+        [[gnu::noinline]] void lowerUnlayered(Lowering& l, Node* node, const ComputedStyle& parent, Viewport vp, ElementFrame& f, const ElementSetup& s);
         void writeSpan(const Plane& plane, int x0, int x1, int y, const R* src);
         IntBox layerBox(const Box& bounds, const IntBox& canvas);
         i64 fixedCover(R v);
@@ -7299,6 +7383,7 @@ namespace {
         R dot3(Vector3 a, Vector3 b);
         void filterLighting(FilterRun& run, const FilterPrimitive& p, const Plane& out);
         void filterImage(FilterRun& run, const FilterPrimitive& p, const Plane& out);
+        [[gnu::noinline]] void runPrimitive(FilterRun& run, u32 k, Plane& out, Plane& straight, Box& reach, Box& hard);
         bool readsResult(const FilterPrimitive& p, int index);
         Box applyFilter(Raster& r, const Lowering& l, const Filter& lowered, const Plane& layer, ObjPool& pool, const IntBox& visible, const Box& sourceEdges);
         Box compositeLayer(Raster& r, const Lowering& l, const Op& op);
@@ -27865,8 +27950,15 @@ auto Render<M>::documentStyle(Pass& l, Node* node, Viewport vp) -> const Compute
         }
     }
 
-    ComputedStyle parent = up ? documentStyle(l, up, vp) : initialStyle();
-    ComputedStyle* style = l.pool->template make<ComputedStyle>(computeStyle(l, node, parent, vp));
+    // A node's style takes its parent's, and so its ancestors', as deep as
+    // the document nests: each level waits with a pointer alone, and the
+    // style is computed and kept by a function of its own.
+    return keepStyle(l, node, up ? &documentStyle(l, up, vp) : nullptr, vp, instanced);
+}
+
+template <class M>
+auto Render<M>::keepStyle(Pass& l, Node* node, const ComputedStyle* parent, Viewport vp, bool instanced) -> const ComputedStyle& {
+    ComputedStyle* style = l.pool->template make<ComputedStyle>(computeStyle(l, node, parent ? *parent : initialStyle(), vp));
 
     if (!instanced) {
         l.documentStyles.mut(node->index) = style;
@@ -28351,9 +28443,53 @@ void Render<M>::rememberPatternProgram(Lowering& l, const PatternProgramKey& key
     l.patternBuckets.mut(bucket) = (u32)l.patternPrograms.length();
 }
 
+namespace {
+    // What of a pattern its tile is lowered with: the paint, the content
+    // and the style it inherits, the map from the content's space to the
+    // tile's pixels and the host's to them, the tile's size as given, in
+    // user units and in pixels, and what the tile's program is shared by.
+    template <class M>
+    struct Render<M>::TileFrame {
+        PatternProgramKey key;
+        Matrix matrix;
+        Matrix host;
+        DevicePaint* paint;
+        Node* content;
+        const ComputedStyle* contentStyle;
+        R w;
+        R h;
+        R tileW;
+        R tileH;
+        R tw;
+        R th;
+        u64 hash;
+        bool share;
+    };
+}
+
+// A pattern as a paint, its tile a program. The tile is found, lowered
+// and kept by functions of their own: the pattern's content is lowered
+// over this one's few values alone.
 template <class M>
 auto Render<M>::patternPaint(Lowering& l, Node* pattern, R opacity, Box bbox, const Matrix& ctm, Viewport vp, bool& disabled) -> DevicePaint* {
+    TileFrame f;
+
+    if (patternTile(l, pattern, opacity, bbox, ctm, vp, disabled, f)) {
+        lowerTile(l, pattern, vp, f);
+        keepTile(l, pattern, vp, f);
+    }
+
+    return f.paint;
+}
+
+// The tile of a pattern on a box, into f; false where there is none to
+// lower: f's paint is none where the pattern paints nothing, and the one
+// of a tile lowered before.
+template <class M>
+bool Render<M>::patternTile(Lowering& l, Node* pattern, R opacity, Box bbox, const Matrix& ctm, Viewport vp, bool& disabled, TileFrame& f) {
     const Document& doc = *l.doc;
+
+    f.paint = nullptr;
 
     u32 units = patternAttribute(doc, pattern, AtomPatternUnits, nullptr);
     u32 contentUnits = patternAttribute(doc, pattern, AtomPatternContentUnits, nullptr);
@@ -28369,7 +28505,7 @@ auto Render<M>::patternPaint(Lowering& l, Node* pattern, R opacity, Box bbox, co
     if ((boxUnits || (boxContent && !hasViewBox)) && (!boxValid(bbox) || bw <= real(0.) || bh <= real(0.))) {
         imprecise = imprecise || boxLost;
 
-        return nullptr;
+        return false;
     }
 
     R x = patternLength(l, pattern, AtomX, boxUnits, Axis::X, vp, real(0.));
@@ -28387,11 +28523,11 @@ auto Render<M>::patternPaint(Lowering& l, Node* pattern, R opacity, Box bbox, co
     if (w == real(0.) || h == real(0.) || (w > real(0.) && h > real(0.) && !content)) {
         disabled = true;
 
-        return nullptr;
+        return false;
     }
 
     if (!(w > real(0.)) || !(h > real(0.))) {
-        return nullptr;
+        return false;
     }
 
     Matrix space = ctm;
@@ -28417,7 +28553,7 @@ auto Render<M>::patternPaint(Lowering& l, Node* pattern, R opacity, Box bbox, co
         if (viewBox.x1 <= viewBox.x0 || viewBox.y1 <= viewBox.y0) {
             disabled = true;
 
-            return nullptr;
+            return false;
         }
 
         Node* ratioOwner = pattern;
@@ -28456,7 +28592,7 @@ auto Render<M>::patternPaint(Lowering& l, Node* pattern, R opacity, Box bbox, co
     paint->opacity = opacity;
 
     if (!invert(multiply(space, scaling(real(w) / tw, real(h) / th)), paint->inverse)) {
-        return nullptr;
+        return false;
     }
 
     // Where its tiles land (D61).
@@ -28464,25 +28600,42 @@ auto Render<M>::patternPaint(Lowering& l, Node* pattern, R opacity, Box bbox, co
 
     // Content taken from a template is as if the using pattern's own
     // children, inheriting from it (svg2/pservers.md, D9).
-    const ComputedStyle& contentStyle = documentStyle(l, pattern, vp);
-    Matrix matrix = multiply(scaling(real(tw) / w, real(th) / h), inner);
+    f.contentStyle = &documentStyle(l, pattern, vp);
+    f.matrix = multiply(scaling(real(tw) / w, real(th) / h), inner);
+
     Matrix screenInverse;
-    Matrix host = invert(l.screen, screenInverse) ? multiply(matrix, screenInverse) : identity();
-    PatternProgramKey key = patternProgramKey(l, pattern, content, matrix, host, vp, tileW, tileH, paint->imageWidth, paint->imageHeight);
-    u64 hash = patternProgramHash(key, l.active);
+
+    f.host = invert(l.screen, screenInverse) ? multiply(f.matrix, screenInverse) : identity();
+    f.key = patternProgramKey(l, pattern, content, f.matrix, f.host, vp, tileW, tileH, paint->imageWidth, paint->imageHeight);
+    f.hash = patternProgramHash(f.key, l.active);
     // A live 3D context collects planes outside the command vector;
     // such a lowering is not a standalone tile program.
-    bool share = l.context3d == nullptr;
+    f.share = l.context3d == nullptr;
+    f.paint = paint;
+    f.content = content;
+    f.w = w;
+    f.h = h;
+    f.tileW = tileW;
+    f.tileH = tileH;
+    f.tw = tw;
+    f.th = th;
 
-    if (share) {
-        if (const PatternProgram* known = findPatternProgram(l, key, hash)) {
+    if (f.share) {
+        if (const PatternProgram* known = findPatternProgram(l, f.key, f.hash)) {
             paint->programFirst = known->first;
             paint->programCount = known->count;
 
-            return paint;
+            return false;
         }
     }
 
+    return true;
+}
+
+// The tile's content as a program of its own, on a raster of the tile's
+// size.
+template <class M>
+void Render<M>::lowerTile(Lowering& l, Node* pattern, Viewport vp, TileFrame& f) {
     Vector<Op> program(ctx);
     Vector<Op>* saved = l.out;
     Matrix outerHost = l.host;
@@ -28492,68 +28645,18 @@ auto Render<M>::patternPaint(Lowering& l, Node* pattern, R opacity, Box bbox, co
 
     l.out = &program;
     l.active.pushBack(pattern);
-    l.host = host;
-    l.width = paint->imageWidth;
-    l.height = paint->imageHeight;
+    l.host = f.host;
+    l.width = f.paint->imageWidth;
+    l.height = f.paint->imageHeight;
     l.patternDepth++;
 
-    // The clip property cuts the tile at its offsets.
-    Box cut;
-    bool cutting = clipCut(documentStyle(l, pattern, vp), tileW, tileH, vp, cut);
     u32 cutIndex = (u32)l.out->length();
-
-    if (cutting) {
-        Op op = groupOp(real(1.));
-
-        op.clipped = true;
-        op.clipFirst = (u32)l.clips.length();
-        op.clipCount = 1;
-        addRectClip(l, scaling(tw / tileW, th / tileH), cut.x0, cut.y0, maxf(cut.x1 - cut.x0, real(0.)), maxf(cut.y1 - cut.y0, real(0.)));
-        l.out->pushBack(op);
-    }
+    bool cutting = cutTile(l, pattern, vp, f);
 
     if (!documentStyle(l, pattern, vp).overflowVisible) {
-        lowerChildren(l, content, contentStyle, matrix, vp);
+        lowerChildren(l, f.content, *f.contentStyle, f.matrix, vp);
     } else {
-        // With overflow visible the content past a tile is drawn, the
-        // tiles left to right in rows and the rows top to bottom
-        // (svg2/pservers.md, PatternNotes): the tile at the origin
-        // takes, in that order, every tile's content that reaches it,
-        // each a whole number of tiles, of its pixels, away (D7). What
-        // the content draws, measured at the origin, says which reach.
-        Vector<Op> own(ctx);
-        Vector<Op>* into = l.out;
-
-        l.out = &own;
-        lowerChildren(l, content, contentStyle, matrix, vp);
-        l.out = into;
-
-        Box ink = groupBounds(own, 0);
-        R across = real(paint->imageWidth);
-        R down = real(paint->imageHeight);
-        R reach = real(1048576.);
-        R i0 = real(0.);
-        R i1 = real(0.);
-        R j0 = real(0.);
-        R j1 = real(0.);
-
-        // A tile one past each side, whatever the rounding.
-        if (boxValid(ink)) {
-            i0 = maxf(floor(-ink.x1 / across), -reach);
-            i1 = minf(ceil(real(1.) - ink.x0 / across), reach);
-            j0 = maxf(floor(-ink.y1 / down), -reach);
-            j1 = minf(ceil(real(1.) - ink.y0 / down), reach);
-        }
-
-        for (R j = j0; j <= j1 && l.work; j += real(1.)) {
-            for (R i = i0; i <= i1 && l.work; i += real(1.)) {
-                if (i == real(0.) && j == real(0.)) {
-                    l.out->append(own.data(), own.length());
-                } else {
-                    lowerChildren(l, content, contentStyle, multiply(translation(i * across, j * down), matrix), vp);
-                }
-            }
-        }
+        lowerTiles(l, vp, f);
     }
 
     if (cutting) {
@@ -28566,21 +28669,88 @@ auto Render<M>::patternPaint(Lowering& l, Node* pattern, R opacity, Box bbox, co
     l.host = num(outerHost);
     l.active.popBack();
     l.out = saved;
-    paint->programFirst = (u32)l.programs.length();
-    paint->programCount = (u32)program.length();
+    f.paint->programFirst = (u32)l.programs.length();
+    f.paint->programCount = (u32)program.length();
     l.programs.append(program.data(), program.length());
+}
 
-    PatternProgramKey after = patternProgramKey(l, pattern, content, matrix, host, vp, w, h, paint->imageWidth, paint->imageHeight);
+// The clip property cuts the tile at its offsets: a group of the cut,
+// where there is one.
+template <class M>
+bool Render<M>::cutTile(Lowering& l, Node* pattern, Viewport vp, const TileFrame& f) {
+    Box cut;
+
+    if (!clipCut(documentStyle(l, pattern, vp), f.tileW, f.tileH, vp, cut)) {
+        return false;
+    }
+
+    Op op = groupOp(real(1.));
+
+    op.clipped = true;
+    op.clipFirst = (u32)l.clips.length();
+    op.clipCount = 1;
+    addRectClip(l, scaling(f.tw / f.tileW, f.th / f.tileH), cut.x0, cut.y0, maxf(cut.x1 - cut.x0, real(0.)), maxf(cut.y1 - cut.y0, real(0.)));
+    l.out->pushBack(op);
+
+    return true;
+}
+
+// The content of a tile whose overflow is visible.
+template <class M>
+void Render<M>::lowerTiles(Lowering& l, Viewport vp, TileFrame& f) {
+    // With overflow visible the content past a tile is drawn, the
+    // tiles left to right in rows and the rows top to bottom
+    // (svg2/pservers.md, PatternNotes): the tile at the origin
+    // takes, in that order, every tile's content that reaches it,
+    // each a whole number of tiles, of its pixels, away (D7). What
+    // the content draws, measured at the origin, says which reach.
+    Vector<Op> own(ctx);
+    Vector<Op>* into = l.out;
+
+    l.out = &own;
+    lowerChildren(l, f.content, *f.contentStyle, f.matrix, vp);
+    l.out = into;
+
+    Box ink = groupBounds(own, 0);
+    R across = real(f.paint->imageWidth);
+    R down = real(f.paint->imageHeight);
+    R reach = real(1048576.);
+    R i0 = real(0.);
+    R i1 = real(0.);
+    R j0 = real(0.);
+    R j1 = real(0.);
+
+    // A tile one past each side, whatever the rounding.
+    if (boxValid(ink)) {
+        i0 = maxf(floor(-ink.x1 / across), -reach);
+        i1 = minf(ceil(real(1.) - ink.x0 / across), reach);
+        j0 = maxf(floor(-ink.y1 / down), -reach);
+        j1 = minf(ceil(real(1.) - ink.y0 / down), reach);
+    }
+
+    for (R j = j0; j <= j1 && l.work; j += real(1.)) {
+        for (R i = i0; i <= i1 && l.work; i += real(1.)) {
+            if (i == real(0.) && j == real(0.)) {
+                l.out->append(own.data(), own.length());
+            } else {
+                lowerChildren(l, f.content, *f.contentStyle, multiply(translation(i * across, j * down), f.matrix), vp);
+            }
+        }
+    }
+}
+
+// The tile's program is kept for the next paint of the same tile.
+template <class M>
+void Render<M>::keepTile(Lowering& l, Node* pattern, Viewport vp, const TileFrame& f) {
+    PatternProgramKey after = patternProgramKey(l, pattern, f.content, f.matrix, f.host, vp, f.w, f.h, f.paint->imageWidth, f.paint->imageHeight);
 
     // Never publish a partial program, or one that changed semantic
     // state such as the set of circular references or background inputs.
     // lowerContext restores its caller's context, so share still
     // describes the current context after lowering the children.
-    if (share && l.work && doc.substitutionBudget && samePatternProgramKey(key, after)) {
-        rememberPatternProgram(l, key, hash, paint->programFirst, paint->programCount);
+    if (f.share && l.work && l.doc->substitutionBudget && samePatternProgramKey(f.key, after)) {
+        rememberPatternProgram(l, f.key, f.hash, f.paint->programFirst, f.paint->programCount);
     }
-
-    return paint;
 }
 
 namespace {
@@ -30080,8 +30250,8 @@ void Render<M>::extendBy(Box& box, const Matrix& m, const Box& inner) {
 // Adds to a box what a child draws, placed by a matrix and its own
 // transform and, for a use, its x and y.
 template <class M>
-void Render<M>::childExtent(Pass& p, Node* child, const Matrix& m, const ComputedStyle& inherited, Viewport vp, Extent how, u32 depth, Box& box) {
-    Matrix full = multiply(m, boxTransform(p, child, inherited, vp));
+void Render<M>::childMap(Pass& p, Node* child, const Matrix& m, const ComputedStyle& inherited, Viewport vp, Matrix& full) {
+    full = multiply(m, boxTransform(p, child, inherited, vp));
 
     if (child->name == AtomUse) {
         const u32* values = p.instance && p.instance[child->index] ? p.instance[child->index] : child->style;
@@ -30089,6 +30259,13 @@ void Render<M>::childExtent(Pass& p, Node* child, const Matrix& m, const Compute
 
         full = multiply(full, placeTranslation(*p.doc, child, vp, fs, p.instance));
     }
+}
+
+template <class M>
+void Render<M>::childExtent(Pass& p, Node* child, const Matrix& m, const ComputedStyle& inherited, Viewport vp, Extent how, u32 depth, Box& box) {
+    Matrix full;
+
+    childMap(p, child, m, inherited, vp, full);
 
     if (how.tight) {
         elementExtent(p, child, inherited, full, vp, how, depth + 1, box);
@@ -30105,6 +30282,21 @@ void Render<M>::childExtent(Pass& p, Node* child, const Matrix& m, const Compute
     }
 }
 
+namespace {
+    // What a viewport keeps while its content is measured or lowered: the
+    // map to the content's user space, the viewport the content's lengths
+    // are of, and, lowered, the clip it opened, to close it after. As an
+    // element's frame (ElementFrame), it is all of the viewport that stays
+    // on the stack under its content.
+    template <class M>
+    struct Render<M>::ViewportFrame {
+        Matrix inner;
+        Viewport inside;
+        u32 clipIndex;
+        bool clip;
+    };
+}
+
 // Adds to a box what an svg or symbol element of a size shows: its
 // children under its x, y and viewBox, placed by a matrix. A viewport
 // of no size shows nothing. A side left open, a percentage of an open
@@ -30113,18 +30305,35 @@ void Render<M>::childExtent(Pass& p, Node* child, const Matrix& m, const Compute
 // nothing to fit to.
 template <class M>
 void Render<M>::viewportExtent(Pass& p, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp, R x, R y, R w, R h, bool openWidth, bool openHeight, Extent how, u32 depth, Box& box) {
+    ViewportFrame f;
+
+    if (!viewportExtentBegin(p, node, style, m, vp, x, y, w, h, openWidth, openHeight, f)) {
+        return;
+    }
+
+    for (Node* child = node->first; child; child = child->next) {
+        childExtent(p, child, f.inner, style, f.inside, how, depth, box);
+    }
+}
+
+// The map and the viewport a viewport's content is measured with; false
+// for a viewport that shows nothing.
+template <class M>
+bool Render<M>::viewportExtentBegin(Pass& p, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp, R x, R y, R w, R h, bool openWidth, bool openHeight, ViewportFrame& f) {
     const Document& doc = *p.doc;
     Matrix boxed = identity();
-    Viewport inside{w, h, vp.screenWidth, vp.screenHeight, p.rootFontSize};
+    Viewport& inside = f.inside;
     Box viewBox;
 
+    inside = Viewport{w, h, vp.screenWidth, vp.screenHeight, p.rootFontSize};
+
     if ((w <= real(0.) && !openWidth) || (h <= real(0.) && !openHeight)) {
-        return;
+        return false;
     }
 
     if (parseViewBox(doc, node, viewBox)) {
         if (viewBox.x1 <= viewBox.x0 || viewBox.y1 <= viewBox.y0 || w <= real(0.) || h <= real(0.)) {
-            return;
+            return false;
         }
 
         boxed = viewBoxTransform(doc, node, viewBox, w, h);
@@ -30144,11 +30353,9 @@ void Render<M>::viewportExtent(Pass& p, Node* node, const ComputedStyle& style, 
         y -= hasY ? ref.y : real(0.);
     }
 
-    Matrix content = multiply(multiply(m, translation(x, y)), boxed);
+    f.inner = multiply(multiply(m, translation(x, y)), boxed);
 
-    for (Node* child = node->first; child; child = child->next) {
-        childExtent(p, child, content, style, inside, how, depth, box);
-    }
+    return true;
 }
 
 // How far a stroke grows a shape's box, as CSS Masking computes the
@@ -30201,163 +30408,37 @@ void Render<M>::elementExtent(Pass& p, Node* node, const ComputedStyle& parent, 
     p.work--;
 
     ComputedStyle style = computeStyle(p, node, parent, vp);
-    R fs = style.fontSize;
 
     if (style.displayNone && !instance) {
         return;
     }
 
     if (symbol) {
-        R w = p.sizedWidth >= real(0.) ? p.sizedWidth : lengthOr(doc, node, AtomWidth, Axis::X, vp, fs, vp.width, p.instance);
-        R h = p.sizedHeight >= real(0.) ? p.sizedHeight : lengthOr(doc, node, AtomHeight, Axis::Y, vp, fs, vp.height, p.instance);
-
-        viewportExtent(p, node, style, m, vp, lengthOr(doc, node, AtomX, Axis::X, vp, fs, real(0.), p.instance), lengthOr(doc, node, AtomY, Axis::Y, vp, fs, real(0.), p.instance), w, h, false, false, how, depth, box);
+        symbolExtent(p, node, style, m, vp, how, depth, box);
 
         return;
     }
 
     if (isShape(node->name)) {
-        Path path(ctx);
-
-        if (!buildShape(p, node, style, vp, path)) {
-            // Zero-size basic shapes do not paint, but their position and
-            // nonzero axis still contribute to their geometric bounding box
-            // (coords.md, BoundingBoxes).
-            if (node->name == AtomRect) {
-                R x = shapeLengthOr(p, node, AtomX, Axis::X, vp, fs, real(0.));
-                R y = shapeLengthOr(p, node, AtomY, Axis::Y, vp, fs, real(0.));
-                R w = maxf(shapeLengthOr(p, node, AtomWidth, Axis::X, vp, fs, real(0.)), real(0.));
-                R h = maxf(shapeLengthOr(p, node, AtomHeight, Axis::Y, vp, fs, real(0.)), real(0.));
-
-                extendBy(box, m, Box{x, y, x + w, y + h});
-            } else if (node->name == AtomCircle) {
-                R cx = shapeLengthOr(p, node, AtomCx, Axis::X, vp, fs, real(0.));
-                R cy = shapeLengthOr(p, node, AtomCy, Axis::Y, vp, fs, real(0.));
-
-                extend(box, apply(m, Point{cx, cy}));
-            } else if (node->name == AtomEllipse) {
-                R rx;
-                R ry;
-                bool hasRx = shapeLengthOf(p, node, AtomRx, Axis::X, vp, fs, rx, true);
-                bool hasRy = shapeLengthOf(p, node, AtomRy, Axis::Y, vp, fs, ry, true);
-
-                if (!hasRx) {
-                    rx = hasRy ? ry : real(0.);
-                }
-
-                if (!hasRy) {
-                    ry = hasRx ? rx : real(0.);
-                }
-
-                rx = maxf(rx, real(0.));
-                ry = maxf(ry, real(0.));
-
-                R cx = shapeLengthOr(p, node, AtomCx, Axis::X, vp, fs, real(0.));
-                R cy = shapeLengthOr(p, node, AtomCy, Axis::Y, vp, fs, real(0.));
-
-                extendBy(box, m, Box{cx - rx, cy - ry, cx + rx, cy + ry});
-            }
-
-            return;
-        }
-
-        // A built path begins with a move, so its box is never empty;
-        // a stroke grows it in the shape's own space, as it is.
-        Box shape = pathBox(path, m);
-        R grow = how.stroke ? strokeGrowth(node, style) : real(0.);
-
-        shape = Box{shape.x0 - grow, shape.y0 - grow, shape.x1 + grow, shape.y1 + grow};
-
-        extend(box, Point{shape.x0, shape.y0});
-        extend(box, Point{shape.x1, shape.y1});
-
-        if (how.markers) {
-            markerExtent(p, node, path, style, m, vp, how, depth, box);
-        }
+        shapeExtent(p, node, style, m, vp, how, depth, box);
 
         return;
     }
 
     if (node->name == AtomImage) {
-        R x = lengthOr(doc, node, AtomX, Axis::X, vp, fs, real(0.), p.instance);
-        R y = lengthOr(doc, node, AtomY, Axis::Y, vp, fs, real(0.), p.instance);
-        R w = lengthOr(doc, node, AtomWidth, Axis::X, vp, fs, real(0.), p.instance);
-        R h = lengthOr(doc, node, AtomHeight, Axis::Y, vp, fs, real(0.), p.instance);
-
-        // A side left auto is the source's.
-        if (isAuto(doc, node, AtomWidth, p.instance) || isAuto(doc, node, AtomHeight, p.instance)) {
-            ImageSource source;
-
-            if (!imageReachable(doc, node) || !imageRect(p, node, style, vp, source, x, y, w, h)) {
-                return;
-            }
-
-            // Measuring takes the size alone, unless the pass draws the image too.
-            if (!p.draws) {
-                releaseImage(source);
-            }
-        }
-
-        if (w > real(0.) && h > real(0.)) {
-            extendBy(box, m, Box{x, y, x + w, y + h});
-        }
+        imageExtent(p, node, style, m, vp, box);
 
         return;
     }
 
     if (node->name == AtomSvg && node != doc.root) {
-        R w = p.sized == node && p.sizedWidth >= real(0.) ? p.sizedWidth : lengthOr(doc, node, AtomWidth, Axis::X, vp, fs, vp.width, p.instance);
-        R h = p.sized == node && p.sizedHeight >= real(0.) ? p.sizedHeight : lengthOr(doc, node, AtomHeight, Axis::Y, vp, fs, vp.height, p.instance);
-
-        viewportExtent(p, node, style, m, vp, lengthOr(doc, node, AtomX, Axis::X, vp, fs, real(0.), p.instance), lengthOr(doc, node, AtomY, Axis::Y, vp, fs, real(0.), p.instance), w, h, vp.width <= real(0.) && !givenSide(doc, node, AtomWidth, p.instance), vp.height <= real(0.) && !givenSide(doc, node, AtomHeight, p.instance), how, depth, box);
+        svgExtent(p, node, style, m, vp, how, depth, box);
 
         return;
     }
 
     if (node->name == AtomUse) {
-        Node* target = hrefTarget(doc, node);
-        bool entered = false;
-
-        for (Node* active : p.active) {
-            entered = entered || active == target;
-        }
-
-        if (!target || entered || isAncestor(target, node)) {
-            return;
-        }
-
-        u32** outerInstance = p.instance;
-
-        if (doc.structural || doc.variables || doc.languages) {
-            p.instance = instanceStyles(p, target, node);
-        }
-
-        p.active.pushBack(target);
-        p.hosts.pushBack(target);
-        p.hosts.pushBack(node);
-
-        if (target->name == AtomSymbol || target->name == AtomSvg) {
-            // The use sizes the viewport it instances.
-            ComputedStyle targetStyle = computeStyle(p, target, style, vp);
-            R tfs = targetStyle.fontSize;
-            bool svg = target->name == AtomSvg;
-            R w = lengthOr(doc, node, AtomWidth, Axis::X, vp, fs, lengthOr(doc, target, AtomWidth, Axis::X, vp, tfs, vp.width, p.instance), outerInstance);
-            R h = lengthOr(doc, node, AtomHeight, Axis::Y, vp, fs, lengthOr(doc, target, AtomHeight, Axis::Y, vp, tfs, vp.height, p.instance), outerInstance);
-
-            if ((!targetStyle.displayNone || !svg) && passesConditions(doc, target)) {
-                bool openWidth = vp.width <= real(0.) && !givenSide(doc, node, AtomWidth, outerInstance) && !givenSide(doc, target, AtomWidth, p.instance);
-                bool openHeight = vp.height <= real(0.) && !givenSide(doc, node, AtomHeight, outerInstance) && !givenSide(doc, target, AtomHeight, p.instance);
-
-                viewportExtent(p, target, targetStyle, multiply(m, boxTransform(p, target, style, vp)), vp, lengthOr(doc, target, AtomX, Axis::X, vp, tfs, real(0.), p.instance), lengthOr(doc, target, AtomY, Axis::Y, vp, tfs, real(0.), p.instance), w, h, openWidth, openHeight, how, depth, box);
-            }
-        } else {
-            childExtent(p, target, m, style, vp, how, depth, box);
-        }
-
-        p.hosts.popBack();
-        p.hosts.popBack();
-        p.active.popBack();
-        p.instance = outerInstance;
+        useExtent(p, node, style, m, vp, how, depth, box);
 
         return;
     }
@@ -30375,6 +30456,184 @@ void Render<M>::elementExtent(Pass& p, Node* node, const ComputedStyle& parent, 
 
     for (Node* child = node->first; child; child = child->next) {
         childExtent(p, child, m, style, vp, how, depth, box);
+    }
+}
+
+// What a symbol a use instances adds to a box: the viewport it draws.
+template <class M>
+void Render<M>::symbolExtent(Pass& p, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp, Extent how, u32 depth, Box& box) {
+    const Document& doc = *p.doc;
+    R fs = style.fontSize;
+
+    R w = p.sizedWidth >= real(0.) ? p.sizedWidth : lengthOr(doc, node, AtomWidth, Axis::X, vp, fs, vp.width, p.instance);
+    R h = p.sizedHeight >= real(0.) ? p.sizedHeight : lengthOr(doc, node, AtomHeight, Axis::Y, vp, fs, vp.height, p.instance);
+
+    viewportExtent(p, node, style, m, vp, lengthOr(doc, node, AtomX, Axis::X, vp, fs, real(0.), p.instance), lengthOr(doc, node, AtomY, Axis::Y, vp, fs, real(0.), p.instance), w, h, false, false, how, depth, box);
+}
+
+// What a shape adds to a box.
+template <class M>
+void Render<M>::shapeExtent(Pass& p, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp, Extent how, u32 depth, Box& box) {
+    R fs = style.fontSize;
+
+    Path path(ctx);
+
+    if (!buildShape(p, node, style, vp, path)) {
+        // Zero-size basic shapes do not paint, but their position and
+        // nonzero axis still contribute to their geometric bounding box
+        // (coords.md, BoundingBoxes).
+        if (node->name == AtomRect) {
+            R x = shapeLengthOr(p, node, AtomX, Axis::X, vp, fs, real(0.));
+            R y = shapeLengthOr(p, node, AtomY, Axis::Y, vp, fs, real(0.));
+            R w = maxf(shapeLengthOr(p, node, AtomWidth, Axis::X, vp, fs, real(0.)), real(0.));
+            R h = maxf(shapeLengthOr(p, node, AtomHeight, Axis::Y, vp, fs, real(0.)), real(0.));
+
+            extendBy(box, m, Box{x, y, x + w, y + h});
+        } else if (node->name == AtomCircle) {
+            R cx = shapeLengthOr(p, node, AtomCx, Axis::X, vp, fs, real(0.));
+            R cy = shapeLengthOr(p, node, AtomCy, Axis::Y, vp, fs, real(0.));
+
+            extend(box, apply(m, Point{cx, cy}));
+        } else if (node->name == AtomEllipse) {
+            R rx;
+            R ry;
+            bool hasRx = shapeLengthOf(p, node, AtomRx, Axis::X, vp, fs, rx, true);
+            bool hasRy = shapeLengthOf(p, node, AtomRy, Axis::Y, vp, fs, ry, true);
+
+            if (!hasRx) {
+                rx = hasRy ? ry : real(0.);
+            }
+
+            if (!hasRy) {
+                ry = hasRx ? rx : real(0.);
+            }
+
+            rx = maxf(rx, real(0.));
+            ry = maxf(ry, real(0.));
+
+            R cx = shapeLengthOr(p, node, AtomCx, Axis::X, vp, fs, real(0.));
+            R cy = shapeLengthOr(p, node, AtomCy, Axis::Y, vp, fs, real(0.));
+
+            extendBy(box, m, Box{cx - rx, cy - ry, cx + rx, cy + ry});
+        }
+
+        return;
+    }
+
+    // A built path begins with a move, so its box is never empty;
+    // a stroke grows it in the shape's own space, as it is.
+    Box shape = pathBox(path, m);
+    R grow = how.stroke ? strokeGrowth(node, style) : real(0.);
+
+    shape = Box{shape.x0 - grow, shape.y0 - grow, shape.x1 + grow, shape.y1 + grow};
+
+    extend(box, Point{shape.x0, shape.y0});
+    extend(box, Point{shape.x1, shape.y1});
+
+    if (how.markers) {
+        markerExtent(p, node, path, style, m, vp, how, depth, box);
+    }
+}
+
+// What an image adds to a box.
+template <class M>
+void Render<M>::imageExtent(Pass& p, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp, Box& box) {
+    const Document& doc = *p.doc;
+    R fs = style.fontSize;
+
+    R x = lengthOr(doc, node, AtomX, Axis::X, vp, fs, real(0.), p.instance);
+    R y = lengthOr(doc, node, AtomY, Axis::Y, vp, fs, real(0.), p.instance);
+    R w = lengthOr(doc, node, AtomWidth, Axis::X, vp, fs, real(0.), p.instance);
+    R h = lengthOr(doc, node, AtomHeight, Axis::Y, vp, fs, real(0.), p.instance);
+
+    // A side left auto is the source's.
+    if (isAuto(doc, node, AtomWidth, p.instance) || isAuto(doc, node, AtomHeight, p.instance)) {
+        ImageSource source;
+
+        if (!imageReachable(doc, node) || !imageRect(p, node, style, vp, source, x, y, w, h)) {
+            return;
+        }
+
+        // Measuring takes the size alone, unless the pass draws the image too.
+        if (!p.draws) {
+            releaseImage(source);
+        }
+    }
+
+    if (w > real(0.) && h > real(0.)) {
+        extendBy(box, m, Box{x, y, x + w, y + h});
+    }
+}
+
+// What an inner svg element adds to a box.
+template <class M>
+void Render<M>::svgExtent(Pass& p, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp, Extent how, u32 depth, Box& box) {
+    const Document& doc = *p.doc;
+    R fs = style.fontSize;
+
+    R w = p.sized == node && p.sizedWidth >= real(0.) ? p.sizedWidth : lengthOr(doc, node, AtomWidth, Axis::X, vp, fs, vp.width, p.instance);
+    R h = p.sized == node && p.sizedHeight >= real(0.) ? p.sizedHeight : lengthOr(doc, node, AtomHeight, Axis::Y, vp, fs, vp.height, p.instance);
+
+    viewportExtent(p, node, style, m, vp, lengthOr(doc, node, AtomX, Axis::X, vp, fs, real(0.), p.instance), lengthOr(doc, node, AtomY, Axis::Y, vp, fs, real(0.), p.instance), w, h, vp.width <= real(0.) && !givenSide(doc, node, AtomWidth, p.instance), vp.height <= real(0.) && !givenSide(doc, node, AtomHeight, p.instance), how, depth, box);
+}
+
+// What a use adds to a box: what it instances.
+template <class M>
+void Render<M>::useExtent(Pass& p, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp, Extent how, u32 depth, Box& box) {
+    const Document& doc = *p.doc;
+
+    Node* target = hrefTarget(doc, node);
+    bool entered = false;
+
+    for (Node* active : p.active) {
+        entered = entered || active == target;
+    }
+
+    if (!target || entered || isAncestor(target, node)) {
+        return;
+    }
+
+    u32** outerInstance = p.instance;
+
+    if (doc.structural || doc.variables || doc.languages) {
+        p.instance = instanceStyles(p, target, node);
+    }
+
+    p.active.pushBack(target);
+    p.hosts.pushBack(target);
+    p.hosts.pushBack(node);
+
+    if (target->name == AtomSymbol || target->name == AtomSvg) {
+        useViewportExtent(p, node, target, style, m, vp, outerInstance, how, depth, box);
+    } else {
+        childExtent(p, target, m, style, vp, how, depth, box);
+    }
+
+    p.hosts.popBack();
+    p.hosts.popBack();
+    p.active.popBack();
+    p.instance = outerInstance;
+}
+
+// What a use of a symbol or an svg element adds to a box: the viewport
+// the use sizes.
+template <class M>
+void Render<M>::useViewportExtent(Pass& p, Node* node, Node* target, const ComputedStyle& style, const Matrix& m, Viewport vp, u32** outerInstance, Extent how, u32 depth, Box& box) {
+    const Document& doc = *p.doc;
+    R fs = style.fontSize;
+
+    // The use sizes the viewport it instances.
+    ComputedStyle targetStyle = computeStyle(p, target, style, vp);
+    R tfs = targetStyle.fontSize;
+    bool svg = target->name == AtomSvg;
+    R w = lengthOr(doc, node, AtomWidth, Axis::X, vp, fs, lengthOr(doc, target, AtomWidth, Axis::X, vp, tfs, vp.width, p.instance), outerInstance);
+    R h = lengthOr(doc, node, AtomHeight, Axis::Y, vp, fs, lengthOr(doc, target, AtomHeight, Axis::Y, vp, tfs, vp.height, p.instance), outerInstance);
+
+    if ((!targetStyle.displayNone || !svg) && passesConditions(doc, target)) {
+        bool openWidth = vp.width <= real(0.) && !givenSide(doc, node, AtomWidth, outerInstance) && !givenSide(doc, target, AtomWidth, p.instance);
+        bool openHeight = vp.height <= real(0.) && !givenSide(doc, node, AtomHeight, outerInstance) && !givenSide(doc, target, AtomHeight, p.instance);
+
+        viewportExtent(p, target, targetStyle, multiply(m, boxTransform(p, target, style, vp)), vp, lengthOr(doc, target, AtomX, Axis::X, vp, tfs, real(0.), p.instance), lengthOr(doc, target, AtomY, Axis::Y, vp, tfs, real(0.), p.instance), w, h, openWidth, openHeight, how, depth, box);
     }
 }
 
@@ -30641,17 +30900,76 @@ bool Render<M>::effectBox(Lowering& l, Node* element, const ComputedStyle& paren
 
 template <class M>
 bool Render<M>::resolveClip(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp, Op& op) {
+    // The clip path and its space are found by a function of its own, and
+    // each of its shapes is lowered by another: what clips the clip path,
+    // or a shape of it, is resolved over this one's few values alone.
+    Node* clip;
+    Matrix space;
+    ClipStep step = clipShapes(l, element, parent, style, m, vp, op, clip, space);
+
+    if (step != ClipStep::Program) {
+        return step == ClipStep::Done;
+    }
+
+    Vector<Op> program(ctx);
+    Vector<Op>* saved = l.out;
+    const ComputedStyle& clipStyle = documentStyle(l, clip, vp);
+
+    l.active.pushBack(clip);
+    l.out = &program;
+    // What clips the clip path, or a shape of it, is a level deeper.
+    l.depth++;
+
+    u32 outerIndex = (u32)program.length();
+    bool outerClipped = clipGroup(l, element, parent, clipStyle, m, vp);
+
+    for (Node* child = clip->first; child; child = child->next) {
+        clipProgramChild(l, child, clipStyle, space, vp);
+    }
+
+    if (outerClipped) {
+        endGroup(l, outerIndex);
+    }
+
+    l.depth--;
+    l.out = saved;
+    l.active.popBack();
+
+    op.clipProgram = true;
+    op.clipFirst = (u32)l.programs.length();
+    op.clipCount = (u32)program.length();
+    l.programs.append(program.data(), program.length());
+
+    return true;
+}
+
+// The clip path a style names for an element and the space of its
+// content: None where it clips nothing, the reference no clip path, in a
+// cycle or ignored; Done where its clip is in op, the shapes of a clip
+// path that nothing clips, or none; Program where it is to be drawn.
+template <class M>
+ClipStep Render<M>::clipShapes(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp, Op& op, Node*& clip, Matrix& space) {
     const Document& doc = *l.doc;
-    Node* clip = elementById(doc, style.clipPath);
+    clip = elementById(doc, style.clipPath);
 
     if (!clip || clip->name != AtomClipPath) {
-        return false;
+        return ClipStep::None;
     }
 
     for (Node* active : l.active) {
         if (active == clip) {
-            return false;
+            return ClipStep::None;
         }
+    }
+
+    // A clip path is one level deeper than what it clips. Past the
+    // deepest nothing is drawn, and a clip path of nothing clips all.
+    if (l.depth > 256) {
+        op.clipProgram = false;
+        op.clipFirst = (u32)l.clips.length();
+        op.clipCount = 0;
+
+        return ClipStep::Done;
     }
 
     // A use in it names a shape or text itself; one naming anything
@@ -30660,7 +30978,7 @@ bool Render<M>::resolveClip(Lowering& l, Node* element, const ComputedStyle& par
         Node* target = child->name == AtomUse ? hrefTarget(doc, child) : nullptr;
 
         if (target && !isShape(target->name) && target->name != AtomText) {
-            return false;
+            return ClipStep::None;
         }
     }
 
@@ -30680,11 +30998,11 @@ bool Render<M>::resolveClip(Lowering& l, Node* element, const ComputedStyle& par
     if (boxUnits && (!effectBox(l, element, parent, vp, box) || box.x1 <= box.x0 || box.y1 <= box.y0)) {
         imprecise = imprecise || boxLost;
 
-        return false;
+        return ClipStep::None;
     }
 
     // The parse took the attribute whole.
-    Matrix space = hasResourceTransform(clip, transform, l.instance) ? multiply(m, referencedTransform(l, clip, transform, box, vp)) : m;
+    space = hasResourceTransform(clip, transform, l.instance) ? multiply(m, referencedTransform(l, clip, transform, box, vp)) : m;
 
     if (boxUnits) {
         space = multiply(space, Matrix{box.x1 - box.x0, real(0.), real(0.), box.y1 - box.y0, box.x0, box.y0});
@@ -30705,102 +31023,70 @@ bool Render<M>::resolveClip(Lowering& l, Node* element, const ComputedStyle& par
 
         op.clipCount = (u32)l.clips.length() - op.clipFirst;
 
-        return true;
+        return ClipStep::Done;
     }
 
-    Vector<Op> program(ctx);
-    Vector<Op>* saved = l.out;
-    const ComputedStyle& clipStyle = documentStyle(l, clip, vp);
-    Op outer = groupOp(real(1.));
+    return ClipStep::Program;
+}
 
-    l.active.pushBack(clip);
-    l.out = &program;
+// A group of the clip a style gives an element, opened where there is
+// one.
+template <class M>
+bool Render<M>::clipGroup(Lowering& l, Node* element, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp) {
+    Op op = groupOp(real(1.));
 
-    if (clipStyle.clipPath) {
-        outer.clipped = resolveClip(l, element, parent, clipStyle, m, vp, outer);
-    } else if (clipStyle.clipShape) {
-        shapeClip(l, element, parent, clipStyle, m, vp, outer);
-        outer.clipped = true;
+    if (style.clipPath) {
+        op.clipped = resolveClip(l, element, parent, style, m, vp, op);
+    } else if (style.clipShape) {
+        shapeClip(l, element, parent, style, m, vp, op);
+        op.clipped = true;
     }
 
-    u32 outerIndex = (u32)program.length();
-
-    if (outer.clipped) {
-        program.pushBack(outer);
+    if (op.clipped) {
+        l.out->pushBack(op);
     }
 
-    for (Node* child = clip->first; child; child = child->next) {
-        ClipChild item;
-        Path path(ctx);
+    return op.clipped;
+}
 
-        if (!clipChild(l, child, space, vp, item) || !buildShape(l, item.shape, item.style, vp, path)) {
-            continue;
-        }
+// A shape of a clip path drawn: filled, within its own clip and, of a use,
+// its target's.
+template <class M>
+void Render<M>::clipProgramChild(Lowering& l, Node* child, const ComputedStyle& clipStyle, const Matrix& space, Viewport vp) {
+    ClipChild item;
+    Path path(ctx);
 
-        const ComputedStyle& childStyle = documentStyle(l, child, vp);
-        Op inner = groupOp(real(1.));
-
-        if (childStyle.clipPath) {
-            inner.clipped = resolveClip(l, child, clipStyle, childStyle, item.own, vp, inner);
-        } else if (childStyle.clipShape) {
-            shapeClip(l, child, clipStyle, childStyle, item.own, vp, inner);
-            inner.clipped = true;
-        }
-
-        u32 innerIndex = (u32)program.length();
-
-        if (inner.clipped) {
-            program.pushBack(inner);
-        }
-
-        Op targetClip = groupOp(real(1.));
-
-        if (child->name == AtomUse) {
-            if (item.style.clipPath) {
-                targetClip.clipped = resolveClip(l, item.shape, childStyle, item.style, item.space, vp, targetClip);
-            } else if (item.style.clipShape) {
-                shapeClip(l, item.shape, childStyle, item.style, item.space, vp, targetClip);
-                targetClip.clipped = true;
-            }
-        }
-
-        u32 targetIndex = (u32)program.length();
-
-        if (targetClip.clipped) {
-            program.pushBack(targetClip);
-        }
-
-        Flat flat(ctx);
-        Matrix drawn;
-
-        Box surface{real(0.), real(0.), real(l.width), real(l.height)};
-
-        fromOrigin(path, item.space, real(0.), false, drawn);
-        flatten(path, drawn, tolerance, flat, &surface);
-        emitFill(l, flat, item.style.clipRule, solidPaint(l, Color{real(1.), real(1.), real(1.), real(1.)}, real(1.)), false);
-
-        if (targetClip.clipped) {
-            endGroup(l, targetIndex);
-        }
-
-        if (inner.clipped) {
-            endGroup(l, innerIndex);
-        }
+    if (!clipChild(l, child, space, vp, item) || !buildShape(l, item.shape, item.style, vp, path)) {
+        return;
     }
 
-    if (outer.clipped) {
-        endGroup(l, outerIndex);
+    const ComputedStyle& childStyle = documentStyle(l, child, vp);
+    u32 innerIndex = (u32)l.out->length();
+    bool innerClipped = clipGroup(l, child, clipStyle, childStyle, item.own, vp);
+    u32 targetIndex = (u32)l.out->length();
+    bool targetClipped = child->name == AtomUse && clipGroup(l, item.shape, childStyle, item.style, item.space, vp);
+
+    clipFill(l, path, item);
+
+    if (targetClipped) {
+        endGroup(l, targetIndex);
     }
 
-    l.out = saved;
-    l.active.popBack();
+    if (innerClipped) {
+        endGroup(l, innerIndex);
+    }
+}
 
-    op.clipProgram = true;
-    op.clipFirst = (u32)l.programs.length();
-    op.clipCount = (u32)program.length();
-    l.programs.append(program.data(), program.length());
+template <class M>
+void Render<M>::clipFill(Lowering& l, Path& path, const ClipChild& item) {
+    Flat flat(ctx);
+    Matrix drawn;
 
-    return true;
+    Box surface{real(0.), real(0.), real(l.width), real(l.height)};
+
+    fromOrigin(path, item.space, real(0.), false, drawn);
+    flatten(path, drawn, tolerance, flat, &surface);
+    emitFill(l, flat, item.style.clipRule, solidPaint(l, Color{real(1.), real(1.), real(1.), real(1.)}, real(1.)), false);
 }
 
 // A rectangle with elliptical corners, the radii resolved against the
@@ -31146,12 +31432,44 @@ auto Render<M>::unitFraction(const Document& doc, const Node* node, u32 name, Vi
 // (coords.md, ObjectBoundingBoxUnits).
 template <class M>
 bool Render<M>::maskElementLayer(Lowering& l, Node* element, const ComputedStyle& parent, Node* mask, u8 mode, const Matrix& m, Viewport vp, MaskLayerOp& out) {
+    // The mask's region and the space of its content are found by a
+    // function of its own: the content is lowered over the map alone.
+    Matrix content;
+    const ComputedStyle* style;
+    MaskStep step = maskRegion(l, element, parent, mask, mode, m, vp, out, content, style);
+
+    if (step != MaskStep::Content) {
+        return step == MaskStep::Empty;
+    }
+
+    Vector<Op> program(ctx);
+    Vector<Op>* saved = l.out;
+
+    l.out = &program;
+    l.active.pushBack(mask);
+    lowerChildren(l, mask, *style, content, vp);
+    l.active.popBack();
+    l.out = saved;
+    out.first = (u32)l.programs.length();
+    out.count = (u32)program.length();
+    l.programs.append(program.data(), program.length());
+
+    return true;
+}
+
+// The region of a mask element on an element, a clip of the layer, and
+// for its content the map to its space and the mask's style: None where
+// the mask is ignored, Empty where its region has no area.
+template <class M>
+MaskStep Render<M>::maskRegion(Lowering& l, Node* element, const ComputedStyle& parent, Node* mask, u8 mode, const Matrix& m, Viewport vp, MaskLayerOp& out, Matrix& content, const ComputedStyle*& style) {
     const Document& doc = *l.doc;
     u32 units = attribute(mask, AtomMaskUnits);
     u32 contentUnits = attribute(mask, AtomMaskContentUnits);
     bool boxRegion = !units || textOf(doc, units) != SV("userSpaceOnUse");
     bool boxContent = contentUnits && textOf(doc, contentUnits) == SV("objectBoundingBox");
     const ComputedStyle& maskStyle = documentStyle(l, mask, vp);
+
+    style = &maskStyle;
     Box box = emptyBox();
     R x;
     R y;
@@ -31168,7 +31486,7 @@ bool Render<M>::maskElementLayer(Lowering& l, Node* element, const ComputedStyle
     if ((boxRegion || boxContent) && (!effectBox(l, element, parent, vp, box) || box.x1 <= box.x0 || box.y1 <= box.y0)) {
         imprecise = imprecise || boxLost;
 
-        return false;
+        return MaskStep::None;
     }
 
     if (boxRegion) {
@@ -31204,30 +31522,18 @@ bool Render<M>::maskElementLayer(Lowering& l, Node* element, const ComputedStyle
     if (w <= real(0.) || h <= real(0.)) {
         addRectClip(l, m, real(0.), real(0.), real(0.), real(0.));
 
-        return true;
+        return MaskStep::Empty;
     }
 
     addRectClip(l, m, x, y, w, h);
 
-    Matrix content = m;
+    content = m;
 
     if (boxContent) {
         content = multiply(content, Matrix{box.x1 - box.x0, real(0.), real(0.), box.y1 - box.y0, box.x0, box.y0});
     }
 
-    Vector<Op> program(ctx);
-    Vector<Op>* saved = l.out;
-
-    l.out = &program;
-    l.active.pushBack(mask);
-    lowerChildren(l, mask, maskStyle, content, vp);
-    l.active.popBack();
-    l.out = saved;
-    out.first = (u32)l.programs.length();
-    out.count = (u32)program.length();
-    l.programs.append(program.data(), program.length());
-
-    return true;
+    return MaskStep::Content;
 }
 
 // The stops of a CSS gradient along a line of the given length, placed
@@ -32440,17 +32746,89 @@ int Render<M>::filterInput(const Document& doc, const Node* node, u32 name, cons
     return fallback;
 }
 
+namespace {
+    // What of a filter its primitives are lowered with: the filter, the
+    // box of the element it is on, and its region in the element's space.
+    template <class M>
+    struct Render<M>::FilterFrame {
+        Filter* filter;
+        Box bbox;
+        Box region;
+        R bw;
+        R bh;
+    };
+}
+
+// A filter element as a filter on an element. Its region and each of its
+// primitives are found by functions of their own: the element an feImage
+// draws is lowered over this one's few values alone.
 template <class M>
 auto Render<M>::lowerFilter(Lowering& l, Node* element, const ComputedStyle& parent, const Matrix& m, Viewport vp, Node* filterNode) -> Filter* {
+    FilterFrame f;
+
+    if (!filterRegion(l, element, parent, m, vp, filterNode, f)) {
+        return f.filter;
+    }
+
+    Filter* filter = f.filter;
+    Vector<FilterPrimitive> primitives(ctx);
+    Vector<Box> userBoxes(ctx);
+
+    l.active.pushBack(filterNode);
+
+    for (Node* child = filterNode->first; child; child = child->next) {
+        if (!filterPrimitive(child->name)) {
+            continue;
+        }
+
+        FilterPrimitive primitive;
+        Box user;
+        const ComputedStyle& childStyle = lowerPrimitive(l, child, m, vp, f, primitives, userBoxes, primitive, user);
+
+        if (child->name == AtomFeImage) {
+            Vector<Op> program(ctx);
+            Vector<Op>* saved = l.out;
+
+            l.out = &program;
+            lowerImageContent(l, child, childStyle, m, vp, user.x0, user.y0, user.x1 - user.x0, user.y1 - user.y0, filter->boxPrimitives ? f.bw : real(1.), filter->boxPrimitives ? f.bh : real(1.));
+            l.out = saved;
+            primitive.programFirst = (u32)l.programs.length();
+            primitive.programCount = (u32)program.length();
+            l.programs.append(program.data(), program.length());
+        }
+
+        primitives.pushBack(primitive);
+        userBoxes.pushBack(user);
+    }
+
+    l.active.popBack();
+    filter->count = (u32)primitives.length();
+    filter->primitives = (FilterPrimitive*)l.pool->allocate(sizeof(FilterPrimitive) * (primitives.length() + 1));
+
+    if (filter->count) {
+        memcpy(filter->primitives, primitives.data(), sizeof(FilterPrimitive) * primitives.length());
+    }
+
+    return filter;
+}
+
+// The filter and its region on an element, into f; false where the filter
+// has no primitive to lower: f's filter is none where it is ignored or in
+// a cycle, and the one of an empty region, which draws nothing.
+template <class M>
+bool Render<M>::filterRegion(Lowering& l, Node* element, const ComputedStyle& parent, const Matrix& m, Viewport vp, Node* filterNode, FilterFrame& f) {
     const Document& doc = *l.doc;
+
+    f.filter = nullptr;
 
     for (Node* active : l.active) {
         if (active == filterNode) {
-            return nullptr;
+            return false;
         }
     }
 
     Filter* filter = l.pool->template make<Filter>();
+
     u32 units = attribute(filterNode, AtomFilterUnits);
     u32 primitiveUnits = attribute(filterNode, AtomPrimitiveUnits);
     bool boxRegion = !units || textOf(doc, units) != SV("userSpaceOnUse");
@@ -32478,7 +32856,7 @@ auto Render<M>::lowerFilter(Lowering& l, Node* element, const ComputedStyle& par
     if ((boxRegion || filter->boxPrimitives) && !hasBox) {
         imprecise = imprecise || boxLost;
 
-        return nullptr;
+        return false;
     }
 
     Box region;
@@ -32501,161 +32879,144 @@ auto Render<M>::lowerFilter(Lowering& l, Node* element, const ComputedStyle& par
     // An empty region, or one of no number where a box past the floats
     // met its own infinity, draws nothing.
     if (!(region.x0 < region.x1) || !(region.y0 < region.y1)) {
-        return filter;
+        f.filter = filter;
+
+        return false;
     }
 
     filter->user = region;
     filter->device = deviceBox(m, region);
     filter->region = pixelBox(filter->device, canvas);
+    f.filter = filter;
+    f.bbox = bbox;
+    f.region = region;
+    f.bw = bw;
+    f.bh = bh;
 
-    Node* content = filterNode;
-    Vector<FilterPrimitive> primitives(ctx);
-    Vector<Box> userBoxes(ctx);
+    return true;
+}
 
-    l.active.pushBack(filterNode);
+// A primitive of a filter: its inputs among the primitives before it, its
+// colours, and its subregion, user in the element's space. Its style.
+template <class M>
+auto Render<M>::lowerPrimitive(Lowering& l, Node* child, const Matrix& m, Viewport vp, const FilterFrame& f, const Vector<FilterPrimitive>& primitives, const Vector<Box>& userBoxes, FilterPrimitive& primitive, Box& user) -> const ComputedStyle& {
+    const Document& doc = *l.doc;
+    const Filter* filter = f.filter;
+    const Box& bbox = f.bbox;
+    R bw = f.bw;
+    R bh = f.bh;
+    const ComputedStyle& childStyle = documentStyle(l, child, vp);
+    int previous = primitives.length() ? (int)primitives.length() - 1 : InputSourceGraphic;
 
-    for (Node* child = content->first; child; child = child->next) {
-        if (!filterPrimitive(child->name)) {
-            continue;
-        }
+    memset(&primitive, 0, sizeof(primitive));
+    primitive.node = child;
+    primitive.kind = child->name;
+    primitive.linear = childStyle.linearFilters;
+    primitive.flood = childStyle.floodColor;
+    primitive.flood.a *= childStyle.floodOpacity;
+    primitive.lighting = childStyle.lightingColor;
+    primitive.in1 = filterInput(doc, child, AtomIn, primitives, previous);
+    primitive.in2 = filterInput(doc, child, AtomIn2, primitives, previous);
 
-        FilterPrimitive primitive;
-        const ComputedStyle& childStyle = documentStyle(l, child, vp);
-        int previous = primitives.length() ? (int)primitives.length() - 1 : InputSourceGraphic;
+    if (child->name == AtomFeDisplacementMap) {
+        // Only the map follows color-interpolation-filters.
+        primitive.linearMap = primitive.linear;
+    }
 
-        memset(&primitive, 0, sizeof(primitive));
-        primitive.node = child;
-        primitive.kind = child->name;
-        primitive.linear = childStyle.linearFilters;
-        primitive.flood = childStyle.floodColor;
-        primitive.flood.a *= childStyle.floodOpacity;
-        primitive.lighting = childStyle.lightingColor;
-        primitive.in1 = filterInput(doc, child, AtomIn, primitives, previous);
-        primitive.in2 = filterInput(doc, child, AtomIn2, primitives, previous);
+    if (child->name == AtomFeOffset || child->name == AtomFeTile || child->name == AtomFeDisplacementMap) {
+        // Spatial sampling keeps the input's own colour space.
+        primitive.linear = primitive.in1 >= 0 && primitives[primitive.in1].linear;
+    } else if (child->name == AtomFeImage || child->name == AtomFeFlood) {
+        // Drawn images and flood colours start in sRGB. This
+        // property cannot change their space for a later sampler.
+        primitive.linear = false;
+    }
 
-        if (child->name == AtomFeDisplacementMap) {
-            // Only the map follows color-interpolation-filters.
-            primitive.linearMap = primitive.linear;
-        }
+    Vector<int> inputs(ctx);
 
-        if (child->name == AtomFeOffset || child->name == AtomFeTile || child->name == AtomFeDisplacementMap) {
-            // Spatial sampling keeps the input's own colour space.
-            primitive.linear = primitive.in1 >= 0 && primitives[primitive.in1].linear;
-        } else if (child->name == AtomFeImage || child->name == AtomFeFlood) {
-            // Drawn images and flood colours start in sRGB. This
-            // property cannot change their space for a later sampler.
-            primitive.linear = false;
-        }
-
-        Vector<int> inputs(ctx);
-
-        if (child->name == AtomFeMerge) {
-            for (Node* node = child->first; node; node = node->next) {
-                if (node->name == AtomFeMergeNode) {
-                    inputs.pushBack(filterInput(doc, node, AtomIn, primitives, previous));
-                }
-            }
-
-            primitive.inputCount = (u32)inputs.length();
-            primitive.inputs = (int*)l.pool->allocate(sizeof(int) * (inputs.length() + 1));
-
-            if (inputs.length()) {
-                memcpy(primitive.inputs, inputs.data(), sizeof(int) * inputs.length());
-            }
-        } else if (child->name != AtomFeFlood && child->name != AtomFeImage && child->name != AtomFeTurbulence) {
-            inputs.pushBack(primitive.in1);
-
-            if (child->name == AtomFeBlend || child->name == AtomFeComposite || child->name == AtomFeDisplacementMap) {
-                inputs.pushBack(primitive.in2);
+    if (child->name == AtomFeMerge) {
+        for (Node* node = child->first; node; node = node->next) {
+            if (node->name == AtomFeMergeNode) {
+                inputs.pushBack(filterInput(doc, node, AtomIn, primitives, previous));
             }
         }
 
-        Box user = region;
-        bool standard = inputs.length() == 0 || child->name == AtomFeTile;
+        primitive.inputCount = (u32)inputs.length();
+        primitive.inputs = (int*)l.pool->allocate(sizeof(int) * (inputs.length() + 1));
+
+        if (inputs.length()) {
+            memcpy(primitive.inputs, inputs.data(), sizeof(int) * inputs.length());
+        }
+    } else if (child->name != AtomFeFlood && child->name != AtomFeImage && child->name != AtomFeTurbulence) {
+        inputs.pushBack(primitive.in1);
+
+        if (child->name == AtomFeBlend || child->name == AtomFeComposite || child->name == AtomFeDisplacementMap) {
+            inputs.pushBack(primitive.in2);
+        }
+    }
+
+    user = f.region;
+    bool standard = inputs.length() == 0 || child->name == AtomFeTile;
+
+    for (int input : inputs) {
+        if (input < 0) {
+            standard = true;
+        }
+    }
+
+    if (!standard) {
+        user = emptyBox();
 
         for (int input : inputs) {
-            if (input < 0) {
-                standard = true;
-            }
+            const Box& b = userBoxes[input];
+
+            user.x0 = minf(user.x0, b.x0);
+            user.y0 = minf(user.y0, b.y0);
+            user.x1 = maxf(user.x1, b.x1);
+            user.y1 = maxf(user.y1, b.y1);
         }
-
-        if (!standard) {
-            user = emptyBox();
-
-            for (int input : inputs) {
-                const Box& b = userBoxes[input];
-
-                user.x0 = minf(user.x0, b.x0);
-                user.y0 = minf(user.y0, b.y0);
-                user.x1 = maxf(user.x1, b.x1);
-                user.y1 = maxf(user.y1, b.y1);
-            }
-        }
-
-        u32 xValue = attribute(child, AtomX);
-        u32 yValue = attribute(child, AtomY);
-        u32 wValue = attribute(child, AtomWidth);
-        u32 hValue = attribute(child, AtomHeight);
-        bool boxPrimitives = filter->boxPrimitives;
-        Length subLength;
-
-        if (xValue && attributeLength(doc, xValue, subLength)) {
-            R x = boxPrimitives ? boxFraction(subLength, vp, childStyle.fontSize) : resolveLength(subLength, Axis::X, vp, childStyle.fontSize);
-            R width = user.x1 - user.x0;
-
-            user.x0 = boxPrimitives ? bbox.x0 + x * bw : x;
-            user.x1 = user.x0 + width;
-        }
-
-        if (yValue && attributeLength(doc, yValue, subLength)) {
-            R y = boxPrimitives ? boxFraction(subLength, vp, childStyle.fontSize) : resolveLength(subLength, Axis::Y, vp, childStyle.fontSize);
-            R height = user.y1 - user.y0;
-
-            user.y0 = boxPrimitives ? bbox.y0 + y * bh : y;
-            user.y1 = user.y0 + height;
-        }
-
-        if (wValue && attributeLength(doc, wValue, subLength)) {
-            R width = boxPrimitives ? boxFraction(subLength, vp, childStyle.fontSize) : resolveLength(subLength, Axis::X, vp, childStyle.fontSize);
-
-            user.x1 = user.x0 + (boxPrimitives ? width * bw : width);
-        }
-
-        if (hValue && attributeLength(doc, hValue, subLength)) {
-            R height = boxPrimitives ? boxFraction(subLength, vp, childStyle.fontSize) : resolveLength(subLength, Axis::Y, vp, childStyle.fontSize);
-
-            user.y1 = user.y0 + (boxPrimitives ? height * bh : height);
-        }
-
-        primitive.user = user;
-        primitive.clip = user.x1 > user.x0 && user.y1 > user.y0 ? meetBoxes(deviceBox(m, user), filter->device) : emptyBox();
-        primitive.box = pixelBox(primitive.clip, filter->region);
-
-        if (child->name == AtomFeImage) {
-            Vector<Op> program(ctx);
-            Vector<Op>* saved = l.out;
-
-            l.out = &program;
-            lowerImageContent(l, child, childStyle, m, vp, user.x0, user.y0, user.x1 - user.x0, user.y1 - user.y0, boxPrimitives ? bw : real(1.), boxPrimitives ? bh : real(1.));
-            l.out = saved;
-            primitive.programFirst = (u32)l.programs.length();
-            primitive.programCount = (u32)program.length();
-            l.programs.append(program.data(), program.length());
-        }
-
-        primitives.pushBack(primitive);
-        userBoxes.pushBack(user);
     }
 
-    l.active.popBack();
-    filter->count = (u32)primitives.length();
-    filter->primitives = (FilterPrimitive*)l.pool->allocate(sizeof(FilterPrimitive) * (primitives.length() + 1));
+    u32 xValue = attribute(child, AtomX);
+    u32 yValue = attribute(child, AtomY);
+    u32 wValue = attribute(child, AtomWidth);
+    u32 hValue = attribute(child, AtomHeight);
+    bool boxPrimitives = filter->boxPrimitives;
+    Length subLength;
 
-    if (filter->count) {
-        memcpy(filter->primitives, primitives.data(), sizeof(FilterPrimitive) * primitives.length());
+    if (xValue && attributeLength(doc, xValue, subLength)) {
+        R x = boxPrimitives ? boxFraction(subLength, vp, childStyle.fontSize) : resolveLength(subLength, Axis::X, vp, childStyle.fontSize);
+        R width = user.x1 - user.x0;
+
+        user.x0 = boxPrimitives ? bbox.x0 + x * bw : x;
+        user.x1 = user.x0 + width;
     }
 
-    return filter;
+    if (yValue && attributeLength(doc, yValue, subLength)) {
+        R y = boxPrimitives ? boxFraction(subLength, vp, childStyle.fontSize) : resolveLength(subLength, Axis::Y, vp, childStyle.fontSize);
+        R height = user.y1 - user.y0;
+
+        user.y0 = boxPrimitives ? bbox.y0 + y * bh : y;
+        user.y1 = user.y0 + height;
+    }
+
+    if (wValue && attributeLength(doc, wValue, subLength)) {
+        R width = boxPrimitives ? boxFraction(subLength, vp, childStyle.fontSize) : resolveLength(subLength, Axis::X, vp, childStyle.fontSize);
+
+        user.x1 = user.x0 + (boxPrimitives ? width * bw : width);
+    }
+
+    if (hValue && attributeLength(doc, hValue, subLength)) {
+        R height = boxPrimitives ? boxFraction(subLength, vp, childStyle.fontSize) : resolveLength(subLength, Axis::Y, vp, childStyle.fontSize);
+
+        user.y1 = user.y0 + (boxPrimitives ? height * bh : height);
+    }
+
+    primitive.user = user;
+    primitive.clip = user.x1 > user.x0 && user.y1 > user.y0 ? meetBoxes(deviceBox(m, user), filter->device) : emptyBox();
+    primitive.box = pixelBox(primitive.clip, filter->region);
+
+    return childStyle;
 }
 
 template <class M>
@@ -32847,6 +33208,20 @@ u32** Render<M>::instanceStyles(Pass& l, Node* target, Node* host) {
     l.instanceMaps.pushBack(map);
 
     return map;
+}
+
+// The element that instances another, a use or an feImage, becomes the
+// context element of what it draws: its paints the context's, each in the
+// frame of the context it takes itself, or in its own.
+template <class M>
+void Render<M>::enterContext(Lowering& l, const ComputedStyle& style, const Matrix& m, Node* target, Viewport vp, R width, R height, const ContextFrame& outerFill, const ContextFrame& outerStroke) {
+    ContextFrame here{num(m), emptyBox(), target, &style, vp, width, height, l.instance};
+
+    l.hasContext = true;
+    l.contextFill = contextPaint(style.fill, style);
+    l.contextStroke = contextPaint(style.stroke, style);
+    l.contextFillFrame = style.fill.context == 1 ? outerFill : (style.fill.context == 2 ? outerStroke : here);
+    l.contextStrokeFrame = style.stroke.context == 1 ? outerFill : (style.stroke.context == 2 ? outerStroke : here);
 }
 
 template <class M>
@@ -33605,137 +33980,187 @@ void Render<M>::lowerShape(Lowering& l, Node* node, const ComputedStyle& style, 
             ContextFrame& strokeFrame = style.stroke.context == 1 ? l.contextFillFrame : l.contextStrokeFrame;
 
             if (DevicePaint* stroke = devicePaint(l, node, AtomStroke, style.stroke, style.strokeOpacity, style, style.stroke.context ? contextBoxOf(l, strokeFrame) : box, style.stroke.context ? strokeFrame.matrix : m, vp)) {
-                ComputedStyle dashed = authorDashes(l, node, path, style, vp);
-                Flat outline(ctx);
-                Flat device(ctx);
-                Box cull;
-
-                if (style.nonScaling) {
-                    Matrix hostInverse;
-                    Flat hosted(ctx);
-                    bool culled = invert(l.host, hostInverse);
-
-                    if (!culled) {
-                        hostInverse = identity();
-                    }
-
-                    cull = deviceBox(hostInverse, raster);
-
-                    Matrix hosting = multiply(hostInverse, drawn);
-
-                    if (boxValid(box)) {
-                        positioned(hosting, extent);
-                        positioned(l.host, linearReach(hosting) * extent + shiftReach(hosting) + style.strokeWidth * maxf(style.miterLimit, real(1.)));
-                    }
-
-                    strokePath(transformedPath(path, hosting), dashed, real(1.), culled ? &cull : nullptr, hosted);
-                    device.ends.xchg(hosted.ends);
-                    device.closed.xchg(hosted.closed);
-
-                    for (Point p : hosted.points) {
-                        device.points.pushBack(apply(l.host, p));
-                    }
-                } else {
-                    Matrix inverse;
-                    bool culled = invert(drawn, inverse);
-
-                    cull = culled ? deviceBox(inverse, raster) : raster;
-
-                    // A stroke whose reach from its origin leaves its
-                    // positions past the tolerance is drawn, undashed, from
-                    // its path cut to the surface grown by its reach and
-                    // two pixels, from the surface's middle: within the
-                    // surface it is the whole path's (D61).
-                    const Path* stroked = &path;
-                    Matrix along = drawn;
-                    Path cut(ctx);
-                    Point middle{real(0.), real(0.)};
-
-                    if (boxValid(box)) {
-                        bool cutUsed = false;
-
-                        if constexpr (M::fallible) {
-                            if (culled && !dashed.dashCount && !(slack * (linearReach(drawn) * (extent + grow) + shiftReach(drawn)) <= positionTolerance)) {
-                                R margin = grow + real(2.) / minimumScale(drawn) + slack * (fabs(cull.x0) + fabs(cull.x1) + fabs(cull.y0) + fabs(cull.y1));
-                                Box keep{cull.x0 - margin, cull.y0 - margin, cull.x1 + margin, cull.y1 + margin};
-
-                                middle = Point{(cull.x0 + cull.x1) * real(0.5), (cull.y0 + cull.y1) * real(0.5)};
-                                cutStroke(path, keep, cut);
-
-                                Point* moved = cut.points.mutData();
-
-                                for (size_t k = 0; k < cut.points.length(); k++) {
-                                    moved[k] = Point{moved[k].x - middle.x, moved[k].y - middle.y};
-                                }
-
-                                Box b = pathBox(cut, identity());
-
-                                along = multiply(drawn, exactly(translation(middle.x, middle.y), num(1.), num(0.), num(0.), num(1.), widen(middle.x), widen(middle.y)));
-                                stroked = &cut;
-                                cull = Box{cull.x0 - middle.x, cull.y0 - middle.y, cull.x1 - middle.x, cull.y1 - middle.y};
-                                positioned(along, (boxValid(b) ? maxf(fabs(b.x0), fabs(b.x1)) + maxf(fabs(b.y0), fabs(b.y1)) : real(0.)) + grow);
-                                cutUsed = true;
-                            }
-                        }
-
-                        if (!cutUsed) {
-                            positioned(drawn, extent + style.strokeWidth * maxf(style.miterLimit, real(1.)));
-                        }
-                    }
-
-                    strokePath(*stroked, dashed, matrixScale(m), culled ? &cull : nullptr, outline);
-                    device.ends.xchg(outline.ends);
-                    device.closed.xchg(outline.closed);
-
-                    for (Point p : outline.points) {
-                        device.points.pushBack(apply(along, p));
-                    }
-                }
-
-                // Centre-only sampling can erase a subpixel stroke.
-                // Rendering hints permit retaining its area coverage;
-                // wider strokes and fills keep their crisp sampling.
-                const Matrix& strokeMatrix = style.nonScaling ? l.host : m;
-                // The width past which crispEdges keeps its centre
-                // sampling is a threshold of ours, not the spec's: one
-                // within a millionth of a pixel of it, as a scale and a
-                // width that multiply to one exactly round to, is it.
-                R deviceWidth = style.strokeWidth * minimumScale(strokeMatrix);
-                bool aliased = style.aliased && !above(real(1.0) - real(0x1p-20), deviceWidth, slack * deviceWidth);
-
-                emitFill(l, device, WindingNonZero, stroke, aliased, style.linearColors, true);
+                strokeShape(l, node, path, style, m, drawn, box, extent, grow, stroke, vp);
             }
         } else if (layer == 2 && style.visible) {
-            ContextFrame outerFillFrame = l.contextFillFrame;
-            ContextFrame outerStrokeFrame = l.contextStrokeFrame;
-            ContextFrame here{m, box, nullptr, nullptr, vp, real(-1.), real(-1.), l.instance};
-
-            l.contextFillFrame = style.fill.context == 1 ? outerFillFrame : (style.fill.context == 2 ? outerStrokeFrame : here);
-            l.contextStrokeFrame = style.stroke.context == 1 ? outerFillFrame : (style.stroke.context == 2 ? outerStrokeFrame : here);
-            lowerMarkers(l, node, path, style, drawn, vp);
-            l.contextFillFrame = outerFillFrame;
-            l.contextStrokeFrame = outerStrokeFrame;
+            shapeMarkers(l, node, path, style, m, drawn, box, vp);
         }
     }
 }
 
+// The stroke of a shape as a fill of its outline, in the paint given.
+template <class M>
+void Render<M>::strokeShape(Lowering& l, Node* node, const Path& path, const ComputedStyle& style, const Matrix& m, const Matrix& drawn, const Box& box, R extent, R grow, DevicePaint* stroke, Viewport vp) {
+    Box raster{real(0.), real(0.), real(l.width), real(l.height)};
+    ComputedStyle dashed = authorDashes(l, node, path, style, vp);
+    Flat outline(ctx);
+    Flat device(ctx);
+    Box cull;
+
+    if (style.nonScaling) {
+        Matrix hostInverse;
+        Flat hosted(ctx);
+        bool culled = invert(l.host, hostInverse);
+
+        if (!culled) {
+            hostInverse = identity();
+        }
+
+        cull = deviceBox(hostInverse, raster);
+
+        Matrix hosting = multiply(hostInverse, drawn);
+
+        if (boxValid(box)) {
+            positioned(hosting, extent);
+            positioned(l.host, linearReach(hosting) * extent + shiftReach(hosting) + style.strokeWidth * maxf(style.miterLimit, real(1.)));
+        }
+
+        strokePath(transformedPath(path, hosting), dashed, real(1.), culled ? &cull : nullptr, hosted);
+        device.ends.xchg(hosted.ends);
+        device.closed.xchg(hosted.closed);
+
+        for (Point p : hosted.points) {
+            device.points.pushBack(apply(l.host, p));
+        }
+    } else {
+        Matrix inverse;
+        bool culled = invert(drawn, inverse);
+
+        cull = culled ? deviceBox(inverse, raster) : raster;
+
+        // A stroke whose reach from its origin leaves its
+        // positions past the tolerance is drawn, undashed, from
+        // its path cut to the surface grown by its reach and
+        // two pixels, from the surface's middle: within the
+        // surface it is the whole path's (D61).
+        const Path* stroked = &path;
+        Matrix along = drawn;
+        Path cut(ctx);
+        Point middle{real(0.), real(0.)};
+
+        if (boxValid(box)) {
+            bool cutUsed = false;
+
+            if constexpr (M::fallible) {
+                if (culled && !dashed.dashCount && !(slack * (linearReach(drawn) * (extent + grow) + shiftReach(drawn)) <= positionTolerance)) {
+                    R margin = grow + real(2.) / minimumScale(drawn) + slack * (fabs(cull.x0) + fabs(cull.x1) + fabs(cull.y0) + fabs(cull.y1));
+                    Box keep{cull.x0 - margin, cull.y0 - margin, cull.x1 + margin, cull.y1 + margin};
+
+                    middle = Point{(cull.x0 + cull.x1) * real(0.5), (cull.y0 + cull.y1) * real(0.5)};
+                    cutStroke(path, keep, cut);
+
+                    Point* moved = cut.points.mutData();
+
+                    for (size_t k = 0; k < cut.points.length(); k++) {
+                        moved[k] = Point{moved[k].x - middle.x, moved[k].y - middle.y};
+                    }
+
+                    Box b = pathBox(cut, identity());
+
+                    along = multiply(drawn, exactly(translation(middle.x, middle.y), num(1.), num(0.), num(0.), num(1.), widen(middle.x), widen(middle.y)));
+                    stroked = &cut;
+                    cull = Box{cull.x0 - middle.x, cull.y0 - middle.y, cull.x1 - middle.x, cull.y1 - middle.y};
+                    positioned(along, (boxValid(b) ? maxf(fabs(b.x0), fabs(b.x1)) + maxf(fabs(b.y0), fabs(b.y1)) : real(0.)) + grow);
+                    cutUsed = true;
+                }
+            }
+
+            if (!cutUsed) {
+                positioned(drawn, extent + style.strokeWidth * maxf(style.miterLimit, real(1.)));
+            }
+        }
+
+        strokePath(*stroked, dashed, matrixScale(m), culled ? &cull : nullptr, outline);
+        device.ends.xchg(outline.ends);
+        device.closed.xchg(outline.closed);
+
+        for (Point p : outline.points) {
+            device.points.pushBack(apply(along, p));
+        }
+    }
+
+    // Centre-only sampling can erase a subpixel stroke.
+    // Rendering hints permit retaining its area coverage;
+    // wider strokes and fills keep their crisp sampling.
+    const Matrix& strokeMatrix = style.nonScaling ? l.host : m;
+    // The width past which crispEdges keeps its centre
+    // sampling is a threshold of ours, not the spec's: one
+    // within a millionth of a pixel of it, as a scale and a
+    // width that multiply to one exactly round to, is it.
+    R deviceWidth = style.strokeWidth * minimumScale(strokeMatrix);
+    bool aliased = style.aliased && !above(real(1.0) - real(0x1p-20), deviceWidth, slack * deviceWidth);
+
+    emitFill(l, device, WindingNonZero, stroke, aliased, style.linearColors, true);
+}
+
+// The markers of a shape, the shape the context element of what they
+// draw.
+template <class M>
+void Render<M>::shapeMarkers(Lowering& l, Node* node, const Path& path, const ComputedStyle& style, const Matrix& m, const Matrix& drawn, const Box& box, Viewport vp) {
+    ContextFrame outerFillFrame = l.contextFillFrame;
+    ContextFrame outerStrokeFrame = l.contextStrokeFrame;
+    ContextFrame here{m, box, nullptr, nullptr, vp, real(-1.), real(-1.), l.instance};
+
+    l.contextFillFrame = style.fill.context == 1 ? outerFillFrame : (style.fill.context == 2 ? outerStrokeFrame : here);
+    l.contextStrokeFrame = style.stroke.context == 1 ? outerFillFrame : (style.stroke.context == 2 ? outerStrokeFrame : here);
+    lowerMarkers(l, node, path, style, drawn, vp);
+    l.contextFillFrame = outerFillFrame;
+    l.contextStrokeFrame = outerStrokeFrame;
+}
+
 // Of a box the document gives, x, y, width and height as read (own), and
 // a viewBox it gives, the maps are exact (Matrix::wide).
+namespace {
+    // Where an svg element puts its viewport and how large: the lengths
+    // as the mode takes them, and as written where all four are the
+    // element's own.
+    template <class M>
+    struct Render<M>::ViewportPlace {
+        R x;
+        R y;
+        R w;
+        R h;
+        Wide own[4];
+        bool exact;
+        bool sized;
+    };
+}
+
 template <class M>
 void Render<M>::lowerViewport(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp, Node* content, R x, R y, R w, R h, bool clip, const Wide* own) {
-    if (w <= real(0.) || h <= real(0.)) {
+    ViewportFrame f;
+
+    if (!lowerViewportBegin(l, node, style, m, vp, x, y, w, h, clip, own, f)) {
         return;
     }
 
+    lowerChildren(l, content, style, f.inner, f.inside);
+
+    if (f.clip) {
+        endGroup(l, f.clipIndex);
+    }
+}
+
+// What of a viewport is lowered before its content, into f what the
+// content is lowered with; false for a viewport that shows nothing.
+template <class M>
+bool Render<M>::lowerViewportBegin(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp, R x, R y, R w, R h, bool clip, const Wide* own, ViewportFrame& f) {
+    if (w <= real(0.) || h <= real(0.)) {
+        return false;
+    }
+
     Matrix boxed = identity();
-    Viewport inside{w, h, vp.screenWidth, vp.screenHeight, l.rootFontSize};
+    Viewport& inside = f.inside;
+
+    inside = Viewport{w, h, vp.screenWidth, vp.screenHeight, l.rootFontSize};
+
     Box viewBox;
 
     Wide numbers[4];
 
     if (parseViewBox(*l.doc, node, viewBox, numbers)) {
         if (viewBox.x1 <= viewBox.x0 || viewBox.y1 <= viewBox.y0) {
-            return;
+            return false;
         }
 
         if (own) {
@@ -33763,7 +34188,9 @@ void Render<M>::lowerViewport(Lowering& l, Node* node, const ComputedStyle& styl
     }
 
     Matrix place = translation(x, y);
-    Matrix inner = multiply(multiply(m, own ? exactly(place, num(1.), num(0.), num(0.), num(1.), own[0], own[1]) : place), boxed);
+    Matrix& inner = f.inner;
+
+    inner = multiply(multiply(m, own ? exactly(place, num(1.), num(0.), num(0.), num(1.), own[0], own[1]) : place), boxed);
 
     // The clip property cuts the viewport, overflow or not; not the
     // outermost svg's, whose CSS box is not absolutely positioned.
@@ -33790,11 +34217,10 @@ void Render<M>::lowerViewport(Lowering& l, Node* node, const ComputedStyle& styl
         l.screen = num(inner);
     }
 
-    lowerChildren(l, content, style, inner, inside);
+    f.clip = clip;
+    f.clipIndex = clipIndex;
 
-    if (clip) {
-        endGroup(l, clipIndex);
-    }
+    return true;
 }
 
 template <class M>
@@ -33964,80 +34390,108 @@ auto Render<M>::rootBox(const Lowering& l) -> Box {
 template <class M>
 void Render<M>::lowerSvg(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp) {
     if (node == l.doc->root) {
-        R w = real(l.canvasWidth);
-        R h = real(l.canvasHeight);
-
-        l.rootFontSize = style.fontSize;
-
-        Box viewBox;
-
-        if (!parseViewBox(*l.doc, node, viewBox)) {
-            // The document's own size, given or measured, stretched to
-            // the box.
-            R iw = l.docWidth;
-            R ih = l.docHeight;
-
-            if (iw <= real(0.) || ih <= real(0.)) {
-                return;
-            }
-
-            l.screen = multiply(m, rootStretch(l));
-
-            // A root with no side of its own zooms its content.
-            if (style.zoom != real(1.) && !explicitSide(*l.doc, node, AtomWidth) && !explicitSide(*l.doc, node, AtomHeight)) {
-                lowerViewport(l, node, style, multiply(l.screen, scaling(style.zoom, style.zoom)), vp, node, real(0.), real(0.), iw / style.zoom, ih / style.zoom, !style.overflowVisible);
-
-                return;
-            }
-
-            u32 clipIndex = (u32)l.out->length();
-
-            if (!style.overflowVisible) {
-                u32 first = (u32)l.clips.length();
-                Op op = groupOp(real(1.));
-
-                addRectClip(l, l.screen, real(0.), real(0.), iw, ih);
-                op.clipped = true;
-                op.clipFirst = first;
-                op.clipCount = 1;
-                l.out->pushBack(op);
-            }
-
-            lowerChildren(l, node, style, l.screen, Viewport{iw, ih, vp.screenWidth, vp.screenHeight, l.rootFontSize});
-
-            if (!style.overflowVisible) {
-                endGroup(l, clipIndex);
-            }
-
-            return;
-        }
-
-        // The raster's own size, its place none.
-        Wide own[4] = {num(0.), num(0.), widen(real(l.canvasWidth)), widen(real(l.canvasHeight))};
-
-        lowerViewport(l, node, style, m, vp, node, real(0.), real(0.), w, h, !style.overflowVisible, own);
+        lowerRootSvg(l, node, style, m, vp);
 
         return;
     }
 
+    ViewportPlace place;
+    Node* savedSized = l.sized;
+
+    svgPlace(l, node, style, vp, place);
+
+    if (place.sized) {
+        l.sized = nullptr;
+    }
+
+    lowerViewport(l, node, style, m, vp, node, place.x, place.y, place.w, place.h, !style.overflowVisible, place.exact ? place.own : nullptr);
+    l.sized = savedSized;
+}
+
+// Where an inner svg element's viewport is and its size, the size a use
+// gives it where a use instances it.
+template <class M>
+void Render<M>::svgPlace(Lowering& l, Node* node, const ComputedStyle& style, Viewport vp, ViewportPlace& place) {
     R fs = style.fontSize;
     R w = lengthOr(*l.doc, node, AtomWidth, Axis::X, vp, fs, vp.width, l.instance);
     R h = lengthOr(*l.doc, node, AtomHeight, Axis::Y, vp, fs, vp.height, l.instance);
 
     bool sized = l.sized == node;
-    Node* savedSized = l.sized;
 
     if (sized) {
         w = l.sizedWidth >= real(0.) ? l.sizedWidth : w;
         h = l.sizedHeight >= real(0.) ? l.sizedHeight : h;
-        l.sized = nullptr;
     }
 
-    Wide own[4] = {num(0.), num(0.), num(0.), num(0.)};
-    bool exact = !sized && ownPlace(*l.doc, node, own[0], own[1], l.instance) && ownLength(*l.doc, node, AtomWidth, own[2], l.instance) && ownLength(*l.doc, node, AtomHeight, own[3], l.instance);
+    Wide* own = place.own;
 
-    lowerViewport(l, node, style, m, vp, node, lengthOr(*l.doc, node, AtomX, Axis::X, vp, fs, real(0.), l.instance), lengthOr(*l.doc, node, AtomY, Axis::Y, vp, fs, real(0.), l.instance), w, h, !style.overflowVisible, exact ? own : nullptr);
-    l.sized = savedSized;
+    own[0] = num(0.);
+    own[1] = num(0.);
+    own[2] = num(0.);
+    own[3] = num(0.);
+    place.exact = !sized && ownPlace(*l.doc, node, own[0], own[1], l.instance) && ownLength(*l.doc, node, AtomWidth, own[2], l.instance) && ownLength(*l.doc, node, AtomHeight, own[3], l.instance);
+    place.sized = sized;
+    place.x = lengthOr(*l.doc, node, AtomX, Axis::X, vp, fs, real(0.), l.instance);
+    place.y = lengthOr(*l.doc, node, AtomY, Axis::Y, vp, fs, real(0.), l.instance);
+    place.w = w;
+    place.h = h;
+}
+
+// The outermost svg element: its viewport is the raster.
+template <class M>
+void Render<M>::lowerRootSvg(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp) {
+    R w = real(l.canvasWidth);
+    R h = real(l.canvasHeight);
+
+    l.rootFontSize = style.fontSize;
+
+    Box viewBox;
+
+    if (!parseViewBox(*l.doc, node, viewBox)) {
+        // The document's own size, given or measured, stretched to
+        // the box.
+        R iw = l.docWidth;
+        R ih = l.docHeight;
+
+        if (iw <= real(0.) || ih <= real(0.)) {
+            return;
+        }
+
+        l.screen = multiply(m, rootStretch(l));
+
+        // A root with no side of its own zooms its content.
+        if (style.zoom != real(1.) && !explicitSide(*l.doc, node, AtomWidth) && !explicitSide(*l.doc, node, AtomHeight)) {
+            lowerViewport(l, node, style, multiply(l.screen, scaling(style.zoom, style.zoom)), vp, node, real(0.), real(0.), iw / style.zoom, ih / style.zoom, !style.overflowVisible);
+
+            return;
+        }
+
+        u32 clipIndex = (u32)l.out->length();
+
+        if (!style.overflowVisible) {
+            u32 first = (u32)l.clips.length();
+            Op op = groupOp(real(1.));
+
+            addRectClip(l, l.screen, real(0.), real(0.), iw, ih);
+            op.clipped = true;
+            op.clipFirst = first;
+            op.clipCount = 1;
+            l.out->pushBack(op);
+        }
+
+        lowerChildren(l, node, style, l.screen, Viewport{iw, ih, vp.screenWidth, vp.screenHeight, l.rootFontSize});
+
+        if (!style.overflowVisible) {
+            endGroup(l, clipIndex);
+        }
+
+        return;
+    }
+
+    // The raster's own size, its place none.
+    Wide own[4] = {num(0.), num(0.), widen(real(l.canvasWidth)), widen(real(l.canvasHeight))};
+
+    lowerViewport(l, node, style, m, vp, node, real(0.), real(0.), w, h, !style.overflowVisible, own);
 }
 
 template <class M>
@@ -34092,13 +34546,7 @@ void Render<M>::lowerUse(Lowering& l, Node* node, const ComputedStyle& style, co
         l.instance = instanceStyles(l, target, node);
     }
 
-    ContextFrame here{num(m), emptyBox(), target, &style, vp, useWidth, useHeight, l.instance};
-
-    l.hasContext = true;
-    l.contextFill = contextPaint(style.fill, style);
-    l.contextStroke = contextPaint(style.stroke, style);
-    l.contextFillFrame = style.fill.context == 1 ? outerFillFrame : (style.fill.context == 2 ? outerStrokeFrame : here);
-    l.contextStrokeFrame = style.stroke.context == 1 ? outerFillFrame : (style.stroke.context == 2 ? outerStrokeFrame : here);
+    enterContext(l, style, m, target, vp, useWidth, useHeight, outerFillFrame, outerStrokeFrame);
     l.active.pushBack(target);
     l.hosts.pushBack(target);
     l.hosts.pushBack(node);
@@ -35563,13 +36011,7 @@ void Render<M>::lowerImageContent(Lowering& l, Node* node, const ComputedStyle& 
             l.instance = instanceStyles(l, target, node);
         }
 
-        ContextFrame here{num(place), emptyBox(), target, &style, vp, targetW, targetH, l.instance};
-
-        l.hasContext = true;
-        l.contextFill = contextPaint(style.fill, style);
-        l.contextStroke = contextPaint(style.stroke, style);
-        l.contextFillFrame = style.fill.context == 1 ? outerFillFrame : (style.fill.context == 2 ? outerStrokeFrame : here);
-        l.contextStrokeFrame = style.stroke.context == 1 ? outerFillFrame : (style.stroke.context == 2 ? outerStrokeFrame : here);
+        enterContext(l, style, place, target, vp, targetW, targetH, outerFillFrame, outerStrokeFrame);
         l.active.pushBack(target);
 
         if (hostLink) {
@@ -35649,6 +36091,28 @@ namespace {
 }
 
 template <class M>
+void Render<M>::lowerSymbol(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp) {
+    R fs = style.fontSize;
+    R w = l.sizedWidth >= real(0.) ? l.sizedWidth : lengthOr(*l.doc, node, AtomWidth, Axis::X, vp, fs, vp.width, l.instance);
+    R h = l.sizedHeight >= real(0.) ? l.sizedHeight : lengthOr(*l.doc, node, AtomHeight, Axis::Y, vp, fs, vp.height, l.instance);
+
+    R x = lengthOr(*l.doc, node, AtomX, Axis::X, vp, fs, real(0.), l.instance);
+    R y = lengthOr(*l.doc, node, AtomY, Axis::Y, vp, fs, real(0.), l.instance);
+    Wide own[4] = {num(0.), num(0.), num(0.), num(0.)};
+    bool exact = l.sizedWidth < real(0.) && l.sizedHeight < real(0.) && ownPlace(*l.doc, node, own[0], own[1], l.instance) && ownLength(*l.doc, node, AtomWidth, own[2], l.instance) && ownLength(*l.doc, node, AtomHeight, own[3], l.instance);
+
+    Node* savedSized = l.sized;
+
+    l.sized = nullptr;
+    lowerViewport(l, node, style, m, vp, node, x, y, w, h, !style.overflowVisible, exact ? own : nullptr);
+    l.sized = savedSized;
+}
+
+// An element's content. It is lowered from within the element, one call
+// inside another as deep as the document nests, so what each kind of
+// element computes for itself is computed in a function of its own, and
+// this one keeps nothing of it while the content is lowered.
+template <class M>
 void Render<M>::lowerContent(Lowering& l, Node* node, const ComputedStyle& style, const Matrix& m, Viewport vp) {
     switch (node->name) {
         case AtomG:
@@ -35665,23 +36129,9 @@ void Render<M>::lowerContent(Lowering& l, Node* node, const ComputedStyle& style
         case AtomImage:
             lowerImage(l, node, style, m, vp);
             break;
-        case AtomSymbol: {
-            R fs = style.fontSize;
-            R w = l.sizedWidth >= real(0.) ? l.sizedWidth : lengthOr(*l.doc, node, AtomWidth, Axis::X, vp, fs, vp.width, l.instance);
-            R h = l.sizedHeight >= real(0.) ? l.sizedHeight : lengthOr(*l.doc, node, AtomHeight, Axis::Y, vp, fs, vp.height, l.instance);
-
-            R x = lengthOr(*l.doc, node, AtomX, Axis::X, vp, fs, real(0.), l.instance);
-            R y = lengthOr(*l.doc, node, AtomY, Axis::Y, vp, fs, real(0.), l.instance);
-            Wide own[4] = {num(0.), num(0.), num(0.), num(0.)};
-            bool exact = l.sizedWidth < real(0.) && l.sizedHeight < real(0.) && ownPlace(*l.doc, node, own[0], own[1], l.instance) && ownLength(*l.doc, node, AtomWidth, own[2], l.instance) && ownLength(*l.doc, node, AtomHeight, own[3], l.instance);
-
-            Node* savedSized = l.sized;
-
-            l.sized = nullptr;
-            lowerViewport(l, node, style, m, vp, node, x, y, w, h, !style.overflowVisible, exact ? own : nullptr);
-            l.sized = savedSized;
+        case AtomSymbol:
+            lowerSymbol(l, node, style, m, vp);
             break;
-        }
         case AtomSwitch:
             for (Node* child = node->first; child; child = child->next) {
                 if (child->name && passesConditions(*l.doc, child)) {
@@ -35882,11 +36332,90 @@ bool Render<M>::filterOverflow(const Lowering& l, const Filter* filter, Box& out
     return out.x1 > out.x0 && out.y1 > out.y0;
 }
 
+namespace {
+    // The layer of an element drawn apart: the map from the device to it,
+    // from the element's user space to it and from the space of its boxes,
+    // the root's its CSS box, of the size given; the layer's size; and the
+    // map of the host outside it.
+    template <class M>
+    struct Render<M>::ApartFrame {
+        Matrix layer;
+        Matrix inner;
+        Matrix innerBox;
+        Matrix outerHost;
+        R lw;
+        R lh;
+        R width;
+        R height;
+        bool root;
+    };
+}
+
 // Draws the element on a layer of its own: the box fixed, or else the
 // axis-aligned frame of its transform, holding the region of the filters,
 // lowered on the raster to be measured, as far as the raster's reach.
+// The layer is found, entered and laid by functions of their own: the
+// element's content is lowered over this one's few values alone.
 template <class M>
 bool Render<M>::lowerFilteredLayer(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Matrix& m, Viewport vp, const Box* fixed, const Filter* measured) {
+    ApartFrame a;
+
+    if (!apartLayer(l, node, m, fixed, measured, a)) {
+        return false;
+    }
+
+    u32 width = l.width;
+    u32 height = l.height;
+
+    apartEnter(l, a);
+
+    Filter* filter = lowerFilters(l, node, parent, style, a.innerBox, vp);
+    Vector<Op> content(ctx);
+    Vector<Op>* saved = l.out;
+
+    if (filter) {
+        l.out = &content;
+
+        if (a.root) {
+            paintCanvas(l, style, vp, &a.layer);
+        }
+
+        u32 cornerClip = (u32)l.clips.length();
+        u32 cornerIndex = (u32)l.out->length();
+        bool cornerClipped = a.root && rootCornerClip(l, style, a.innerBox, vp, real(0.), real(0.), a.width, a.height);
+
+        if (cornerClipped) {
+            pushCorner(l, cornerClip);
+        }
+
+        lowerContent(l, node, style, a.inner, vp);
+        lowerOutline(l, node, parent, style, a.inner, vp);
+
+        if (cornerClipped) {
+            endGroup(l, cornerIndex);
+        }
+
+        l.out = saved;
+    }
+
+    l.host = a.outerHost;
+    l.width = width;
+    l.height = height;
+
+    if (!filter) {
+        return false;
+    }
+
+    pushApart(l, a, filter, content);
+
+    return true;
+}
+
+// The layer an element is drawn apart on; false where there is none: a
+// transform of no inverse, nothing of the filters' region on the raster,
+// or a layer past the size one may take.
+template <class M>
+bool Render<M>::apartLayer(Lowering& l, Node* node, const Matrix& m, const Box* fixed, const Filter* measured, ApartFrame& a) {
     bool root = node == l.doc->root;
     Matrix stretch = root ? rootStretch(l) : identity();
     Matrix boxM = root ? multiply(m, stretch) : m;
@@ -36001,62 +36530,34 @@ bool Render<M>::lowerFilteredLayer(Lowering& l, Node* node, const ComputedStyle&
         return false;
     }
 
+    Box rootSize = root ? rootBox(l) : Box{};
+
     // Its origin, of this precision's values, which its map keeps
     // exactly (Matrix::wide).
-    Matrix layer = multiply(exactly(translation(-x0, -y0), num(1.), num(0.), num(0.), num(1.), widen(-x0), widen(-y0)), toLayer);
-    Matrix inner = multiply(layer, m);
-    Matrix innerBox = root ? multiply(inner, stretch) : inner;
-    Matrix outerHost = l.host;
-    u32 width = l.width;
-    u32 height = l.height;
+    a.layer = multiply(exactly(translation(-x0, -y0), num(1.), num(0.), num(0.), num(1.), widen(-x0), widen(-y0)), toLayer);
+    a.inner = multiply(a.layer, m);
+    a.innerBox = root ? multiply(a.inner, stretch) : a.inner;
+    a.lw = lw;
+    a.lh = lh;
+    a.width = rootSize.x1;
+    a.height = rootSize.y1;
+    a.root = root;
 
-    l.width = (u32)lw;
-    l.height = (u32)lh;
-    l.host = multiply(layer, outerHost);
+    return true;
+}
 
-    Filter* filter = lowerFilters(l, node, parent, style, innerBox, vp);
+// The raster and the host become the layer's.
+template <class M>
+void Render<M>::apartEnter(Lowering& l, ApartFrame& a) {
+    a.outerHost = l.host;
+    l.width = (u32)a.lw;
+    l.height = (u32)a.lh;
+    l.host = multiply(a.layer, a.outerHost);
+}
 
-    Vector<Op> content(ctx);
-    Vector<Op>* saved = l.out;
-
-    if (filter) {
-        l.out = &content;
-
-        if (root) {
-            paintCanvas(l, style, vp, &layer);
-        }
-
-        Op corner = groupOp(real(1.));
-        Box rootSize = root ? rootBox(l) : Box{};
-
-        corner.clipFirst = (u32)l.clips.length();
-        corner.clipCount = 1;
-        corner.clipped = root && rootCornerClip(l, style, innerBox, vp, real(0.), real(0.), rootSize.x1, rootSize.y1);
-
-        u32 cornerIndex = (u32)l.out->length();
-
-        if (corner.clipped) {
-            l.out->pushBack(corner);
-        }
-
-        lowerContent(l, node, style, inner, vp);
-        lowerOutline(l, node, parent, style, inner, vp);
-
-        if (corner.clipped) {
-            endGroup(l, cornerIndex);
-        }
-
-        l.out = saved;
-    }
-
-    l.host = outerHost;
-    l.width = width;
-    l.height = height;
-
-    if (!filter) {
-        return false;
-    }
-
+// The layer as an op, the content lowered on it its program.
+template <class M>
+void Render<M>::pushApart(Lowering& l, const ApartFrame& a, Filter* filter, const Vector<Op>& content) {
     Op op;
 
     memset(&op, 0, sizeof(op));
@@ -36064,19 +36565,17 @@ bool Render<M>::lowerFilteredLayer(Lowering& l, Node* node, const ComputedStyle&
     op.first = (u32)l.programs.length();
     op.count = (u32)content.length();
     op.filter = filter;
-    op.layerWidth = (u32)lw;
-    op.layerHeight = (u32)lh;
-    op.layerMatrix = num(layer);
+    op.layerWidth = (u32)a.lw;
+    op.layerHeight = (u32)a.lh;
+    op.layerMatrix = num(a.layer);
 
     Matrix toDevice;
 
     // The layer's frame inverts, as it came of an inverse.
-    invert(layer, toDevice);
-    op.bounds = deviceBox(toDevice, Box{-real(4.), -real(4.), lw + real(4.), lh + real(4.)});
+    invert(a.layer, toDevice);
+    op.bounds = deviceBox(toDevice, Box{-real(4.), -real(4.), a.lw + real(4.), a.lh + real(4.)});
     l.programs.append(content.data(), content.length());
     l.out->pushBack(op);
-
-    return true;
 }
 
 namespace {
@@ -36094,6 +36593,21 @@ namespace {
     };
 }
 
+namespace {
+    // The layer an element is being lowered on: the map from its user
+    // space to the layer, the layer's size, the maps from the device to it
+    // and back, and the plane that was being drawn on outside it.
+    template <class M>
+    struct Render<M>::LayerFrame {
+        Matrix toLayer;
+        Matrix outerFromLayer;
+        Matrix4 outerMatrix;
+        Projective* maps;
+        R lw;
+        R lh;
+    };
+}
+
 // Draws an element on a layer of its own user space, to be seen through
 // device, where that space goes. In perspective: its
 // extent and as far again around it, at the scale the map has at its
@@ -36102,13 +36616,55 @@ namespace {
 // map, the layer is the device's own pixels, which it gives back as
 // they are. Of a plane of a 3D rendering context, plane is its
 // accumulated matrix, what takes part in the context drawn on it.
+// The layer is found and entered by a function of its own: the element is
+// lowered over this one's few values alone.
 template <class M>
 bool Render<M>::lowerOnLayer(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Projective& device, Viewport vp, const Matrix4* plane, LayerPlan& out) {
+    LayerFrame f;
+
+    if (!layerEnter(l, node, parent, style, device, vp, plane, f)) {
+        return false;
+    }
+
+    Vector<Op> content(ctx);
+    Vector<Op>* saved = l.out;
+    u32 width = l.width;
+    u32 height = l.height;
+
+    l.width = (u32)f.lw;
+    l.height = (u32)f.lh;
+    l.out = &content;
+    l.flattened = node;
+
+    // What is drawn on a plane takes part in the plane's context, and what
+    // is drawn on a layer of its own perspective in none. The plane drawn
+    // on outside the layer is put back below: the element is lowered
+    // without keeping the layer's again.
+    bool extends = l.extends;
+
+    lowerElementIn(l, node, parent, f.toLayer, vp, plane != nullptr);
+    l.extends = extends;
+    l.out = saved;
+    l.width = width;
+    l.height = height;
+    l.planeMatrix = f.outerMatrix;
+    l.planeFromLayer = num(f.outerFromLayer);
+    layerLeave(l, f, content, out);
+
+    return true;
+}
+
+// The layer an element is drawn on to be seen through device, into f, and
+// of a plane the plane become the one drawn on; false where the element
+// has no layer: a map of no inverse, nothing of the element to draw, or
+// none of it in front of the eye.
+template <class M>
+bool Render<M>::layerEnter(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Projective& device, Viewport vp, const Matrix4* plane, LayerFrame& f) {
     Projective fromDevice;
     Box local;
-    Matrix toLayer;
-    R lw;
-    R lh;
+    Matrix& toLayer = f.toLayer;
+    R& lw = f.lw;
+    R& lh = f.lh;
     const R* d = device.m;
 
     if (!invertProjective(device, fromDevice)) {
@@ -36215,36 +36771,25 @@ bool Render<M>::lowerOnLayer(Lowering& l, Node* node, const ComputedStyle& paren
 
     maps[0] = compose(projectiveOf(toLayer), fromDevice);
     maps[1] = compose(device, projectiveOf(fromLayer));
+    f.maps = maps;
+    f.outerMatrix = l.planeMatrix;
+    f.outerFromLayer = l.planeFromLayer;
 
-    Vector<Op> content(ctx);
-    Vector<Op>* saved = l.out;
-    u32 width = l.width;
-    u32 height = l.height;
-    Matrix4 outerMatrix = l.planeMatrix;
-    Matrix outerFromLayer = l.planeFromLayer;
-
-    l.width = (u32)lw;
-    l.height = (u32)lh;
-    l.out = &content;
-    l.flattened = node;
-
+    // What takes part in a plane's context is drawn on the plane.
     if (plane) {
         l.planeMatrix = *plane;
         l.planeFromLayer = num(fromLayer);
         l.extends = true;
     }
 
-    lowerElement(l, node, parent, toLayer, vp);
-    l.out = saved;
-    l.width = width;
-    l.height = height;
-    l.planeMatrix = outerMatrix;
-    l.planeFromLayer = num(outerFromLayer);
-
-    out = LayerPlan{(u32)l.programs.length(), (u32)content.length(), (u32)lw, (u32)lh, toLayer, maps};
-    l.programs.append(content.data(), content.length());
-
     return true;
+}
+
+// The layer's plan, its content the last program.
+template <class M>
+void Render<M>::layerLeave(Lowering& l, const LayerFrame& f, const Vector<Op>& content, LayerPlan& out) {
+    out = LayerPlan{(u32)l.programs.length(), (u32)content.length(), (u32)f.lw, (u32)f.lh, f.toLayer, f.maps};
+    l.programs.append(content.data(), content.length());
 }
 
 // A layer as an op, the maps it is seen through, its bounds on the device.
@@ -36386,23 +36931,50 @@ Render<M>::Context3D::Context3D(Context& ctx)
 // draws on that plane, or on planes of their own if 3D transformed.
 template <class M>
 void Render<M>::lowerPlane(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Matrix4& acc, Viewport vp) {
+    LayerPlan layer;
+    u32 index = pushPlane(l, style, acc);
+
+    if (planeOnLayer(l, node, parent, style, acc, vp, layer)) {
+        keepPlane(l, index, layer);
+    }
+}
+
+// A plane of the context, of no layer yet: its index.
+template <class M>
+u32 Render<M>::pushPlane(Lowering& l, const ComputedStyle& style, const Matrix4& acc) {
     Context3D& context = *l.context3d;
     u32 index = (u32)context.planes.length();
     Plane3D plane;
-    LayerPlan layer;
 
     memset(&plane, 0, sizeof(plane));
     plane.matrix = acc;
     plane.hidden = style.backfaceHidden && turnedBack(acc);
     context.planes.pushBack(plane);
 
-    if (!lowerOnLayer(l, node, parent, style, compose(projectiveOf(context.target), projectiveOf4(acc)), vp, &acc, layer)) {
-        return;
-    }
+    return index;
+}
 
+// The element on the layer of its plane, seen through the context's map.
+template <class M>
+bool Render<M>::planeOnLayer(Lowering& l, Node* node, const ComputedStyle& parent, const ComputedStyle& style, const Matrix4& acc, Viewport vp, LayerPlan& layer) {
+    Projective device;
+
+    planeDevice(l, acc, device);
+
+    return lowerOnLayer(l, node, parent, style, device, vp, &acc, layer);
+}
+
+template <class M>
+void Render<M>::planeDevice(Lowering& l, const Matrix4& acc, Projective& device) {
+    device = compose(projectiveOf(l.context3d->target), projectiveOf4(acc));
+}
+
+// The plane's layer and what of it was drawn on.
+template <class M>
+void Render<M>::keepPlane(Lowering& l, u32 index, const LayerPlan& layer) {
     // The plane's ops are the last the programs hold.
     Box content = groupBounds(l.programs, layer.first);
-    Plane3D& out = context.planes.mut(index);
+    Plane3D& out = l.context3d->planes.mut(index);
 
     out.layer = layer;
     out.content = Box{maxf(content.x0, real(0.)), maxf(content.y0, real(0.)), minf(content.x1, real(layer.width)), minf(content.y1, real(layer.height))};
@@ -36827,17 +37399,150 @@ void Render<M>::paintCanvas(Lowering& l, const ComputedStyle& style, Viewport vp
 template <class M>
 void Render<M>::lowerElement(Lowering& l, Node* node, const ComputedStyle& parent, const Matrix& ctm, Viewport vp) {
     bool extends = l.extends;
+
+    // The plane being drawn on is of a 3D rendering context: outside one
+    // there is none to keep.
+    if (l.context3d) {
+        lowerElementOnPlane(l, node, parent, ctm, vp, extends);
+    } else {
+        lowerElementIn(l, node, parent, ctm, vp, false);
+    }
+
+    l.extends = extends;
+}
+
+// An element in a 3D rendering context, where what takes part moves the
+// plane drawn on for its children: the plane is the same after it.
+template <class M>
+void Render<M>::lowerElementOnPlane(Lowering& l, Node* node, const ComputedStyle& parent, const Matrix& ctm, Viewport vp, bool extends) {
     Matrix4 matrix = l.planeMatrix;
     Matrix fromLayer = l.planeFromLayer;
 
-    lowerElementIn(l, node, parent, ctm, vp, l.context3d && extends);
-    l.extends = extends;
+    lowerElementIn(l, node, parent, ctm, vp, extends);
     l.planeMatrix = matrix;
     l.planeFromLayer = fromLayer;
 }
 
+namespace {
+    // What an element keeps while its content is lowered: its style, which
+    // its children inherit, the map to its user space, the groups it
+    // opened, to close them after, and whether its children take part in
+    // its 3D rendering context. Elements are lowered one inside another as
+    // deep as the document nests, so this is all of an element that stays
+    // on the stack under its content.
+    template <class M>
+    struct Render<M>::ElementFrame {
+        ComputedStyle style;
+        Matrix m;
+        u32 index;
+        u32 cornerIndex;
+        bool layer;
+        bool corner;
+        bool extends;
+    };
+}
+
 template <class M>
 void Render<M>::lowerElementIn(Lowering& l, Node* node, const ComputedStyle& parent, const Matrix& ctm, Viewport vp, bool participates) {
+    ElementFrame f;
+
+    if (!lowerElementBegin(l, node, parent, ctm, vp, participates, f)) {
+        return;
+    }
+
+    l.depth++;
+    l.extends = f.extends;
+    lowerContent(l, node, f.style, f.m, vp);
+    lowerOutline(l, node, parent, f.style, f.m, vp);
+    l.depth--;
+
+    if (f.corner) {
+        endGroup(l, f.cornerIndex);
+    }
+
+    if (f.layer) {
+        endGroup(l, f.index);
+    }
+}
+
+namespace {
+    // What an element's setup hands to what lowers it next: the space of
+    // its own boxes, the root's the size of its box; the matrix of the
+    // plane or the context it is lowered on, or the map it is seen through
+    // on a layer; whether it is the root, has a 3D transform, and its
+    // children take part in its 3D rendering context. And what its groups
+    // hand on: the clip of the root's corners, and of an element drawn
+    // apart the filters measured on the raster and, off the raster, the
+    // box they reach.
+    template <class M>
+    struct Render<M>::ElementSetup {
+        Matrix boxSpace;
+        Matrix4 plane;
+        Projective perspective;
+        Box extent;
+        const Filter* measured;
+        R width;
+        R height;
+        u32 cornerClip;
+        bool cornerClipped;
+        bool root;
+        bool solid;
+        bool extends;
+        bool offscreen;
+    };
+}
+
+// What of an element is lowered before its content, into f what its
+// content is lowered with; false where the element draws nothing, or is
+// lowered whole here: on a plane or a layer of its own, or apart for its
+// filters. Each step is a function of its own that returns before the
+// next is taken, so that none keeps its work on the stack under what the
+// element holds: its content, its mask's, its filters' images or its
+// plane's.
+template <class M>
+bool Render<M>::lowerElementBegin(Lowering& l, Node* node, const ComputedStyle& parent, const Matrix& ctm, Viewport vp, bool participates, ElementFrame& f) {
+    ElementSetup s;
+
+    switch (elementSetup(l, node, parent, ctm, vp, participates, f, s)) {
+        case ElementStep::None:
+            return false;
+        case ElementStep::Plane:
+            lowerPlane(l, node, parent, f.style, s.plane, vp);
+
+            return false;
+        case ElementStep::Context:
+            lowerContext(l, node, parent, f.style, ctm, s.plane, vp);
+
+            return false;
+        case ElementStep::Layer:
+            lowerProjectiveLayer(l, node, parent, f.style, ctm, s.perspective, vp);
+
+            return false;
+        default:
+            // ElementStep::Draw.
+            break;
+    }
+
+    // What clips, masks and filters an element is one level deeper than
+    // it, as its content is: a chain of them is as deep as it is long.
+    l.depth++;
+
+    ElementStep step = elementGroups(l, node, parent, vp, f, s);
+
+    l.depth--;
+
+    if (step == ElementStep::Apart) {
+        lowerApart(l, node, parent, vp, f, s);
+    }
+
+    return step == ElementStep::Draw;
+}
+
+// The element's style, its transform and its place in a 3D rendering
+// context: into f its style and the map to its user space, into s what
+// the step it returns goes on with.
+template <class M>
+ElementStep Render<M>::elementSetup(Lowering& l, Node* node, const ComputedStyle& parent, const Matrix& ctm, Viewport vp, bool participates, ElementFrame& f, ElementSetup& s) {
     // A marker being drawn is a group of its content with its own
     // properties (painting.md, RenderingMarkers), and no transform.
     bool marker = node->name == AtomMarker && l.marker == node;
@@ -36848,21 +37553,23 @@ void Render<M>::lowerElementIn(Lowering& l, Node* node, const ComputedStyle& par
 
     // Nothing is drawn past the work budget.
     if (l.work == 0 || (!renderable(node->name) && !instance) || l.depth > 256 || (node != l.doc->root && !marker && !passesConditions(*l.doc, node))) {
-        return;
+        return ElementStep::None;
     }
 
     l.work--;
 
     if (node->name == AtomImage && !imageReachable(*l.doc, node)) {
-        return;
+        return ElementStep::None;
     }
 
-    ComputedStyle style = computeStyle(l, node, parent, vp);
+    f.style = computeStyle(l, node, parent, vp);
+
+    ComputedStyle& style = f.style;
 
     // A symbol a use instances displays inline, whatever its display
     // (struct.md, SymbolNotes), as does a marker being drawn.
     if ((style.displayNone && !instance) || style.opacity <= real(0.)) {
-        return;
+        return ElementStep::None;
     }
 
     // perspective-origin is a point of the element's box, which takes
@@ -36880,7 +37587,10 @@ void Render<M>::lowerElementIn(Lowering& l, Node* node, const ComputedStyle& par
 
     // A transform with a 3D function goes by its 4 by 4 matrix, after
     // the perspective of the parent.
-    Projective perspective{{}, false, false, false};
+    Projective& perspective = s.perspective;
+
+    perspective = Projective{{}, false, false, false};
+
     bool flattened = l.flattened == node || marker;
     Matrix4 full;
     bool solid = false;
@@ -36903,7 +37613,7 @@ void Render<M>::lowerElementIn(Lowering& l, Node* node, const ComputedStyle& par
         }
 
         if (solid && singular4(full)) {
-            return;
+            return ElementStep::None;
         }
     }
 
@@ -36914,13 +37624,13 @@ void Render<M>::lowerElementIn(Lowering& l, Node* node, const ComputedStyle& par
         Matrix4 through = multiply4(l.planeMatrix, matrix4Of(multiply(l.planeFromLayer, ctm)));
 
         if (solid) {
-            lowerPlane(l, node, parent, style, multiply4(through, full), vp);
+            s.plane = multiply4(through, full);
 
-            return;
+            return ElementStep::Plane;
         }
 
         if (style.backfaceHidden && turnedBack(multiply4(through, full))) {
-            return;
+            return ElementStep::None;
         }
 
         // A ctm of no area draws nothing whatever its inverse.
@@ -36941,35 +37651,28 @@ void Render<M>::lowerElementIn(Lowering& l, Node* node, const ComputedStyle& par
     // backface-visibility hidden hides an element its transform turns
     // to show its back (css-transforms-2.md, backface-visibility).
     if (!participates && style.backfaceHidden && perspective.back) {
-        return;
+        return ElementStep::None;
     }
 
     bool preserves = preservesThreeD(l, node, style);
 
     if (preserves && !participates) {
-        lowerContext(l, node, parent, style, ctm, full, vp);
+        s.plane = full;
 
-        return;
+        return ElementStep::Context;
     }
 
     // A transform in perspective draws the element on a layer of its
     // own, where the element is again, its transform the layer's.
     if (perspective.on) {
-        lowerProjectiveLayer(l, node, parent, style, ctm, perspective, vp);
-
-        return;
+        return ElementStep::Layer;
     }
 
     Matrix own = flattened ? identity() : solid ? affineOf4(full) : root ? multiply(multiply(stretch, boxTransform(l, node, parent, boxVp)), unstretch) : boxTransform(l, node, parent, vp);
-    Matrix m = multiply(ctm, own);
-    Op op = groupOp(style.opacity);
 
-    Op corner = groupOp(real(1.));
+    f.m = multiply(ctm, own);
 
-    corner.clipFirst = (u32)l.clips.length();
-    corner.clipCount = 1;
-    corner.clipped = root && rootCornerClip(l, style, multiply(m, stretch), vp, real(0.), real(0.), rootSize.x1, rootSize.y1);
-
+    Matrix& m = f.m;
     if (node->name == AtomUse) {
         Matrix place = placeTranslation(*l.doc, node, vp, style.fontSize, l.instance);
 
@@ -36982,24 +37685,57 @@ void Render<M>::lowerElementIn(Lowering& l, Node* node, const ComputedStyle& par
     }
 
     // The space of the element's own boxes, the root's its CSS box.
-    Matrix boxSpace = multiply(m, stretch);
+    s.boxSpace = multiply(m, stretch);
+    s.width = rootSize.x1;
+    s.height = rootSize.y1;
+    s.root = root;
+    s.solid = perspective.solid;
+    // The children of an element taking part with preserve-3d take part.
+    s.extends = participates && preserves;
+
+    return ElementStep::Draw;
+}
+
+// The clip and the mask of an element, in the group it opens before its
+// content; then the rest of the group.
+template <class M>
+ElementStep Render<M>::elementGroups(Lowering& l, Node* node, const ComputedStyle& parent, Viewport vp, ElementFrame& f, ElementSetup& s) {
+    const ComputedStyle& style = f.style;
+    Op op = groupOp(style.opacity);
+
+    // The root's corners take their clip before the element's own.
+    s.cornerClip = (u32)l.clips.length();
+    s.cornerClipped = s.root && rootCornerClip(l, style, s.boxSpace, vp, real(0.), real(0.), s.width, s.height);
 
     if (style.clipPath) {
-        op.clipped = resolveClip(l, node, parent, style, boxSpace, vp, op);
+        op.clipped = resolveClip(l, node, parent, style, s.boxSpace, vp, op);
     } else if (style.clipShape) {
-        shapeClip(l, node, parent, style, boxSpace, vp, op);
+        shapeClip(l, node, parent, style, s.boxSpace, vp, op);
         op.clipped = true;
     }
 
     if (style.maskParts[MaskPartImage] || style.maskBorder[MaskBorderPartSource]) {
-        resolveMask(l, node, parent, style, boxSpace, vp, op);
+        resolveMask(l, node, parent, style, s.boxSpace, vp, op);
     }
+
+    return elementLayer(l, node, parent, vp, f, s, op);
+}
+
+// The group of an element, opened with its filters, the canvas under the
+// root and the root's corners: Draw for its content within, Apart for an
+// element whose filters take it whole on a layer, None for a shape of no
+// geometry under a filter.
+template <class M>
+ElementStep Render<M>::elementLayer(Lowering& l, Node* node, const ComputedStyle& parent, Viewport vp, ElementFrame& f, ElementSetup& s, Op& op) {
+    const ComputedStyle& style = f.style;
+    const Matrix& boxSpace = s.boxSpace;
+    bool root = s.root;
 
     if (style.filterCount && isShape(node->name)) {
         Path probe(ctx);
 
         if (!buildShape(l, node, style, vp, probe)) {
-            return;
+            return ElementStep::None;
         }
     }
 
@@ -37008,7 +37744,6 @@ void Render<M>::lowerElementIn(Lowering& l, Node* node, const ComputedStyle& par
     R magnitude = fabs(boxSpace.a) + fabs(boxSpace.b) + fabs(boxSpace.c) + fabs(boxSpace.d);
     bool complex = style.filterCount && (above(fabs(boxSpace.b), real(1e-6) * magnitude, slack * magnitude) || above(fabs(boxSpace.c), real(1e-6) * magnitude, slack * magnitude) || boxSpace.a < real(0.) || boxSpace.d < real(0.));
     bool offscreen = false;
-    Box extent;
     const Filter* measured = nullptr;
 
     if (style.filterCount) {
@@ -37016,7 +37751,7 @@ void Render<M>::lowerElementIn(Lowering& l, Node* node, const ComputedStyle& par
 
         // The filters lowered on the raster size the layer of an element
         // drawn apart, under a transform or with a region past the raster.
-        offscreen = filter && !complex && node != l.doc->root && filterOverflow(l, filter, extent);
+        offscreen = filter && !complex && !root && filterOverflow(l, filter, s.extent);
         measured = complex || offscreen ? filter : nullptr;
         op.filter = measured ? nullptr : filter;
     }
@@ -37028,7 +37763,7 @@ void Render<M>::lowerElementIn(Lowering& l, Node* node, const ComputedStyle& par
     // drawn apart to be.
     // A 3D transform isolates, as a layer, though it is affine; a 2D
     // one does not (compositing-1.md, csscompositingrules_SVG).
-    bool layer = op.clipped || op.masked || op.filter || style.opacity < real(1.) || style.blend || style.isolate || perspective.solid || (op.linear && node->name == AtomImage);
+    bool layer = op.clipped || op.masked || op.filter || style.opacity < real(1.) || style.blend || style.isolate || s.solid || (op.linear && node->name == AtomImage);
 
     u32 index = (u32)l.out->length();
 
@@ -37036,7 +37771,7 @@ void Render<M>::lowerElementIn(Lowering& l, Node* node, const ComputedStyle& par
         l.out->pushBack(op);
     }
 
-    bool rootOuter = node == l.doc->root && !complex;
+    bool rootOuter = root && !complex;
 
     // The canvas, the root's background, is painted into the root
     // element group, under the root's filter, clip-path, mask and
@@ -37049,54 +37784,86 @@ void Render<M>::lowerElementIn(Lowering& l, Node* node, const ComputedStyle& par
 
     u32 cornerIndex = (u32)l.out->length();
 
-    if (rootOuter && corner.clipped) {
-        l.out->pushBack(corner);
+    if (rootOuter && s.cornerClipped) {
+        pushCorner(l, s.cornerClip);
     }
 
+    f.index = index;
+    f.cornerIndex = cornerIndex;
+    f.layer = layer;
+    f.corner = rootOuter && s.cornerClipped;
+    f.extends = s.extends;
+    s.offscreen = offscreen;
+    s.measured = measured;
+
+    return offscreen || complex ? ElementStep::Apart : ElementStep::Draw;
+}
+
+// The root's corners as a group, of the clip taken for them.
+template <class M>
+void Render<M>::pushCorner(Lowering& l, u32 clip) {
+    Op corner = groupOp(real(1.));
+
+    corner.clipFirst = clip;
+    corner.clipCount = 1;
+    corner.clipped = true;
+    l.out->pushBack(corner);
+}
+
+// An element drawn apart for its filters, lowered whole: on a layer of
+// its own, or where there is none to draw it on, under its filters where
+// it is.
+template <class M>
+void Render<M>::lowerApart(Lowering& l, Node* node, const ComputedStyle& parent, Viewport vp, ElementFrame& f, const ElementSetup& s) {
     l.depth++;
+    l.extends = f.extends;
 
-    // The children of an element taking part with preserve-3d take part.
-    l.extends = participates && preserves;
-
-    if ((offscreen || complex) && !lowerFilteredLayer(l, node, parent, style, m, vp, offscreen ? &extent : nullptr, measured)) {
-        Op fallback = groupOp(real(1.));
-        u32 fallbackIndex = (u32)l.out->length();
-
-        fallback.filter = lowerFilters(l, node, parent, style, boxSpace, vp);
-        l.out->pushBack(fallback);
-
-        if (root) {
-            paintCanvas(l, style, vp);
-        }
-
-        u32 fallbackCorner = (u32)l.out->length();
-
-        if (root && corner.clipped) {
-            l.out->pushBack(corner);
-        }
-
-        lowerContent(l, node, style, m, vp);
-        lowerOutline(l, node, parent, style, m, vp);
-
-        if (root && corner.clipped) {
-            endGroup(l, fallbackCorner);
-        }
-
-        endGroup(l, fallbackIndex);
-    } else if (!offscreen && !complex) {
-        lowerContent(l, node, style, m, vp);
-        lowerOutline(l, node, parent, style, m, vp);
+    if (!lowerFilteredLayer(l, node, parent, f.style, f.m, vp, s.offscreen ? &s.extent : nullptr, s.measured)) {
+        lowerUnlayered(l, node, parent, vp, f, s);
     }
 
     l.depth--;
 
-    if (rootOuter && corner.clipped) {
-        endGroup(l, cornerIndex);
+    // The root's corners are clipped only where it is not drawn apart: no
+    // group of theirs is open here.
+    if (f.layer) {
+        endGroup(l, f.index);
+    }
+}
+
+template <class M>
+void Render<M>::lowerUnlayered(Lowering& l, Node* node, const ComputedStyle& parent, Viewport vp, ElementFrame& f, const ElementSetup& s) {
+    u32 index = (u32)l.out->length();
+
+    pushFiltered(l, lowerFilters(l, node, parent, f.style, s.boxSpace, vp));
+
+    if (s.root) {
+        paintCanvas(l, f.style, vp);
     }
 
-    if (layer) {
-        endGroup(l, index);
+    u32 corner = (u32)l.out->length();
+
+    if (s.cornerClipped) {
+        pushCorner(l, s.cornerClip);
     }
+
+    lowerContent(l, node, f.style, f.m, vp);
+    lowerOutline(l, node, parent, f.style, f.m, vp);
+
+    if (s.cornerClipped) {
+        endGroup(l, corner);
+    }
+
+    endGroup(l, index);
+}
+
+// A group of the filters alone.
+template <class M>
+void Render<M>::pushFiltered(Lowering& l, Filter* filter) {
+    Op op = groupOp(real(1.));
+
+    op.filter = filter;
+    l.out->pushBack(op);
 }
 
 template <class M>
@@ -50115,6 +50882,114 @@ bool Render<M>::readsResult(const FilterPrimitive& p, int index) {
     return p.in1 == index || (second && p.in2 == index);
 }
 
+// Runs a primitive of the filter, any but an image, into out: reach is
+// where its result reaches and hard the hard edges of what it holds,
+// before its subregion cuts them; straight a turbulence's colours not
+// premultiplied, where a primitive reads them so.
+template <class M>
+void Render<M>::runPrimitive(FilterRun& run, u32 k, Plane& out, Plane& straight, Box& reach, Box& hard) {
+    const FilterPrimitive& p = run.filter->primitives[k];
+    Point shift{real(0.), real(0.)};
+    u8 keeps = 0;
+
+    switch (p.kind) {
+        case AtomFeFlood:
+            filterFlood(p, out);
+            break;
+        case AtomFeOffset:
+            shift = filterOffset(run, p, out);
+            reach = movedSamples(supportOf(run, p.in1), shift);
+            hard = movedBox(edgesOf(run, p.in1), shift);
+            break;
+        case AtomFeGaussianBlur: {
+            u8 axes = filterBlur(run, p, out);
+            Box inputSupport = supportOf(run, p.in1);
+            Box inputEdges = edgesOf(run, p.in1);
+
+            if (axes & 1) {
+                reach.x0 = inputSupport.x0;
+                reach.x1 = inputSupport.x1;
+                hard.x0 = inputEdges.x0;
+                hard.x1 = inputEdges.x1;
+            }
+
+            if (axes & 2) {
+                reach.y0 = inputSupport.y0;
+                reach.y1 = inputSupport.y1;
+                hard.y0 = inputEdges.y0;
+                hard.y1 = inputEdges.y1;
+            }
+        } break;
+        case AtomFeDropShadow:
+            if (filterDropShadow(run, p, out)) {
+                reach = supportOf(run, p.in1);
+                hard = edgesOf(run, p.in1);
+            }
+
+            break;
+        case AtomFeColorMatrix:
+        case AtomFeComponentTransfer:
+            if (!(p.kind == AtomFeColorMatrix ? filterColorMatrix(run, p, out) : filterComponentTransfer(run, p, out))) {
+                reach = supportOf(run, p.in1);
+                hard = edgesOf(run, p.in1);
+            }
+
+            break;
+        case AtomFeComposite:
+            keeps = filterComposite(run, p, out);
+            reach = keptBox(keeps, supportOf(run, p.in1), supportOf(run, p.in2));
+            hard = keptBox(keeps, edgesOf(run, p.in1), edgesOf(run, p.in2));
+            break;
+        case AtomFeBlend:
+            filterBlend(run, p, out);
+            reach = joinBoxes(supportOf(run, p.in1), supportOf(run, p.in2));
+            hard = joinBoxes(edgesOf(run, p.in1), edgesOf(run, p.in2));
+            break;
+        case AtomFeMerge:
+            filterMerge(run, p, out);
+            reach = emptyBox();
+            hard = emptyBox();
+
+            for (u32 i = 0; i < p.inputCount; i++) {
+                reach = joinBoxes(reach, supportOf(run, p.inputs[i]));
+                hard = joinBoxes(hard, edgesOf(run, p.inputs[i]));
+            }
+
+            break;
+        case AtomFeMorphology: {
+            Point radius = filterMorphology(run, p, out);
+
+            reach = spreadBox(supportOf(run, p.in1), radius);
+            hard = spreadBox(edgesOf(run, p.in1), radius);
+        } break;
+        case AtomFeTile:
+            filterTile(run, p, out);
+            break;
+        case AtomFeConvolveMatrix:
+            if (filterConvolve(run, p, out)) {
+                reach = supportOf(run, p.in1);
+                hard = edgesOf(run, p.in1);
+            }
+
+            break;
+        case AtomFeTurbulence:
+            if (straightRead(*run.filter, (int)k)) {
+                straight = makePlane(ctx, out.box);
+            }
+
+            filterTurbulence(run, p, out, straight);
+            break;
+        case AtomFeDisplacementMap:
+            filterDisplacement(run, p, out, reach, hard);
+            break;
+        default:
+            // AtomFeDiffuseLighting and AtomFeSpecularLighting, the
+            // last of the primitives.
+            filterLighting(run, p, out);
+            break;
+    }
+}
+
 // Runs the filter over the layer and writes its result back over it: the
 // final primitive's result inside its box, zero elsewhere.
 template <class M>
@@ -50316,108 +51191,13 @@ auto Render<M>::applyFilter(Raster& r, const Lowering& l, const Filter& lowered,
         // what they leave so. An image is cut by nothing past its own.
         Box reach = allBox();
         Box hard = allBox();
-        Point shift{real(0.), real(0.)};
-        u8 keeps = 0;
-
-        switch (p.kind) {
-            case AtomFeFlood:
-                filterFlood(p, out);
-                break;
-            case AtomFeOffset:
-                shift = filterOffset(run, p, out);
-                reach = movedSamples(supportOf(run, p.in1), shift);
-                hard = movedBox(edgesOf(run, p.in1), shift);
-                break;
-            case AtomFeGaussianBlur: {
-                u8 axes = filterBlur(run, p, out);
-                Box inputSupport = supportOf(run, p.in1);
-                Box inputEdges = edgesOf(run, p.in1);
-
-                if (axes & 1) {
-                    reach.x0 = inputSupport.x0;
-                    reach.x1 = inputSupport.x1;
-                    hard.x0 = inputEdges.x0;
-                    hard.x1 = inputEdges.x1;
-                }
-
-                if (axes & 2) {
-                    reach.y0 = inputSupport.y0;
-                    reach.y1 = inputSupport.y1;
-                    hard.y0 = inputEdges.y0;
-                    hard.y1 = inputEdges.y1;
-                }
-            } break;
-            case AtomFeDropShadow:
-                if (filterDropShadow(run, p, out)) {
-                    reach = supportOf(run, p.in1);
-                    hard = edgesOf(run, p.in1);
-                }
-
-                break;
-            case AtomFeColorMatrix:
-            case AtomFeComponentTransfer:
-                if (!(p.kind == AtomFeColorMatrix ? filterColorMatrix(run, p, out) : filterComponentTransfer(run, p, out))) {
-                    reach = supportOf(run, p.in1);
-                    hard = edgesOf(run, p.in1);
-                }
-
-                break;
-            case AtomFeComposite:
-                keeps = filterComposite(run, p, out);
-                reach = keptBox(keeps, supportOf(run, p.in1), supportOf(run, p.in2));
-                hard = keptBox(keeps, edgesOf(run, p.in1), edgesOf(run, p.in2));
-                break;
-            case AtomFeBlend:
-                filterBlend(run, p, out);
-                reach = joinBoxes(supportOf(run, p.in1), supportOf(run, p.in2));
-                hard = joinBoxes(edgesOf(run, p.in1), edgesOf(run, p.in2));
-                break;
-            case AtomFeMerge:
-                filterMerge(run, p, out);
-                reach = emptyBox();
-                hard = emptyBox();
-
-                for (u32 i = 0; i < p.inputCount; i++) {
-                    reach = joinBoxes(reach, supportOf(run, p.inputs[i]));
-                    hard = joinBoxes(hard, edgesOf(run, p.inputs[i]));
-                }
-
-                break;
-            case AtomFeMorphology: {
-                Point radius = filterMorphology(run, p, out);
-
-                reach = spreadBox(supportOf(run, p.in1), radius);
-                hard = spreadBox(edgesOf(run, p.in1), radius);
-            } break;
-            case AtomFeTile:
-                filterTile(run, p, out);
-                break;
-            case AtomFeConvolveMatrix:
-                if (filterConvolve(run, p, out)) {
-                    reach = supportOf(run, p.in1);
-                    hard = edgesOf(run, p.in1);
-                }
-
-                break;
-            case AtomFeTurbulence:
-                if (straightRead(filter, (int)k)) {
-                    straight = makePlane(ctx, out.box);
-                }
-
-                filterTurbulence(run, p, out, straight);
-                break;
-            case AtomFeDisplacementMap:
-                filterDisplacement(run, p, out, reach, hard);
-                break;
-            case AtomFeDiffuseLighting:
-            case AtomFeSpecularLighting:
-                filterLighting(run, p, out);
-                break;
-            default:
-                // AtomFeImage, the last primitive.
-                filterImage(run, p, out);
-                hard = p.clip;
-                break;
+        // The primitive is run by a function of its own: the program of
+        // an image is run over this one's few values alone.
+        if (p.kind == AtomFeImage) {
+            filterImage(run, p, out);
+            hard = p.clip;
+        } else {
+            runPrimitive(run, k, out, straight, reach, hard);
         }
 
         Box support = meetBoxes(p.clip, reach);

@@ -227,7 +227,10 @@ def cases():
     masked = ''.join(RECT.replace('/>', f' mask="url(#m{k})"/>') for k in range(256))
     yield 'pattern-cache-active-chains', pattern + '<defs>' + masks + '</defs>' + masked, GREEN
     outer = ''.join(f'<mask id="n{k}" mask-type="alpha">' + RECT.replace('/>', f' mask="url(#m{k})"/>') + '</mask>' for k in range(256))
-    nested = ''.join(RECT.replace('/>', f' mask="url(#m{k})"/>') + RECT.replace('/>', f' mask="url(#n{k})"/>') for k in range(256))
+    # A mask's content is a level deeper than what it masks: the pattern is
+    # as deep under a mask on a shape in a group as under a mask in a mask
+    # on a shape outside one, the two chains of references of one key.
+    nested = ''.join('<g>' + RECT.replace('/>', f' mask="url(#m{k})"/>') + '</g>' + RECT.replace('/>', f' mask="url(#n{k})"/>') for k in range(256))
     yield 'pattern-cache-chain-lengths', pattern + '<defs>' + masks + outer + '</defs>' + nested, GREEN
     for operation in ['', '<feDisplacementMap x="0" y="0" width="8" height="8" scale="2"/>']:
         empty_filter = '<defs><filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8"><feFlood flood-color="lime" y="20" height="8"/>' + operation + '</filter><clipPath id="c">' + RECT + '</clipPath></defs>'
@@ -2917,6 +2920,53 @@ def cases():
         '<rect x="calc(9016206453995733992px / 9016206453995732991)" width="1" height="1" fill="lime"/>'
         + RECT + '</svg>'
     ), GREEN, ['--precision=precise']
+
+    # Nothing is drawn past 256 levels of nesting, and what an element holds
+    # is a level deeper than it: its children, and what clips, masks and
+    # filters it. A chain of references is as deep as it is long: of each
+    # kind the longest that draws, and the one past it, which does not.
+    # Chains of masks, of clip paths and of filters' images were followed
+    # as far as the document made them, and overflowed the stack: one of
+    # 4000 draws nothing.
+    def chain(count, link, last, user):
+        return '<defs>' + ''.join(link(i) for i in range(count)) + last(count) + '</defs>' + user
+
+    def mark(i, fill, next=''):
+        return f'<marker id="k{i}" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse"><path d="M0 0h8v8h-8z" fill="{fill}"{next}/></marker>'
+
+    deepest = {
+        'groups': (255, lambda n: '<g>' * n + RECT + '</g>' * n),
+        'viewports': (255, lambda n: '<svg width="8" height="8" viewBox="0 0 8 8">' * n + RECT + '</svg>' * n),
+        'filtered-groups': (255, lambda n: '<defs><filter id="f"><feOffset/></filter></defs>' + '<g filter="url(#f)">' * n + RECT + '</g>' * n),
+        'planes': (255, lambda n: '<g style="transform-style:preserve-3d;transform:rotateY(0deg)">' * n + RECT + '</g>' * n),
+        'uses': (126, lambda n: chain(n, lambda i: f'<g id="u{i}"><use href="#u{i + 1}"/></g>', lambda i: f'<g id="u{i}">{RECT}</g>', '<use href="#u0"/>')),
+        'markers': (126, lambda n: chain(n, lambda i: mark(i, 'none', f' marker-start="url(#k{i + 1})"'), lambda i: mark(i, 'lime'), '<path d="M0 0h8v8h-8z" fill="none" marker-start="url(#k0)"/>')),
+        'patterns': (254, lambda n: chain(n, lambda i: f'<pattern id="p{i}" width="8" height="8" patternUnits="userSpaceOnUse"><rect width="8" height="8" fill="url(#p{i + 1})"/></pattern>', lambda i: f'<pattern id="p{i}" width="8" height="8" patternUnits="userSpaceOnUse">{RECT}</pattern>', '<rect width="8" height="8" fill="url(#p0)"/>')),
+        'masks': (254, lambda n: chain(n, lambda i: f'<mask id="m{i}" mask-type="alpha"><rect width="8" height="8" mask="url(#m{i + 1})"/></mask>', lambda i: f'<mask id="m{i}" mask-type="alpha"><rect width="8" height="8"/></mask>', RECT.replace('/>', ' mask="url(#m0)"/>'))),
+        'clip-paths': (254, lambda n: chain(n, lambda i: f'<clipPath id="c{i}" clip-path="url(#c{i + 1})"><rect width="8" height="8"/></clipPath>', lambda i: f'<clipPath id="c{i}"><rect width="8" height="8"/></clipPath>', RECT.replace('/>', ' clip-path="url(#c0)"/>'))),
+        'clipped-shapes': (254, lambda n: chain(n, lambda i: f'<clipPath id="c{i}"><rect width="8" height="8" clip-path="url(#c{i + 1})"/></clipPath>', lambda i: f'<clipPath id="c{i}"><rect width="8" height="8"/></clipPath>', RECT.replace('/>', ' clip-path="url(#c0)"/>'))),
+        'filter-images': (255, lambda n: chain(n, lambda i: f'<filter id="f{i}" x="0" y="0" width="8" height="8" filterUnits="userSpaceOnUse"><feImage href="#e{i + 1}"/></filter><rect id="e{i + 1}" width="8" height="8" fill="lime" filter="url(#f{i + 1})"/>', lambda i: f'<filter id="f{i}" x="0" y="0" width="8" height="8" filterUnits="userSpaceOnUse"><feOffset/></filter>', RECT.replace('/>', ' filter="url(#f0)"/>'))),
+    }
+
+    # Under a flat element of a 3D rendering context nothing takes part in
+    # it: a transform in perspective there draws on a layer of its own.
+    yield 'perspective-under-flat-in-context', '<g style="transform-style:preserve-3d;transform:rotateY(0deg)"><g><g>' + RECT.replace('/>', ' style="transform:perspective(100px)"/>') + '</g></g></g>', GREEN
+
+    for name, (most, make) in deepest.items():
+        yield 'deepest-' + name, document(make(most)), GREEN
+        yield 'too-deep-' + name, document(make(most + 1)), CLEAR
+
+    for name in ['masks', 'clip-paths', 'clipped-shapes', 'filter-images']:
+        yield 'long-' + name, document(deepest[name][1](4000)), CLEAR
+
+    # In the precise mode, whose numbers are the largest on the stack, each
+    # level keeps only what its content is lowered with: with all of an
+    # element on the stack 256 levels of any kind took more than the eight
+    # megabytes a stack has. Chains of filters' images keep the most a
+    # level, and under the sanitizers come too near that to be drawn here.
+    for name, (most, make) in deepest.items():
+        if name != 'filter-images':
+            yield 'precise-deepest-' + name, document(make(most)), GREEN, ['--precision=precise']
 
 
 def main():
