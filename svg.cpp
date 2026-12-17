@@ -7138,6 +7138,9 @@ namespace {
         const ComputedStyle& documentStyle(Pass& l, Node* node, Viewport vp);
         [[gnu::noinline]] const ComputedStyle& keepStyle(Pass& l, Node* node, const ComputedStyle* parent, Viewport vp, bool instanced);
         bool geometryWork(Lowering& l, size_t count);
+        const Bracket* contourPlaces(const Point* pts, u32 count, Vector<Bracket>& places, u32& twos);
+        bool chordNear(const Point* pts, u32 a, u32 k, u32 next, u32 run);
+        bool passedOver(const Point* pts, const Bracket* places, u32 twos, u32 a, u32 k, u32 next, u32 run);
         void emitEdges(Lowering& l, const Flat& flat, Box& bounds, bool simplify = false);
         void emitFill(Lowering& l, const Flat& flat, u8 rule, DevicePaint* paint, bool aliased, bool linear = false, bool stroked = false);
         DevicePaint* solidPaint(Lowering& l, Color color, R opacity);
@@ -28120,9 +28123,9 @@ bool Render<M>::geometryWork(Lowering& l, size_t count) {
 // more, its denominator its own, and the test's products of such numbers
 // took longer than drawing the points it leaves out: three quarters of a
 // stroke's time went to the common divisors of their sums. So a contour's
-// points are first placed in whole steps (ExactState::exactPlaces), each
-// between two a step apart, and the test is made of those brackets in
-// words (chordTold): where it holds, or fails, for every number in them
+// points are first placed in whole steps (contourPlaces), each between
+// two a step apart, and the test is made of those brackets in words
+// (chordTold, by passedOver): where it holds, or fails, for every number in them
 // it does for the points, and only where the brackets do not tell, at a
 // right angle or a point on the test's very bound, are the numbers
 // themselves taken.
@@ -28195,9 +28198,9 @@ namespace {
     }
 
     // What the places of a contour's points, x and y by turns in steps of
-    // 2^-twos px, tell of emitEdges' test of point k, from the last point
-    // kept, a, to the one after it, next: 2 that the point is passed
-    // over, 0 that it is kept, 1 nothing. The test is the one emitEdges
+    // 2^-twos px, tell of the test of point k (chordNear), from the last
+    // point kept, a, to the one after it, next: 2 that the point is passed
+    // over, 0 that it is kept, 1 nothing. The test is the one chordNear
     // makes, part by part: a part that fails for every number in its
     // brackets fails the test, and the test holds where every part does
     // for every number in them. Places are within 2^59, so the sums of
@@ -28243,14 +28246,92 @@ namespace {
     }
 }
 
+// The places of a contour's points for the precise mode's test, where it
+// has them; the other modes have none.
+template <class M>
+const Bracket* Render<M>::contourPlaces(const Point* pts, u32 count, Vector<Bracket>& places, u32& twos) {
+    if constexpr (M::exact) {
+        places.clear();
+        places.zero((size_t)count * 2);
+
+        bool placed = exactStateOf(ctx).exactPlaces((size_t)count * 2, [&](size_t i) -> const Exact& {
+            return i & 1 ? pts[i / 2].y : pts[i / 2].x;
+        }, places.mutData(), twos);
+
+        if (placed) {
+            return places.data();
+        }
+    }
+
+    return nullptr;
+}
+
+// The test of a contour's point k: whether it, and the run points passed
+// over before it, are within reach of the chord from the last point kept,
+// a, to the one after k, next, and between its ends.
+template <class M>
+bool Render<M>::chordNear(const Point* pts, u32 a, u32 k, u32 next, u32 run) {
+    const Point& p = pts[a];
+    const Point& b = pts[k];
+    const Point& c = pts[next];
+    R ux = b.x - p.x;
+    R uy = b.y - p.y;
+    R vx = c.x - b.x;
+    R vy = c.y - b.y;
+    R turn = ux * vx + uy * vy;
+    // A turn forward leaves the chord some length.
+    bool near = turn > real(0.0) && turn * turn >= real(0.25) * (ux * ux + uy * uy) * (vx * vx + vy * vy);
+
+    if (near) {
+        R dx = c.x - p.x;
+        R dy = c.y - p.y;
+        R length = dx * dx + dy * dy;
+
+        if (run == 0) {
+            R cross = ux * dy - uy * dx;
+            R along = ux * dx + uy * dy;
+
+            near = cross * cross <= real(0x1p-18) * length && fabs(real(2.0) * along - length) <= length;
+        } else {
+            // Between the ends when its projection along the
+            // chord is within half the length of its middle.
+            for (u32 j = k; near && j > a; j--) {
+                R qx = pts[j].x - p.x;
+                R qy = pts[j].y - p.y;
+                R cross = qx * dy - qy * dx;
+                R along = qx * dx + qy * dy;
+
+                near = cross * cross <= real(0x1p-18) * length && fabs(real(2.0) * along - length) <= length;
+            }
+        }
+    }
+
+    return near;
+}
+
+// Whether a contour's point k is passed over: in the precise mode by what
+// the places of its points tell, where they tell, and by the test of the
+// points themselves otherwise.
+template <class M>
+bool Render<M>::passedOver(const Point* pts, const Bracket* places, u32 twos, u32 a, u32 k, u32 next, u32 run) {
+    if constexpr (M::exact) {
+        int told = places ? chordTold(places, a, k, next, twos) : 1;
+
+        if (told != 1) {
+            return told == 2;
+        }
+    }
+
+    return chordNear(pts, a, k, next, run);
+}
+
 template <class M>
 void Render<M>::emitEdges(Lowering& l, const Flat& flat, Box& bounds, bool simplify) {
     const Point* pts = flat.points.data();
     u32 begin = 0;
     // In the precise mode, the places of the points of the contour at
-    // hand, where it has them, and their steps.
+    // hand and their steps.
     Vector<Bracket> places(ctx);
-    bool placed = false;
     u32 twos = 0;
 
     if (!flat.cuts) {
@@ -28288,16 +28369,9 @@ void Render<M>::emitEdges(Lowering& l, const Flat& flat, Box& bounds, bool simpl
             u32 a = begin;
             u32 run = 0;
             Point p = pts[a];
-
             // The precise mode's points have no error for an outline to
             // carry cuts for: its contours come here to be simplified.
-            if constexpr (M::exact) {
-                places.clear();
-                places.zero((size_t)(end - begin) * 2);
-                placed = exactStateOf(ctx).exactPlaces((size_t)(end - begin) * 2, [&](size_t i) -> const Exact& {
-                    return i & 1 ? pts[begin + i / 2].y : pts[begin + i / 2].x;
-                }, places.mutData(), twos);
-            }
+            const Bracket* at = contourPlaces(pts + begin, end - begin, places, twos);
 
             for (u32 k = begin + 1; k <= end; k++) {
                 if (!flat.cuts) {
@@ -28306,55 +28380,8 @@ void Render<M>::emitEdges(Lowering& l, const Flat& flat, Box& bounds, bool simpl
 
                 if (simplify && k < end && run < 16) {
                     u32 next = k + 1 < end ? k + 1 : begin;
-                    // What the points' places tell of the test.
-                    int told = 1;
 
-                    if constexpr (M::exact) {
-                        if (placed) {
-                            told = chordTold(places.data(), a - begin, k - begin, next - begin, twos);
-                        }
-                    }
-
-                    bool near = told == 2;
-
-                    if (told == 1) {
-                        Point b = pts[k];
-                        Point c = pts[next];
-                        R ux = b.x - p.x;
-                        R uy = b.y - p.y;
-                        R vx = c.x - b.x;
-                        R vy = c.y - b.y;
-                        R turn = ux * vx + uy * vy;
-
-                        // A turn forward leaves the chord some length.
-                        near = turn > real(0.0) && turn * turn >= real(0.25) * (ux * ux + uy * uy) * (vx * vx + vy * vy);
-
-                        if (near) {
-                            R dx = c.x - p.x;
-                            R dy = c.y - p.y;
-                            R length = dx * dx + dy * dy;
-
-                            if (run == 0) {
-                                R cross = ux * dy - uy * dx;
-                                R along = ux * dx + uy * dy;
-
-                                near = cross * cross <= real(0x1p-18) * length && fabs(real(2.0) * along - length) <= length;
-                            } else {
-                                // Between the ends when its projection along the
-                                // chord is within half the length of its middle.
-                                for (u32 j = k; near && j > a; j--) {
-                                    R qx = pts[j].x - p.x;
-                                    R qy = pts[j].y - p.y;
-                                    R cross = qx * dy - qy * dx;
-                                    R along = qx * dx + qy * dy;
-
-                                    near = cross * cross <= real(0x1p-18) * length && fabs(real(2.0) * along - length) <= length;
-                                }
-                            }
-                        }
-                    }
-
-                    if (near) {
+                    if (passedOver(pts + begin, at, twos, a - begin, k - begin, next - begin, run)) {
                         run++;
                         continue;
                     }
