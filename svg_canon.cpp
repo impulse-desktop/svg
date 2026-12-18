@@ -51382,7 +51382,7 @@ uint32_t svg_image_height(const SvgImage* image) {
     return image->vtable->height(image);
 }
 
-SvgLibrary* svg_library_create(SvgDecode decode, SvgDecompress decompress, SvgFail fail, void* context) {
+SvgLibrary* svg_library_create(SvgDecode decode, SvgDecompress decompress, SvgFail fail, void* context, uint64_t) {
     PoolGuard guard{new Context(), nullptr};
 
     guard.ctx->fail = fail;

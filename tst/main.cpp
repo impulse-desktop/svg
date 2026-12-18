@@ -52,6 +52,10 @@ namespace {
 
     static int precisionChoice = precisionAuto;
 
+    // The work a precise drawing may do at its first precision, which every
+    // library is created with: what --work gives, and no limit without it.
+    static uint64_t workChoice = 0;
+
     static bool choosePrecision(const char* name) {
         static const struct {
             const char* name;
@@ -805,7 +809,7 @@ namespace {
         readFile(path, file);
 
         try {
-            Library library(svg_library_create(decode, decompress, failSvg, nullptr));
+            Library library(svg_library_create(decode, decompress, failSvg, nullptr, workChoice));
 
             return Document(svg_library_parse(library.get(), file.data(), file.size()));
         } catch (...) {
@@ -1698,7 +1702,7 @@ namespace {
 
         std::string file;
         readFile(argv[2], file);
-        Library library(svg_library_create(decodeRaster, decompressGzip, failSvg, nullptr));
+        Library library(svg_library_create(decodeRaster, decompressGzip, failSvg, nullptr, workChoice));
         Document document(svg_library_parse(library.get(), file.data(), file.size()));
 
         if (!document) {
@@ -1867,13 +1871,24 @@ int main(int argc, char** argv) {
     int result = 2;
 
     // --precision=auto, float, double, long-double or precise before the
-    // command; --x87-double lowers x87 precision to 53 bits for the run (D67).
+    // command; --work=N bounds a precise drawing's work, 0 not at all;
+    // --x87-double lowers x87 precision to 53 bits for the run (D67).
     bool x87Double = false;
 
     while (argc >= 2) {
         if (strncmp(argv[1], "--precision=", 12) == 0) {
             if (!choosePrecision(argv[1] + 12)) {
                 fprintf(stderr, "svg: --precision is auto, float, double, long-double or precise\n");
+
+                return 2;
+            }
+        } else if (strncmp(argv[1], "--work=", 7) == 0) {
+            char* end = nullptr;
+
+            workChoice = strtoull(argv[1] + 7, &end, 10);
+
+            if (end == argv[1] + 7 || *end) {
+                fprintf(stderr, "svg: --work is a whole number of words, 0 for no limit\n");
 
                 return 2;
             }
@@ -1927,7 +1942,7 @@ int main(int argc, char** argv) {
         } else if (argc >= 2 && strcmp(argv[1], "size") == 0) {
             result = size(argc, argv);
         } else {
-            fprintf(stderr, "usage: svg [--precision=auto|float|double|long-double|precise] render|test|unit|shrink|scale|size ...\n");
+            fprintf(stderr, "usage: svg [--precision=auto|float|double|long-double|precise] [--work=N] render|test|unit|shrink|scale|size ...\n");
         }
     } catch (const std::exception& error) {
         fprintf(stderr, "svg: %s\n", error.what());

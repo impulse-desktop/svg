@@ -6,6 +6,10 @@
 namespace {
     constexpr size_t maxInputSize = 1u << 20;
     constexpr uint32_t renderSize = 64;
+    // A precise drawing takes as long as its input makes it, and an input
+    // has two minutes here, under the sanitizers: past so many words of
+    // work at its first precision it fails as unstable instead.
+    constexpr uint64_t workLimit = 50000000;
 
     struct Failure {
         SvgError error;
@@ -38,7 +42,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         return 0;
     }
 
-    SvgLibrary* library = svg_library_create(nullptr, nullptr, fail, nullptr);
+    SvgLibrary* library = svg_library_create(nullptr, nullptr, fail, nullptr, workLimit);
 
     try {
         SvgDocument* document = svg_library_parse(library, data, size);

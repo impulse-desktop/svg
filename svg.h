@@ -104,9 +104,10 @@ extern "C" {
     // the reference the others are measured against, computes in exact
     // fractions, square roots, sines and the like at 64 bits, then at twice
     // as many and on, until the drawing comes out as the one before; where
-    // it does not, or where its exact numbers grow past 2^21 bits, it fails
-    // with SVG_RENDER_UNSTABLE. It never fails for want of precision, and it
-    // is slow.
+    // it does not, where its exact numbers grow past 2^21 bits, or where
+    // its work passes the limit its library was created with, it fails
+    // with SVG_RENDER_UNSTABLE. It never fails for want of precision, and
+    // it is slow.
     typedef enum SvgPrecision {
         SVG_PRECISION_FLOAT,
         SVG_PRECISION_DOUBLE,
@@ -123,7 +124,14 @@ extern "C" {
 
     // The decoder and decompressor may be NULL, the fail never is. Both
     // callbacks receive context, including when a document outlives its library.
-    SvgLibrary* svg_library_create(SvgDecode decode, SvgDecompress decompress, SvgFail fail, void* context);
+    // work is the most a PRECISE drawing of the library's documents does:
+    // the 64-bit words of the numbers it makes, so many at its first
+    // precision, twice that at its second and on, seven times at its last.
+    // A drawing that needs more fails with SVG_RENDER_UNSTABLE. Zero is no
+    // limit: PRECISE then draws for as long as the drawing takes, which a
+    // file can make as long as it likes. The other precisions take no
+    // notice.
+    SvgLibrary* svg_library_create(SvgDecode decode, SvgDecompress decompress, SvgFail fail, void* context, uint64_t work);
     void svg_library_destroy(SvgLibrary* library);
 
     // The document keeps the file parsed and outlives its library; an image

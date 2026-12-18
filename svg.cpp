@@ -1303,12 +1303,15 @@ struct SvgDocument {
     SvgDecompress decompress;
     SvgFail fail;
     void* context;
+    // The work a precise drawing of it may do at its first precision, as
+    // its library was created with.
+    u64 work;
     Document* doc;
     // Its own size, in the precision it was read in.
     double width;
     double height;
 
-    SvgDocument(Context* ctx, ObjPool* pool, SvgDecode decode, SvgDecompress decompress, SvgFail fail, void* context, Document* doc, double width, double height);
+    SvgDocument(Context* ctx, ObjPool* pool, SvgDecode decode, SvgDecompress decompress, SvgFail fail, void* context, u64 work, Document* doc, double width, double height);
 };
 
 struct SvgLibrary {
@@ -1318,30 +1321,35 @@ struct SvgLibrary {
     SvgDecompress decompress;
     SvgFail fail;
     void* context;
+    // The work a precise drawing of its documents may do at its first
+    // precision; where it was created with none, more than any drawing does.
+    u64 work;
 
-    SvgLibrary(Context* ctx, ObjPool* pool, SvgDecode decode, SvgDecompress decompress, SvgFail fail, void* context);
+    SvgLibrary(Context* ctx, ObjPool* pool, SvgDecode decode, SvgDecompress decompress, SvgFail fail, void* context, u64 work);
 };
 
-SvgDocument::SvgDocument(Context* ctx_, ObjPool* pool_, SvgDecode decode_, SvgDecompress decompress_, SvgFail fail_, void* context_, Document* doc_, double width_, double height_)
+SvgDocument::SvgDocument(Context* ctx_, ObjPool* pool_, SvgDecode decode_, SvgDecompress decompress_, SvgFail fail_, void* context_, u64 work_, Document* doc_, double width_, double height_)
     : ctx(ctx_)
     , pool(pool_)
     , decode(decode_)
     , decompress(decompress_)
     , fail(fail_)
     , context(context_)
+    , work(work_)
     , doc(doc_)
     , width(width_)
     , height(height_)
 {
 }
 
-SvgLibrary::SvgLibrary(Context* ctx_, ObjPool* pool_, SvgDecode decode_, SvgDecompress decompress_, SvgFail fail_, void* context_)
+SvgLibrary::SvgLibrary(Context* ctx_, ObjPool* pool_, SvgDecode decode_, SvgDecompress decompress_, SvgFail fail_, void* context_, u64 work_)
     : ctx(ctx_)
     , pool(pool_)
     , decode(decode_)
     , decompress(decompress_)
     , fail(fail_)
     , context(context_)
+    , work(work_)
 {
 }
 
@@ -2033,12 +2041,6 @@ namespace {
     // exponential of a large negative number does, is not one the mode can
     // draw, and fails as unstable (D62).
     static constexpr u64 exactLimbLimit = (u64)1 << 15;
-    // Cumulative limb-work base budget for a single precise-mode render pass,
-    // plus a per-pixel allowance scaled by pass depth: bounds superlinear
-    // gcd/multiply chains on adversarial inputs while leaving ample headroom
-    // for legitimate large drawings.
-    static constexpr u64 exactLimbWorkLimit = 1000000000ull;
-    static constexpr u64 exactPixelWorkLimit = 25000ull;
 
     // An integer: its magnitude's limbs, least significant first, none high
     // of zero, and its sign; zero has no limbs and is not negative.
@@ -3147,8 +3149,11 @@ namespace {
         // The precision of the precise mode's functions: so many bits past their
         // value's leading one, and some more (D62).
         u64 exactBits = 64;
+        // The work of the drawing so far, the limbs its numbers took and the
+        // steps of their common divisors, and the most its library lets it
+        // do (svg_library_create).
         u64 exactWork = 0;
-        u64 exactWorkLimit = exactLimbWorkLimit;
+        u64 exactWorkLimit = 0;
         // pi and ln 2 at the drawing's bits and 256 more, computed once a
         // drawing: at 64 bits fewer or less, their leading bits; past that by
         // their series.
@@ -52506,13 +52511,15 @@ uint32_t svg_image_height(const SvgImage* image) {
     return image->vtable->height(image);
 }
 
-SvgLibrary* svg_library_create(SvgDecode decode, SvgDecompress decompress, SvgFail fail, void* context) {
+SvgLibrary* svg_library_create(SvgDecode decode, SvgDecompress decompress, SvgFail fail, void* context, uint64_t work) {
     PoolGuard guard{new Context(), nullptr};
 
     guard.ctx->fail = fail;
     guard.pool = newPool(*guard.ctx);
 
-    SvgLibrary* library = guard.pool->make<SvgLibrary>(guard.ctx, guard.pool, decode, decompress, fail, context);
+    // No work, and work past 2^60 words, is no bound.
+    u64 unbounded = (u64)1 << 60;
+    SvgLibrary* library = guard.pool->make<SvgLibrary>(guard.ctx, guard.pool, decode, decompress, fail, context, work - 1 < unbounded ? work : unbounded);
 
     guard.pool = nullptr;
     guard.ctx = nullptr;
@@ -52554,7 +52561,9 @@ namespace {
         for (u64 bits = 64; bits <= 4096; bits *= 2) {
             {
                 // The stack below this frame holds the drawing's numbers.
-                u64 workLimit = (exactLimbWorkLimit + (u64)width * height * exactPixelWorkLimit) * (u64)(__builtin_ctzll(bits) - 5);
+                // Its work is bounded by its library's at 64 bits, twice
+                // that at 128 and on, seven times at 4096.
+                u64 workLimit = document.work * (u64)(__builtin_ctzll(bits) - 5);
                 ExactState state(context, bits, __builtin_frame_address(0), workLimit);
                 ObjPool pool(context);
 
@@ -52734,7 +52743,7 @@ SvgDocument* svg_library_parse(SvgLibrary* library, const void* file, size_t len
         reader.documentSize(*doc, scratch, library->decode, library->decompress, library->fail, library->context, width, height);
     }
 
-    SvgDocument* document = pool.make<SvgDocument>(guard.ctx, &pool, library->decode, library->decompress, library->fail, library->context, doc, width, height);
+    SvgDocument* document = pool.make<SvgDocument>(guard.ctx, &pool, library->decode, library->decompress, library->fail, library->context, library->work, doc, width, height);
 
     guard.pool = nullptr;
     guard.ctx = nullptr;

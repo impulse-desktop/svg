@@ -1345,27 +1345,35 @@ lowest terms; left unreduced they grow past any use. The units and
 expected drawings took 2.3 times as long as when operations were put
 off and bounded in doubles.
 
-Its work at one precision is bounded. The limbs of the numbers it makes
-are counted, and a drawing that makes more than a thousand million and
-25 thousand more for each pixel of its image, times one at 64 bits and
-one more at each precision after, seven at 4096, fails as unstable too,
-through the fail of its context. The bound is for input made to be
-slow: the fuzzer draws its inputs 64 pixels a side and gives each two
-minutes, which some took whole, and with the bound the slowest of its
-169 seeds takes 10 seconds. It was 400 million while the mode kept
-every point of a stroke's outline (D60): `huge-coordinates`, shapes
-10^38 px wide and a ring 10^-38 px thin, whose points whole steps do
-not tell apart, makes 2.1 times that with the points passed over, and
-the mode is to draw it. The bound ends drawings the mode would finish
-as well. Of the units and expected drawings, five it drew before the
-bound, in 20 to 320 seconds, fail by it: `raster-work-limit`, at 27
-times the bound, `stroke-round-dash-union`, `stroke-folded-open`,
-`raster-fan-scan` and `stroke-half-ellipse-caps`, at 1.7 times;
-`stroke-hairpin-subdivision` is drawn at 0.89 of it and
-`huge-coordinates` at 0.87. The other modes draw the five, so no unit
-reaches the precise mode for them. `exact-work-limit` of
-`tst/render_boundaries.py` multiplies numbers of 62 thousand bits past
-the bound.
+Its work at one precision is bounded where its caller bounds it. The
+limbs of the numbers it makes are counted, with the steps of their
+common divisors, and a library is created with a limit on them, the
+last argument of `svg_library_create`, as it is with its other
+settings: a drawing of one of its documents that makes more at 64
+bits, twice that at 128 and on, seven times at 4096, fails as unstable
+too, through the fail of its context. Zero is no limit, and the mode
+then draws for as long as its drawing takes. How long is the file's to
+say, not the mode's: a ring of 2513 dashes, which double draws in 4
+thousandths of a second, takes it 23 seconds, and a drawing of three
+mesh gradients among the fuzzer's seeds 14 seconds at 64 pixels a side
+and 209 at 256. So the limit is the caller's, who knows how long it
+can wait, and no constant of the renderer's, which ended drawings the
+mode would finish as well. The fuzzer draws its inputs 64 pixels a
+side and gives each two minutes under the sanitizers, 15 to 45 times
+the seconds counted here: it sets 50 million, and the slowest of its
+169 seeds that a limit ends takes half a second, where under a
+thousand million it took 7 and ran out of the two minutes. The test
+driver sets none, or what `--work` gives. Without one the mode draws
+five of the units and expected drawings that a thousand million ended,
+in 23 to 308 seconds: `raster-work-limit`, `stroke-folded-open`,
+`stroke-round-dash-union`, `raster-fan-scan` and
+`stroke-half-ellipse-caps`. The unit `exact-work-limit`, the combs
+made for the cut's bound below, it does not draw in a quarter of an
+hour. The other modes draw the six, so no unit reaches the precise
+mode for them. `precise-work-limit-reached` and `-none` of
+`tst/render_boundaries.py` draw one ring under a limit of a thousand
+and under none, and its `exact-work-limit` multiplies numbers of 62
+thousand bits past a limit of a thousand million.
 
 It reads the document's numbers as they are written, exactly: the decimal
 of each number a token, a length, path data or a mesh's edges give,

@@ -74,7 +74,7 @@ static void fail(SvgError error) {
     abort();
 }
 
-SvgLibrary* library = svg_library_create(NULL, NULL, fail, NULL);
+SvgLibrary* library = svg_library_create(NULL, NULL, fail, NULL, 0);
 SvgDocument* document = svg_library_parse(library, bytes, length);
 SvgImage* image = svg_document_render(document, 512, 512, SVG_PRECISION_DOUBLE);
 const uint8_t* rgba = svg_image_data(image);
@@ -117,7 +117,12 @@ reference the others are measured against, reads the document's values
 exactly and computes in exact fractions, its square roots, sines and the
 like at a precision it raises until the drawing stops changing; it never
 fails for want of precision, fails with `SVG_RENDER_UNSTABLE` where the
-drawing does not settle, and is slow.
+drawing does not settle, and is slow. How slow is the file's to say: a
+stroke of a few thousand dashes takes it thousands of times what it takes
+the others. A caller that cannot wait creates the library with a limit,
+the last argument of `svg_library_create`: the words of exact numbers a
+drawing may make, and a drawing that needs more fails with
+`SVG_RENDER_UNSTABLE` too. Zero is no limit.
 
 To draw raster images, pass `svg_library_create` a function that turns their
 bytes into an `SvgImage` of your own, a struct that starts with an `SvgImage`

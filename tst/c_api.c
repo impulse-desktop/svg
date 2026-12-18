@@ -111,7 +111,7 @@ int main(void) {
     static const uint8_t green[4] = {0, 255, 0, 255};
     static const uint8_t clear[4] = {0, 0, 0, 0};
     uint8_t color[4] = {0, 255, 0, 255};
-    SvgLibrary* library = svg_library_create(decode, NULL, failed, color);
+    SvgLibrary* library = svg_library_create(decode, NULL, failed, color, 0);
     SvgDocument* document = svg_library_parse(library, drawing, sizeof(drawing) - 1);
 
     if (svg_document_width(document) != 12.f || svg_document_height(document) != 4.f) {
@@ -147,7 +147,8 @@ int main(void) {
     static const char responsive[] = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"16\" viewBox=\"0 0 16 16\" preserveAspectRatio=\"none\">"
                                      "<style>rect { fill: red } @media (width: 64px) and (height: 16px) { rect { fill: lime } }</style>"
                                      "<rect width=\"16\" height=\"16\"/></svg>";
-    SvgLibrary* mediaLibrary = svg_library_create(NULL, NULL, failed, NULL);
+    // A library with a limit on the precise mode's work, a million words.
+    SvgLibrary* mediaLibrary = svg_library_create(NULL, NULL, failed, NULL, 1000000);
     SvgDocument* mediaDocument = svg_library_parse(mediaLibrary, responsive, sizeof(responsive) - 1);
     // At FLOAT a square of small whole numbers, which it holds exactly.
     SvgImage* reduced = svg_document_render(mediaDocument, 16, 16, SVG_PRECISION_FLOAT);
@@ -157,13 +158,21 @@ int main(void) {
         return fail("media queries changed with output scale or used viewBox dimensions");
     }
 
+    // The square takes the precise mode far less than the library's limit.
+    SvgImage* bounded = svg_document_render(mediaDocument, 16, 16, SVG_PRECISION_PRECISE);
+
+    if (!pixel(bounded, 8, 8, green)) {
+        return fail("the precise drawing under a work limit");
+    }
+
+    svg_image_destroy(bounded);
     svg_image_destroy(reduced);
     svg_image_destroy(enlarged);
     svg_document_destroy(mediaDocument);
     svg_library_destroy(mediaLibrary);
 
     static const uint8_t compressed[] = {0x1f, 0x8b};
-    SvgLibrary* compressedLibrary = svg_library_create(NULL, decompress, failed, color);
+    SvgLibrary* compressedLibrary = svg_library_create(NULL, decompress, failed, color, 0);
     SvgDocument* compressedDocument = svg_library_parse(compressedLibrary, compressed, sizeof(compressed));
 
     svg_library_destroy(compressedLibrary);

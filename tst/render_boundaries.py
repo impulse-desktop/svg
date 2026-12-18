@@ -610,13 +610,13 @@ def cases():
         f'<rect x="0" y="3" width="calc(({big15} + {adds4500}) * 0 + 8)" height="3" fill="lime"/>'
         f'<rect x="0" y="6" width="calc(({big90} + {adds900}) * 0 + 8)" height="2" fill="lime"/>'
     ), GREEN, ['--precision=precise']
-    # Trigger ExactState cumulative work budget (SVG_RENDER_UNSTABLE, rc=4) without exceeding exactLimbLimit.
+    # Past a work limit of a thousand million words (SVG_RENDER_UNSTABLE, rc=4) without exceeding exactLimbLimit.
     wp = 'pow(2147483647, 2000)'
     for _ in range(5):
         wp = f'({wp} * {wp})'
     yield 'exact-work-limit', (
         ''.join(f'<rect x="calc(({wp}) * 0 * 1em)" y="0" width="8" height="8" fill="lime"/>' for _ in range(2))
-    ), 'unstable', ['--precision=precise']
+    ), 'unstable', ['--precision=precise', '--work=1000000000']
 
     # Cover exactPass (lightOf, blendLinear on shape, flats heldRow, conic & windowed pattern & image paintAt).
     to_green_def = '<filter id="to_green" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8"><feColorMatrix type="matrix" values="0 0 0 0 0  0 0 0 0 1  0 0 0 0 0  0 0 0 0 1"/></filter>'
@@ -2993,6 +2993,13 @@ def cases():
     passed = {(3, 1): (0, 255, 0, 174), (3, 2): (0, 255, 0, 224), (0, 0): (0, 0, 0, 0)}
     for mode in ('double', 'long-double', 'precise'):
         yield 'outline-points-passed-' + mode, ring, (8, 8, passed), ['--precision=' + mode]
+    # The work of a precise drawing is bounded by its caller alone, who
+    # creates the library with a limit: the ring takes four million words,
+    # more than a thousand; no limit lets it draw, and the other modes take
+    # no notice of one.
+    yield 'precise-work-limit-reached', ring, 'unstable', ['--precision=precise', '--work=1000']
+    yield 'precise-work-limit-none', ring, (8, 8, passed), ['--precision=precise', '--work=0']
+    yield 'precise-work-limit-other-modes', ring, (8, 8, passed), ['--precision=double', '--work=1']
     # A contour 2^67 px long has no places in whole steps a word holds, and
     # its points are tested as the numbers they are: the middle one of
     # three along a line is passed over.
